@@ -37,6 +37,10 @@ Main Features:
   refine uncovered patches and their neighbours at the original resolution.
 * MusiCNN and Silero hear each read at once; MusiCNN runs PREDICT_PATCHES
   patches a call (on Linux many patches a call run slower, same scores).
+* The plan's cues add CUE_WEIGHT times their strength within CUE_REACH_SECONDS
+  (unlocked, they join the candidates); a sung phrase cut at the end or the
+  entry costs PHRASE_CUT_COST; the recovery keeps a point on a cue (CUE_KEEP)
+  and cuts no phrase; the later ending stops at a natural fade (ending_at).
 """
 
 import logging
@@ -47,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import config
+from tasks import smart_fade_cues
 from tasks import smart_fade_mix as mix
 
 logger = logging.getLogger(__name__)
@@ -77,6 +82,11 @@ RECOVERY_TIME_TOLERANCE = 0.25
 ENDING_ENERGY_TOLERANCE = 0.5
 RECOVERY_MIN_TAIL_SECONDS = 2.0
 TAIL_READ_SECONDS = 60.0
+CUE_WEIGHT = 0.5
+CUE_REACH_SECONDS = 0.5
+CUE_KEEP = 0.3
+PHRASE_CUT_COST = 0.3
+PHRASE_GAP_SECONDS = 0.3
 EMBEDDING_INPUT = 'model/Placeholder:0'
 EMBEDDING_OUTPUT = 'model/dense/BiasAdd:0'
 PREDICTION_INPUT = 'serving_default_model_Placeholder:0'
@@ -193,7 +203,7 @@ def warmup():
             audio[at:at + burst.size] = burst
         mix._events(audio)
         _pin_blas_single_thread()
-        mix._phrase_entry(audio, np.arange(0.0, 12.0, 0.5), 4.0)
+        mix._phrase_entry(smart_fade_cues.features(audio, mix.RATE), np.arange(0.0, 12.0, 0.5), 4.0)
         logger.info('Smart fade models and musical analysis warmed up')
     except Exception:
         logger.warning('Smart fade warmup failed; the next transition will retry', exc_info=True)
@@ -290,6 +300,22 @@ def _candidates(anchor, lower, upper, step):
     return anchor + np.arange(first, last + 1) * step if last >= first else np.array([lower])
 
 
+def _cue_bonus(cues, at):
+    return max([strength * max(0.0, 1.0 - abs(at - point) / CUE_REACH_SECONDS) for point, strength in cues or ()] or [0.0])
+
+
+def _phrase_cut(heard, at, after):
+    if heard['spans'] is None:
+        return 0.0
+    points = np.array([at, at + after])
+    return float(_activity(heard, points).all())
+
+
+def _with_cues(candidates, points, lower, upper):
+    extra = [point for point in points if lower - 1e-6 <= point <= upper + 1e-6]
+    return np.unique(np.concatenate([candidates, extra])) if extra else candidates
+
+
 def _energy_cost(heard, points, weights):
     grid = heard['at'] + np.arange(heard['loudness'].size) * mix.STEP_SECONDS
     level = np.interp(points, grid, heard['loudness'])
@@ -313,6 +339,10 @@ def _recover(ending, starting, plan):
     room_in = max(0.0, min(budget, plan['in_at'] - earliest))
     outgoing = np.arange(math.floor(room_out / step_out + 1e-6) + 1) * step_out
     incoming = np.arange(math.floor(room_in / step_in + 1e-6) + 1) * step_in
+    if _cue_bonus(plan.get('cues_out'), plan['mix_at'] + seconds) >= CUE_KEEP:
+        outgoing = outgoing[:1]
+    if _cue_bonus(plan.get('cues_in'), plan['in_at']) >= CUE_KEEP:
+        incoming = incoming[:1]
     share = np.linspace(0.0, 1.0, 81)
     out_weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     in_weights = np.maximum(0.05, np.sin(np.pi / 2 * share) ** 2)
@@ -325,11 +355,15 @@ def _recover(ending, starting, plan):
         return float(np.average(active, weights=central))
 
     original_clash = clash(0.0, 0.0)
+    end = plan['mix_at'] + seconds
+    cut_out = {float(a): _phrase_cut(ending, end + a, PHRASE_GAP_SECONDS) for a in outgoing}
+    cut_in = {float(b): _phrase_cut(starting, plan['in_at'] - b, -PHRASE_GAP_SECONDS) for b in incoming}
     safe = []
     for a in outgoing:
         for b in incoming:
             if (a + b > budget + 1e-6 or out_cost[a] > out_cost[0.0] + RECOVERY_ENERGY_TOLERANCE
-                    or in_cost[b] > in_cost[0.0] + RECOVERY_ENERGY_TOLERANCE):
+                    or in_cost[b] > in_cost[0.0] + RECOVERY_ENERGY_TOLERANCE
+                    or cut_out[a] > cut_out[0.0] or cut_in[b] > cut_in[0.0]):
                 continue
             competition = clash(a, b)
             if competition > original_clash + RECOVERY_VOICE_TOLERANCE:
@@ -349,9 +383,12 @@ def _recover(ending, starting, plan):
 def _later_ending(ending, starting, plan):
     budget = max(0.0, config.SMART_FADE_END_RECOVER_SECONDS)
     requested = plan.get('requested_end')
+    if requested is not None and plan.get('ending_at') is not None:
+        requested = min(requested, plan['ending_at'])
     seconds = plan['mix_seconds']
     finish = plan['mix_at'] + seconds
-    if not budget or requested is None or requested <= finish or ending['spans'] is None or starting['spans'] is None:
+    if (not budget or requested is None or requested <= finish or ending['spans'] is None or starting['spans'] is None
+            or _cue_bonus(plan.get('cues_out'), finish) >= CUE_KEEP):
         return plan
     audible_end = ending['at'] + ending['bounds'][1]
     margin = min(max(0.0, config.SMART_FADE_END_MARGIN_SECONDS), audible_end / 10.0)
@@ -371,9 +408,11 @@ def _later_ending(ending, starting, plan):
                 float(np.average(simultaneous, weights=late)))
 
     energy, clash, late_clash = quality(0.0)
+    phrase = _phrase_cut(ending, finish, PHRASE_GAP_SECONDS)
     for delta in np.arange(1, math.floor(room / step + 1e-6) + 1)[::-1] * step:
         candidate_energy, candidate_clash, candidate_late = quality(delta)
         if (candidate_energy > energy + ENDING_ENERGY_TOLERANCE or candidate_clash > clash + RECOVERY_VOICE_TOLERANCE
+                or _phrase_cut(ending, finish + delta, PHRASE_GAP_SECONDS) > phrase
                 or candidate_late > late_clash + RECOVERY_VOICE_TOLERANCE
                 or (not plan['voice']['clash'] and candidate_clash > 0.1)):
             continue
@@ -433,12 +472,17 @@ def _moved(path_out, path_in, plan):
     latest = max(0.0, audible_end - margin - seconds)
     original_end = plan['mix_at'] + plan['mix_seconds']
     out_anchor = original_end - seconds
-    outgoing = _candidates(plan['mix_at'], max(look + ending['bounds'][0], min(out_anchor, latest) - config.SMART_FADE_SEARCH_SECONDS),
-                           min(latest, out_anchor + 4.0), step_out)
+    out_low = max(look + ending['bounds'][0], min(out_anchor, latest) - config.SMART_FADE_SEARCH_SECONDS)
+    out_high = min(latest, out_anchor + 4.0)
+    outgoing = _candidates(plan['mix_at'], out_low, out_high, step_out)
     source_seconds = seconds * ratio
     entry_max = min(incoming_limit, incoming_end - source_seconds, max(plan['in_at'] + 4.0, starting['bounds'][0]))
     entry_min = max(starting['bounds'][0], min(1.0, entry_max))
     incoming = _candidates(plan['in_at'], entry_min, entry_max, step_in)
+    cues_out, cues_in = plan.get('cues_out') or [], plan.get('cues_in') or []
+    if not locked:
+        outgoing = _with_cues(outgoing, [point - seconds for point, _strength in cues_out], out_low, out_high)
+        incoming = _with_cues(incoming, [point for point, _strength in cues_in], entry_min, entry_max)
     share = np.linspace(0.0, 1.0, 81)
     out_weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     in_weights = np.maximum(0.05, np.sin(np.pi / 2 * share) ** 2)
@@ -452,7 +496,9 @@ def _moved(path_out, path_in, plan):
         clash = float(np.average(simultaneous, weights=central))
         displacement = abs(at + seconds - original_end) + abs(entry - min(plan['in_at'], incoming_limit))
         trim = max(0.0, original_end - at - seconds) + entry
-        return 3.0 * (outgoing_cost[at] + incoming_cost[entry]) + 3.0 * clash + 0.12 * displacement + 0.025 * trim
+        cue = CUE_WEIGHT * (_cue_bonus(cues_out, at + seconds) + _cue_bonus(cues_in, entry))
+        cut = PHRASE_CUT_COST * (_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) + _phrase_cut(starting, entry, -PHRASE_GAP_SECONDS))
+        return 3.0 * (outgoing_cost[at] + incoming_cost[entry]) + 3.0 * clash + 0.12 * displacement + 0.025 * trim - cue + cut
 
     at, entry = min(((float(a), float(b)) for a in outgoing for b in incoming), key=score)
     if locked and any(abs(value - anchor - round((value - anchor) / step) * step) > 0.001

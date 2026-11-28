@@ -3425,7 +3425,12 @@ the end of its file and the next song starts right after.
    in nor ends earlier than 30 seconds before its end. Every ordered pair of
    songs gets a score: the highest cosine between one of the first song's
    fade-out windows and one of the second song's fade-in windows (that pair
-   of windows gives where the first ends and the second starts), minus the
+   of windows gives where the first ends and the second starts; a window
+   that starts, or ends, where the fingerprint changes most, one minus the
+   cosine of the 2 seconds before and after, gets up to 0.02 more, so a near
+   tie goes to the change: on 200 random pairs of annotated songs, fade-in
+   points within 2 seconds of a section boundary went from 61 to 64 and
+   fade-out points from 51 to 54, within noise), minus the
    tempo penalty below, minus 0.04 per standard deviation of intensity
    between the two songs (Album Creation's intensity: centred mood scores,
    energy and folded tempo, z-scored within the list), plus 0.1 times how much
@@ -3593,6 +3598,40 @@ the end of its file and the next song starts right after.
    beat-matched mixes of 50 (28, 28 and 24 crossfades), measured with the
    beat committee the model has since replaced.
 
+   **Meter, more entries, cues and endings** (`tasks/smart_fade_cues.py`).
+   The downbeat gaps also give the meter: four beats a bar, downbeats every
+   two beats (the bar's start unknown, `bar_phase`) or three or six beats and
+   no clear meter (`meter_unknown`); both play the crossfade. On 180 library
+   songs matched to the Harmonix Set annotations (278 windows aligned with
+   them), the model gave a bar position in 242 of 271 windows in 4/4, right in
+   226 (93%), and none in the 3/4 and 6/8 songs. A lock now tries the first
+   downbeat after the fade-in time, the section start, the downbeats one and
+   two bars around them and the next song's cues (8 entries at most), against
+   the planned end and the ending song's strongest cue end, all checked in
+   four threads; a pickup cue on beat 3 or 4 enters against the same beat of
+   the ending song. Of the passing pairs the first wins, unless another one's
+   predicted mix dips 3 dB less (the crossfade's floor check, now for locks
+   too). The cues come from the beat-model windows only: a checkerboard
+   novelty over beat-synchronous (4 beats a side) and bar-synchronous (2 bars
+   a side) chroma, MFCC and loudness, a peak's strength from its height in
+   standard deviations of the curve (none below 3.4, what a plain click track
+   reaches; full from 5.5), snapped to a downbeat within a beat; the next
+   song also gets its first bar when its window holds the song's start, and
+   its buildups (two bars of rising level into a downbeat 3 dB louder); the
+   ending song gets its last strong boundary and the points whole 4-bar
+   phrases before it. On the annotated songs a cue lands within a bar of a
+   section boundary 54 to 68% of the time, against 29% for any downbeat (20%
+   and 30 to 75% near the ending song's fade point, where cues are rare).
+   The ending's shape comes from a stereo read of the same window (channel
+   powers summed, so anti-phase audio is not silence), an ungated 100 ms RMS
+   and a K-weighted 0.4 s curve against the song's integrated loudness from
+   the gain pass: a natural fade (falling 6 dB or more from the last level
+   within 1.5 dB of the song's body, at 1 dB a second or faster, over 2 s at
+   least, still falling at the fade point, without a cliff), a cold end, a
+   reverb tail, a quiet steady part or digital silence. When the fade point
+   lies inside a natural fade, the mix (the lock search too) ends where the
+   fade starts, and the voice check's later-ending pass stops there.
+
    **Where the default crossfade starts** (`_fuller_start`). A crossfade laid
    where the ending song is already inside its own fade-out while the next
    song starts on a quiet intro leaves both quiet at once: recorded through
@@ -3644,7 +3683,13 @@ the end of its file and the next song starts right after.
    `SMART_FADE_SEARCH_SECONDS` and the next song's start within
    `SMART_FADE_ENTRY_LIMIT_SECONDS`, to the pair that costs least for weak
    or silent audio, two voices at once and distance from the planned cues; a
-   beat mix moves in whole bars only, and a few skipped seconds are given
+   point on one of the planner's cues saves 0.5 times its strength (falling
+   to nothing half a second away), the cues joining the candidates of an
+   unlocked pair, and ending or entering in the middle of a sung phrase
+   costs 0.3; the recovery passes below keep a point that sits on a cue and
+   never cut a phrase. With the cues the next song's entry landed within a
+   bar of an annotated section boundary in 7 of 24 random pairs of annotated
+   songs (6 without), the ending song's end in 8 (7). A beat mix moves in whole bars only, and a few skipped seconds are given
    back afterwards when energy and voices allow it, also in whole bars (the
    two passes moved one song by half a bar before, two beats against the
    other song, which broke a correct bar alignment; the next song moves by
@@ -3663,8 +3708,10 @@ the end of its file and the next song starts right after.
    to 1.0 dB), the crossfade kept at the beat cues having sat on a quiet bar.
    The share of time two voices overlap goes to
    the curves (`vocal_shapes`): an equal-power crossfade with up to 9 dB of
-   mid exchange (half on the highs) around the middle and a late taper of
-   the old singer, beat mixes keeping their own deeper cuts. A percussion
+   mid exchange (half on the highs: the next song's highs come back over the
+   first half of the exchange, 30 to 50% of the mix, before the ending song's
+   go over the second, 50 to 70%, so the two are never cut at once) and a
+   late taper of the old singer, beat mixes keeping their own deeper cuts. A percussion
    mix (section 19.1) is chosen here, only when no voice overlaps another in
    it.
 6. **What a player executes** (`tasks/smart_fade_levels.py`,
@@ -3767,8 +3814,12 @@ the end of its file and the next song starts right after.
      percussion mix crosses equal-power faders over its 8 to 12 seconds, swaps
      the two kick drums with amplitude curves that add up to 1 (two kicks on
      the same beat add like one signal, so equal power would bump them, as
-     DAFx 2016 derives for correlated signals) and crosses the hi-hats around
-     the same moment. The default crossfade uses equal-power faders, right for
+     DAFx 2016 derives for correlated signals) and hands the hi-hats over one
+     side at a time: the next song's (cut by up to 5 dB) are back by the swap,
+     the ending song's (up to 6 dB) go after it, where both were cut at once
+     by up to 8 and 10 dB. Against a plain crossfade of the same two parts,
+     the highs (6 to 16 kHz) sat more than 2 dB under for over half a second
+     in 6 of 24 rendered transitions of 40, 5 of 25 after. The default crossfade uses equal-power faders, right for
      two unrelated songs (the same derivation), with no filters unless voices
      compete (`vocal_shapes`).
    - **Each band fitted to the two songs** (`band_shifts`, folded into
@@ -3926,7 +3977,11 @@ the end of its file and the next song starts right after.
      answer measures both parts' drum share at once; MusiCNN and the speech
      detector hear each read together, MusiCNN 2 patches a call (on Linux one
      call of 96 patches took 0.78 s, 2 at a time 0.43 s, and two songs at once
-     1.38 against 0.76 s; on Windows two songs at once took 4% longer). On the test server, 9 transitions between 10 songs took a median
+     1.38 against 0.76 s; on Windows two songs at once took 4% longer). The
+     cues, the ending's read and the extra lock entries run beside the beat
+     model and in threads: over 40 transitions of 10 Similar Song lists (two
+     seeds of five genres, their first five songs), the median without the
+     download went from 2.94 to 2.81 s. On the test server, 9 transitions between 10 songs took a median
      2.4 s (mean 2.7 s; before 5.1 and 5.6 s): plan 1.5 to 0.8 s, voice check
      1.7 to 0.9 s, answer 1.5 to 0.5 s, every answer the same to the last
      digit. A pair whose voice check drops the lock and plans again takes
@@ -4064,6 +4119,17 @@ the end of its file and the next song starts right after.
    - **A 30 ms steadiness limit**: on 20 real pairs it refused three songs of
      150 to 210 BPM whose fitted beats sat 33 to 37 ms off the line while
      their onsets passed the 30 ms check; the limit is 40 ms.
+   - **The model's downbeat strength as a tie-breaker** (picking beat 1 by
+     the downbeat activation when downbeats come every two beats, or refusing
+     a bar position it is unsure of): on the annotated windows it picked
+     the right beat in 2 of 5, and the 16 wrong bar positions were as sure
+     as the 226 right ones (every downbeat agreeing, activation margins of 10
+     to 18 for both), so no gate tells them apart. Such pairs crossfade.
+   - **A DSP downbeat score** (beat 1 where the beat-synchronous spectrum
+     changes most, the method of the classic downbeat finders, measured as
+     the comparison for the model): right in 37 of 271 annotated 4/4 windows
+     (14%, under the one in four of chance), against 226 of the 242 the model
+     gives a bar position for.
    - **A voice check on 30 seconds a song only** (the 30 s before the ending
      song's fade point and the next song's first 30 s, instead of about 100 s
      and 25 to 40 s): it changed all 9 transitions of a 10-song test. The end
@@ -4107,8 +4173,10 @@ the end of its file and the next song starts right after.
   `EDGE_SECONDS` 30, `FULL_LU` 0, `DROP_LU` 2, `PHRASE_LEAD_SECONDS` 4,
   `FLOOR_GAIN_DB` 3), of `tasks/smart_fade_beats.py` (`STEADY_SECONDS`
   0.04, `MIN_COVERAGE` 0.8, `BAR_AGREEMENT` 0.75, `BAR_TOLERANCE` 0.02,
-  `THREADS` 4), of
-  `tasks/recording_search_manager.py` (`_FADE_TEMPO_PENALTY` 0.5,
+  `THREADS` 4), of `tasks/smart_fade_cues.py` (`MIN_Z` 3.4, `FULL_Z` 5.5,
+  `MAX_CUES` 5, `FADE_DEPTH_DB` 6, `FADE_DB_PER_SECOND` 1, `HYSTERESIS_DB`
+  1.5), of `tasks/smart_fade_voice.py` (`CUE_WEIGHT` 0.5, `PHRASE_CUT_COST`
+  0.3), of `tasks/recording_search_manager.py` (`_FADE_TEMPO_PENALTY` 0.5,
   `_FADE_INTENSITY_WEIGHT` 0.04, `_FADE_SOUND_WEIGHT` 0.1, `_FADE_WEAK_WEIGHT`
-  1) and of `static/song_player.js` (`SMART_CROSSFADE_SECONDS` 7.5,
+  1, `_FADE_BOUNDARY_WEIGHT` 0.02) and of `static/song_player.js` (`SMART_CROSSFADE_SECONDS` 7.5,
   `TARGET_LUFS` -14, `PEAK_CEILING` 0.891).

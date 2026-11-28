@@ -22,6 +22,9 @@ Main Features:
   percussion mix with competing voices is a beat mix (it gets the vocal EQ).
 * A beat mix whose moved cues lose the beat keeps its verified cues when no voices
   clash there, else it is the default 10-second crossfade.
+* Cues: an unlocked entry moves onto a strong cue and stays there through the
+  recovery; an end on a cue or at a natural fade is not moved later; no entry
+  in the middle of a sung phrase.
 """
 
 from types import SimpleNamespace
@@ -556,3 +559,39 @@ def test_real_audio_inspection_measures_energy_and_clips_detector_padding(tmp_pa
     heard = voice._heard(path, 1.0, None)
     assert heard['spans'] == [(0.0, 2.0)] and heard['at'] == 1.0
     assert np.isfinite(heard['loudness']).all() and len(heard['loudness']) > 10
+
+
+FADE_PLAN = dict(PLAN, style='fade', beat_seconds=None, stretch=1.0, confidence='medium', fade_seconds=10.0)
+
+
+def test_an_unlocked_entry_moves_onto_a_strong_cue_and_the_recovery_keeps_it(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    plain = voice.clear_voice('out', 'in', FADE_PLAN)
+    cued = voice.clear_voice('out', 'in', dict(FADE_PLAN, cues_in=[[9.7, 1.0]]))
+    assert plain['in_at'] != 9.7
+    assert cued['in_at'] == 9.7 and cued['resume_at'] == 9.7 + cued['mix_seconds']
+
+
+def test_a_mix_end_on_a_cue_is_not_moved_later():
+    plan = dict(PLAN, requested_end=125.0, voice={'clash': False, 'overlap': 0.0, 'end_margin': 24.0})
+    moved = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), plan)
+    assert moved['mix_at'] > plan['mix_at']
+    kept = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), dict(plan, cues_out=[[116.0, 0.8]]))
+    assert kept['mix_at'] == plan['mix_at']
+    faded = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), dict(plan, ending_at=117.0))
+    assert faded['mix_at'] + faded['mix_seconds'] <= 117.0
+
+
+def test_the_next_song_does_not_enter_in_the_middle_of_a_sung_phrase(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[(5.0, 9.2)])
+    moved = voice.clear_voice('out', 'in', FADE_PLAN)
+    assert not (5.0 + voice.PHRASE_GAP_SECONDS <= moved['in_at'] < 9.2)
+    assert voice._phrase_cut(_inspection(0.0, 40.0, [(5.0, 9.2)]), 8.0, -voice.PHRASE_GAP_SECONDS) == 1.0
+    assert voice._phrase_cut(_inspection(0.0, 40.0, [(5.0, 9.2)]), 5.1, -voice.PHRASE_GAP_SECONDS) == 0.0
+    assert voice._phrase_cut(_inspection(0.0, 40.0, None), 8.0, -voice.PHRASE_GAP_SECONDS) == 0.0
+
+
+def test_a_cue_bonus_fades_with_the_distance_and_keeps_its_strength():
+    assert voice._cue_bonus([[10.0, 0.8]], 10.0) == pytest.approx(0.8)
+    assert voice._cue_bonus([[10.0, 0.8]], 10.0 + voice.CUE_REACH_SECONDS / 2) == pytest.approx(0.4)
+    assert voice._cue_bonus([[10.0, 0.8]], 11.0) == 0.0 and voice._cue_bonus([], 10.0) == 0.0

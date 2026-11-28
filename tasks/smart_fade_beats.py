@@ -67,6 +67,8 @@ MIN_FIT_BEATS = 12
 STEADY_SECONDS = 0.04
 MIN_COVERAGE = 0.8
 BAR_BEATS = 4
+HALF_BAR_BEATS = 2
+TRIPLE_BEATS = 3
 MIN_DOWNBEATS = 3
 BAR_AGREEMENT = 0.75
 BAR_TOLERANCE = 0.02
@@ -215,35 +217,43 @@ def rhythm(beats, downbeats, span=None):
     coverage = float(np.unique(seen).size / (seen[-1] - seen[0] + 1))
     keep = grid >= 0.0
     downbeats = np.asarray(downbeats, dtype=np.float64)
-    phase = _bar_phase(downbeats[(downbeats >= low) & (downbeats <= high)], period, first)
+    phase, meter = _bar_phase(downbeats[(downbeats >= low) & (downbeats <= high)], period, first)
     offset = int(np.argmax(keep)) if keep.any() else 0
     return {
         'tempo': 60.0 / period, 'period': period, 'grid': grid[keep],
-        'phase': None if phase is None else (phase - offset) % BAR_BEATS,
+        'phase': None if phase is None else (phase - offset) % BAR_BEATS, 'meter': meter,
         'residual': spread, 'coverage': coverage,
         'steady': spread <= STEADY_SECONDS and coverage >= MIN_COVERAGE,
     }
 
 
+def _agree(gaps, step):
+    return bool(gaps.size) and float(np.mean((gaps > 0) & (gaps % step == 0))) >= BAR_AGREEMENT
+
+
 def _bar_phase(downbeats, period, first):
     if downbeats.size < MIN_DOWNBEATS:
-        return None
+        return None, None
     index = np.round((downbeats - first) / period)
     on_grid = np.abs(downbeats - (first + index * period)) <= 0.25 * period
     index = index[on_grid].astype(int)
     if index.size < MIN_DOWNBEATS:
-        return None
+        return None, None
     gaps = np.diff(index)
-    if not gaps.size or np.mean((gaps > 0) & (gaps % BAR_BEATS == 0)) < BAR_AGREEMENT:
-        return None
-    single = gaps == BAR_BEATS
-    if single.any():
-        bar = float(np.median(np.diff(downbeats[on_grid])[single]))
-        if abs(bar / (BAR_BEATS * period) - 1.0) > BAR_TOLERANCE:
-            return None
-    votes = np.bincount(index % BAR_BEATS, minlength=BAR_BEATS)
-    best = int(np.argmax(votes))
-    return best if votes[best] >= BAR_AGREEMENT * index.size else None
+    if _agree(gaps, BAR_BEATS):
+        single = gaps == BAR_BEATS
+        if single.any():
+            bar = float(np.median(np.diff(downbeats[on_grid])[single]))
+            if abs(bar / (BAR_BEATS * period) - 1.0) > BAR_TOLERANCE:
+                return None, BAR_BEATS
+        votes = np.bincount(index % BAR_BEATS, minlength=BAR_BEATS)
+        best = int(np.argmax(votes))
+        return (best if votes[best] >= BAR_AGREEMENT * index.size else None), BAR_BEATS
+    if _agree(gaps, HALF_BAR_BEATS):
+        return None, BAR_BEATS
+    if _agree(gaps, TRIPLE_BEATS):
+        return None, TRIPLE_BEATS
+    return None, None
 
 
 def downbeat_times(found):

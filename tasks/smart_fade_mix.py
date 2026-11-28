@@ -12,39 +12,41 @@ Turns the smart fade points (tasks.recording_search_manager) into the seconds
 where the page cuts and mixes the two songs: numbers only, the page plays them.
 
 Main Features:
-* Decodes one window per song (mono; PyAV when libsndfile fails): the
-  LOOK_SECONDS before the ending song's point, and at most
-  smart_fade_beats.WINDOW_SECONDS from PHRASE_LEAD_SECONDS before the next
-  song's point. smart_fade_beats gives each window's beats, downbeats, tempo,
-  grid and bar position, cached per file and window.
+* One window per song (mono; PyAV when libsndfile fails): LOOK_SECONDS before
+  the ending song's point, at most smart_fade_beats.WINDOW_SECONDS from
+  PHRASE_LEAD_SECONDS before the next song's; smart_fade_beats gives beats,
+  downbeats, tempo, grid, bar position and meter (cached per window);
+  smart_fade_cues gives cues and the ending's shape: a natural fade moves the
+  planned end to its start ('ending_at').
 * The next song takes the first song's tempo (half or double time too) within
   MAX_LOCK_CENTS; tempos_match is shared with the smart fade order.
-* A lock needs a known bar position on both songs ('bar_phase' else): it
-  starts on a downbeat of the ending song and the next song enters on one of
-  its own. It is checked over the fewest BEAT_STEP steps reaching
-  LOCK_SECONDS (down to MIN_BEAT_MIX_SECONDS), needs onsets within MATCH_MS
-  at MATCH_SHARE and a steady beat on both ('beat_tracking'), and plays its
-  last whole bars nearest the pair's mix length; entry_bar is the next song's
-  bar in its own seconds, the step the voice check moves its cue by.
-* lengths counts felt beats (MIX_BEATS, FADE_BEATS), fewer when both parts
-  are dense (drum share SPARSE_SHARE down to DENSE_SHARE, drumless is
-  sparse); _felt doubles a tempo under FOLD_BPM with FAST_ONSETS_PER_BEAT.
-  NoRoom carries the crossfade length; without a beat PLAIN_FADE_SECONDS.
-* The next song may enter on a section start: the largest Foote novelty within
+* A lock needs four beats a bar ('meter_unknown') and a bar position
+  ('bar_phase') on both songs, and starts and enters on the same one: a
+  downbeat, or beat 3 or 4 for a pickup cue (PICKUP_POSITIONS, kept as
+  downbeat_offset). It tries today's entries, EXTRA_BARS around them and the
+  cues (LOCK_ENTRIES), and the planned end and the strongest cue end
+  (LOCK_TARGETS), over LOCK_THREADS threads: the fewest BEAT_STEP steps
+  reaching LOCK_SECONDS (down to MIN_BEAT_MIX_SECONDS), onsets within
+  MATCH_MS at MATCH_SHARE, a steady beat ('beat_tracking'); a start
+  FLOOR_GAIN_DB fuller wins; it plays its last whole bars nearest the mix
+  length; entry_bar is the voice check's step.
+* lengths counts felt beats (MIX_BEATS, FADE_BEATS), fewer for a dense pair
+  (SPARSE_SHARE to DENSE_SHARE); _felt doubles a tempo under FOLD_BPM with
+  FAST_ONSETS_PER_BEAT; NoRoom carries the crossfade length.
+* The next song may enter on the largest Foote novelty within
   PHRASE_REACH_BEATS of its point, snapped to a downbeat for a lock.
 * style 'blend', 'rise' (RISE_DB louder), 'percussion_mix' (drum-led parts,
   also a fade's alternative within PERCUSSION_LOCK_CENTS) or 'fade', from the
   beat whose mix dips least (FLOOR_GAIN_DB, EDGE_SECONDS).
-* enabled reads the wizard's SWITCHES or this thread's switched_on set (the
-  wizard's test): a lock tries percussion_mix, rise, blend; with none on, or
-  lock=False (the API's replan when the voice check drops a lock), it is the
-  fade ('switched_off') without onset checks.
+* enabled reads SWITCHES or this thread's switched_on set; none on, or
+  lock=False (the API's replan), is the fade ('switched_off').
 * confidence 'high' locked, 'low' a fade into a DROP_LU quieter start, else
   'medium'; k_filters is the BS.1770 K-weighting shared with the levels.
-* The windows and both energy curves (_levels) are read at once; _hpss is
-  librosa's, its median filters split over HPSS_THREADS threads (same output).
+* Windows, energy curves (_levels) and the ending are read at once; _hpss is
+  librosa's, its median filters over HPSS_THREADS threads (same output).
 """
 
+import logging
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -54,7 +56,9 @@ from contextvars import ContextVar
 import numpy as np
 
 import config
-from tasks import smart_fade_beats, smart_fade_cache
+from tasks import smart_fade_beats, smart_fade_cache, smart_fade_cues
+
+logger = logging.getLogger(__name__)
 
 RATE = 44100
 LOCK_SECONDS = 15.0
@@ -73,6 +77,11 @@ FAST_ONSETS_PER_BEAT = 3.9
 FEEL_HOP = 512
 BEAT_STEP = 8
 BAR_BEATS = 4
+EXTRA_BARS = (1, -1, 2, -2)
+PICKUP_POSITIONS = (2, 3)
+LOCK_ENTRIES = 8
+LOCK_TARGETS = 2
+LOCK_THREADS = 4
 LOOK_SECONDS = 26.0
 MAX_LOCK_CENTS = 60.0
 PERCUSSION_LOCK_CENTS = 90.0
@@ -331,35 +340,11 @@ def _handoff(style, start, entry, seconds, rate=1.0, beat=None, handover=None):
     }
 
 
-def _novelty(audio, grid):
-    import librosa
-
-    hop = 512
-    groups = []
-    for feature in (librosa.feature.chroma_stft(y=audio, sr=RATE, hop_length=hop),
-                    librosa.feature.mfcc(y=audio, sr=RATE, n_mfcc=13, hop_length=hop),
-                    librosa.feature.rms(y=audio, hop_length=hop)):
-        frames = np.minimum(librosa.time_to_frames(grid, sr=RATE, hop_length=hop), feature.shape[1] - 1)
-        rows = np.stack([feature[:, a:max(a + 1, b)].mean(axis=1) for a, b in zip(frames[:-1], frames[1:])])
-        groups.append((rows - rows.mean(axis=0)) / (rows.std(axis=0) + 1e-9) / np.sqrt(rows.shape[1]))
-    features = np.concatenate(groups, axis=1)
-    features /= np.linalg.norm(features, axis=1, keepdims=True) + 1e-9
-    similarity = features @ features.T
-    half = PHRASE_KERNEL_BEATS
-    offsets = np.arange(-half, half) + 0.5
-    side = np.sign(offsets) * np.exp(-0.5 * (offsets / (half / 2.0)) ** 2)
-    kernel = np.outer(side, side)
-    novelty = np.zeros(len(grid))
-    for i in range(half, similarity.shape[0] - half + 1):
-        novelty[i] = float(np.sum(kernel * similarity[i - half:i + half, i - half:i + half]))
-    return np.maximum(novelty, 0.0)
-
-
-def _phrase_entry(audio, grid, target):
+def _phrase_entry(found, grid, target):
     if len(grid) < 2 * PHRASE_KERNEL_BEATS + 2:
         return None
     first = min(int(np.searchsorted(grid, target - 1e-6)), len(grid) - 1)
-    novelty = _novelty(audio, grid)
+    novelty = smart_fade_cues.novelty(found, grid, RATE, PHRASE_KERNEL_BEATS)
     low, high = max(0, first - PHRASE_REACH_BEATS), min(len(grid) - 1, first + PHRASE_REACH_BEATS)
     window = novelty[low:high + 1]
     return float(grid[low + int(np.argmax(window))]) if window.max() > 0.0 else None
@@ -516,11 +501,115 @@ def _locked_style(song_out, mix_at, song_in, first_in, overlap, rate):
 def _track_region(path, start, seconds, target, focus, span):
     audio = _region(path, start, seconds)
     part = _part(audio, *focus)
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='smart-fade-drums') as side:
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-side') as side:
         drums = side.submit(drum_share, part, 0.0, part.size / RATE) if part.size >= RATE else None
+        features = side.submit(smart_fade_cues.features, audio, RATE)
         found = _rhythm(path, audio, start, seconds, span)
-        section = _phrase_entry(audio, found['grid'], target) if target is not None else None
-        return audio, found, section, _feel(audio, found['tempo'], *focus, drums=drums)
+        heard = features.result()
+        section = _phrase_entry(heard, found['grid'], target) if target is not None else None
+        return audio, found, section, _feel(audio, found['tempo'], *focus, drums=drums), heard
+
+
+def _stereo(path, start, seconds):
+    import librosa
+    import soundfile
+
+    try:
+        audio, rate = librosa.load(path, sr=None, mono=False, offset=max(0.0, start), duration=seconds)
+    except soundfile.SoundFileRuntimeError:
+        return _load(path, RATE, start, seconds), RATE
+    return np.asarray(audio, dtype=np.float32), rate
+
+
+def _ending_shape(path, start, seconds, cut):
+    from tasks.smart_fade_levels import prepare_song
+
+    try:
+        audio, rate = _stereo(path, start, seconds)
+        return smart_fade_cues.ending(audio, rate, prepare_song(path)[1]['loudness'], cut)
+    except Exception:
+        logger.warning('Smart fade could not read how %s ends; its fade point stays', os.path.basename(path), exc_info=True)
+        return {'kind': 'unknown', 'fade_start': None}
+
+
+def _bar_beats(found, position):
+    if found['phase'] is None:
+        return np.zeros(0)
+    return found['grid'][(found['phase'] + position) % BAR_BEATS::BAR_BEATS]
+
+
+def _bar_position(found, at):
+    grid = found['grid']
+    k = int(np.argmin(np.abs(grid - at)))
+    return (k - found['phase']) % BAR_BEATS if abs(grid[k] - at) <= 1e-3 else None
+
+
+def _lock_entries(found, lead, section, cues):
+    downbeats = smart_fade_beats.downbeat_times(found)
+    chosen = [(entry, 0) for entry in _entries(downbeats, lead, section)]
+    after = np.flatnonzero(downbeats >= lead - 1e-6)
+    if after.size:
+        for shift in EXTRA_BARS:
+            k = int(after[0]) + shift
+            if 0 <= k < downbeats.size:
+                chosen.append((float(downbeats[k]), 0))
+    for at, _strength in cues:
+        position = _bar_position(found, at)
+        if position == 0 or position in PICKUP_POSITIONS:
+            chosen.append((float(at), position))
+    unique = []
+    for entry, position in chosen:
+        if all(abs(entry - other) > 1e-3 for other, _ in unique):
+            unique.append((entry, position))
+    return unique[:LOCK_ENTRIES]
+
+
+def _lock_combos(rhythm_out, beat, song_out, targets, entries, song_in, rate):
+    combos = []
+    for target in targets:
+        fits = []
+        for entry, position in entries:
+            fit = _mix_beats(beat, _bar_beats(rhythm_out, position), song_out.size / RATE, entry, song_in.size / RATE, rate)
+            if fit is not None:
+                count, positions = fit
+                duration = count * beat
+                fits.append((entry, count, positions, float(positions[np.argmin(np.abs(positions - (target - duration)))]), duration, position))
+        combos += sorted(fits, key=lambda fit: fit[1], reverse=True)
+    return combos
+
+
+def _floor_of(levels, combo, aligned, beat, mix_length, a_start, b_start):
+    if levels is None:
+        return None
+    ending, starting = levels
+    _entry, count, _positions, at, _duration, _position = combo
+    played = _played_beats(count, beat, mix_length)
+    start = at + (count - played) * beat
+    if a_start + start + played * beat < ending['seconds'] - EDGE_SECONDS:
+        return None
+    return _mix_floor(ending, a_start + start, starting, b_start + aligned, played * beat)
+
+
+def _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_start, b_start):
+    if not combos:
+        return None
+    with ThreadPoolExecutor(max_workers=LOCK_THREADS, thread_name_prefix='smart-fade-lock') as pool:
+        checked = list(pool.map(lambda combo: _aligned_entry(song_out, combo[3], song_in, combo[0], combo[4], rate, beat), combos))
+    passed = [(combo, aligned) for combo, aligned in zip(combos, checked) if aligned is not None]
+    if not passed:
+        return None
+    chosen = passed[0]
+    floor = _floor_of(levels, chosen[0], chosen[1], beat, mix_length, a_start, b_start)
+    if floor is not None:
+        for combo, aligned in passed[1:]:
+            other = _floor_of(levels, combo, aligned, beat, mix_length, a_start, b_start)
+            if other is not None and other - floor >= FLOOR_GAIN_DB:
+                chosen, floor = (combo, aligned), other
+    return chosen
+
+
+def _cue_list(cues, offset):
+    return [[round(offset + at, 4), round(strength, 3)] for at, strength in cues]
 
 
 def _entries(times, at, section):
@@ -545,14 +634,16 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
     lead = in_seconds - b_start
     cut = out_seconds - a_start
     b_seconds = min(lead + LOOK_SECONDS + 2.0, smart_fade_beats.WINDOW_SECONDS)
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix='smart-fade-beats') as pool:
+    with ThreadPoolExecutor(max_workers=5, thread_name_prefix='smart-fade-beats') as pool:
         energy = [pool.submit(_levels, path) for path in (path_out, path_in)]
+        shape = pool.submit(_ending_shape, path_out, a_start, cut + 2.0, cut)
         ending = pool.submit(_track_region, path_out, a_start, cut + 2.0, None, (cut - LOCK_SECONDS, LOCK_SECONDS),
                              (cut - MAX_BEAT_MIX_SECONDS - SPAN_MARGIN_SECONDS, cut + SPAN_MARGIN_SECONDS))
         starting = pool.submit(_track_region, path_in, b_start, b_seconds, lead, (lead, LOCK_SECONDS),
                                (lead - SPAN_MARGIN_SECONDS, lead + MAX_BEAT_MIX_SECONDS + SPAN_MARGIN_SECONDS))
-        song_out, rhythm_out, _, (felt_out, drums_out) = ending.result()
-        song_in, rhythm_in, section, (felt_in, drums_in) = starting.result()
+        song_out, rhythm_out, _, (felt_out, drums_out), heard_out = ending.result()
+        song_in, rhythm_in, section, (felt_in, drums_in), heard_in = starting.result()
+        ending_shape = shape.result()
     tempo_out, tempo_in = rhythm_out['tempo'], rhythm_in['tempo']
     beats_out, grid = rhythm_out['grid'], rhythm_in['grid']
     mix_length, fade_seconds = lengths((felt_out + felt_in) / 2.0, density((drums_out, drums_in)))
@@ -561,7 +652,15 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
     beat = 60.0 / tempo_out
     bars = rhythm_out['phase'] is not None and rhythm_in['phase'] is not None
     downbeats_out = smart_fade_beats.downbeat_times(rhythm_out)
-    bar_entries = _entries(smart_fade_beats.downbeat_times(rhythm_in), lead, section) if bars else []
+    downbeats_in = smart_fade_beats.downbeat_times(rhythm_in)
+    fade_start = ending_shape.get('fade_start')
+    end = cut
+    if ending_shape.get('kind') == 'fade' and fade_start is not None and MIN_MIX_SECONDS <= fade_start < cut:
+        end = fade_start
+    cues_out = smart_fade_cues.ends(heard_out, beats_out, downbeats_out, rhythm_out['period'], RATE, MIN_MIX_SECONDS, cut + SPAN_MARGIN_SECONDS)
+    cues_in = smart_fade_cues.entries(heard_in, grid, downbeats_in, rhythm_in['period'], RATE, 0.0,
+                                      lead + PHRASE_REACH_BEATS * rhythm_in['period'], b_start == 0.0)
+    bar_entries = _entries(downbeats_in, lead, section) if bars else []
     entries = _entries(grid, lead, section)
     if not entries:
         raise ValueError('No steady beat to match.')
@@ -570,23 +669,26 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
         raise NoRoom(round(fade_seconds, 4))
     first_in, (beats, usable) = fits[0]
     overlap = beats * beat
-    mix_at = float(usable[np.argmin(np.abs(usable - (cut - overlap)))])
+    mix_at = float(usable[np.argmin(np.abs(usable - (end - overlap)))])
     alternatives = []
+    downbeat_offset = 0
     reason = 'tempo_gap' if not locked else None
     if locked and not (lock and any(enabled(kind) for kind in LOCKED_STYLES)):
         locked, reason = False, 'switched_off'
     if locked and not bars:
-        locked, reason = False, 'bar_phase'
+        metered = rhythm_out.get('meter') == BAR_BEATS and rhythm_in.get('meter') == BAR_BEATS
+        locked, reason = False, 'bar_phase' if metered else 'meter_unknown'
     if locked and not (rhythm_out['steady'] and rhythm_in['steady']):
         locked, reason = False, 'beat_tracking'
     if locked:
-        for entry, (count, positions) in _fits(beat, downbeats_out, song_out, bar_entries, song_in, rate):
-            duration = count * beat
-            at = float(positions[np.argmin(np.abs(positions - (cut - duration)))])
-            aligned = _aligned_entry(song_out, at, song_in, entry, duration, rate, beat)
-            if aligned is not None:
-                first_in, beats, usable, mix_at, overlap = aligned, count, positions, at, duration
-                break
+        targets = [end] + [at for at, strength in cues_out if strength >= smart_fade_cues.STRONG_CUE and abs(at - end) > 1e-3][:LOCK_TARGETS - 1]
+        combos = _lock_combos(rhythm_out, beat, song_out, targets, _lock_entries(rhythm_in, lead, section, cues_in), song_in, rate)
+        levels = tuple(future.result() for future in energy)
+        choice = _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_start, b_start)
+        if choice is not None:
+            (_entry, count, positions, at, duration, position), aligned = choice
+            first_in, beats, usable, mix_at, overlap = aligned, count, positions, at, duration
+            downbeat_offset = (BAR_BEATS - position) % BAR_BEATS
         else:
             locked = False
             reason = 'beat_alignment'
@@ -602,7 +704,7 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
         short_rate = _stretch_rate(tempo_out, tempo_in, PERCUSSION_LOCK_CENTS)
         suitable_tempo = tempos_match(tempo_out, tempo_in, PERCUSSION_LOCK_CENTS)
         if suitable_tempo and bar_entries and enabled('percussion_mix'):
-            drums = _percussion_mix(song_out, song_in, downbeats_out, bar_entries, cut,
+            drums = _percussion_mix(song_out, song_in, downbeats_out, bar_entries, end,
                                     beat, short_rate, a_start, b_start)
             if drums is not None:
                 alternatives.append(drums)
@@ -611,7 +713,7 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
                            int((song_out.size / RATE - beats_out[0]) / beat)))
         overlap = beats * beat
         usable = beats_out[beats_out + overlap <= song_out.size / RATE]
-        mix_at = float(usable[np.argmin(np.abs(usable - (cut - overlap)))])
+        mix_at = float(usable[np.argmin(np.abs(usable - (end - overlap)))])
         ending, starting = (future.result() for future in energy)
         mix_at = _fuller_start(ending, a_start, usable, mix_at, starting, b_start + first_in, overlap)
     resume_in = first_in + overlap * rate
@@ -628,7 +730,14 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
         'beat_seconds': round(beat, 4),
         'fade_seconds': round(fade_seconds, 4),
         'entry_bar': round(BAR_BEATS * rhythm_in['period'], 4),
+        'cues_out': _cue_list(cues_out, a_start),
+        'cues_in': _cue_list(cues_in, b_start),
+        'ending': ending_shape.get('kind'),
     }
+    if end != cut:
+        plan['ending_at'] = round(a_start + end, 4)
+    if locked and downbeat_offset:
+        plan['downbeat_offset'] = downbeat_offset
     plan['confidence'] = 'high' if locked else _confidence(ending, a_start + mix_at, starting, b_start + first_in, overlap, overlap * rate, locked)
     if alternatives:
         plan['alternatives'] = alternatives

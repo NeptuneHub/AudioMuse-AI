@@ -10,40 +10,37 @@
 
 Main Features:
 * Click tracks at 120 and 122 BPM plan a stretch of 120/122, a lock checked
-  over the fewest BEAT_STEP beats reaching LOCK_SECONDS, a mix of its last
-  whole bars nearest the pair's mix length ending at the fade point, the
-  next song entering on its beat and resuming where the stretch ends; style
-  'blend', swap_at mid-mix; a late first beat shortens the checked span by
-  whole steps, never under MIN_BEAT_MIX_SECONDS (else NoRoom)
+  over the fewest BEAT_STEP beats reaching LOCK_SECONDS, its last whole bars
+  nearest the mix length ending at the fade point, the next song on its beat;
+  'blend', swap_at mid-mix; a late first beat shortens the span by whole
+  steps down to MIN_BEAT_MIX_SECONDS (else NoRoom)
 * Lengths count felt beats (MIX_BEATS, FADE_BEATS), fewer for a dense pair;
-  FAST_ONSETS_PER_BEAT doubles a half-speed tempo; a tone over the clicks
-  crossfades shorter
-* The next song enters on a section start a few beats after its fade point,
-  never more than PHRASE_REACH_BEATS away; RISE_DB louder, it rises in
-* Tempos too far apart (120 and 150 BPM) or a grid 150 ms off fade unstretched
-  over the whole beats reaching fade_seconds, swap_at mid-mix; tempos_match
-  (60 cents, half or double time) takes numbers and arrays; the onset check
-  takes clicks on the beat (stretched too), not 100 ms off
-* A tempo between the tracker's frames is measured to a fraction of a BPM;
-  songs without a beat raise ValueError
-* Tempos over MAX_LOCK_CENTS apart (120 and 125 BPM, 70 cents) crossfade even
-  when their beats lock; a double-time song within it (244 BPM) still mixes
+  FAST_ONSETS_PER_BEAT doubles a half-speed tempo
+* The next song enters on a section start within PHRASE_REACH_BEATS; RISE_DB
+  louder, it rises in
+* Tempos too far apart (120 and 150 BPM) or a grid 150 ms off fade unstretched,
+  swap_at mid-mix; tempos_match (60 cents, half or double time) takes numbers
+  and arrays; the onset check takes clicks on the beat, not 100 ms off
+* A tempo between the tracker's frames is measured finely; no beat raises
+  ValueError; over MAX_LOCK_CENTS apart (70 cents) crossfades even when the
+  beats lock; a double-time song within it (244 BPM) still mixes
 * smart_fade_click_events (conftest) stands in for the beat model: a lock
-  starts on the ending song's downbeat and enters on the next one's even when
-  the order's points sit on other beats; an unknown bar, three beats a bar or
-  an unsteady beat is the fade ('bar_phase', 'beat_tracking'); entry_bar is
+  starts and enters on downbeats even when the order's points sit on other
+  beats; no downbeats or three beats a bar is 'meter_unknown', downbeats
+  every two beats 'bar_phase', an unsteady beat 'beat_tracking'; entry_bar is
   the next song's own bar
-* A default crossfade over a quiet ending into a quiet intro starts on an
-  earlier beat dipping FLOOR_GAIN_DB less, within the last EDGE_SECONDS
-* A full-scale 997 Hz tone measures -3.01 LUFS; a fade from full level into
-  a quieter next song is 'low' ('medium' steady, 'high' locked)
-* A real AAC .m4a, which libsndfile cannot open, plans like a WAV
+* A default crossfade into a quiet intro starts on an earlier beat dipping
+  FLOOR_GAIN_DB less, within the last EDGE_SECONDS
+* A full-scale 997 Hz tone measures -3.01 LUFS; a fade into a quieter next
+  song is 'low' ('medium' steady, 'high' locked); an AAC .m4a plans like a WAV
 * The windows and both energy curves are read at once; _hpss equals
   librosa.effects.hpss for any thread count
-* Without a full lock, drum-led parts whose beats line up carry one
-  'percussion_mix' alternative of up to PERCUSSION_SECONDS; a tone gets none,
-  clicks over a sub-bass do (bass left out); a locked drum-led pair is a
-  'percussion_mix' too (other tests treat click tracks as full songs)
+* A natural fade ends the mix where it starts; a lock tries the bars around
+  its entry, takes a fuller start (FLOOR_GAIN_DB) and pairs pickups on beat 3
+  or 4 with the same beat; even clicks carry no cue
+* Without a full lock, drum-led parts in time carry one 'percussion_mix'
+  alternative of up to PERCUSSION_SECONDS; a tone gets none, clicks over a
+  sub-bass do; a locked drum-led pair is a 'percussion_mix' too
 """
 
 import numpy as np
@@ -138,8 +135,8 @@ def test_two_click_tracks_mix_on_the_beat_at_the_first_tempo(tmp_path):
     song_in = _clicks(tmp_path / 'b.wav', 122, 40.0, first=0.2)
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     assert sorted(plan) == [
-        'beat_seconds', 'confidence', 'entry_bar', 'fade_seconds', 'in_at', 'mix_at', 'mix_seconds', 'resume_at', 'stretch', 'style',
-        'swap_at', 'tempo_from', 'tempo_to',
+        'beat_seconds', 'confidence', 'cues_in', 'cues_out', 'ending', 'entry_bar', 'fade_seconds', 'in_at', 'mix_at', 'mix_seconds',
+        'resume_at', 'stretch', 'style', 'swap_at', 'tempo_from', 'tempo_to',
     ]
     assert plan['confidence'] == 'high'
     assert plan['style'] == 'blend'
@@ -422,14 +419,23 @@ def test_an_unknown_bar_position_on_either_song_plays_the_crossfade(tmp_path, mo
     monkeypatch.setattr(mix, '_events', lambda audio: dict(smart_fade_click_events(audio), downbeats=np.zeros(0)))
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     _assert_short_fade(plan)
-    assert plan['beat_rejection'] == 'bar_phase' and plan['confidence'] != 'high' and 'alternatives' not in plan
+    assert plan['beat_rejection'] == 'meter_unknown' and plan['confidence'] != 'high' and 'alternatives' not in plan
+    smart_fade_cache.clear()
+
+    def half_bars(audio):
+        found = smart_fade_click_events(audio)
+        return dict(found, downbeats=found['beats'][::2])
+
+    monkeypatch.setattr(mix, '_events', half_bars)
+    plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
+    assert plan['style'] == 'fade' and plan['beat_rejection'] == 'bar_phase'
 
 
 def test_three_beats_a_bar_never_lock_with_four(tmp_path):
     song_out = _clicks(tmp_path / 'a.wav', 120, 40.0, accent=0)
     waltz = _clicks(tmp_path / 'b.wav', 122, 40.0, first=0.2, accent=0, bar=3)
     plan = mix.plan_transition(song_out, 30.0, waltz, 5.0)
-    assert plan['style'] == 'fade' and plan['beat_rejection'] == 'bar_phase'
+    assert plan['style'] == 'fade' and plan['beat_rejection'] == 'meter_unknown'
 
 
 def test_an_unsteady_beat_does_not_lock(tmp_path, monkeypatch):
@@ -619,3 +625,70 @@ def test_an_aac_m4a_song_that_libsndfile_cannot_open_plans_through_the_analysis_
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     assert plan['style'] == 'blend' and plan['confidence'] == 'high'
     assert plan['tempo_to'] == pytest.approx(120, abs=2)
+
+
+def _toned(path, bpm, seconds, first=0.0, fade_from=None):
+    audio = _click_audio(bpm, seconds, first) + (0.1 * np.sin(2 * np.pi * 220.0 * np.arange(int(seconds * mix.RATE)) / mix.RATE)).astype(np.float32)
+    if fade_from is not None:
+        t = np.arange(audio.size) / mix.RATE
+        audio = (audio * 10 ** (-2.0 * np.clip(t - fade_from, 0.0, None) / 20)).astype(np.float32)
+    soundfile.write(path, np.stack([audio, audio], axis=1), mix.RATE)
+    return str(path)
+
+
+def test_a_natural_fade_on_the_ending_song_ends_the_mix_where_it_starts(tmp_path):
+    song_in = _toned(tmp_path / 'b.wav', 122, 40.0, first=0.2)
+    steady = mix.plan_transition(_toned(tmp_path / 'a.wav', 120, 40.0), 30.0, song_in, 5.0)
+    assert steady['ending'] == 'steady' and 'ending_at' not in steady
+    smart_fade_cache.clear()
+    plan = mix.plan_transition(_toned(tmp_path / 'f.wav', 120, 40.0, fade_from=22.0), 30.0, song_in, 5.0)
+    assert plan['ending'] == 'fade' and 22.0 <= plan['ending_at'] <= 23.5
+    assert abs(plan['mix_at'] + plan['mix_seconds'] - plan['ending_at']) <= plan['beat_seconds'] + 0.01
+    assert steady['mix_at'] + steady['mix_seconds'] > plan['ending_at'] + 4.0
+
+
+def test_a_lock_tries_the_bars_around_the_entry_when_the_first_ones_do_not_line_up(tmp_path, monkeypatch):
+    song_out = _clicks(tmp_path / 'a.wav', 120, 40.0)
+    song_in = _clicks(tmp_path / 'b.wav', 120, 40.0, first=0.1)
+    first = mix.plan_transition(song_out, 30.0, song_in, 5.0)
+    smart_fade_cache.clear()
+    real = mix._aligned_entry
+    b_start = 5.0 - mix.PHRASE_LEAD_SECONDS
+
+    def picky(song_out, at, song_in, entry, seconds, rate, beat, halves=False):
+        return None if b_start + entry <= first['in_at'] + 0.01 else real(song_out, at, song_in, entry, seconds, rate, beat, halves=halves)
+
+    monkeypatch.setattr(mix, '_aligned_entry', picky)
+    plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
+    assert plan['style'] == 'blend'
+    bar = mix.BAR_BEATS * plan['beat_seconds']
+    shift = (plan['in_at'] - first['in_at']) / bar
+    assert shift > 0.5 and abs(shift - round(shift)) * bar < 0.02
+
+
+def test_a_lock_takes_a_fuller_start_when_its_mix_dips_much_less(tmp_path, monkeypatch):
+    song_out = _clicks(tmp_path / 'a.wav', 120, 40.0)
+    song_in = _clicks(tmp_path / 'b.wav', 120, 40.0, first=0.1)
+    first = mix.plan_transition(song_out, 30.0, song_in, 5.0)
+    smart_fade_cache.clear()
+    monkeypatch.setattr(mix, '_mix_floor', lambda ending, a_at, starting, b_at, seconds: 10.0 if b_at > first['in_at'] + 0.5 else 0.0)
+    plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
+    assert plan['style'] == 'blend' and plan['in_at'] > first['in_at'] + 0.5
+
+
+def test_pickup_cues_enter_on_beat_3_or_4_against_the_same_beat_of_the_ending_song():
+    grid = np.arange(0.0, 30.0, 0.5)
+    found = {'grid': grid, 'phase': 0}
+    entries = mix._lock_entries(found, 4.0, None, [(5.0, 0.9), (5.5, 0.8), (4.5, 0.7), (6.0, 0.6)])
+    assert (5.0, 2) in entries and (5.5, 3) in entries and (6.0, 0) in entries
+    assert all(abs(entry - 4.5) > 1e-6 for entry, _position in entries)
+    assert [entry for entry, position in entries if position == 0][:1] == [4.0]
+    assert {2.0, 6.0, 8.0} <= {entry for entry, position in entries if position == 0}
+    song = np.zeros(40 * mix.RATE, dtype=np.float32)
+    combos = mix._lock_combos(dict(found, grid=np.arange(0.0, 40.0, 0.5)), 0.5, song, [30.0], [(5.0, 2)], song, 1.0)
+    assert combos and all(abs((combo[3] - 1.0) % 2.0) < 1e-6 for combo in combos)
+
+
+def test_an_even_click_track_carries_no_cue_into_the_plan(tmp_path):
+    plan = mix.plan_transition(_clicks(tmp_path / 'a.wav', 120, 40.0), 30.0, _clicks(tmp_path / 'b.wav', 122, 40.0, first=0.2), 5.0)
+    assert plan['cues_out'] == [] and plan['cues_in'] == []

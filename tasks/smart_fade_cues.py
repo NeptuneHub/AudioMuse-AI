@@ -1,0 +1,256 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Musical cue points and the ending's shape inside the two smart fade windows.
+
+tasks.smart_fade_mix asks it, for each song's window, where the mix may end
+on the ending song and where the next song may come in, each with a strength
+from 0 to 1, and how the ending song ends at its fade point;
+tasks.smart_fade_voice ranks the cues with its energy and voice terms.
+
+Main Features:
+* features: chroma, 13 MFCC and RMS every NOVELTY_HOP samples, computed once
+  per window beside the beat model and shared with the planner's novelty.
+* novelty: a Foote checkerboard over beat-synchronous features (BEAT_KERNEL
+  beats a side) and bar-synchronous ones (BAR_KERNEL bars a side); a peak's
+  strength is its height in standard deviations of the curve, 0 up to MIN_Z
+  (what an even passage reaches), 1 from FULL_Z.
+* boundaries snap each peak to a downbeat within SNAP_BEATS beats (to its
+  beat without bars) and keep the strongest MAX_CUES.
+* entries: the next song's section starts, its first bar when the window
+  holds the song's start (FIRST_BAR_STRENGTH), and its buildups (BUILD_BARS
+  bars of rising level into a downbeat BUILD_DB louder).
+* ends: the ending song's last strong boundary (STRONG_CUE) and the points
+  PHRASE_BARS bars before it, at half its strength unless their own is higher.
+* ending: from a stereo read (channel powers summed, so anti-phase audio is
+  not silent), an ungated 100 ms RMS and a K-weighted 0.4 s curve against the
+  song's integrated loudness: 'fade' (falling FADE_DEPTH_DB or more from the
+  last level within HYSTERESIS_DB of the song's body, at FADE_DB_PER_SECOND
+  or faster, over FADE_SECONDS at least), 'cold_end' (COLD_DB within
+  COLD_SECONDS), 'reverb_tail' (a drop then a steady decay), 'quiet' (QUIET_LU
+  under the song and flat), 'silence' (under SILENT_DBFS) or 'steady'. A
+  fade gives the second it starts, where the planner ends the mix.
+"""
+
+import numpy as np
+
+NOVELTY_HOP = 512
+BEAT_KERNEL = 4
+BAR_KERNEL = 2
+MIN_Z = 3.4
+FULL_Z = 5.5
+SNAP_BEATS = 1.0
+MAX_CUES = 5
+STRONG_CUE = 0.3
+PHRASE_BARS = 4
+FIRST_BAR_STRENGTH = 0.6
+AUDIBLE_DBFS = -45.0
+BUILD_BARS = 2
+BUILD_DB = 3.0
+STEP_SECONDS = 0.1
+RMS_SECONDS = 0.1
+BLOCK_SECONDS = 0.4
+SMOOTH_SECONDS = 1.0
+FADE_DEPTH_DB = 6.0
+FADE_DB_PER_SECOND = 1.0
+FADE_SECONDS = 2.0
+HYSTERESIS_DB = 1.5
+BODY_PERCENTILE = 80
+COLD_DB = 20.0
+COLD_SECONDS = 0.5
+TAIL_DB_PER_SECOND = 3.0
+TAIL_SECONDS = 1.0
+QUIET_LU = -10.0
+SILENT_DBFS = -70.0
+
+
+def features(audio, rate):
+    import librosa
+
+    return (librosa.feature.chroma_stft(y=audio, sr=rate, hop_length=NOVELTY_HOP),
+            librosa.feature.mfcc(y=audio, sr=rate, n_mfcc=13, hop_length=NOVELTY_HOP),
+            librosa.feature.rms(y=audio, hop_length=NOVELTY_HOP))
+
+
+def novelty(found, grid, rate, half):
+    import librosa
+
+    grid = np.asarray(grid, dtype=np.float64)
+    if len(grid) < 2 * half + 2:
+        return np.zeros(len(grid))
+    groups = []
+    for feature in found:
+        frames = np.minimum(librosa.time_to_frames(grid, sr=rate, hop_length=NOVELTY_HOP), feature.shape[1] - 1)
+        rows = np.stack([feature[:, a:max(a + 1, b)].mean(axis=1) for a, b in zip(frames[:-1], frames[1:])])
+        groups.append((rows - rows.mean(axis=0)) / (rows.std(axis=0) + 1e-9) / np.sqrt(rows.shape[1]))
+    stacked = np.concatenate(groups, axis=1)
+    stacked /= np.linalg.norm(stacked, axis=1, keepdims=True) + 1e-9
+    similarity = stacked @ stacked.T
+    offsets = np.arange(-half, half) + 0.5
+    side = np.sign(offsets) * np.exp(-0.5 * (offsets / (half / 2.0)) ** 2)
+    kernel = np.outer(side, side)
+    curve = np.zeros(len(grid))
+    for i in range(half, similarity.shape[0] - half + 1):
+        curve[i] = float(np.sum(kernel * similarity[i - half:i + half, i - half:i + half]))
+    return np.maximum(curve, 0.0)
+
+
+def _strengths(curve):
+    valid = curve[curve > 0.0]
+    if valid.size < 3:
+        return np.zeros(curve.size)
+    z = (curve - valid.mean()) / (valid.std() + 1e-9)
+    peak = np.zeros(curve.size, dtype=bool)
+    peak[1:-1] = (curve[1:-1] >= curve[:-2]) & (curve[1:-1] > curve[2:]) & (curve[1:-1] > 0.0)
+    return np.where(peak, np.clip((z - MIN_Z) / (FULL_Z - MIN_Z), 0.0, 1.0), 0.0)
+
+
+def _merged(cues, reach):
+    kept = []
+    for time, strength in sorted(cues, key=lambda cue: -cue[1]):
+        if strength > 0.0 and all(abs(time - other) > reach for other, _ in kept):
+            kept.append((time, strength))
+    return kept[:MAX_CUES]
+
+
+def boundaries(found, grid, downbeats, period, rate, low=-np.inf, high=np.inf):
+    grid = np.asarray(grid, dtype=np.float64)
+    downbeats = np.asarray(downbeats, dtype=np.float64)
+    cues = []
+    for times, half in ((grid, BEAT_KERNEL), (downbeats, BAR_KERNEL)):
+        if len(times) < 2 * half + 2:
+            continue
+        for time, strength in zip(times, _strengths(novelty(found, times, rate, half))):
+            if strength <= 0.0:
+                continue
+            if downbeats.size:
+                nearest = float(downbeats[np.argmin(np.abs(downbeats - time))])
+                time = nearest if abs(nearest - time) <= SNAP_BEATS * period + 1e-6 else time
+            if low <= time <= high:
+                cues.append((float(time), float(strength)))
+    return _merged(cues, 0.5 * period * 2)
+
+
+def _bar_levels(rms, downbeats, rate):
+    level = 20.0 * np.log10(np.maximum(rms[0], 1e-9))
+    frames = np.minimum((np.asarray(downbeats) * rate / NOVELTY_HOP).astype(int), level.size - 1)
+    return np.array([level[a:max(a + 1, b)].mean() for a, b in zip(frames[:-1], frames[1:])])
+
+
+def entries(found, grid, downbeats, period, rate, low, high, starts_song):
+    downbeats = np.asarray(downbeats, dtype=np.float64)
+    cues = list(boundaries(found, grid, downbeats, period, rate, low, high))
+    rms = found[2]
+    if starts_song and downbeats.size:
+        audible = np.flatnonzero(20.0 * np.log10(np.maximum(rms[0], 1e-9)) > AUDIBLE_DBFS)
+        if audible.size:
+            sound = audible[0] * NOVELTY_HOP / rate
+            first = downbeats[downbeats >= sound - 0.5 * period]
+            if first.size and low <= first[0] <= high:
+                cues.append((float(first[0]), FIRST_BAR_STRENGTH))
+    if downbeats.size > BUILD_BARS + 1:
+        levels = _bar_levels(rms, downbeats, rate)
+        for k in range(BUILD_BARS, levels.size):
+            rising = levels[k - BUILD_BARS:k]
+            jump = levels[k] - levels[k - 1]
+            if rising[0] > AUDIBLE_DBFS and np.all(np.diff(rising) > 0.0) and jump >= BUILD_DB and low <= downbeats[k] <= high:
+                cues.append((float(downbeats[k]), float(np.clip(jump / (2.0 * BUILD_DB), 0.0, 1.0))))
+    return _merged(cues, 0.5 * period * 2)
+
+
+def ends(found, grid, downbeats, period, rate, low, high):
+    downbeats = np.asarray(downbeats, dtype=np.float64)
+    found_cues = boundaries(found, grid, downbeats, period, rate, low, high)
+    strong = [cue for cue in found_cues if cue[1] >= STRONG_CUE]
+    if not strong or not downbeats.size:
+        return found_cues
+    last, strength = max(strong, key=lambda cue: cue[0])
+    cues = list(found_cues)
+    phrase = PHRASE_BARS * 4 * period
+    step = 1
+    while last - step * phrase >= low:
+        at = last - step * phrase
+        at = float(downbeats[np.argmin(np.abs(downbeats - at))])
+        own = max([s for t, s in found_cues if abs(t - at) <= period] or [0.0])
+        cues.append((at, max(own, 0.5 * strength)))
+        step += 1
+    return _merged(cues, 0.5 * period * 2)
+
+
+def _blocks(power, size, step):
+    sums = np.concatenate([[0.0], np.cumsum(power)])
+    starts = np.arange(0, max(1, power.size - size + 1), step)
+    return (sums[np.minimum(starts + size, power.size)] - sums[starts]) / size
+
+
+def ending(audio, rate, loudness, cut):
+    from scipy.signal import lfilter
+
+    from tasks.smart_fade_mix import k_filters
+
+    audio = np.atleast_2d(np.asarray(audio, dtype=np.float64))
+    step = int(round(STEP_SECONDS * rate))
+    raw = np.square(audio).mean(axis=0)
+    rms = 10.0 * np.log10(_blocks(raw, int(round(RMS_SECONDS * rate)), step) + 1e-14)
+    (shelf_b, shelf_a), (pass_b, pass_a) = k_filters(rate)
+    weighted = lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, audio, axis=1), axis=1)
+    level = -0.691 + 10.0 * np.log10(_blocks(np.square(weighted).sum(axis=0), int(round(BLOCK_SECONDS * rate)), step) + 1e-14)
+    relative = level - loudness
+    times = np.arange(relative.size) * STEP_SECONDS
+    at = int(np.clip(round(cut / STEP_SECONDS), 0, relative.size - 1))
+    reach = max(1, int(round(SMOOTH_SECONDS / STEP_SECONDS / 2)))
+    smooth = np.array([np.median(relative[max(0, k - reach):k + reach + 1]) for k in range(relative.size)])
+    if rms[min(at, rms.size - 1)] < SILENT_DBFS:
+        shape = {'kind': 'silence', 'fade_start': None}
+    else:
+        shape = _fade(smooth, times, at) or _drop(rms, times, at) or _quiet(smooth, at) or {'kind': 'steady', 'fade_start': None}
+    return shape
+
+
+def _fade(smooth, times, at):
+    body = float(np.percentile(smooth[:at + 1], BODY_PERCENTILE))
+    above = np.flatnonzero(smooth[:at + 1] >= body - HYSTERESIS_DB)
+    if not above.size:
+        return None
+    start = int(above[-1])
+    span = times[at] - times[start]
+    fall = smooth[start] - smooth[at]
+    if span < FADE_SECONDS or fall < FADE_DEPTH_DB or fall / span < FADE_DB_PER_SECOND:
+        return None
+    lowest = np.minimum.accumulate(smooth[start:at + 1])
+    if np.any(smooth[start:at + 1] - lowest > HYSTERESIS_DB):
+        return None
+    recent = max(start, at - int(round(FADE_SECONDS / STEP_SECONDS)))
+    if smooth[recent] - smooth[at] < 0.5 * FADE_DB_PER_SECOND * (times[at] - times[recent]):
+        return None
+    cliff = max(1, int(round(COLD_SECONDS / STEP_SECONDS)))
+    if at - start > cliff and np.max(smooth[start:at + 1 - cliff] - smooth[start + cliff:at + 1]) > 0.5 * fall:
+        return None
+    return {'kind': 'fade', 'fade_start': float(times[start])}
+
+
+def _drop(rms, times, at):
+    width = max(1, int(round(COLD_SECONDS / STEP_SECONDS)))
+    first = max(0, at - int(round(3.0 / STEP_SECONDS)))
+    for k in range(first, min(at + 1, rms.size - width)):
+        if rms[k] - rms[k + width] < COLD_DB / 2:
+            continue
+        tail = rms[k + width:k + width + int(round(TAIL_SECONDS / STEP_SECONDS)) + 1]
+        slope = -np.polyfit(np.arange(tail.size) * STEP_SECONDS, tail, 1)[0] if tail.size > 2 else 0.0
+        if rms[k] - rms[k + width] >= COLD_DB and (tail.size <= 2 or tail.max() < SILENT_DBFS + 10.0):
+            return {'kind': 'cold_end', 'fade_start': None}
+        if slope >= TAIL_DB_PER_SECOND:
+            return {'kind': 'reverb_tail', 'fade_start': None}
+    return None
+
+
+def _quiet(smooth, at):
+    window = smooth[max(0, at - int(round(3.0 / STEP_SECONDS))):at + 1]
+    if smooth[at] <= QUIET_LU and window.size > 2 and abs(window[-1] - window[0]) / (window.size * STEP_SECONDS) < 0.5:
+        return {'kind': 'quiet', 'fade_start': None}
+    return None
