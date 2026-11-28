@@ -12,13 +12,22 @@ Main Features:
 * Energy and vocal competition guide a joint, bounded cue search.
 * Continuous vocals keep a real crossfade with moderate incoming trimming.
 * Musical grids survive cue changes; missing detectors impose no veto.
-* Local recovery keeps up to four more source seconds without shortening fades.
+* Local recovery keeps up to four more source seconds without shortening fades,
+  moving a beat mix only by whole bars (the next song by its own entry_bar);
+  final cues off that grid are caught.
 * Ending-only recovery restores early cues while preserving the approved vocal taper.
-* MusiCNN covers short regions and edge patches; Silero complements it.
+* MusiCNN covers short regions and edge patches; Silero complements it, both
+  hearing one read at once; MusiCNN runs PREDICT_PATCHES patches a call, in order.
+* Silero runs on smart fade's own VAD_THREADS-thread session without spinning,
+  passed to analyze_audio, never the shared lyrics session.
 * A percussion mix alternative wins only where no voices overlap; a locked
   percussion mix with competing voices is a beat mix (it gets the vocal EQ).
 * A beat mix whose moved cues lose the beat keeps its verified cues when no voices
   clash there, else it is the default 10-second crossfade.
+* Cues: an unlocked entry moves onto a strong cue and stays there through the
+  recovery; an end on a cue or at a natural fade is not moved later; no entry
+  in the middle of a sung phrase.
+* The warm-up also runs the drum share and the onset picking once.
 """
 
 from types import SimpleNamespace
@@ -248,10 +257,39 @@ def test_recovery_preserves_each_source_grid_at_different_tempos(monkeypatch):
     starting = _inspection(0.0, 40.0, [])
     moved = voice._recover(ending, starting, plan)
     a, b = moved['mix_at'] - plan['mix_at'], plan['in_at'] - moved['in_at']
-    assert a / 1.0 == pytest.approx(round(a / 1.0))
-    assert b / 0.95 == pytest.approx(round(b / 0.95), abs=1e-4)
+    assert a / 2.0 == pytest.approx(round(a / 2.0))
+    assert b / 1.9 == pytest.approx(round(b / 1.9), abs=1e-4)
     assert 3.0 <= a + b <= 4.0001
     assert moved['resume_at'] - moved['in_at'] == pytest.approx(15.2)
+
+
+def test_recovery_and_later_ending_move_a_beat_mix_only_by_whole_bars(monkeypatch):
+    monkeypatch.setattr(voice.config, 'SMART_FADE_RECOVER_SECONDS', 3.0, raising=False)
+    monkeypatch.setattr(voice.config, 'SMART_FADE_END_RECOVER_SECONDS', 3.0, raising=False)
+    plan = dict(PLAN, requested_end=125.0, voice={'clash': False, 'overlap': 0.0, 'end_margin': 24.0})
+    ending = _inspection(0.0, 140.0, [])
+    starting = _inspection(0.0, 40.0, [])
+    moved = voice._recover(ending, starting, plan)
+    for delta in (moved['mix_at'] - plan['mix_at'], plan['in_at'] - moved['in_at']):
+        assert delta % 2.0 == pytest.approx(0.0, abs=1e-6)
+    later = voice._later_ending(ending, starting, plan)
+    assert (later['mix_at'] - plan['mix_at']) % 2.0 == pytest.approx(0.0, abs=1e-6)
+    assert later['mix_at'] == 102.0
+
+
+def test_a_half_time_next_song_moves_its_cue_by_its_own_bar():
+    plan = dict(PLAN, entry_bar=4.0)
+    assert voice._steps(plan) == (2.0, 4.0)
+    assert voice._steps(dict(PLAN, entry_bar=2.0)) == (2.0, 2.0)
+    assert voice._steps(dict(PLAN, entry_bar=1.0)) == (2.0, 2.0)
+
+
+def test_final_cues_off_the_whole_bar_grid_are_caught():
+    plan = dict(PLAN, entry_bar=2.0)
+    assert voice._whole_bars(plan, dict(plan, mix_at=104.0, in_at=6.0))
+    assert not voice._whole_bars(plan, dict(plan, mix_at=101.0))
+    assert not voice._whole_bars(plan, dict(plan, in_at=7.0))
+    assert voice._whole_bars(plan, dict(plan, mix_at=101.0, style='fade'))
 
 
 def test_recovery_stops_at_leading_silence_and_the_outgoing_tail_margin(monkeypatch):
@@ -316,8 +354,10 @@ def test_later_ending_stops_at_the_original_requested_endpoint_on_the_beat_grid(
     monkeypatch.setattr(voice.config, 'SMART_FADE_END_RECOVER_SECONDS', 4.0, raising=False)
     plan = dict(PLAN, requested_end=117.3, voice={'clash': False, 'overlap': 0.0, 'end_margin': 24.0})
     moved = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), plan)
-    assert moved['mix_at'] == 101.0
+    assert moved['mix_at'] == 100.0
     assert moved['mix_at'] + moved['mix_seconds'] <= plan['requested_end']
+    moved = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), dict(plan, requested_end=118.3))
+    assert moved['mix_at'] == 102.0
 
 
 def test_later_ending_preserves_a_small_audible_tail_even_with_a_large_budget(monkeypatch):
@@ -389,6 +429,36 @@ def test_sung_patches_and_silero_form_a_union_and_one_failed_detector_is_tolerat
         voice.voiced_spans(np.zeros(1))
 
 
+def test_musicnn_and_silero_hear_one_read_at_once(monkeypatch):
+    ready = threading.Barrier(2)
+
+    def detector(spans):
+        def heard(audio):
+            ready.wait(timeout=3)
+            return spans
+        return heard
+
+    monkeypatch.setattr(voice, 'sung_spans', detector([(1.0, 2.0)]))
+    monkeypatch.setattr(voice, 'spoken_spans', detector([(0.5, 0.8)]))
+    assert voice.voiced_spans(np.zeros(voice.VAD_RATE, dtype=np.float32)) == [(0.5, 0.8), (1.0, 2.0)]
+
+
+def test_musicnn_runs_a_few_patches_a_call_and_keeps_their_order(monkeypatch):
+    sizes = []
+
+    def embed(names, feed):
+        batch = next(iter(feed.values()))
+        sizes.append(len(batch))
+        return [batch[:, 0, :1]]
+
+    prediction = SimpleNamespace(run=lambda names, feed: [next(iter(feed.values()))])
+    monkeypatch.setattr(voice, '_musicnn', lambda: (SimpleNamespace(run=embed), prediction, [0]))
+    patches = np.arange(7, dtype=np.float32)[:, None, None] * np.ones((1, voice.PATCH_FRAMES, 96), dtype=np.float32)
+    scores = voice._predict(patches)
+    assert max(sizes) <= voice.PREDICT_PATCHES and sum(sizes) == 7
+    assert scores == pytest.approx(1.0 / (1.0 + np.exp(-np.arange(7.0))))
+
+
 def test_adaptive_patch_skipping_preserves_the_full_resolution_mask():
     rng = np.random.default_rng(42)
     for count in (1, 2, 5, 7, 19, 60, 121):
@@ -438,13 +508,14 @@ def test_warmup_initializes_detectors_and_the_beat_tracker_without_library_audio
 
     calls = []
     monkeypatch.setattr(voice, 'voiced_spans', lambda audio: calls.append(('voice', len(audio))))
-    monkeypatch.setattr(voice.mix, '_beats', lambda audio: calls.append(('beats', len(audio))))
+    monkeypatch.setattr(voice.mix, '_events', lambda audio: calls.append(('beats', len(audio))))
     monkeypatch.setattr(paged_ivf, '_pin_blas_single_thread', lambda: calls.append(('blas', 1)))
-    monkeypatch.setattr(voice.mix, '_phrase_entry', lambda audio, at: calls.append(('phrase', at)))
-    monkeypatch.setattr(voice.mix, '_agreement', lambda audio: calls.append(('agreement', len(audio))))
+    monkeypatch.setattr(voice.mix, '_phrase_entry', lambda audio, grid, at: calls.append(('phrase', at)))
+    monkeypatch.setattr(voice.mix, 'drum_share', lambda audio, start, seconds: calls.append(('drums', seconds)))
+    monkeypatch.setattr(voice.mix, '_felt', lambda audio, tempo: calls.append(('felt', len(audio))))
     voice.warmup()
     assert calls == [('voice', (voice.PATCH_FRAMES - 1) * voice.MEL_HOP + voice.FFT_SIZE), ('beats', 12 * voice.mix.RATE),
-                     ('blas', 1), ('phrase', 4.0), ('agreement', 12 * voice.mix.RATE)]
+                     ('blas', 1), ('phrase', 4.0), ('drums', 12.0), ('felt', 12 * voice.mix.RATE)]
 
 
 def test_model_initialization_is_shared_and_keeps_the_existing_cpu_budget(monkeypatch):
@@ -493,3 +564,89 @@ def test_real_audio_inspection_measures_energy_and_clips_detector_padding(tmp_pa
     heard = voice._heard(path, 1.0, None)
     assert heard['spans'] == [(0.0, 2.0)] and heard['at'] == 1.0
     assert np.isfinite(heard['loudness']).all() and len(heard['loudness']) > 10
+
+
+FADE_PLAN = dict(PLAN, style='fade', beat_seconds=None, stretch=1.0, confidence='medium', fade_seconds=10.0)
+
+
+def test_an_unlocked_entry_moves_onto_a_strong_cue_and_the_recovery_keeps_it(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    plain = voice.clear_voice('out', 'in', FADE_PLAN)
+    cued = voice.clear_voice('out', 'in', dict(FADE_PLAN, cues_in=[[9.7, 1.0]]))
+    assert plain['in_at'] != 9.7
+    assert cued['in_at'] == 9.7 and cued['resume_at'] == 9.7 + cued['mix_seconds']
+
+
+def test_a_mix_end_on_a_cue_is_not_moved_later():
+    plan = dict(PLAN, requested_end=125.0, voice={'clash': False, 'overlap': 0.0, 'end_margin': 24.0})
+    moved = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), plan)
+    assert moved['mix_at'] > plan['mix_at']
+    kept = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), dict(plan, cues_out=[[116.0, 0.8]]))
+    assert kept['mix_at'] == plan['mix_at']
+    faded = voice._later_ending(_inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []), dict(plan, ending_at=117.0))
+    assert faded['mix_at'] + faded['mix_seconds'] <= 117.0
+
+
+def test_the_next_song_does_not_enter_in_the_middle_of_a_sung_phrase(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[(5.0, 9.2)])
+    moved = voice.clear_voice('out', 'in', FADE_PLAN)
+    assert not (5.0 + voice.PHRASE_GAP_SECONDS <= moved['in_at'] < 9.2)
+    assert voice._phrase_cut(_inspection(0.0, 40.0, [(5.0, 9.2)]), 8.0, -voice.PHRASE_GAP_SECONDS) == 1.0
+    assert voice._phrase_cut(_inspection(0.0, 40.0, [(5.0, 9.2)]), 5.1, -voice.PHRASE_GAP_SECONDS) == 0.0
+    assert voice._phrase_cut(_inspection(0.0, 40.0, None), 8.0, -voice.PHRASE_GAP_SECONDS) == 0.0
+
+
+def test_a_cue_bonus_fades_with_the_distance_and_keeps_its_strength():
+    assert voice._cue_bonus([[10.0, 0.8]], 10.0) == pytest.approx(0.8)
+    assert voice._cue_bonus([[10.0, 0.8]], 10.0 + voice.CUE_REACH_SECONDS / 2) == pytest.approx(0.4)
+    assert voice._cue_bonus([[10.0, 0.8]], 11.0) == 0.0 and voice._cue_bonus([], 10.0) == 0.0
+
+
+def test_the_speech_detector_runs_on_its_own_single_thread_session_without_spinning(monkeypatch):
+    from lyrics import silero_onnx
+
+    opened, used = [], []
+    monkeypatch.setattr(voice, '_vad', None)
+    monkeypatch.setattr(silero_onnx, 'open_session', lambda **options: opened.append(options) or 'own session')
+
+    def analyze(audio, **options):
+        used.append(options['session'])
+        return {'segments': [{'start': 1600, 'end': 3200}]}
+
+    monkeypatch.setattr(silero_onnx, 'analyze_audio', analyze)
+    assert voice.spoken_spans(np.zeros(voice.VAD_RATE, dtype=np.float32)) == [(0.1, 0.2)]
+    voice.spoken_spans(np.zeros(voice.VAD_RATE, dtype=np.float32))
+    assert opened == [{'threads': voice.VAD_THREADS, 'spinning': False}]
+    assert used == ['own session', 'own session']
+
+
+def test_silero_hears_through_a_given_session_and_leaves_the_shared_one_alone(monkeypatch):
+    from lyrics import silero_onnx
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name=name) for name in ('input', 'state', 'sr')]
+
+        def run(self, names, feed):
+            return [np.array([[0.9]], dtype=np.float32), feed['state']]
+
+    monkeypatch.setattr(silero_onnx, '_load_session', lambda model_path=None: pytest.fail('the shared session was loaded'))
+    result = silero_onnx.analyze_audio(np.zeros(16000, dtype=np.float32), session=Session())
+    assert result['n_windows'] == 31 and result['segments']
+
+
+def test_a_separate_silero_session_takes_its_thread_count_and_no_spinning(tmp_path, monkeypatch):
+    from lyrics import silero_onnx
+    from tasks import onnx_utils
+
+    model = tmp_path / 'silero_vad.onnx'
+    model.write_bytes(b'model')
+    seen = []
+    monkeypatch.setenv('SILERO_VAD_ONNX_PATH', str(model))
+    monkeypatch.setattr(onnx_utils, 'resolve_providers', lambda **kw: [('CPUExecutionProvider', {})])
+    monkeypatch.setattr(onnx_utils, 'create_onnx_session',
+                        lambda path, provider_options, sess_options, label: seen.append((path, sess_options)) or 'session')
+    assert silero_onnx.open_session(threads=1, spinning=False) == 'session'
+    path, options = seen[0]
+    assert path == str(model) and options.intra_op_num_threads == 1
+    assert options.get_session_config_entry('session.intra_op.allow_spinning') == '0'

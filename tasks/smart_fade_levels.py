@@ -26,12 +26,13 @@ Main Features:
   song's mids and highs go out; the faders fade the ends over EDGE_BEATS.
   A rise sweeps a high-pass RISE_FROM_HZ to RISE_TO_HZ for the next bass
   (unlocked: held at BASS_HZ until the swap). A percussion mix swaps one
-  kick (DRUM_BASS_CUT_DB) and the hats (DRUM_HIGH_CUT_DB) at a time. A
+  kick (DRUM_BASS_CUT_DB) and one side's hats (DRUM_HIGH_CUT_DB) at a time. A
   crossfade keeps equal-power faders.
-* unlocked_style skips kinds switched off (mix.enabled); a filter rise
-  needs tempos within RISE_RELATED_CENTS of a RISE_RATIOS relation.
-* swap_point: the 4-beat bar nearest the middle beat where the next
-  song's bass plays (SWAP_PRESENT of its loudest bar) in SWAP_RANGE.
+* unlocked_style skips kinds switched off (mix.enabled), measuring both
+  parts' drum share at once; a filter rise needs tempos within
+  RISE_RELATED_CENTS of a RISE_RATIOS relation.
+* swap_point: the 4-beat bar (from the plan's downbeat_offset) nearest the
+  middle where the next song's bass plays (SWAP_PRESENT) in SWAP_RANGE.
 * transition simulates gain, speed, filters and faders at RATE.
   band_shifts follows each song's spectral balance (BAND_LIMIT_DB);
   fader_scale smooths K-weighted energy between the ANCHOR_SECONDS before
@@ -41,11 +42,13 @@ Main Features:
 * crossfade_plan: the crossfade at the two fade points without a beat mix,
   the planner's length or PLAIN_FADE_SECONDS.
 * vocal_shapes: competing voices keep a sustained equal-power crossfade with
-  a gradual mid/high exchange and a late taper of the old singer (not on the
-  crossfade when the vocal handoff is switched off).
+  a gradual mid exchange, the highs one side at a time (HIGH_HANDOVER), and a
+  late taper of the old singer (not on the crossfade when the vocal handoff
+  is switched off).
 """
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -72,7 +75,8 @@ BAND_LIMIT_DB = 6.0
 RISE_FROM_HZ = 800.0
 RISE_TO_HZ = 10.0
 DRUM_BASS_CUT_DB = (-22.0, -19.0)
-DRUM_HIGH_CUT_DB = (-10.0, -8.0)
+DRUM_HIGH_CUT_DB = (-6.0, -5.0)
+HIGH_HANDOVER = (0.3, 0.5, 0.7)
 CONTINUITY_FLOOR_DB = -4.0
 DRUMLESS_SHARE = mix.DRUMLESS_SHARE
 UNLOCKED_RISE_DB = 0.0
@@ -185,13 +189,15 @@ def _bar_level(points, values, start, end):
     return float(inside.mean()) if inside.size else 0.0
 
 
-def swap_point(beat_times, points, low_in):
+def swap_point(beat_times, points, low_in, first=0):
+    if not 0 <= first < mix.BAR_BEATS:
+        raise ValueError('Invalid downbeat offset.')
     seconds = float(beat_times[-1])
     last = len(beat_times) - 1
-    bars = list(range(0, last - 3, 4))
+    bars = range(last - mix.BAR_BEATS + 1)[first::mix.BAR_BEATS]
     if not bars:
         return float(beat_times[last >> 1])
-    level = {k: _bar_level(points, low_in, beat_times[k], beat_times[k + 4]) for k in bars}
+    level = {k: _bar_level(points, low_in, beat_times[k], beat_times[k + mix.BAR_BEATS]) for k in bars}
     middle = [k for k in bars if SWAP_RANGE[0] <= beat_times[k] / seconds <= SWAP_RANGE[1]]
     if not middle:
         return float(beat_times[last >> 1])
@@ -228,16 +234,17 @@ def _percussion_shapes(seconds, swap, beat, times):
     share = np.interp(times, (0.0, swap, seconds), (0.0, 0.5, 1.0))
     width = max(beat, min(0.8, 0.13 * seconds))
     kicks = ease(times, swap - width, swap + width)
-    hats = ease(times, swap - 1.15 * width, swap + 1.15 * width)
+    hats_in = ease(times, swap - 2.3 * width, swap)
+    hats_out = ease(times, swap, swap + 2.3 * width)
     flat = np.zeros(times.size)
     return {
         'from_volume': np.cos(np.pi / 2 * share),
         'to_volume': np.sin(np.pi / 2 * share),
         'eq': {
-            'from_high_db': DRUM_HIGH_CUT_DB[0] * hats,
+            'from_high_db': DRUM_HIGH_CUT_DB[0] * hats_out,
             'from_mid_db': flat,
             'from_bass_db': _cut_db(1.0 - kicks, DRUM_BASS_CUT_DB[0]),
-            'to_high_db': DRUM_HIGH_CUT_DB[1] * (1.0 - hats),
+            'to_high_db': DRUM_HIGH_CUT_DB[1] * (1.0 - hats_in),
             'to_mid_db': flat.copy(),
             'to_bass_db': _cut_db(kicks, DRUM_BASS_CUT_DB[1]),
             'to_highpass_hz': None,
@@ -283,13 +290,15 @@ def vocal_shapes(plan, seconds, points, shapes):
     if shapes['eq'] is None:
         shapes['eq'] = {f'{side}_{band}_db': np.zeros(points.size) for side in ('from', 'to') for band in BANDS}
         shapes['eq']['to_highpass_hz'] = None
-    exchange = ease(points, 0.3 * seconds, 0.7 * seconds)
+    first, middle, last = HIGH_HANDOVER
+    exchange = ease(points, first * seconds, last * seconds)
+    arrive, leave = ease(points, first * seconds, middle * seconds), ease(points, middle * seconds, last * seconds)
     competition = min(1.0, 2.0 * plan['voice']['overlap'])
     cut = np.clip(config.SMART_FADE_VOCAL_DUCK_DB * max(1.0, seconds / mix.MIN_BEAT_MIX_SECONDS) * competition, 0.0, 9.0)
     tail = np.clip(config.SMART_FADE_VOCAL_TAIL_DB, 0.0, 6.0) * competition * ease(points, 0.4 * seconds, 0.85 * seconds)
     for band, amount in (('mid', cut), ('high', cut / 2.0)):
-        old = -amount * exchange - (tail if band == 'mid' else tail / 2.0)
-        new = -amount * (1.0 - exchange)
+        old = -amount * (exchange if band == 'mid' else leave) - (tail if band == 'mid' else tail / 2.0)
+        new = -amount * (1.0 - (exchange if band == 'mid' else arrive))
         shapes['eq'][f'from_{band}_db'] = old if band == 'mid' else np.minimum(shapes['eq']['from_high_db'], old)
         shapes['eq'][f'to_{band}_db'] = new if band == 'mid' else np.minimum(shapes['eq']['to_high_db'], new)
     shapes['from_volume'] *= 10.0 ** (-tail / 40.0)
@@ -298,7 +307,8 @@ def vocal_shapes(plan, seconds, points, shapes):
 
 def unlocked_style(plan, part_a, part_b, energy_a, energy_b):
     if mix.enabled('eq_blend'):
-        shares = [mix.drum_share(part, 0.0, part.size / mix.RATE) for part in (part_a, part_b)]
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-drums') as pool:
+            shares = list(pool.map(lambda part: mix.drum_share(part, 0.0, part.size / mix.RATE), (part_a, part_b)))
         if min(share if share is not None else 0.0 for share in shares) <= DRUMLESS_SHARE:
             return 'eq_blend'
     tempo_from, tempo_to = plan.get('tempo_from'), plan.get('tempo_to')
@@ -551,7 +561,7 @@ def transition(path_out, path_in, plan, prepared=None):
         style = unlocked_style(plan, sa[:, zero:].mean(axis=0), sb[:, zero:].mean(axis=0), energy_a, energy_b)
     beat = plan.get('beat_seconds') or UNLOCKED_BEAT_SECONDS
     if beat_times is not None and style not in UNLOCKED:
-        swap = swap_point(beat_times, points, _low_energy(raw_b, zero, points))
+        swap = swap_point(beat_times, points, _low_energy(raw_b, zero, points), int(plan.get('downbeat_offset') or 0))
         beat = float(np.median(np.diff(beat_times)))
     lows = [float(np.mean(_low_energy(signal, zero, body, BASS_LINE_HZ, 4))) for signal in (sa, sb)] if style == 'eq_blend' else [1.0, 1.0]
     bass_swap = min(lows) >= 10 ** (BASS_PRESENT_DB / 10) * max(lows)

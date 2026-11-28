@@ -26,7 +26,8 @@ Main Features:
   fingerprint twin of either (a same-average song that does not align stays)
   and results past MAX_SONGS_PER_ARTIST (the song does not count), keeps a
   result without a fingerprint, and 0 turns the fingerprint check and the cap off
-* fade_edges keeps only the first and last 30 s (half of a shorter song);
+* fade_edges keeps only the first and last 30 s (half of a shorter song); a
+  near tie goes to the window that starts on a change of fingerprint;
   smart_fade_order keeps the first song first, chains each song into the one
   whose start matches its end, never starts later than 30 s nor ends earlier
   than 30 s before the end, never fades through silent rows (consecutive rows
@@ -619,3 +620,17 @@ def test_index_status_carries_the_counts_and_names_the_state(monkeypatch):
     loaded = {'available': True, 'loaded': True, 'building': False, 'tracks': 12345, 'cells': 111, 'cache_mb': 42.5}
     monkeypatch.setattr(neural_fingerprint_index, 'get_status', lambda: loaded)
     assert rsm.get_index_status() == {'loaded': True, 'song_count': 12345, 'cells': 111, 'cache_mb': 42.5, 'state': 'ready'}
+
+
+def test_the_order_hint_prefers_a_window_that_starts_on_a_change_of_sound():
+    rng = np.random.default_rng(5)
+    held, other = _motif(rng), _motif(rng)
+    ending = rng.standard_normal((200, 128)).astype(np.float32)
+    ending[-60:] = held + 0.05 * rng.standard_normal((60, 128))
+    opening = rng.standard_normal((200, 128)).astype(np.float32)
+    opening[:10] = held + 0.05 * rng.standard_normal((10, 128))
+    opening[10:30] = other + 0.05 * rng.standard_normal((20, 128))
+    opening[30:60] = held + 0.05 * rng.standard_normal((30, 128))
+    for keep_order in (True, False):
+        fades = dict(rsm.smart_fade_order(_edges(ending, opening), keep_order=keep_order))
+        assert fades[1]['fade_in_seconds'] == 15.0

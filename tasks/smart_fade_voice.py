@@ -25,7 +25,9 @@ Main Features:
   a locked one with voices over each other plays the beat mix, or with the
   beat mix switched off (mix.enabled) the crossfade ending on that second.
 * Recover a few skipped seconds with a local pass, preserving fade length,
-  audible energy, vocal balance and each source's half-bar grid.
+  audible energy, vocal balance and each source's whole-bar grid (the next
+  song's own bar, entry_bar). A beat mix whose final cues are not whole bars
+  from the planned downbeats plays the crossfade ('bar_phase').
 * Restore early endings toward the requested cue with a separate bounded pass.
   Keep the incoming cue and approved vocal taper; reject fading energy and
   increased competition in the later half, retaining a small audible tail.
@@ -33,6 +35,12 @@ Main Features:
   The ending song is read only up to TAIL_READ_SECONDS past the planned end.
 * Skip only singing patches contained in an already proven vocal union;
   refine uncovered patches and their neighbours at the original resolution.
+* MusiCNN and Silero hear each read at once: MusiCNN PREDICT_PATCHES patches
+  a call, Silero its own VAD_THREADS-thread session, no spinning (same scores).
+* The plan's cues add CUE_WEIGHT times their strength within CUE_REACH_SECONDS
+  (unlocked, they join the candidates); a sung phrase cut at the end or the
+  entry costs PHRASE_CUT_COST; the recovery keeps a point on a cue (CUE_KEEP)
+  and cuts no phrase; the later ending stops at a natural fade (ending_at).
 """
 
 import logging
@@ -43,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import config
+from tasks import smart_fade_cues
 from tasks import smart_fade_mix as mix
 
 logger = logging.getLogger(__name__)
@@ -56,12 +65,15 @@ FFT_SIZE = 512
 PATCH_FRAMES = 187
 PATCH_HOP_FRAMES = 31
 PATCH_SECONDS = ((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE) / VAD_RATE
+PREDICT_PATCHES = 2
+VAD_THREADS = 1
 SILERO_THRESHOLD = 0.5
 SILERO_NEG_THRESHOLD = 0.35
 MIN_VOICE_MS = 300
 MIN_GAP_MS = 500
 VOICE_PAD_MS = 200
 BAR_BEATS = 4
+BAR_SLACK_SECONDS = 0.01
 FREE_STEP_SECONDS = 0.5
 SILENT_DBFS = -50.0
 FRAME_SECONDS = 0.1
@@ -71,13 +83,29 @@ RECOVERY_TIME_TOLERANCE = 0.25
 ENDING_ENERGY_TOLERANCE = 0.5
 RECOVERY_MIN_TAIL_SECONDS = 2.0
 TAIL_READ_SECONDS = 60.0
+CUE_WEIGHT = 0.5
+CUE_REACH_SECONDS = 0.5
+CUE_KEEP = 0.3
+PHRASE_CUT_COST = 0.3
+PHRASE_GAP_SECONDS = 0.3
 EMBEDDING_INPUT = 'model/Placeholder:0'
 EMBEDDING_OUTPUT = 'model/dense/BiasAdd:0'
 PREDICTION_INPUT = 'serving_default_model_Placeholder:0'
 PREDICTION_OUTPUT = 'PartitionedCall:0'
 
 _sessions = None
+_vad = None
 _sessions_lock = threading.Lock()
+
+
+def _vad_session():
+    global _vad
+    with _sessions_lock:
+        if _vad is None:
+            from lyrics.silero_onnx import open_session
+
+            _vad = open_session(threads=VAD_THREADS, spinning=False)
+        return _vad
 
 
 def _musicnn():
@@ -118,9 +146,11 @@ def _predict(patches):
     if not len(patches):
         return np.zeros(0)
     embedding, prediction, tags = _musicnn()
-    features = embedding.run([EMBEDDING_OUTPUT], {EMBEDDING_INPUT: patches})[0]
-    logits = prediction.run([PREDICTION_OUTPUT], {PREDICTION_INPUT: features})[0]
-    return (1.0 / (1.0 + np.exp(-logits[:, tags]))).max(axis=1)
+    logits = []
+    for k in range(0, len(patches), PREDICT_PATCHES):
+        features = embedding.run([EMBEDDING_OUTPUT], {EMBEDDING_INPUT: patches[k:k + PREDICT_PATCHES]})[0]
+        logits.append(prediction.run([PREDICTION_OUTPUT], {PREDICTION_INPUT: features})[0])
+    return (1.0 / (1.0 + np.exp(-np.concatenate(logits)[:, tags]))).max(axis=1)
 
 
 def vocal_scores(audio):
@@ -183,10 +213,11 @@ def warmup():
         burst = 0.1 * np.sin(2 * np.pi * 1000 * np.arange(int(0.03 * mix.RATE)) / mix.RATE)
         for at in np.arange(0, audio.size, mix.RATE // 2):
             audio[at:at + burst.size] = burst
-        mix._beats(audio)
+        mix._events(audio)
         _pin_blas_single_thread()
-        mix._phrase_entry(audio, 4.0)
-        mix._agreement(audio)
+        mix._phrase_entry(smart_fade_cues.features(audio, mix.RATE), np.arange(0.0, 12.0, 0.5), 4.0)
+        mix.drum_share(audio, 0.0, audio.size / mix.RATE)
+        mix._felt(audio, 120.0)
         logger.info('Smart fade models and musical analysis warmed up')
     except Exception:
         logger.warning('Smart fade warmup failed; the next transition will retry', exc_info=True)
@@ -197,7 +228,7 @@ def spoken_spans(audio):
 
     result = analyze_audio(audio, sample_rate=VAD_RATE, threshold=SILERO_THRESHOLD, neg_threshold=SILERO_NEG_THRESHOLD,
                            min_speech_duration_ms=MIN_VOICE_MS, min_silence_duration_ms=MIN_GAP_MS,
-                           speech_pad_ms=VOICE_PAD_MS)
+                           speech_pad_ms=VOICE_PAD_MS, session=_vad_session())
     return [(t['start'] / VAD_RATE, t['end'] / VAD_RATE) for t in result.get('segments') or []]
 
 
@@ -205,9 +236,11 @@ def voiced_spans(audio):
     """Every voice in audio, as (start, end) seconds: what MusiCNN or Silero hears."""
     audio = np.ascontiguousarray(audio, dtype=np.float32)
     spans, failures = [], []
-    for detector in (sung_spans, spoken_spans):
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-voices') as pool:
+        running = [(detector, pool.submit(detector, audio)) for detector in (sung_spans, spoken_spans)]
+    for detector, future in running:
         try:
-            spans += detector(audio)
+            spans += future.result()
         except Exception as exc:
             failures.append(exc)
             logger.warning("The %s voice detector failed for a smart fade transition: %s", detector.__name__, exc)
@@ -231,7 +264,19 @@ def _steps(plan):
     if not beat or plan['style'] == 'fade':
         return FREE_STEP_SECONDS, FREE_STEP_SECONDS
     beats = max(1, int(round(plan['mix_seconds'] / beat)))
-    return BAR_BEATS * plan['mix_seconds'] / beats, BAR_BEATS * (plan['resume_at'] - plan['in_at']) / beats
+    step_in = BAR_BEATS * (plan['resume_at'] - plan['in_at']) / beats
+    bar_in = plan.get('entry_bar')
+    if bar_in and step_in > 0:
+        step_in *= max(1, round(bar_in / step_in))
+    return BAR_BEATS * plan['mix_seconds'] / beats, step_in
+
+
+def _whole_bars(plan, moved):
+    if plan['style'] == 'fade' or moved['style'] == 'fade' or not plan.get('beat_seconds'):
+        return True
+    step_out, step_in = _steps(plan)
+    return all(abs(delta / step - round(delta / step)) * step <= BAR_SLACK_SECONDS
+               for delta, step in ((moved['mix_at'] - plan['mix_at'], step_out), (moved['in_at'] - plan['in_at'], step_in)))
 
 
 def _heard(path, start, seconds):
@@ -269,6 +314,22 @@ def _candidates(anchor, lower, upper, step):
     return anchor + np.arange(first, last + 1) * step if last >= first else np.array([lower])
 
 
+def _cue_bonus(cues, at):
+    return max([strength * max(0.0, 1.0 - abs(at - point) / CUE_REACH_SECONDS) for point, strength in cues or ()] or [0.0])
+
+
+def _phrase_cut(heard, at, after):
+    if heard['spans'] is None:
+        return 0.0
+    points = np.array([at, at + after])
+    return float(_activity(heard, points).all())
+
+
+def _with_cues(candidates, points, lower, upper):
+    extra = [point for point in points if lower - 1e-6 <= point <= upper + 1e-6]
+    return np.unique(np.concatenate([candidates, extra])) if extra else candidates
+
+
 def _energy_cost(heard, points, weights):
     grid = heard['at'] + np.arange(heard['loudness'].size) * mix.STEP_SECONDS
     level = np.interp(points, grid, heard['loudness'])
@@ -285,9 +346,6 @@ def _recover(ending, starting, plan):
     seconds = plan['mix_seconds']
     source_seconds = plan['resume_at'] - plan['in_at']
     step_out, step_in = _steps(plan)
-    if plan['style'] != 'fade' and plan.get('beat_seconds'):
-        step_out /= 2.0
-        step_in /= 2.0
     audible_end = ending['at'] + ending['bounds'][1]
     margin = min(max(0.0, config.SMART_FADE_END_MARGIN_SECONDS), audible_end / 10.0)
     room_out = max(0.0, min(budget, audible_end - margin - seconds - plan['mix_at']))
@@ -295,6 +353,10 @@ def _recover(ending, starting, plan):
     room_in = max(0.0, min(budget, plan['in_at'] - earliest))
     outgoing = np.arange(math.floor(room_out / step_out + 1e-6) + 1) * step_out
     incoming = np.arange(math.floor(room_in / step_in + 1e-6) + 1) * step_in
+    if _cue_bonus(plan.get('cues_out'), plan['mix_at'] + seconds) >= CUE_KEEP:
+        outgoing = outgoing[:1]
+    if _cue_bonus(plan.get('cues_in'), plan['in_at']) >= CUE_KEEP:
+        incoming = incoming[:1]
     share = np.linspace(0.0, 1.0, 81)
     out_weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     in_weights = np.maximum(0.05, np.sin(np.pi / 2 * share) ** 2)
@@ -307,11 +369,15 @@ def _recover(ending, starting, plan):
         return float(np.average(active, weights=central))
 
     original_clash = clash(0.0, 0.0)
+    end = plan['mix_at'] + seconds
+    cut_out = {float(a): _phrase_cut(ending, end + a, PHRASE_GAP_SECONDS) for a in outgoing}
+    cut_in = {float(b): _phrase_cut(starting, plan['in_at'] - b, -PHRASE_GAP_SECONDS) for b in incoming}
     safe = []
     for a in outgoing:
         for b in incoming:
             if (a + b > budget + 1e-6 or out_cost[a] > out_cost[0.0] + RECOVERY_ENERGY_TOLERANCE
-                    or in_cost[b] > in_cost[0.0] + RECOVERY_ENERGY_TOLERANCE):
+                    or in_cost[b] > in_cost[0.0] + RECOVERY_ENERGY_TOLERANCE
+                    or cut_out[a] > cut_out[0.0] or cut_in[b] > cut_in[0.0]):
                 continue
             competition = clash(a, b)
             if competition > original_clash + RECOVERY_VOICE_TOLERANCE:
@@ -331,17 +397,18 @@ def _recover(ending, starting, plan):
 def _later_ending(ending, starting, plan):
     budget = max(0.0, config.SMART_FADE_END_RECOVER_SECONDS)
     requested = plan.get('requested_end')
+    if requested is not None and plan.get('ending_at') is not None:
+        requested = min(requested, plan['ending_at'])
     seconds = plan['mix_seconds']
     finish = plan['mix_at'] + seconds
-    if not budget or requested is None or requested <= finish or ending['spans'] is None or starting['spans'] is None:
+    if (not budget or requested is None or requested <= finish or ending['spans'] is None or starting['spans'] is None
+            or _cue_bonus(plan.get('cues_out'), finish) >= CUE_KEEP):
         return plan
     audible_end = ending['at'] + ending['bounds'][1]
     margin = min(max(0.0, config.SMART_FADE_END_MARGIN_SECONDS), audible_end / 10.0)
     tail = max(min(margin, RECOVERY_MIN_TAIL_SECONDS), margin - budget)
     room = max(0.0, min(budget, requested - finish, audible_end - tail - finish))
     step = _steps(plan)[0]
-    if plan['style'] != 'fade' and plan.get('beat_seconds'):
-        step /= 2.0
     share = np.linspace(0.0, 1.0, 81)
     weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     central = np.sin(np.pi * share) ** 2
@@ -355,9 +422,11 @@ def _later_ending(ending, starting, plan):
                 float(np.average(simultaneous, weights=late)))
 
     energy, clash, late_clash = quality(0.0)
+    phrase = _phrase_cut(ending, finish, PHRASE_GAP_SECONDS)
     for delta in np.arange(1, math.floor(room / step + 1e-6) + 1)[::-1] * step:
         candidate_energy, candidate_clash, candidate_late = quality(delta)
         if (candidate_energy > energy + ENDING_ENERGY_TOLERANCE or candidate_clash > clash + RECOVERY_VOICE_TOLERANCE
+                or _phrase_cut(ending, finish + delta, PHRASE_GAP_SECONDS) > phrase
                 or candidate_late > late_clash + RECOVERY_VOICE_TOLERANCE
                 or (not plan['voice']['clash'] and candidate_clash > 0.1)):
             continue
@@ -417,12 +486,17 @@ def _moved(path_out, path_in, plan):
     latest = max(0.0, audible_end - margin - seconds)
     original_end = plan['mix_at'] + plan['mix_seconds']
     out_anchor = original_end - seconds
-    outgoing = _candidates(plan['mix_at'], max(look + ending['bounds'][0], min(out_anchor, latest) - config.SMART_FADE_SEARCH_SECONDS),
-                           min(latest, out_anchor + 4.0), step_out)
+    out_low = max(look + ending['bounds'][0], min(out_anchor, latest) - config.SMART_FADE_SEARCH_SECONDS)
+    out_high = min(latest, out_anchor + 4.0)
+    outgoing = _candidates(plan['mix_at'], out_low, out_high, step_out)
     source_seconds = seconds * ratio
     entry_max = min(incoming_limit, incoming_end - source_seconds, max(plan['in_at'] + 4.0, starting['bounds'][0]))
     entry_min = max(starting['bounds'][0], min(1.0, entry_max))
     incoming = _candidates(plan['in_at'], entry_min, entry_max, step_in)
+    cues_out, cues_in = plan.get('cues_out') or [], plan.get('cues_in') or []
+    if not locked:
+        outgoing = _with_cues(outgoing, [point - seconds for point, _strength in cues_out], out_low, out_high)
+        incoming = _with_cues(incoming, [point for point, _strength in cues_in], entry_min, entry_max)
     share = np.linspace(0.0, 1.0, 81)
     out_weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     in_weights = np.maximum(0.05, np.sin(np.pi / 2 * share) ** 2)
@@ -436,7 +510,9 @@ def _moved(path_out, path_in, plan):
         clash = float(np.average(simultaneous, weights=central))
         displacement = abs(at + seconds - original_end) + abs(entry - min(plan['in_at'], incoming_limit))
         trim = max(0.0, original_end - at - seconds) + entry
-        return 3.0 * (outgoing_cost[at] + incoming_cost[entry]) + 3.0 * clash + 0.12 * displacement + 0.025 * trim
+        cue = CUE_WEIGHT * (_cue_bonus(cues_out, at + seconds) + _cue_bonus(cues_in, entry))
+        cut = PHRASE_CUT_COST * (_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) + _phrase_cut(starting, entry, -PHRASE_GAP_SECONDS))
+        return 3.0 * (outgoing_cost[at] + incoming_cost[entry]) + 3.0 * clash + 0.12 * displacement + 0.025 * trim - cue + cut
 
     at, entry = min(((float(a), float(b)) for a in outgoing for b in incoming), key=score)
     if locked and any(abs(value - anchor - round((value - anchor) / step) * step) > 0.001
@@ -469,6 +545,8 @@ def _moved(path_out, path_in, plan):
             moved['style'] = 'blend'
         else:
             moved = dict(_crossfade_instead(moved, incoming_end), beat_rejection='switched_off')
+    if not _whole_bars(plan, moved):
+        moved = dict(_crossfade_instead(moved, incoming_end), beat_rejection='bar_phase')
     logger.info("Smart crossfade at %.2f s for %.2f s, incoming cue %.2f s, audible tail %.2f s, vocal competition %.2f",
                 moved['mix_at'], seconds, moved['in_at'], moved['voice']['end_margin'], moved['voice']['overlap'])
     return moved

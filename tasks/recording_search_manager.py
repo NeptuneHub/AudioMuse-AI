@@ -21,8 +21,7 @@ Main Features:
   file never sits in RAM, decodes whatever container PyAV understands (the
   browser's webm/opus recording, mp3, flac, m4a, a video's sound track)
   through the analysis loader at the clip's native rate, and cuts it to
-  RECORDING_SEARCH_MAX_CLIP_SECONDS. The loader itself never decodes more than
-  AUDIO_LOAD_TIMEOUT seconds, so a 1 GB file costs disk and transfer, not memory.
+  RECORDING_SEARCH_MAX_CLIP_SECONDS; the loader stops at AUDIO_LOAD_TIMEOUT s.
 * normalize_level brings the clip to RECORDING_SEARCH_TARGET_LEVEL_DB RMS,
   refusing a silent clip, and the level before the gain is reported with the
   results.
@@ -39,7 +38,9 @@ Main Features:
   song or a kept result (same title and author, or a fingerprint twin: mean
   cosine plus a 20 s alignment) and caps MAX_SONGS_PER_ARTIST, with an index
   margin so the count holds. No audio is decoded and no model runs.
-* smart_fade_order: one path by end/start match, BPM, intensity, MusiCNN (30 s edges, no silence) or a kept order
+* smart_fade_order: one path by end/start match, BPM, intensity, MusiCNN (30 s
+  edges, no silence) or a kept order; a window next to a change of fingerprint
+  (_FADE_BOUNDARY_WEIGHT) wins a near tie
 * warmup_recording_models maps the index if Flask has not, preloads the encoder
   and arms the idle timer (every search re-arms it) that frees the session and
   the cell cache after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
@@ -207,6 +208,9 @@ _WINDOW_POSITIONS = (0.2, 0.5, 0.8)
 _FADE_WINDOW_ROWS = 8
 _FADE_STEP_ROWS = 2
 _FADE_SILENCE_COSINE = 0.95
+_FADE_BOUNDARY_ROWS = 4
+_FADE_BOUNDARY_WEIGHT = 0.02
+_FADE_SEGMENT_ROWS = 2
 _FADE_TEMPO_PENALTY = 0.5
 _FADE_INTENSITY_WEIGHT = 0.04
 _FADE_SOUND_WEIGHT = 0.1
@@ -362,6 +366,22 @@ def _fade_windows(vectors, width):
     return windows, silent_sums[width:] == silent_sums[:-width]
 
 
+def _row_boundaries(vectors):
+    rows = np.asarray(vectors, dtype=np.float32)
+    count, reach = rows.shape[0], _FADE_BOUNDARY_ROWS
+    curve = np.zeros(count, dtype=np.float32)
+    if count < 2 * reach + 1:
+        return curve
+    sums = np.cumsum(np.vstack([np.zeros((1, rows.shape[1]), dtype=np.float32), rows]), axis=0)
+    at = np.arange(reach, count - reach + 1)
+    before, after = sums[at] - sums[at - reach], sums[at + reach] - sums[at]
+    cosine = np.einsum('ij,ij->i', before, after) / np.maximum(np.linalg.norm(before, axis=1) * np.linalg.norm(after, axis=1), 1e-9)
+    curve[at] = 1.0 - cosine
+    inside = curve[at]
+    floor, top = float(np.median(inside)), float(np.percentile(inside, 90))
+    return np.clip((curve - floor) / max(top - floor, 1e-6), 0.0, 1.0)
+
+
 def _fade_candidates(clean, step):
     positions = np.arange(0, clean.size, step) if step > 0 else np.arange(clean.size - 1, -1, step)
     kept = positions[clean[positions]]
@@ -374,9 +394,12 @@ def _fade_profile(edges):
     (intro_windows, intro_clean), (outro_windows, outro_clean) = _fade_windows(head, width), _fade_windows(tail, width)
     intro = _fade_candidates(intro_clean, _FADE_STEP_ROWS)
     outro = _fade_candidates(outro_clean, -_FADE_STEP_ROWS)
+    head_cuts, tail_cuts = _row_boundaries(head), _row_boundaries(tail)
+    after_outro = np.minimum(outro + width + _FADE_SEGMENT_ROWS - 1, tail.shape[0] - 1)
     return {
         'rows': count, 'width': width, 'intro': intro, 'outro': outro + count - tail.shape[0],
         'intro_windows': intro_windows[intro], 'outro_windows': outro_windows[outro],
+        'intro_bonus': _FADE_BOUNDARY_WEIGHT * head_cuts[intro], 'outro_bonus': _FADE_BOUNDARY_WEIGHT * tail_cuts[after_outro],
     }
 
 
@@ -399,7 +422,7 @@ def _fades_in_order(edges):
         ending, opening = profiles[current], profiles[current + 1]
         if ending is None or opening is None:
             continue
-        sims = ending['outro_windows'] @ opening['intro_windows'].T
+        sims = ending['outro_windows'] @ opening['intro_windows'].T + ending['outro_bonus'][:, None] + opening['intro_bonus'][None, :]
         best_outro, best_intro = np.unravel_index(int(np.argmax(sims)), sims.shape)
         fade_out[current] = int(ending['outro'][best_outro]) + ending['width'] - 1
         fade_in[current + 1] = int(opening['intro'][best_intro])
@@ -411,6 +434,7 @@ def _fades_in_order(edges):
 
 def _pair_matrix(profiles):
     intro_windows = np.vstack([profile['intro_windows'] for profile in profiles])
+    intro_bonus = np.concatenate([profile['intro_bonus'] for profile in profiles])
     sizes = np.array([profile['intro'].size for profile in profiles])
     starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
     lanes = np.arange(int(sizes.max()))
@@ -421,7 +445,7 @@ def _pair_matrix(profiles):
     outro_at = np.empty((count, count), dtype=np.int64)
     intro_at = np.empty((count, count), dtype=np.int64)
     for current, profile in enumerate(profiles):
-        sims = profile['outro_windows'] @ intro_windows.T
+        sims = profile['outro_windows'] @ intro_windows.T + profile['outro_bonus'][:, None] + intro_bonus[None, :]
         rows = sims.argmax(axis=0)
         top = np.append(sims[rows, np.arange(sims.shape[1])], -np.inf)
         cells = top[slots]

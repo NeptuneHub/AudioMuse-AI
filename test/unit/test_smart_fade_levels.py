@@ -22,23 +22,24 @@ Main Features:
   that is open by the end of the swap
 * swap_point puts the swap on the middle phrase when the next song has bass
   all along, on the first bar where its bass plays when it starts later, on
-  the last bar in range when it starts after, the middle on a short mix
+  the last bar in range when it starts after, the middle on a short mix,
+  counted from the first shared downbeat after a pickup
 * song_level: a quiet song is raised only up to PEAK_CEILING, a loud one
   lowered to TARGET_LUFS, a silent one left at 1; an AAC read as mono
   measures like the same audio as a stereo WAV; a file that breaks while it
   is read is measured again from the fallback decode
-* transition on real files: the answer's keys in their order (type, start,
-  duration, middle, step, filters, from, to, info), one value per
-  point in every list, volumes from exactly 1 and 0 to 0 and 1, speeds
-  that integrate from start to the plan's seconds, filters only for a beat mix (all 0 for a
-  crossfade); a next song with a louder bass gets the first song's bass
-  raised before the swap and its own lowered after; a boost over quiet clicks is lowered wherever the sum would
-  peak above the louder song; crossfade_plan is the default crossfade at
-  the fade points, its tempos null
+* transition on real files: the answer's keys in order (type ... info), one
+  value per point in every list, volumes from 1 and 0 to 0 and 1, speeds that
+  integrate to the plan's seconds, filters only for a beat mix; a louder next
+  bass raises the first song's before the swap; a boost over quiet clicks is
+  lowered where the sum would peak above the louder song; crossfade_plan is
+  the default crossfade at the fade points, its tempos null
 * percussion_mix: equal-power faders, one kick at a time (amplitude
-  crossover, correlated kicks) and a hats exchange, executable on real files
-* unlocked pairs: a drumless part gets the EQ blend, a louder next song the
-  filter rise, overlapping voices the vocal handoff, else the crossfade; all
+  crossover, correlated kicks) and a hats exchange one side at a time,
+  executable on real files; over clashing voices the ending song's highs stay
+  until the next song's are back
+* unlocked pairs: a drumless part gets the EQ blend (both parts' drum share
+  measured at once), a louder next song the filter rise, overlapping voices the vocal handoff, else the crossfade; all
   at native speed, equal-power faders and one bass swap for the first two;
   into a much quieter intro the louder ending song still fades
 """
@@ -51,11 +52,13 @@ import threading
 
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_mix as mix
+from test.unit.conftest import smart_fade_click_events
 
 
 @pytest.fixture(autouse=True)
-def fresh_level_cache():
+def fresh_level_cache(monkeypatch):
     levels.clear_level_cache()
+    monkeypatch.setattr(mix, '_events', smart_fade_click_events)
     yield
     levels.clear_level_cache()
 
@@ -423,6 +426,18 @@ def test_unlocked_pairs_get_the_transition_their_parts_allow():
     assert levels.unlocked_style({'voice': {'overlap': 0.2}}, drums, drums, 1.0, 1.0) == 'fade'
 
 
+def test_both_parts_drum_shares_are_measured_at_once(monkeypatch):
+    ready = threading.Barrier(2)
+
+    def share(part, start, seconds, sample_rate=mix.RATE):
+        ready.wait(timeout=3)
+        return float(part[0])
+
+    monkeypatch.setattr(mix, 'drum_share', share)
+    with mix.switched_on({'eq_blend'}):
+        assert levels.unlocked_style({}, np.full(10, 0.9), np.full(10, 0.05), 1.0, 1.0) == 'eq_blend'
+
+
 def test_the_eq_blend_and_the_filter_rise_cross_equal_power_and_swap_the_bass_once():
     points = np.linspace(0.0, 10.0, 1001)
     for style in ('eq_blend', 'filter_rise'):
@@ -515,8 +530,9 @@ def test_a_beat_mix_and_a_crossfade_give_every_list_a_player_executes_in_order(t
     assert answer['from']['bass_db'][-1] == levels.BASS_CUT_DB and answer['to']['bass_db'][0] == levels.BASS_CUT_DB
     assert answer['from']['high_db'][-1] == levels.HIGH_CUT_DB and answer['to']['high_db'][0] == levels.HIGH_CUT_DB
     far = _write(tmp_path / 'c.wav', _click_audio(150, 40.0))
-    fade = mix.plan_transition(song_out, 30.0, far, 5.0)
-    flat = levels.transition(song_out, far, fade)
+    with mix.switched_on(set()):
+        fade = mix.plan_transition(song_out, 30.0, far, 5.0)
+        flat = levels.transition(song_out, far, fade)
     _assert_executable(fade, flat)
     assert flat['type'] == 'crossfade' and flat['to']['highpass_hz'] is None
     assert all(set(flat[song][key]) == {0.0} for song in ('from', 'to') for key in ('high_db', 'mid_db', 'bass_db'))
@@ -675,3 +691,42 @@ def test_the_late_vocal_taper_can_be_disabled_without_changing_the_incoming_fade
     result = levels.vocal_shapes({'voice': {'clash': True, 'overlap': 1.0}}, 10.0, points, shapes)
     assert np.array_equal(result['from_volume'], old) and np.array_equal(result['to_volume'], new)
     assert result['eq']['from_mid_db'][-1] == -6.0
+
+
+def test_the_ending_songs_highs_stay_until_the_next_songs_are_back(monkeypatch):
+    monkeypatch.setattr(levels.config, 'SMART_FADE_VOCAL_TAIL_DB', 0.0)
+    seconds = 16.0
+    points = np.linspace(0.0, seconds, 161)
+    shapes = levels.vocal_shapes({'style': 'blend', 'voice': {'clash': True, 'overlap': 1.0}}, seconds, points,
+                                 levels.mix_shapes('blend', seconds, 8.0, 0.5, points))
+    middle = int(np.argmin(np.abs(points - levels.HIGH_HANDOVER[1] * seconds)))
+    eq = shapes['eq']
+    assert eq['to_high_db'][middle] == pytest.approx(0.0, abs=1e-6)
+    assert eq['from_high_db'][middle] == pytest.approx(0.0, abs=1e-6)
+    late = points >= levels.HIGH_HANDOVER[2] * seconds
+    assert eq['from_mid_db'][late].max() < -1.0
+
+
+def test_the_percussion_hats_hand_over_one_side_at_a_time_with_milder_cuts():
+    seconds, swap = 12.0, 6.0
+    points = np.linspace(0.0, seconds, 121)
+    eq = levels.mix_shapes('percussion_mix', seconds, swap, 0.5, points)['eq']
+    at = int(np.argmin(np.abs(points - swap)))
+    assert eq['to_high_db'][at] == pytest.approx(0.0, abs=1e-6) and eq['from_high_db'][at] == pytest.approx(0.0, abs=1e-6)
+    assert eq['from_high_db'].min() >= -6.0 and eq['to_high_db'].min() >= -5.0
+    assert eq['from_high_db'][-1] == levels.DRUM_HIGH_CUT_DB[0] and eq['to_high_db'][0] == levels.DRUM_HIGH_CUT_DB[1]
+
+
+def test_a_pickup_mix_swaps_the_bass_on_the_first_shared_downbeat():
+    beats = np.arange(17) * 0.5
+    points = np.linspace(0.0, 8.0, 81)
+    assert levels.swap_point(beats, points, np.ones(81)) == 4.0
+    shared = levels.swap_point(beats, points, np.ones(81), first=2)
+    assert shared != 4.0 and (shared / 0.5 - 2) % 4 == 0
+
+
+@pytest.mark.parametrize('first', [-1, mix.BAR_BEATS])
+def test_the_bass_swap_rejects_offsets_outside_the_first_bar(first):
+    beats = np.arange(17) * 0.5
+    with pytest.raises(ValueError, match='Invalid downbeat offset'):
+        levels.swap_point(beats, beats, np.ones(beats.size), first=first)
