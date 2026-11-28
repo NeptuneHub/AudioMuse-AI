@@ -837,7 +837,7 @@ def recording_search_transition_api():
     """
     started = perf_counter()
     from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
-    from tasks.smart_fade_mix import plan_transition, switched_on
+    from tasks.smart_fade_mix import plan_transition, release, switched_on
     from tasks.smart_fade_voice import clear_voice
 
     if disabled := _disabled_response():
@@ -904,6 +904,7 @@ def recording_search_transition_api():
             logger.exception('Smart fade transition failed')
             return json_exception(exc, ERR_SEARCH_FAILED, 'The transition could not be made. Check the container logs.')
     finally:
+        release(paths)
         shutil.rmtree(folder, ignore_errors=True)
     response = Response(json.dumps(answer), mimetype='application/json')
     timings['total'] = (perf_counter() - started) * 1000.0

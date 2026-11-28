@@ -18,6 +18,8 @@ Main Features:
 * Ending-only recovery restores early cues while preserving the approved vocal taper.
 * MusiCNN covers short regions and edge patches; Silero complements it, both
   hearing one read at once; MusiCNN runs PREDICT_PATCHES patches a call, in order.
+* Silero runs on smart fade's own VAD_THREADS-thread session without spinning,
+  passed to analyze_audio, never the shared lyrics session.
 * A percussion mix alternative wins only where no voices overlap; a locked
   percussion mix with competing voices is a beat mix (it gets the vocal EQ).
 * A beat mix whose moved cues lose the beat keeps its verified cues when no voices
@@ -25,6 +27,7 @@ Main Features:
 * Cues: an unlocked entry moves onto a strong cue and stays there through the
   recovery; an end on a cue or at a natural fade is not moved later; no entry
   in the middle of a sung phrase.
+* The warm-up also runs the drum share and the onset picking once.
 """
 
 from types import SimpleNamespace
@@ -508,9 +511,11 @@ def test_warmup_initializes_detectors_and_the_beat_tracker_without_library_audio
     monkeypatch.setattr(voice.mix, '_events', lambda audio: calls.append(('beats', len(audio))))
     monkeypatch.setattr(paged_ivf, '_pin_blas_single_thread', lambda: calls.append(('blas', 1)))
     monkeypatch.setattr(voice.mix, '_phrase_entry', lambda audio, grid, at: calls.append(('phrase', at)))
+    monkeypatch.setattr(voice.mix, 'drum_share', lambda audio, start, seconds: calls.append(('drums', seconds)))
+    monkeypatch.setattr(voice.mix, '_felt', lambda audio, tempo: calls.append(('felt', len(audio))))
     voice.warmup()
     assert calls == [('voice', (voice.PATCH_FRAMES - 1) * voice.MEL_HOP + voice.FFT_SIZE), ('beats', 12 * voice.mix.RATE),
-                     ('blas', 1), ('phrase', 4.0)]
+                     ('blas', 1), ('phrase', 4.0), ('drums', 12.0), ('felt', 12 * voice.mix.RATE)]
 
 
 def test_model_initialization_is_shared_and_keeps_the_existing_cpu_budget(monkeypatch):
@@ -595,3 +600,53 @@ def test_a_cue_bonus_fades_with_the_distance_and_keeps_its_strength():
     assert voice._cue_bonus([[10.0, 0.8]], 10.0) == pytest.approx(0.8)
     assert voice._cue_bonus([[10.0, 0.8]], 10.0 + voice.CUE_REACH_SECONDS / 2) == pytest.approx(0.4)
     assert voice._cue_bonus([[10.0, 0.8]], 11.0) == 0.0 and voice._cue_bonus([], 10.0) == 0.0
+
+
+def test_the_speech_detector_runs_on_its_own_single_thread_session_without_spinning(monkeypatch):
+    from lyrics import silero_onnx
+
+    opened, used = [], []
+    monkeypatch.setattr(voice, '_vad', None)
+    monkeypatch.setattr(silero_onnx, 'open_session', lambda **options: opened.append(options) or 'own session')
+
+    def analyze(audio, **options):
+        used.append(options['session'])
+        return {'segments': [{'start': 1600, 'end': 3200}]}
+
+    monkeypatch.setattr(silero_onnx, 'analyze_audio', analyze)
+    assert voice.spoken_spans(np.zeros(voice.VAD_RATE, dtype=np.float32)) == [(0.1, 0.2)]
+    voice.spoken_spans(np.zeros(voice.VAD_RATE, dtype=np.float32))
+    assert opened == [{'threads': voice.VAD_THREADS, 'spinning': False}]
+    assert used == ['own session', 'own session']
+
+
+def test_silero_hears_through_a_given_session_and_leaves_the_shared_one_alone(monkeypatch):
+    from lyrics import silero_onnx
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name=name) for name in ('input', 'state', 'sr')]
+
+        def run(self, names, feed):
+            return [np.array([[0.9]], dtype=np.float32), feed['state']]
+
+    monkeypatch.setattr(silero_onnx, '_load_session', lambda model_path=None: pytest.fail('the shared session was loaded'))
+    result = silero_onnx.analyze_audio(np.zeros(16000, dtype=np.float32), session=Session())
+    assert result['n_windows'] == 31 and result['segments']
+
+
+def test_a_separate_silero_session_takes_its_thread_count_and_no_spinning(tmp_path, monkeypatch):
+    from lyrics import silero_onnx
+    from tasks import onnx_utils
+
+    model = tmp_path / 'silero_vad.onnx'
+    model.write_bytes(b'model')
+    seen = []
+    monkeypatch.setenv('SILERO_VAD_ONNX_PATH', str(model))
+    monkeypatch.setattr(onnx_utils, 'resolve_providers', lambda **kw: [('CPUExecutionProvider', {})])
+    monkeypatch.setattr(onnx_utils, 'create_onnx_session',
+                        lambda path, provider_options, sess_options, label: seen.append((path, sess_options)) or 'session')
+    assert silero_onnx.open_session(threads=1, spinning=False) == 'session'
+    path, options = seen[0]
+    assert path == str(model) and options.intra_op_num_threads == 1
+    assert options.get_session_config_entry('session.intra_op.allow_spinning') == '0'

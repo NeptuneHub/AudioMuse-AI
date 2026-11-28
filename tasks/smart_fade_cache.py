@@ -12,7 +12,7 @@ Main Features:
 * Reuse measurements across temporary downloads, invalidating changed content.
   A file's digest is read once per path, size and modification time
   (DIGEST_MEMORY of them), so the several measurements of one transition
-  hash each download once.
+  hash each download once; threads asking at the same time share that read.
 * Separate measurement profiles and keep at most SMART_FADE_LEVEL_CACHE_SIZE
   completed entries; zero disables reuse. Never store audio or open files.
 * Share an in-flight calculation between threads, release waiters on failures,
@@ -29,6 +29,7 @@ import config
 
 _cache = OrderedDict()
 _digests = OrderedDict()
+_hashing = {}
 _lock = threading.Lock()
 DIGEST_MEMORY = 32
 
@@ -39,23 +40,51 @@ def clear():
         _digests.clear()
 
 
-def _digest(path):
-    status = os.stat(path)
-    identity = (os.path.abspath(path), status.st_size, status.st_mtime_ns)
-    with _lock:
-        known = _digests.get(identity)
-        if known is not None:
-            _digests.move_to_end(identity)
-            return known
+def _hash(path):
     digest = hashlib.sha256()
     with open(path, 'rb') as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b''):
             digest.update(block)
-    with _lock:
-        _digests[identity] = digest.digest()
-        while len(_digests) > DIGEST_MEMORY:
-            _digests.popitem(last=False)
     return digest.digest()
+
+
+def _known(identity):
+    with _lock:
+        known = _digests.get(identity)
+        if known is not None:
+            _digests.move_to_end(identity)
+        return known
+
+
+def _digest(path):
+    status = os.stat(path)
+    identity = (os.path.abspath(path), status.st_size, status.st_mtime_ns)
+    known = _known(identity)
+    if known is not None:
+        return known
+    with _lock:
+        gate = _hashing.setdefault(identity, threading.Lock())
+    with gate:
+        known = _known(identity)
+        if known is not None:
+            return known
+        try:
+            value = _hash(path)
+        except BaseException:
+            _drop_gate(identity, gate)
+            raise
+        with _lock:
+            _digests[identity] = value
+            while len(_digests) > DIGEST_MEMORY:
+                _digests.popitem(last=False)
+        _drop_gate(identity, gate)
+    return value
+
+
+def _drop_gate(identity, gate):
+    with _lock:
+        if _hashing.get(identity) is gate:
+            del _hashing[identity]
 
 
 def _key(path, profile):

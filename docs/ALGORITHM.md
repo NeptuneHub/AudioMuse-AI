@@ -3039,7 +3039,9 @@ the neural fingerprint.
    highlight and the clock stay on the ending song until the middle of the mix
    or crossfade, then they jump to the starting one.
 4. **Transition icons.** The page starts planning the next ten transitions
-   from the current or selected song, with two server requests at a time.
+   from the current or selected song, one server request at a time (two at
+   once share the server's CPU, so each answer, the first included, comes
+   later).
    Each confirmed plan adds an icon and duration to its incoming row. Planned
    results are reused, and jumping to a different song replaces the pending
    queue. Scrubbing uses the audio stream independently of the plan requests.
@@ -3985,8 +3987,30 @@ the end of its file and the next song starts right after.
      2.4 s (mean 2.7 s; before 5.1 and 5.6 s): plan 1.5 to 0.8 s, voice check
      1.7 to 0.9 s, answer 1.5 to 0.5 s, every answer the same to the last
      digit. A pair whose voice check drops the lock and plans again takes
-     about twice as long (5.3 s, before 9.7 s).
+     about twice as long (5.3 s, before 9.7 s). The speech detector runs on
+     its own one-thread session that does not spin (the shared one's 14
+     waiting threads on a 28-core server slowed MusiCNN beside it: one 105 s
+     read 0.74 to 0.55 s, four at once 1.89 to 1.39 s, the same spans); a song
+     libsndfile cannot open (m4a) is decoded once per sample rate for the
+     whole answer instead of once per read (each such decode is a separate
+     process), and threads asking for a download's digest at the same time
+     share one read. A transition costs about 23 CPU seconds, most of it
+     MusiCNN, so two at once took about 1.4 times as long each, and the page
+     asks one at a time. Over 12 transitions of one Similar Song list on the
+     test server, without the download: two at a time 4.2 s on average
+     before, one at a time 3.1 s now (the first answer 3.8 to 2.8 s), every
+     answer the same to the last digit. The warm-up also runs the drum share
+     and the onset picking once: their numba code compiles on the first call
+     (1.9 and 0.5 s more on that call when the numba cache folder is new, as
+     in a new container), and it runs again when the fingerprint index first
+     loads after start-up. The first transitions in the half minute after a
+     restart share the CPU with the map's start-up build.
 7. **Measured and not kept.**
+   - **Fewer MusiCNN threads, or one model session per request**, for the
+     transition API: two transitions at once took 4.16 and 4.33 s with 14
+     and 8 threads against 4.00 s with all cores, and separate sessions
+     changed a voice read by under 0.1 s: the cores are busy, the sessions
+     are not the queue.
    - **A loop of the ending song** (some streaming players repeat a bar to
      stretch a short ending; Apple Music's AutoMix "repeats sections where
      necessary"). Over 93 real transitions only 1 mix came out under

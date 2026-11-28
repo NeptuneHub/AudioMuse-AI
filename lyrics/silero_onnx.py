@@ -20,7 +20,9 @@ Main Features:
   min-silence and speech-pad smoothing) exposed via analyze_audio,
   get_speech_timestamps and a standalone threshold_segments for retries.
 * Lazy thread-safe session load keyed on model path, plus is_loaded /
-  reset_session for memory release.
+  reset_session for memory release. open_session builds a separate session
+  (thread count, spinning) for a caller that keeps its own, passed back to
+  analyze_audio as session.
 """
 
 from __future__ import annotations
@@ -47,10 +49,45 @@ _session_path: Optional[str] = None
 _session_lock = threading.Lock()
 
 
+def _model_path(model_path: Optional[str] = None) -> str:
+    return model_path or os.environ.get('SILERO_VAD_ONNX_PATH', _DEFAULT_MODEL_PATH)
+
+
+def open_session(model_path: Optional[str] = None, threads: Optional[int] = None, spinning: bool = True):
+    path = _model_path(model_path)
+    if not os.path.isfile(path):
+        raise RuntimeError(f'silero_vad.onnx not found at {path}')
+
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = threads or max(1, (usable_cpu_count() or os.cpu_count() or 2) // 2)
+    opts.inter_op_num_threads = 1
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    if not spinning:
+        opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    try:
+        from tasks.onnx_utils import create_onnx_session, resolve_providers
+
+        return create_onnx_session(
+            path,
+            provider_options=resolve_providers(label='silero_vad', cpu_only_default=True),
+            sess_options=opts,
+            label='silero_vad',
+        )
+    except Exception as exc:
+        logger.warning('Silero VAD: provider helper unavailable (%s) - CPU only', exc)
+        return ort.InferenceSession(
+            path, sess_options=opts, providers=['CPUExecutionProvider']
+        )
+
+
 def _load_session(model_path: Optional[str] = None):
     global _session, _session_path
 
-    path = model_path or os.environ.get('SILERO_VAD_ONNX_PATH', _DEFAULT_MODEL_PATH)
+    path = _model_path(model_path)
 
     if _session is not None and _session_path == path:
         return _session
@@ -58,31 +95,7 @@ def _load_session(model_path: Optional[str] = None):
     with _session_lock:
         if _session is not None and _session_path == path:
             return _session
-        if not os.path.isfile(path):
-            raise RuntimeError(f'silero_vad.onnx not found at {path}')
-
-        import onnxruntime as ort
-
-        opts = ort.SessionOptions()
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.intra_op_num_threads = max(1, (usable_cpu_count() or os.cpu_count() or 2) // 2)
-        opts.inter_op_num_threads = 1
-        opts.enable_cpu_mem_arena = False
-        opts.enable_mem_pattern = False
-        try:
-            from tasks.onnx_utils import create_onnx_session, resolve_providers
-
-            _session = create_onnx_session(
-                path,
-                provider_options=resolve_providers(label='silero_vad', cpu_only_default=True),
-                sess_options=opts,
-                label='silero_vad',
-            )
-        except Exception as exc:
-            logger.warning('Silero VAD: provider helper unavailable (%s) - CPU only', exc)
-            _session = ort.InferenceSession(
-                path, sess_options=opts, providers=['CPUExecutionProvider']
-            )
+        _session = open_session(path)
         _session_path = path
         logger.info(
             'Silero VAD ONNX session ready (path=%s, provider=%s)',
@@ -195,6 +208,7 @@ def analyze_audio(
     min_silence_duration_ms: int = 100,
     speech_pad_ms: int = 30,
     model_path: Optional[str] = None,
+    session=None,
 ) -> Dict[str, object]:
     if audio.size == 0:
         return {
@@ -205,7 +219,7 @@ def analyze_audio(
             'threshold': threshold,
             'probs': np.zeros(0, dtype=np.float32),
         }
-    session = _load_session(model_path)
+    session = session if session is not None else _load_session(model_path)
     window = _WINDOW_SAMPLES_16K if sample_rate == 16000 else _WINDOW_SAMPLES_8K
 
     probs = _voice_probabilities(audio, sample_rate, session)

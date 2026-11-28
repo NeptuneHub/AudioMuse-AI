@@ -9,12 +9,13 @@
 """Beat-matched transition plan between two songs at the smart fade points.
 
 Turns the smart fade points (tasks.recording_search_manager) into the seconds
-where the page cuts and mixes the two songs: numbers only, the page plays them.
+where the page cuts and mixes the two songs (numbers only).
 
 Main Features:
-* One window per song (mono; PyAV when libsndfile fails): LOOK_SECONDS before
-  the ending song's point, at most smart_fade_beats.WINDOW_SECONDS from
-  PHRASE_LEAD_SECONDS before the next song's; smart_fade_beats gives beats,
+* One window per song (mono; PyAV when libsndfile fails, one decode a file
+  and rate until release): LOOK_SECONDS before the ending song's point, up to
+  smart_fade_beats.WINDOW_SECONDS from PHRASE_LEAD_SECONDS before the next
+  song's; smart_fade_beats gives beats,
   downbeats, tempo, grid, bar position and meter (cached per window);
   smart_fade_cues gives cues and the ending's shape: a natural fade moves the
   planned end to its start ('ending_at').
@@ -43,13 +44,15 @@ Main Features:
 * confidence 'high' locked, 'low' a fade into a DROP_LU quieter start, else
   'medium'; k_filters is the BS.1770 K-weighting shared with the levels.
 * Windows, energy curves (_levels) and the ending are read at once; _hpss is
-  librosa's, its median filters over HPSS_THREADS threads (same output).
+  librosa's, medians over HPSS_THREADS threads (same output).
 """
 
 import logging
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -120,7 +123,10 @@ SWITCHES = {
     'vocal_handoff': 'SMART_FADE_VOCAL_HANDOFF_ENABLED',
 }
 LOCKED_STYLES = ('percussion_mix', 'rise', 'blend')
+DECODED_SONGS = 8
 _switched_on = ContextVar('smart_fade_switched_on', default=None)
+_decodes = OrderedDict()
+_decoded_lock = threading.Lock()
 
 
 class NoRoom(ValueError):
@@ -150,6 +156,48 @@ def tempos_match(tempo_out, tempo_in, limit=MAX_LOCK_CENTS, ratios=OCTAVES):
     return np.any([np.abs(1200.0 * np.log2(ratio * relation)) <= limit for relation in ratios], axis=0)
 
 
+def _decode(path, rate, err):
+    from tasks.analysis.song import robust_load_audio_with_fallback
+
+    audio, _sr = robust_load_audio_with_fallback(path, target_sr=rate)
+    if audio is None:
+        raise RuntimeError(f'{os.path.basename(path)} could not be decoded.') from err
+    audio = np.asarray(audio, dtype=np.float32)
+    audio.setflags(write=False)
+    return audio
+
+
+def _decoded(path, rate, err):
+    status = os.stat(path)
+    key = (os.path.abspath(path), status.st_size, status.st_mtime_ns, rate)
+    with _decoded_lock:
+        future = _decodes.get(key)
+        owner = future is None
+        if owner:
+            future = _decodes[key] = Future()
+        _decodes.move_to_end(key)
+        finished = [other for other, held in _decodes.items() if held.done()]
+        for other in finished[:max(0, len(_decodes) - DECODED_SONGS)]:
+            del _decodes[other]
+    if owner:
+        try:
+            future.set_result(_decode(path, rate, err))
+        except BaseException as exc:
+            future.set_exception(exc)
+            with _decoded_lock:
+                if _decodes.get(key) is future:
+                    del _decodes[key]
+            raise
+    return future.result()
+
+
+def release(paths):
+    names = {os.path.abspath(path) for path in paths}
+    with _decoded_lock:
+        for key in [key for key in _decodes if key[0] in names]:
+            del _decodes[key]
+
+
 def _load(path, rate, start=0.0, seconds=None):
     import librosa
     import soundfile
@@ -157,11 +205,7 @@ def _load(path, rate, start=0.0, seconds=None):
     try:
         audio, _sr = librosa.load(path, sr=rate, mono=True, offset=max(0.0, start), duration=seconds)
     except soundfile.SoundFileRuntimeError as err:
-        from tasks.analysis.song import robust_load_audio_with_fallback
-
-        audio, _sr = robust_load_audio_with_fallback(path, target_sr=rate)
-        if audio is None:
-            raise RuntimeError(f'{os.path.basename(path)} could not be decoded.') from err
+        audio = _decoded(path, rate, err)
         begin = int(round(max(0.0, start) * rate))
         audio = audio[begin:] if seconds is None else audio[begin:begin + int(round(seconds * rate))]
     return np.asarray(audio, dtype=np.float32)

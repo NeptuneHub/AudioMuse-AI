@@ -53,7 +53,9 @@
  * click plays from that row.
  *
  * With Smart fade the server plans the next ten transitions from the active
- * song. The window moves with playback and row clicks. A row shows the
+ * song, TRANSITION_REQUESTS at a time (one: two at once share the server's
+ * CPU, so each answer, the first included, comes later). The window moves
+ * with playback and row clicks. A row shows the
  * incoming transition once the server plans it and the playback range once
  * both source times are known.
  *
@@ -117,7 +119,7 @@
     const WARP_CUTOFF = 0.97;
     const WARP_SLICE = 32768;
     const WARP_EXTRA_SECONDS = 0.1;
-    const TRANSITION_REQUESTS = 2;
+    const TRANSITION_REQUESTS = 1;
     const TRANSITION_LOOKAHEAD = 10;
     const settings = document.currentScript ? document.currentScript.dataset : {};
     const URLS = { play: settings.playUrl || '', smartFade: settings.smartFadeUrl || '', transition: settings.transitionUrl || '' };

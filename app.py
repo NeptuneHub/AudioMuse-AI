@@ -1157,6 +1157,10 @@ def listen_for_index_reloads():
 
                     logger.info("Reloading the neural fingerprint index...")
                     neural_success = reload_from_db()
+                    if neural_success:
+                        from tasks.smart_fade_voice import warmup as warmup_smart_fade
+
+                        warmup_smart_fade()
                 except Exception:
                     logger.exception("Neural fingerprint index reload failed")
                     neural_success = False

@@ -41,12 +41,17 @@ Main Features:
 * Without a full lock, drum-led parts in time carry one 'percussion_mix'
   alternative of up to PERCUSSION_SECONDS; a tone gets none, clicks over a
   sub-bass do; a locked drum-led pair is a 'percussion_mix' too
+* A song libsndfile cannot open is decoded once a file and rate (read-only,
+  shared by threads asking at once) until release; a failure is retried
 """
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
 import soundfile
-import threading
 
 from tasks import smart_fade_cache
 from tasks import smart_fade_mix as mix
@@ -692,3 +697,68 @@ def test_pickup_cues_enter_on_beat_3_or_4_against_the_same_beat_of_the_ending_so
 def test_an_even_click_track_carries_no_cue_into_the_plan(tmp_path):
     plan = mix.plan_transition(_clicks(tmp_path / 'a.wav', 120, 40.0), 30.0, _clicks(tmp_path / 'b.wav', 122, 40.0, first=0.2), 5.0)
     assert plan['cues_out'] == [] and plan['cues_in'] == []
+
+
+def _unreadable(monkeypatch, tmp_path, decode):
+    import librosa
+
+    from tasks.analysis import song
+
+    def refuse(*args, **kwargs):
+        raise soundfile.SoundFileRuntimeError('Format not recognised.')
+
+    monkeypatch.setattr(librosa, 'load', refuse)
+    monkeypatch.setattr(song, 'robust_load_audio_with_fallback', decode)
+    path = tmp_path / 'song.m4a'
+    path.write_bytes(b'aac')
+    return str(path)
+
+
+def test_a_song_libsndfile_cannot_open_is_decoded_once_a_rate_until_it_is_released(tmp_path, monkeypatch):
+    decoded = []
+
+    def decode(path, target_sr):
+        decoded.append(target_sr)
+        return np.arange(10 * target_sr, dtype=np.float32), target_sr
+
+    path = _unreadable(monkeypatch, tmp_path, decode)
+    try:
+        window = mix._load(path, 1000, 2.0, 3.0)
+        whole = mix._load(path, 1000)
+        assert np.array_equal(window, np.arange(2000, 5000)) and whole.size == 10000 and decoded == [1000]
+        mix._load(path, 500, 1.0, 1.0)
+        assert decoded == [1000, 500]
+        with pytest.raises(ValueError):
+            whole[0] = 1.0
+        mix.release([path])
+        mix._load(path, 1000)
+        assert decoded == [1000, 500, 1000]
+    finally:
+        mix.release([path])
+
+
+def test_threads_reading_one_unreadable_song_at_once_share_its_decode_and_a_failure_is_retried(tmp_path, monkeypatch):
+    ready = threading.Barrier(2)
+    decoded = []
+
+    def decode(path, target_sr):
+        decoded.append(target_sr)
+        time.sleep(0.2)
+        return (None, None) if len(decoded) == 1 else (np.ones(target_sr, dtype=np.float32), target_sr)
+
+    path = _unreadable(monkeypatch, tmp_path, decode)
+
+    def read():
+        ready.wait(timeout=3)
+        return mix._load(path, 100)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(read) for _ in range(2)]
+            for future in futures:
+                with pytest.raises(RuntimeError, match='could not be decoded'):
+                    future.result(timeout=5)
+        assert decoded == [100]
+        assert mix._load(path, 100).size == 100 and decoded == [100, 100]
+    finally:
+        mix.release([path])

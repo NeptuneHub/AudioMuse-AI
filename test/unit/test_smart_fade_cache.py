@@ -12,9 +12,12 @@ Main Features:
 * Measurement profiles stay independent, even with identical audio content.
 * Non-ASCII paths work; cached results retain no file handles.
 * Zero disables reuse; concurrent failures release waiters and allow retries.
+* Threads asking for one download's digest at once read it once; a failed
+  read lets the next one try.
 """
 
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
@@ -109,3 +112,35 @@ def test_song_energy_is_reused_and_cannot_be_mutated(tmp_path, monkeypatch):
     assert len(calls) == 1 and first['loudness'] == second['loudness']
     with pytest.raises(ValueError):
         first['energy'][0] = 999.0
+
+
+def test_threads_asking_for_a_download_digest_at_once_read_it_once_and_a_failure_is_retried(tmp_path, monkeypatch):
+    path = tmp_path / 'song.audio'
+    path.write_bytes(b'audio')
+    ready = threading.Barrier(3)
+    calls = []
+    original = cache._hash
+
+    def slow(name):
+        calls.append(name)
+        time.sleep(0.2)
+        if len(calls) == 1:
+            raise OSError('read failed')
+        return original(name)
+
+    def ask():
+        ready.wait(timeout=3)
+        return cache._digest(path)
+
+    monkeypatch.setattr(cache, '_hash', slow)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(ask) for _ in range(3)]
+        outcomes = []
+        for future in futures:
+            try:
+                outcomes.append(future.result(timeout=5))
+            except OSError:
+                outcomes.append('failed')
+    assert outcomes.count('failed') == 1 and len(calls) == 2
+    assert len({outcome for outcome in outcomes if outcome != 'failed'}) == 1
+    assert cache._digest(path) == original(path) and len(calls) == 2

@@ -35,8 +35,8 @@ Main Features:
   The ending song is read only up to TAIL_READ_SECONDS past the planned end.
 * Skip only singing patches contained in an already proven vocal union;
   refine uncovered patches and their neighbours at the original resolution.
-* MusiCNN and Silero hear each read at once; MusiCNN runs PREDICT_PATCHES
-  patches a call (on Linux many patches a call run slower, same scores).
+* MusiCNN and Silero hear each read at once: MusiCNN PREDICT_PATCHES patches
+  a call, Silero its own VAD_THREADS-thread session, no spinning (same scores).
 * The plan's cues add CUE_WEIGHT times their strength within CUE_REACH_SECONDS
   (unlocked, they join the candidates); a sung phrase cut at the end or the
   entry costs PHRASE_CUT_COST; the recovery keeps a point on a cue (CUE_KEEP)
@@ -66,6 +66,7 @@ PATCH_FRAMES = 187
 PATCH_HOP_FRAMES = 31
 PATCH_SECONDS = ((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE) / VAD_RATE
 PREDICT_PATCHES = 2
+VAD_THREADS = 1
 SILERO_THRESHOLD = 0.5
 SILERO_NEG_THRESHOLD = 0.35
 MIN_VOICE_MS = 300
@@ -93,7 +94,18 @@ PREDICTION_INPUT = 'serving_default_model_Placeholder:0'
 PREDICTION_OUTPUT = 'PartitionedCall:0'
 
 _sessions = None
+_vad = None
 _sessions_lock = threading.Lock()
+
+
+def _vad_session():
+    global _vad
+    with _sessions_lock:
+        if _vad is None:
+            from lyrics.silero_onnx import open_session
+
+            _vad = open_session(threads=VAD_THREADS, spinning=False)
+        return _vad
 
 
 def _musicnn():
@@ -204,6 +216,8 @@ def warmup():
         mix._events(audio)
         _pin_blas_single_thread()
         mix._phrase_entry(smart_fade_cues.features(audio, mix.RATE), np.arange(0.0, 12.0, 0.5), 4.0)
+        mix.drum_share(audio, 0.0, audio.size / mix.RATE)
+        mix._felt(audio, 120.0)
         logger.info('Smart fade models and musical analysis warmed up')
     except Exception:
         logger.warning('Smart fade warmup failed; the next transition will retry', exc_info=True)
@@ -214,7 +228,7 @@ def spoken_spans(audio):
 
     result = analyze_audio(audio, sample_rate=VAD_RATE, threshold=SILERO_THRESHOLD, neg_threshold=SILERO_NEG_THRESHOLD,
                            min_speech_duration_ms=MIN_VOICE_MS, min_silence_duration_ms=MIN_GAP_MS,
-                           speech_pad_ms=VOICE_PAD_MS)
+                           speech_pad_ms=VOICE_PAD_MS, session=_vad_session())
     return [(t['start'] / VAD_RATE, t['end'] / VAD_RATE) for t in result.get('segments') or []]
 
 
