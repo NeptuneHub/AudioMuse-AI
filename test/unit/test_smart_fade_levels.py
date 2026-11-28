@@ -723,3 +723,10 @@ def test_a_pickup_mix_swaps_the_bass_on_the_first_shared_downbeat():
     assert levels.swap_point(beats, points, np.ones(81)) == 4.0
     shared = levels.swap_point(beats, points, np.ones(81), first=2)
     assert shared != 4.0 and (shared / 0.5 - 2) % 4 == 0
+
+
+@pytest.mark.parametrize('first', [-1, mix.BAR_BEATS])
+def test_the_bass_swap_rejects_offsets_outside_the_first_bar(first):
+    beats = np.arange(17) * 0.5
+    with pytest.raises(ValueError, match='Invalid downbeat offset'):
+        levels.swap_point(beats, beats, np.ones(beats.size), first=first)

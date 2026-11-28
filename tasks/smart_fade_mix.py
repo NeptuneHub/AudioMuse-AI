@@ -659,7 +659,7 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
         end = fade_start
     cues_out = smart_fade_cues.ends(heard_out, beats_out, downbeats_out, rhythm_out['period'], RATE, MIN_MIX_SECONDS, cut + SPAN_MARGIN_SECONDS)
     cues_in = smart_fade_cues.entries(heard_in, grid, downbeats_in, rhythm_in['period'], RATE, 0.0,
-                                      lead + PHRASE_REACH_BEATS * rhythm_in['period'], b_start == 0.0)
+                                      lead + PHRASE_REACH_BEATS * rhythm_in['period'], b_start <= 0.0)
     bar_entries = _entries(downbeats_in, lead, section) if bars else []
     entries = _entries(grid, lead, section)
     if not entries:

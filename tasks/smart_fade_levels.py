@@ -190,12 +190,14 @@ def _bar_level(points, values, start, end):
 
 
 def swap_point(beat_times, points, low_in, first=0):
+    if not 0 <= first < mix.BAR_BEATS:
+        raise ValueError('Invalid downbeat offset.')
     seconds = float(beat_times[-1])
     last = len(beat_times) - 1
-    bars = list(range(first, last - 3, 4))
+    bars = range(last - mix.BAR_BEATS + 1)[first::mix.BAR_BEATS]
     if not bars:
         return float(beat_times[last >> 1])
-    level = {k: _bar_level(points, low_in, beat_times[k], beat_times[k + 4]) for k in bars}
+    level = {k: _bar_level(points, low_in, beat_times[k], beat_times[k + mix.BAR_BEATS]) for k in bars}
     middle = [k for k in bars if SWAP_RANGE[0] <= beat_times[k] / seconds <= SWAP_RANGE[1]]
     if not middle:
         return float(beat_times[last >> 1])

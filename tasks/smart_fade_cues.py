@@ -118,9 +118,17 @@ def _merged(cues, reach):
     return kept[:MAX_CUES]
 
 
+def _snap_to_downbeat(time, downbeats, reach):
+    if not downbeats.size:
+        return time
+    nearest = float(downbeats[np.argmin(np.abs(downbeats - time))])
+    return nearest if abs(nearest - time) <= reach else time
+
+
 def boundaries(found, grid, downbeats, period, rate, low=-np.inf, high=np.inf):
     grid = np.asarray(grid, dtype=np.float64)
     downbeats = np.asarray(downbeats, dtype=np.float64)
+    reach = SNAP_BEATS * period + 1e-6
     cues = []
     for times, half in ((grid, BEAT_KERNEL), (downbeats, BAR_KERNEL)):
         if len(times) < 2 * half + 2:
@@ -128,9 +136,7 @@ def boundaries(found, grid, downbeats, period, rate, low=-np.inf, high=np.inf):
         for time, strength in zip(times, _strengths(novelty(found, times, rate, half))):
             if strength <= 0.0:
                 continue
-            if downbeats.size:
-                nearest = float(downbeats[np.argmin(np.abs(downbeats - time))])
-                time = nearest if abs(nearest - time) <= SNAP_BEATS * period + 1e-6 else time
+            time = _snap_to_downbeat(time, downbeats, reach)
             if low <= time <= high:
                 cues.append((float(time), float(strength)))
     return _merged(cues, 0.5 * period * 2)
@@ -208,7 +214,7 @@ def ending(audio, rate, loudness, cut):
     if rms[min(at, rms.size - 1)] < SILENT_DBFS:
         shape = {'kind': 'silence', 'fade_start': None}
     else:
-        shape = _fade(smooth, times, at) or _drop(rms, times, at) or _quiet(smooth, at) or {'kind': 'steady', 'fade_start': None}
+        shape = _fade(smooth, times, at) or _drop(rms, at) or _quiet(smooth, at) or {'kind': 'steady', 'fade_start': None}
     return shape
 
 
@@ -234,7 +240,7 @@ def _fade(smooth, times, at):
     return {'kind': 'fade', 'fade_start': float(times[start])}
 
 
-def _drop(rms, times, at):
+def _drop(rms, at):
     width = max(1, int(round(COLD_SECONDS / STEP_SECONDS)))
     first = max(0, at - int(round(3.0 / STEP_SECONDS)))
     for k in range(first, min(at + 1, rms.size - width)):
