@@ -192,7 +192,7 @@
                         Number of results:
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">How many songs to return. Higher numbers give more variety but include less-relevant matches. Try 50 for a full playlist or 10–20 for a tight selection.</span>
+                            <span class="tooltip-text">How many songs to return. Ask for fewer to focus on the strongest matches, or more for greater variety.</span>
                         </span>
                     </label>
                     <input type="number" id="axis-limit" name="limit" value="{{ lyrics_axes_limit_default }}" min="{{ lyrics_axes_limit_default|min_bound(1) }}" max="{{ lyrics_axes_limit_default|max_bound(200) }}">
@@ -225,7 +225,7 @@
                         Number of results:
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">How many songs to return. Higher numbers give more variety but include less-relevant matches. Try 50 for a full playlist or 10–20 for a tight selection.</span>
+                            <span class="tooltip-text">How many songs to return. Ask for fewer to focus on the strongest matches, or more for greater variety.</span>
                         </span>
                     </label>
                     <input type="number" id="text-limit" name="limit" value="{{ lyrics_text_limit_default }}" min="{{ lyrics_text_limit_default|min_bound(1) }}" max="{{ lyrics_text_limit_default|max_bound(200) }}">
@@ -260,7 +260,7 @@
                         Seed Song:
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Type to find a song in your library. Select it, then search for songs that share both its lyrical meaning (75%) and its acoustic sound (25%). Lyrics dominate - the audio component prevents jumps across distant genres.</span>
+                            <span class="tooltip-text">Select a song from your library to find tracks that share its lyrical meaning and acoustic sound. The index summary shows how much weight each part has.</span>
                         </span>
                     </label>
                     <div class="autocomplete-container" id="sg-autocomplete-container">

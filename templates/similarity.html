@@ -120,7 +120,7 @@
                     Number of results:
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">How many similar songs to find. More results = longer playlist. Typical values: 10-50 songs for a good mix.</span>
+                        <span class="tooltip-text">How many similar songs to find. Ask for fewer to focus on the closest matches, or more for a longer playlist.</span>
                     </span>
                 </label>
                 <input type="number" id="n" name="n" value="{{ similarity_n_default }}" min="{{ similarity_n_default|min_bound(1) }}" max="{{ similarity_n_default|max_bound(200) }}">
@@ -143,7 +143,7 @@
                     Radius Similarity
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">Groups similar songs into "buckets" and orders them for better listening flow. Recommended for smoother transitions between tracks.</span>
+                        <span class="tooltip-text">Enable this to group and order similar songs for smoother transitions between tracks.</span>
                     </span>
                 </label>
             </div>
