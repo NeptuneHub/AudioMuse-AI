@@ -65,7 +65,7 @@
                 Analysis
                 <span class="info-tooltip" tabindex="0">
                     <span class="info-icon"></span>
-                    <span class="tooltip-text">Schedule automatic song analysis. Uses cron notation: 5 fields (minute hour day month weekday). Example: "0 2 * * 0-5" = 2:00 AM every day except Saturday. "0 2 * * *" = 2:00 AM daily.</span>
+                    <span class="tooltip-text">Schedule automatic song analysis. Cron expressions list minute, hour, day of the month, month, and day of the week, in that order. For example, "0 2 * * *" runs daily at 2:00 AM.</span>
                 </span>
             </label>
             <input id="analysis-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 2 * * 0-5)">
@@ -77,7 +77,7 @@
                 Clustering
                 <span class="info-tooltip" tabindex="0">
                     <span class="info-icon"></span>
-                    <span class="tooltip-text">Schedule automatic playlist clustering. Uses cron notation: 5 fields (minute hour day month weekday). Example: "0 2 * * 6" = 2:00 AM every Saturday. Run less frequently than analysis since it processes all analyzed songs.</span>
+                    <span class="tooltip-text">Schedule playlist clustering with a five-field cron expression. Run it less often than analysis because clustering processes all analyzed songs.</span>
                 </span>
             </label>
             <input id="clustering-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 2 * * 6)">
@@ -89,7 +89,7 @@
                 Sonic Fingerprint
                 <span class="info-tooltip" tabindex="0">
                     <span class="info-icon"></span>
-                    <span class="tooltip-text">Schedule automatic generation of the Sonic Fingerprint playlist. Uses cron notation: 5 fields (minute hour day month weekday). Example: "0 1 * * 6" = 1:00 AM every Saturday. Uses default parameters.</span>
+                    <span class="tooltip-text">Schedule when to generate the Sonic Fingerprint playlist using a five-field cron expression. The task uses the configured Sonic Fingerprint parameters.</span>
                 </span>
             </label>
             <input id="sonic-fingerprint-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 1 * * 6)">
@@ -101,7 +101,7 @@
                 Album of the Week
                 <span class="info-tooltip" tabindex="0">
                     <span class="info-icon"></span>
-                    <span class="tooltip-text">Schedule the Album of the Week: a new album is created from a random song of each server and its playlist is cleaned and refilled in-place on every run. Uses cron notation: 5 fields (minute hour day month weekday). Example: "30 0 * * 6" = 0:30 AM every Saturday.</span>
+                    <span class="tooltip-text">Schedule Album of the Week with a five-field cron expression. Each run picks a random song on each server as the seed for a new album and refills the existing playlist.</span>
                 </span>
             </label>
             <input id="album-of-the-week-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 30 0 * * 6)">
@@ -113,7 +113,7 @@
                 Radio Playlists
                 <span class="info-tooltip" tabindex="0">
                     <span class="info-icon"></span>
-                    <span class="tooltip-text">Schedule automatic creation of the Radio playlists defined in the Alchemy page (Radio tab). Each radio's existing playlist is updated in-place (preserving its server-side ID) to avoid duplicates on sync clients. Uses cron notation: 5 fields (minute hour day month weekday). Example: "0 3 * * 6" = 3:00 AM every Saturday.</span>
+                    <span class="tooltip-text">Schedule the radio playlists defined in Alchemy using a five-field cron expression. Each run updates the existing playlists in place to avoid duplicates on sync clients.</span>
                 </span>
             </label>
             <input id="alchemy-radio-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 3 * * 6)">

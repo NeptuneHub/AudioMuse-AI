@@ -41,7 +41,7 @@
                             Number of Recent Albums:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">How many recently added albums to analyze. Set to 0 to select your entire music library and skip the analysis for already analyzed tracks. Use a smaller number (like 5-10) to quickly test new additions without re-analyzing everything.</span>
+                                <span class="tooltip-text">How many recently added albums to analyze. Set to 0 to scan the entire library and skip tracks that have already been analyzed. Use a small positive number to focus on the newest albums.</span>
                             </span>
                         </label>
                         <input type="number" id="config-num_recent_albums">
@@ -51,7 +51,7 @@
                             Top N Moods:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">How many dominant moods to identify for each song (e.g., energetic, calm, dark). Higher numbers capture more subtle moods but use more processing power. Default of 5 works well for most libraries.</span>
+                                <span class="tooltip-text">How many of the strongest moods to keep for each song. Higher values include less prominent moods.</span>
                             </span>
                         </label>
                         <input type="number" id="config-top_n_moods">
@@ -67,7 +67,7 @@
                             Clustering Algorithm:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">The method used to group similar songs together. K-Means is recommended for most users. Switch to the Advanced view to change it.</span>
+                                <span class="tooltip-text">The method used to group similar songs. Switch to the Advanced view to choose a different algorithm.</span>
                             </span>
                         </label>
                         <p style="font-weight: bold; padding: 0.5rem 0; margin:0;">K-Means</p>
@@ -77,7 +77,7 @@
                             Clustering Algorithm:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">K-Means: Balanced groups (recommended). DBSCAN: Finds natural clusters of any shape. GMM: Softer boundaries between groups. Spectral: Good for complex patterns.</span>
+                                <span class="tooltip-text">Use K-Means for compact groups, DBSCAN for clusters with irregular shapes, GMM for softer boundaries, or Spectral for more complex patterns.</span>
                             </span>
                         </label>
                         <select id="config-cluster_algorithm">
@@ -92,7 +92,7 @@
                             Clustering Runs:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">How many times to try different groupings to find the best playlists. More runs = better results but takes longer. 5000 is a good balance for most libraries.</span>
+                                <span class="tooltip-text">Maximum number of groupings the search can try. Increase it to give the search more chances to find better playlists, at the cost of a potentially longer run.</span>
                             </span>
                         </label>
                         <input type="number" id="config-clustering_runs">
@@ -102,7 +102,7 @@
                             Automatic Parameter Discovery:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Recommended: quick test runs tune the clustering parameters for each server before the real run (cluster count, sampling percentile, DBSCAN density). When enabled it overrides the manual cluster-count/eps/percentile values below. Disable to use them exactly as configured.</span>
+                                <span class="tooltip-text">Enable this to tune cluster counts, sampling percentile, and DBSCAN density for each server before clustering. Disable it to use the manual settings below.</span>
                             </span>
                         </label>
                         <label class="toggle-switch">
@@ -115,7 +115,7 @@
                             Top Clustering Playlists:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Maximum final playlist count. The default 10 uses two distant variants for each of the three most represented genres, then four distant playlists with different non-top genres.</span>
+                                <span class="tooltip-text">Maximum number of playlists to keep. When there are more candidates than slots, selection favors distinct playlists from the most represented genres, then fills remaining slots with diverse choices.</span>
                             </span>
                         </label>
                         <input type="number" id="config-top_n_clustering_playlist" min="1">
@@ -155,7 +155,7 @@
                             PCA Components Max:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Maximum number of PCA components. Higher = more detailed analysis but slower. For embeddings: try 50-199. For feature vectors: try 8-20.</span>
+                                <span class="tooltip-text">Maximum number of PCA components. More components preserve more detail but can slow clustering. Embeddings can benefit from more components than feature vectors.</span>
                             </span>
                         </label>
                         <input type="number" id="config-pca_components_max">
@@ -165,7 +165,7 @@
                             Min Songs Per Genre for Stratification:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">When testing different clustering approaches, sample at least this many songs from each genre. Ensures all music styles are represented. Default: 100.</span>
+                                <span class="tooltip-text">Minimum number of songs to sample from each genre when testing clusterings, when enough songs are available. Increase it to give smaller genres more representation in the sample.</span>
                             </span>
                         </label>
                         <input type="number" id="config-min_songs_per_genre_for_stratification">
@@ -185,7 +185,7 @@
                             Diversity Score Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">How much to prioritize different moods BETWEEN playlists. Higher = each playlist has a more unique vibe. Default: 2.0</span>
+                                <span class="tooltip-text">Increase this weight to favor playlists with different moods from one another.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_diversity">
@@ -195,7 +195,7 @@
                             Purity Score Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">How much to prioritize similar moods WITHIN each playlist. Higher = more consistent vibe within playlists. Default: 1.0</span>
+                                <span class="tooltip-text">Increase this weight to favor songs with consistent moods within each playlist.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_purity">
@@ -205,7 +205,7 @@
                             Other Feature Diversity Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Like Diversity Score but for technical audio features (tempo, key, etc.) instead of moods. Usually keep at 0 to focus on moods.</span>
+                                <span class="tooltip-text">Increase this weight to favor differences in audio features such as tempo and key across playlists.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_other_feature_diversity">
@@ -215,7 +215,7 @@
                             Other Feature Purity Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Like Purity Score but for technical audio features instead of moods. Usually keep at 0 to focus on moods.</span>
+                                <span class="tooltip-text">Increase this weight to favor consistent audio features such as tempo and key within each playlist.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_other_feature_purity">
@@ -225,7 +225,7 @@
                             Silhouette Score Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Measures how well-separated clusters are. Higher = prioritize clear boundaries between playlists. Usually keep at 0 unless experimenting.</span>
+                                <span class="tooltip-text">Increase this weight to favor groups whose songs are more similar to their own group than to neighboring groups.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_silhouette">
@@ -235,7 +235,7 @@
                             Davies-Bouldin Score Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Another cluster separation measure. Lower is better (so this score is minimized). Usually keep at 0 unless experimenting.</span>
+                                <span class="tooltip-text">Increase this weight to favor compact groups that are distinct from their closest neighboring groups.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_davies_bouldin">
@@ -245,7 +245,7 @@
                             Calinski-Harabasz Score Weight:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Measures cluster quality by comparing within-cluster vs between-cluster variance. Usually keep at 0 unless experimenting.</span>
+                                <span class="tooltip-text">Increase this weight to favor groupings with more variation across groups and less variation within each group.</span>
                             </span>
                         </label>
                         <input type="number" step="0.01" id="config-score_weight_calinski_harabasz">
@@ -255,7 +255,7 @@
                             Use Embeddings for Clustering:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Checked: Use AI-learned song fingerprints (more accurate). Unchecked: Use calculated features like tempo and energy (faster). Recommended: keep checked.</span>
+                                <span class="tooltip-text">Enable this to group songs using AI-learned fingerprints. Disable it to cluster faster using calculated features like tempo and energy.</span>
                             </span>
                         </label>
                         <input type="checkbox" id="config-enable_clustering_embeddings" style="width: auto; margin-left: 5px;">
@@ -315,7 +315,7 @@
                             DBSCAN Min Samples Min:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Minimum songs needed to form a cluster core. Lower = more small playlists. Advanced users only. Range: 5-20</span>
+                                <span class="tooltip-text">Lower bound on the number of songs DBSCAN requires in a neighborhood to form a cluster core. Lowering it lets the search try less dense groups.</span>
                             </span>
                         </label>
                         <input type="number" id="config-dbscan_min_samples_min">
@@ -325,7 +325,7 @@
                             DBSCAN Min Samples Max:
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Maximum songs needed to form a cluster core. Higher = fewer, larger playlists. Advanced users only. Range: 5-20</span>
+                                <span class="tooltip-text">Upper bound on the number of songs DBSCAN requires in a neighborhood to form a cluster core. Raising it lets the search try denser groups.</span>
                             </span>
                         </label>
                         <input type="number" id="config-dbscan_min_samples_max">

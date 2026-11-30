@@ -189,7 +189,7 @@
                         Ollama Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">The specific AI model running on your Ollama server. Popular choices: mistral:7b, llama2, phi. Larger models give better results but need more RAM.</span>
+                            <span class="tooltip-text">Enter the name and tag of a model installed on your Ollama server. Larger models generally require more memory.</span>
                         </span>
                     </label>
                     <input type="text" id="ollamaModel" placeholder="e.g., mistral:7b">
@@ -198,7 +198,7 @@
                             Ollama Server URL
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">The web address where your Ollama server is running. Usually http://localhost:11434/api/generate if running on the same machine.</span>
+                                <span class="tooltip-text">Enter the address of the Ollama generate endpoint, including the protocol, port, and /api/generate. Use an address the AudioMuse-AI server can reach.</span>
                             </span>
                         </label>
                         <input type="text" id="ollamaServerUrl" placeholder="e.g., http://localhost:11434/api/generate">
@@ -218,7 +218,7 @@
                         Gemini Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Google's AI model to use. gemini-2.0-flash-exp is fast and free. gemini-2.5-pro gives better quality but may have usage limits.</span>
+                            <span class="tooltip-text">Enter a Gemini model ID available to your API key. Choose a model based on how quickly it responds and how well it follows your playlist prompts.</span>
                         </span>
                     </label>
                     <input type="text" id="geminiModel" placeholder="e.g., gemini-2.5-pro">
@@ -228,7 +228,7 @@
                         Mistral Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Mistral AI's model to use. ministral-3b-latest is lightweight and fast. mistral-large-latest gives the best understanding of complex requests.</span>
+                            <span class="tooltip-text">Enter a Mistral model ID available to your API key. Smaller models typically respond faster, while larger models can handle more complex prompts.</span>
                         </span>
                     </label>
                     <input type="text" id="mistralModel" placeholder="e.g., ministral-3b-latest">
@@ -273,7 +273,7 @@
                     Number of songs:
                     <span class="info-tooltip">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text" id="numResultsHelp">How many songs the generated playlist should contain. Higher numbers give a longer playlist but may include songs that match your request less closely. Try 50 for a normal playlist, or 20-30 for a quick mix.</span>
+                        <span class="tooltip-text" id="numResultsHelp">How many songs the generated playlist should contain. Ask for fewer to focus on your request, or more for a longer playlist with looser matches.</span>
                     </span>
                 </label>
                 <input id="numResults" name="numResults" type="number" aria-describedby="numResultsHelp" value="{{ instant_playlist_n_results_default }}" min="{{ instant_playlist_n_results_default|min_bound(1) }}" max="{{ instant_playlist_n_results_default|max_bound(instant_playlist_max_n_results) }}" />
