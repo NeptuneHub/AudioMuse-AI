@@ -6,10 +6,10 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Beats, downbeats and bar positions of one smart fade window.
+"""Beats, downbeats and bar positions for Smart Fade.
 
-tasks.smart_fade_mix asks it for each song's window (at most WINDOW_SECONDS)
-in the transition API. It runs the Beat This! small tracker (ISMIR 2024, code
+Library analysis runs overlapping windows across the song. The transition API
+can also run one window for a track without saved timestamps. Both use the Beat This! small tracker (ISMIR 2024, code
 and weights under the MIT licence) from beat_this_small.onnx
 (BEAT_THIS_MODEL_PATH, downloaded from the model release), exported by
 scripts/onnx_export/export_beat_this_to_onnx.py.
@@ -165,12 +165,35 @@ def peaks(logit):
 
 def events(audio, rate):
     beat, downbeat = logits(audio, rate)
+    return _events_from_logits(beat, downbeat)
+
+
+def _events_from_logits(beat, downbeat):
     beats = peaks(beat) / FPS
     downbeats = peaks(downbeat) / FPS
     if beats.size and downbeats.size:
         downbeats = np.unique(beats[np.abs(downbeats[:, None] - beats[None, :]).argmin(axis=1)])
     strength = float(np.mean(1.0 / (1.0 + np.exp(-beat[np.round(beats * FPS).astype(int)])))) if beats.size else 0.0
     return {'beats': beats, 'downbeats': downbeats, 'strength': strength}
+
+
+def track_events(audio, rate):
+    margin = round(2 * FPS)
+    step = USABLE_FRAMES - 2 * margin
+    count = int((audio.size - 1) * FPS / rate) + 1
+    beat_parts, downbeat_parts = [], []
+    for frame in range(0, count, step):
+        left = max(0, frame - margin)
+        right = min(count, frame + step + margin)
+        start = round(left * rate / FPS)
+        end = min(audio.size, round(right * rate / FPS))
+        beat, downbeat = logits(audio[start:end], rate)
+        keep = slice(frame - left, min(count, frame + step) - left)
+        beat_parts.append(beat[keep])
+        downbeat_parts.append(downbeat[keep])
+    if not beat_parts:
+        return _events_from_logits(np.empty(0), np.empty(0))
+    return _events_from_logits(np.concatenate(beat_parts), np.concatenate(downbeat_parts))
 
 
 def _numbered(beats, period):

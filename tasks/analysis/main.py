@@ -319,9 +319,10 @@ def _run_analysis_server_task_impl(
                 total_albums_to_check = len(all_albums)
                 reported_total = albums_total or total_albums_to_check
                 clap_available = is_clap_available()
-                from .. import neural_fingerprint
+                from .. import neural_fingerprint, smart_fade_analysis
 
                 neural_available = neural_fingerprint.is_available()
+                smart_fade_available = smart_fade_analysis.available()
                 if not NEURAL_FINGERPRINT_ENABLED:
                     logger.info("Neural fingerprint stage skipped: NEURAL_FINGERPRINT_ENABLED is false")
                 elif not neural_available:
@@ -337,6 +338,7 @@ def _run_analysis_server_task_impl(
                     work_map = _ah.load_server_work_map(
                         wm_server_id, clap_available, LYRICS_ENABLED,
                         neural_available=neural_available,
+                        smart_fade_available=smart_fade_available,
                     )
                     work_map_bulk_ok = True
                 except (OperationalError, InterfaceError):
@@ -349,7 +351,7 @@ def _run_analysis_server_task_impl(
                     )
                     work_map = {}
                     work_map_bulk_ok = False
-            done_bits = _ah.work_done_bits(clap_available, LYRICS_ENABLED, neural_available)
+            done_bits = _ah.work_done_bits(clap_available, LYRICS_ENABLED, neural_available, smart_fade_available)
             logger.info(
                 "Work map for this server: %d provider tracks already known%s.",
                 len(work_map),
@@ -568,6 +570,7 @@ def _run_analysis_server_task_impl(
                         am = _ah.album_work_masks(
                             ids, wm_server_id, clap_available, LYRICS_ENABLED,
                             neural_available=neural_available,
+                            smart_fade_available=smart_fade_available,
                         )
                     except (OperationalError, InterfaceError):
                         raise
@@ -596,7 +599,8 @@ def _run_analysis_server_task_impl(
                 if album_done == len(tracks):
                     albums_skipped += 1
                     status_parts = _ah.build_feature_status_parts(
-                        clap_available, LYRICS_ENABLED, neural_available=neural_available
+                        clap_available, LYRICS_ENABLED, neural_available=neural_available,
+                        smart_fade_available=smart_fade_available,
                     )
                     logger.info(
                         f"Skipping album '{album.get('Name')}' (ID: {album.get('Id')}) - all {len(tracks)} tracks already analyzed ({' + '.join(status_parts)})."

@@ -1743,6 +1743,7 @@ def init_db():
             _ensure_column(cur, 'score', 'year', 'year INTEGER')
             _ensure_column(cur, 'score', 'rating', 'rating INTEGER')
             _ensure_column(cur, 'score', 'file_path', 'file_path TEXT')
+            _ensure_column(cur, 'score', 'smart_fade_analysis', 'smart_fade_analysis JSONB')
             cur.execute(
                 "ALTER TABLE score ADD COLUMN IF NOT EXISTS duration DOUBLE PRECISION"
             )

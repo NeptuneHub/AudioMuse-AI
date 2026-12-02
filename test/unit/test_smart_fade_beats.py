@@ -41,6 +41,118 @@ def test_peaks_are_logits_above_zero_that_win_their_neighbourhood():
     assert beats.peaks(np.zeros(0)).size == 0
 
 
+def test_full_track_inference_stitches_overlaps_without_missing_or_repeating_beats(monkeypatch):
+    length = int(65.5 * beats.RATE)
+    audio = np.arange(length, dtype=np.float32)
+    starts = []
+
+    def logits(segment, rate):
+        starts.append(segment[0] / rate)
+        first = round(segment[0] * beats.FPS / rate)
+        count = min(beats.USABLE_FRAMES, 1 + (segment.size - 1) // beats.HOP)
+        frames = np.arange(first, first + count)
+        return np.where(frames % 25 == 0, 2, -2), np.where(frames % 100 == 0, 2, -2)
+
+    monkeypatch.setattr(beats, 'logits', logits)
+    events = beats.track_events(audio, beats.RATE)
+    np.testing.assert_array_equal(events['beats'], np.arange(0, 65.5, 0.5))
+    np.testing.assert_array_equal(events['downbeats'], np.arange(0, 65.5, 2))
+    assert len(starts) == 3
+
+
+def test_tonal_windows_reuse_beats_and_overlap_by_five_seconds(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    duration = 14
+    steps = 1 + (duration * analysis.RATE - analysis.CHROMA_FFT) // analysis.CHROMA_HOP
+    previous = {'version': analysis.LEGACY_VERSION, 'seconds': duration,
+                'summary': {'bpm': 120.0}, 'beats': [0.0, 0.5], 'downbeats': [0.0]}
+    sums = []
+
+    def key(chroma):
+        sums.append(int(chroma[0]))
+        return ['C', 'major', 0.2]
+
+    def no_beat_model(*args):
+        pytest.fail('A key-only refresh must reuse the saved beat timestamps')
+
+    monkeypatch.setattr(analysis, '_chroma_frames', lambda audio: np.ones((12, steps), dtype=np.float32))
+    monkeypatch.setattr(analysis, '_tone', key)
+    monkeypatch.setattr(beats, 'track_events', no_beat_model)
+    result = analysis.analyze(np.zeros(duration * analysis.RATE, dtype=np.float32), analysis.RATE, previous=previous)
+    assert result['version'] == analysis.VERSION
+    assert result['summary']['bpm'] == previous['summary']['bpm']
+    assert result['beats'] == previous['beats'] and result['downbeats'] == previous['downbeats']
+    assert len(result['tones']) == 3
+    assert sums[0] == steps
+    centers = (np.arange(steps) * analysis.CHROMA_HOP + analysis.CHROMA_FFT / 2) / analysis.RATE
+    assert sums[-3:] == [int(((centers >= start) & (centers < start + 8)).sum()) for start in (0, 3, 6)]
+
+
+def test_chroma_batch_boundaries_preserve_the_same_pitch_frames(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    signal = np.random.default_rng(42).standard_normal(analysis.RATE).astype(np.float32)
+    expected = analysis._chroma_frames(signal)
+    monkeypatch.setattr(analysis, 'CHROMA_BATCH_FRAMES', 8)
+    np.testing.assert_allclose(analysis._chroma_frames(signal), expected, rtol=2e-6)
+
+
+def test_tonal_region_resolves_centers_on_the_correct_timeline():
+    from tasks import smart_fade_analysis as analysis
+
+    c_major, g_major = ['C', 'major', 0.2], ['G', 'major', 0.2]
+    profile = {'version': analysis.VERSION, 'seconds': 14.0, 'tones': [c_major, g_major, g_major]}
+    assert analysis.region_key(profile, 6.5, 8.5) == ['G', 'major']
+    assert analysis.region_key(profile, 3, 8) is None
+    assert analysis.region_key(profile, 12, 14) == ['G', 'major']
+    assert analysis.region_key(profile, 16, 20) is None
+    legacy = {**profile, 'version': analysis.LEGACY_VERSION, 'tones': [c_major, g_major]}
+    assert analysis.region_key(legacy, 6.5, 8) == ['C', 'major']
+
+
+def test_only_keys_far_apart_on_the_circle_of_fifths_clash_and_a_minor_counts_as_its_relative_major():
+    from tasks import smart_fade_analysis as analysis
+
+    c_major = ['C', 'major']
+    assert not analysis.clashes(c_major, ['A', 'minor'])
+    assert not analysis.clashes(c_major, ['G', 'major'])
+    assert not analysis.clashes(c_major, ['D', 'major'])
+    assert not analysis.clashes(c_major, ['C', 'minor'])
+    assert analysis.clashes(c_major, ['E', 'major'])
+    assert analysis.clashes(c_major, ['F#', 'major'])
+    assert analysis.clashes(['A', 'minor'], ['F#', 'major'])
+    assert not analysis.clashes(c_major, None) and not analysis.clashes(None, c_major)
+
+
+def test_with_smart_fade_advanced_off_nothing_is_analysed_nor_read_back(monkeypatch):
+    import config
+    import database
+    from tasks import neural_fingerprint
+    from tasks import smart_fade_analysis as analysis
+
+    monkeypatch.setattr(neural_fingerprint, 'is_enabled', lambda: True)
+    monkeypatch.setattr(analysis.os.path, 'isfile', lambda path: True)
+    monkeypatch.setattr(database, 'get_db', lambda: pytest.fail('switched off must not query the catalogue'))
+    monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', False)
+    assert not analysis.available()
+    assert analysis.stored(['a', 'b']) == {}
+    assert analysis.readable_versions() == []
+    monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', True)
+    assert analysis.available()
+    assert analysis.readable_versions() == list(analysis.SUPPORTED_VERSIONS)
+    monkeypatch.setattr(neural_fingerprint, 'is_enabled', lambda: False)
+    assert not analysis.available()
+
+
+def test_smart_fade_advanced_ships_off():
+    import os
+
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+    with open(os.path.join(root, 'config.py'), encoding='utf-8') as handle:
+        assert 'os.environ.get("SMART_FADE_ADVANCED", "false")' in handle.read()
+
+
 def test_a_missed_and_an_extra_beat_keep_the_tempo_exact():
     period = 60.0 / 117.3
     times = list(0.4 + period * np.arange(48))

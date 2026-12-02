@@ -38,7 +38,7 @@ REPO_ROOT = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 )
 
-MODELS = ('musicnn', 'clap', 'lyrics', 'whisper', 'neural-fingerprint')
+MODELS = ('musicnn', 'clap', 'lyrics', 'whisper', 'neural-fingerprint', 'smart-fade-advanced')
 
 MAX_WORDS_PER_SENTENCE = 30
 
@@ -122,7 +122,7 @@ def test_every_list_is_one_bullet_list_of_two_to_seven_bold_feature_lines_and_no
         for forbidden in ('<h4', 'ml-flow', '<table'):
             assert forbidden not in panel, '%s list carries %s' % (model, forbidden)
         notes = re.findall(r'<p class="ml-model-details-note">(.*?)</p>', panel)
-        assert len(notes) == (1 if model in ('clap', 'whisper') else 0), model
+        assert len(notes) == (1 if model in ('clap', 'whisper', 'smart-fade-advanced') else 0), model
         assert '<p>' not in panel, model
 
 

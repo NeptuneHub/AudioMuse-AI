@@ -375,6 +375,17 @@ def test_smart_fade_breaks_a_close_match_on_the_intensity_step_and_the_musicnn_s
     assert _order(songs, traits=[None, None, None]) == [0, 1, 2]
 
 
+def test_smart_fade_prefers_compatible_keys_for_a_close_match():
+    rng = np.random.default_rng(16)
+    close = _rivals(rng, 0.995)
+    distant = _rivals(rng, 0.3)
+    traits = [{'key': key, 'scale': 'major'} for key in ('C', 'F#', 'C')]
+    assert _order(close) == [0, 1, 2]
+    assert _order(close, [120.0, 120.0, 120.0], traits) == [0, 2, 1]
+    assert _order(distant, [120.0, 120.0, 120.0], traits) == [0, 1, 2]
+    assert _order(close, traits=[None, traits[1], traits[2]]) == [0, 1, 2]
+
+
 def test_smart_fade_finds_one_path_instead_of_leaving_the_weak_step_for_the_end():
     rng = np.random.default_rng(15)
     start, joint, other, last = _motif(rng), _motif(rng), _motif(rng), _motif(rng)
@@ -397,10 +408,12 @@ def test_smart_fade_finds_one_path_instead_of_leaving_the_weak_step_for_the_end(
     assert fades[3]['fade_out_seconds'] == _duration(200)
 
 
-def test_stored_traits_read_energy_moods_and_the_musicnn_vector_in_one_query(monkeypatch):
+def test_stored_traits_read_energy_moods_key_and_the_musicnn_vector_in_one_query(monkeypatch):
     import database
+    from tasks.smart_fade_analysis import SUPPORTED_VERSIONS
 
     vector = np.arange(4, dtype=np.float32)
+    tonal = {'intro': ['F', 'minor', 0.1]}
     seen = []
 
     class Cursor:
@@ -408,17 +421,59 @@ def test_stored_traits_read_energy_moods_and_the_musicnn_vector_in_one_query(mon
             seen.append((sql, params))
 
         def fetchall(self):
-            return [('a', 0.7, 'party:0.2', vector.tobytes()), ('b', None, None, None)]
+            return [('a', 0.7, 'party:0.2', vector.tobytes(), 'C', 'major', tonal),
+                    ('b', None, None, None, None, None, None)]
 
         def close(self):
             seen.append('closed')
 
     monkeypatch.setattr(database, 'get_db', lambda: type('Db', (), {'cursor': lambda self: Cursor()})())
+    monkeypatch.setattr(rsm.config, 'SMART_FADE_ADVANCED', True)
     traits = rsm._stored_traits(['a', 'b', 'a'])
-    assert seen[0][1] == (['a', 'b'],) and 'LEFT JOIN embedding' in seen[0][0] and seen[-1] == 'closed'
+    assert seen[0][1] == (list(SUPPORTED_VERSIONS), ['a', 'b']) and 'LEFT JOIN embedding' in seen[0][0] and seen[-1] == 'closed'
     assert traits['a']['energy'] == 0.7 and traits['a']['moods'] == 'party:0.2'
     assert traits['a']['sound'].tolist() == [0.0, 1.0, 2.0, 3.0]
-    assert traits['b'] == {'energy': None, 'moods': None, 'sound': None}
+    assert traits['a']['key'] == 'C' and traits['a']['scale'] == 'major'
+    assert traits['a']['tonal'] == tonal
+    assert traits['b'] == {'energy': None, 'moods': None, 'key': None, 'scale': None, 'sound': None, 'tonal': None}
+
+
+def test_with_smart_fade_advanced_off_the_order_reads_only_the_song_wide_tempo_and_key(monkeypatch):
+    import database
+
+    seen = []
+
+    class Cursor:
+        def execute(self, sql, params):
+            seen.append(params[0])
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(database, 'get_db', lambda: type('Db', (), {'cursor': lambda self: Cursor()})())
+    monkeypatch.setattr(rsm.config, 'SMART_FADE_ADVANCED', False)
+    rsm._stored_traits(['a'])
+    rsm._stored_tempos(['a'])
+    assert seen == [[], []]
+    traits = [{'key': 'C', 'scale': 'major', 'tonal': None}, {'key': 'G', 'scale': 'major', 'tonal': None}]
+    assert rsm._harmonic_matrix(traits)[0, 1] > 0
+
+
+def test_order_harmonic_score_compares_outro_to_intro():
+    traits = [
+        {'key': 'C', 'scale': 'major', 'tonal': {'intro': ['F#', 'major', 0.2], 'outro': ['C', 'major', 0.2]}},
+        {'key': 'C', 'scale': 'major', 'tonal': {'intro': ['C', 'major', 0.2], 'outro': ['C', 'major', 0.2]}},
+        {'key': 'F#', 'scale': 'major', 'tonal': {}},
+        {'key': None, 'scale': None, 'tonal': {}},
+    ]
+    harmony = rsm._harmonic_matrix(traits)
+    assert harmony[0, 1] == 0.5
+    assert harmony[1, 0] < 0
+    assert harmony[0, 2] < 0, 'a profile without a key falls back to the song-wide key'
+    assert harmony[0, 3] == 0
 
 
 def test_smart_fade_in_a_fixed_order_only_times_each_pair_and_keeps_every_song_in_place():

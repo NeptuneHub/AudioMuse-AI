@@ -827,6 +827,29 @@
                             <input type="hidden" id="NEURAL_FINGERPRINT_ENABLED" name="NEURAL_FINGERPRINT_ENABLED" value="false">
                         </div>
                     </div>
+                    <div class="ml-model-row" data-model="smart-fade-advanced">
+                        <div class="ml-model-info">
+                            <label for="ml-model-smart-fade-advanced" class="ml-model-name">Smart Fade Advanced</label>
+                            <small class="ml-model-role">Measure beats and keys of every song for Smart Fade</small>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-smart-fade-advanced-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-smart-fade-advanced-details" hidden>
+                            <ul>
+                                <li><strong>Beats:</strong> the analysis finds the beats of the whole song once and saves them, so a transition reads them instead of measuring the two songs while you wait.</li>
+                                <li><strong>Tempo:</strong> a BPM measured on the steady parts of the song steers the Smart Fade order.</li>
+                                <li><strong>Key:</strong> the key of every 8 seconds, of the intro and of the outro. The order puts songs with close keys next to each other, and a beat mix avoids a moment where the two keys clash.</li>
+                            </ul>
+                            <p class="ml-model-details-note">Turning it on makes the next analysis visit every song once more. Until a song is visited, Smart Fade uses its song-wide tempo and key, as it does with this switch off. Needs Neural Fingerprint.</p>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="ml-model-smart-fade-advanced" data-flag="SMART_FADE_ADVANCED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Smart Fade Advanced on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_ADVANCED" name="SMART_FADE_ADVANCED" value="false">
+                        </div>
+                    </div>
                 </div>
             </section>
 

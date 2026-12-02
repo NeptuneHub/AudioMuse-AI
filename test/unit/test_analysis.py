@@ -1461,7 +1461,7 @@ def test_retry_reenqueues_an_album_whose_child_row_is_gone(monkeypatch):
 
 
 def test_unknown_catalogue_track_requires_real_musicnn_analysis():
-    from tasks.analysis.helper import plan_track_stages
+    from tasks.analysis.helper import TrackPlan, plan_track_stages
 
     assert plan_track_stages(
         'provider-new',
@@ -1470,7 +1470,7 @@ def test_unknown_catalogue_track_requires_real_musicnn_analysis():
         missing_lyrics_ids={'provider-new'},
         missing_base_ids=set(),
         lyrics_enabled=True,
-    ) == (True, True, True, False, False)
+    ) == TrackPlan(musicnn=True, clap=True, lyrics=True)
 
 
 class TestFindOnnxName:
@@ -3395,6 +3395,29 @@ def _run_single_track(plan, calls, monkeypatch, overrides=None):
     return calls
 
 
+def test_successful_smart_fade_save_logs_bpm_and_key_once(monkeypatch, caplog):
+    import logging
+
+    from tasks.analysis import album
+
+    prior = {'beats': []}
+    profile = {'summary': {'bpm': 104.0, 'key': ['C', 'major', 0.2]}}
+    monkeypatch.setattr(album.smart_fade_analysis, 'stored', lambda ids: {'track-1': prior})
+
+    def analyze(audio, rate, previous):
+        assert previous is prior
+        return profile
+
+    monkeypatch.setattr(album.smart_fade_analysis, 'analyze', analyze)
+    monkeypatch.setattr(album.smart_fade_analysis, 'persist', lambda item_id, profile: True)
+    with caplog.at_level(logging.INFO):
+        assert album._stage_smart_fade('track-1', 'Abracadabra', [], 22_050)
+    assert [record.getMessage().strip() for record in caplog.records] == [
+        "- Smart Fade BPM saved for 'Abracadabra' (104.00)",
+        "- Smart Fade key saved for 'Abracadabra' (C major)",
+    ]
+
+
 class TestAudioIsFetchedOncePerTrack:
     def test_a_brand_new_song_downloads_once_and_decodes_once(self, monkeypatch):
         from tasks.analysis.helper import TrackPlan
@@ -3415,6 +3438,23 @@ class TestAudioIsFetchedOncePerTrack:
         )
         assert calls.downloads == 1
         assert calls.decodes == 1
+
+    def test_existing_track_with_missing_smart_fade_only_reuses_the_normal_decode(self, monkeypatch):
+        from tasks.analysis.helper import WORK_SMART_FADE, plan_track_stages, work_done_bits
+
+        saved = []
+        plan = plan_track_stages('track-1', {'track-1'}, set(), set(), set(), False,
+                                 missing_smart_fade_ids={'track-1'})
+        assert plan.smart_fade and not plan.musicnn and not plan.base
+        assert work_done_bits(False, False, smart_fade_available=True) & WORK_SMART_FADE
+
+        def stage(item_id, name, audio, rate):
+            saved.append((item_id, audio, rate))
+            return True
+
+        calls = _run_single_track(plan, _StageCalls(), monkeypatch, {'_stage_smart_fade': stage})
+        assert calls.downloads == calls.decodes == 1
+        assert saved == [('track-1', 'NATIVE_AUDIO', 44100)]
 
     def test_base_plus_clap_reanalysis_downloads_once_and_decodes_once(self, monkeypatch):
         from tasks.analysis.helper import TrackPlan

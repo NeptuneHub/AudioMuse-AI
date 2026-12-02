@@ -1399,10 +1399,15 @@ SMART_FADE_PERCUSSION_MIX_ENABLED = os.environ.get("SMART_FADE_PERCUSSION_MIX_EN
 SMART_FADE_EQ_BLEND_ENABLED = os.environ.get("SMART_FADE_EQ_BLEND_ENABLED", "true").lower() == "true"
 SMART_FADE_FILTER_RISE_ENABLED = os.environ.get("SMART_FADE_FILTER_RISE_ENABLED", "true").lower() == "true"
 SMART_FADE_VOCAL_HANDOFF_ENABLED = os.environ.get("SMART_FADE_VOCAL_HANDOFF_ENABLED", "true").lower() == "true"
-# Beat and downbeat tracker the smart fade transition uses on its two 30-second
-# windows (Beat This! small, ISMIR 2024, code and weights under the MIT licence;
-# exported by scripts/onnx_export/export_beat_this_to_onnx.py), downloaded from
-# the model release like the other models.
+# Smart Fade Advanced (setup wizard, Machine Learning Models; needs the neural fingerprint).
+# On: the analysis saves each song's beats, BPM and keys (overlapping 8-second windows,
+# intro, outro), about 10 s of CPU per song, and the next run revisits every song once.
+# Off, or for a song not revisited yet: the song-wide tempo and key and the online tracker.
+SMART_FADE_ADVANCED = os.environ.get("SMART_FADE_ADVANCED", "false").lower() == "true"
+# Beat and downbeat tracker of smart fade: the transition runs it on its two 30-second
+# windows, and the analysis over the whole song with SMART_FADE_ADVANCED (Beat This! small,
+# ISMIR 2024, code and weights under the MIT licence; exported by
+# scripts/onnx_export/export_beat_this_to_onnx.py), downloaded from the model release.
 # Without it a pair has no known bar position and plays the default crossfade.
 BEAT_THIS_MODEL_PATH = os.environ.get("BEAT_THIS_MODEL_PATH", "/app/model/beat_this_small.onnx")
 

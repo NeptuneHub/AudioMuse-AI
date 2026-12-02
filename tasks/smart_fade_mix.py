@@ -313,7 +313,16 @@ def _events(audio):
     return smart_fade_beats.events(audio, RATE)
 
 
-def _rhythm(path, audio, start, seconds, span=None):
+def _rhythm(path, audio, start, seconds, span=None, analysis=None):
+    end = start + audio.size / RATE
+    if analysis is not None and end <= analysis['seconds'] + 0.02:
+        beats = np.asarray(analysis['beats'])
+        downbeats = np.asarray(analysis['downbeats'])
+        return smart_fade_beats.rhythm(
+            beats[(beats >= start) & (beats < end)] - start,
+            downbeats[(downbeats >= start) & (downbeats < end)] - start,
+            span,
+        )
     profile = ('rhythm', smart_fade_beats.VERSION, round(float(start), 3), round(float(seconds), 3))
     found = smart_fade_cache.remember(path, profile, lambda: _events(audio))
     return smart_fade_beats.rhythm(found['beats'], found['downbeats'], span)
@@ -542,13 +551,13 @@ def _locked_style(song_out, mix_at, song_in, first_in, overlap, rate):
     return 'blend' if enabled('blend') else None
 
 
-def _track_region(path, start, seconds, target, focus, span):
+def _track_region(path, start, seconds, target, focus, span, analysis=None):
     audio = _region(path, start, seconds)
     part = _part(audio, *focus)
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-side') as side:
         drums = side.submit(drum_share, part, 0.0, part.size / RATE) if part.size >= RATE else None
         features = side.submit(smart_fade_cues.features, audio, RATE)
-        found = _rhythm(path, audio, start, seconds, span)
+        found = _rhythm(path, audio, start, seconds, span, analysis=analysis)
         heard = features.result()
         section = _phrase_entry(heard, found['grid'], target) if target is not None else None
         return audio, found, section, _feel(audio, found['tempo'], *focus, drums=drums), heard
@@ -634,7 +643,7 @@ def _floor_of(levels, combo, aligned, beat, mix_length, a_start, b_start):
     return _mix_floor(ending, a_start + start, starting, b_start + aligned, played * beat)
 
 
-def _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_start, b_start):
+def _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_start, b_start, analysis=None):
     if not combos:
         return None
     with ThreadPoolExecutor(max_workers=LOCK_THREADS, thread_name_prefix='smart-fade-lock') as pool:
@@ -642,6 +651,20 @@ def _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_
     passed = [(combo, aligned) for combo, aligned in zip(combos, checked) if aligned is not None]
     if not passed:
         return None
+    if analysis and all(analysis):
+        from .smart_fade_analysis import clashes, region_key
+
+        def clash(option):
+            combo, entry = option
+            move, count = combo[3], combo[1]
+            played = _played_beats(count, beat, mix_length)
+            overlap = played * beat
+            start = a_start + move + (count - played) * beat
+            first_in = b_start + entry
+            return clashes(region_key(analysis[0], start, start + overlap),
+                           region_key(analysis[1], first_in, first_in + overlap * rate))
+
+        passed = [option for option in passed if not clash(option)] or passed
     chosen = passed[0]
     floor = _floor_of(levels, chosen[0], chosen[1], beat, mix_length, a_start, b_start)
     if floor is not None:
@@ -672,19 +695,22 @@ def _fits(beat, starts, song_out, entries, song_in, rate):
     return sorted(((entry, fit) for entry, fit in fits if fit is not None), key=lambda item: item[1][0], reverse=True)
 
 
-def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
+def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True, analysis=None):
     a_start = max(0.0, out_seconds - LOOK_SECONDS)
     b_start = max(0.0, in_seconds - PHRASE_LEAD_SECONDS)
     lead = in_seconds - b_start
     cut = out_seconds - a_start
     b_seconds = min(lead + LOOK_SECONDS + 2.0, smart_fade_beats.WINDOW_SECONDS)
+    outgoing, incoming = analysis or (None, None)
     with ThreadPoolExecutor(max_workers=5, thread_name_prefix='smart-fade-beats') as pool:
         energy = [pool.submit(_levels, path) for path in (path_out, path_in)]
         shape = pool.submit(_ending_shape, path_out, a_start, cut + 2.0, cut)
         ending = pool.submit(_track_region, path_out, a_start, cut + 2.0, None, (cut - LOCK_SECONDS, LOCK_SECONDS),
-                             (cut - MAX_BEAT_MIX_SECONDS - SPAN_MARGIN_SECONDS, cut + SPAN_MARGIN_SECONDS))
+                             (cut - MAX_BEAT_MIX_SECONDS - SPAN_MARGIN_SECONDS, cut + SPAN_MARGIN_SECONDS),
+                             outgoing)
         starting = pool.submit(_track_region, path_in, b_start, b_seconds, lead, (lead, LOCK_SECONDS),
-                               (lead - SPAN_MARGIN_SECONDS, lead + MAX_BEAT_MIX_SECONDS + SPAN_MARGIN_SECONDS))
+                               (lead - SPAN_MARGIN_SECONDS, lead + MAX_BEAT_MIX_SECONDS + SPAN_MARGIN_SECONDS),
+                               incoming)
         song_out, rhythm_out, _, (felt_out, drums_out), heard_out = ending.result()
         song_in, rhythm_in, section, (felt_in, drums_in), heard_in = starting.result()
         ending_shape = shape.result()
@@ -728,7 +754,7 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True):
         targets = [end] + [at for at, strength in cues_out if strength >= smart_fade_cues.STRONG_CUE and abs(at - end) > 1e-3][:LOCK_TARGETS - 1]
         combos = _lock_combos(rhythm_out, beat, song_out, targets, _lock_entries(rhythm_in, lead, section, cues_in), song_in, rate)
         levels = tuple(future.result() for future in energy)
-        choice = _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_start, b_start)
+        choice = _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_start, b_start, analysis=analysis)
         if choice is not None:
             (_entry, count, positions, at, duration, position), aligned = choice
             first_in, beats, usable, mix_at, overlap = aligned, count, positions, at, duration

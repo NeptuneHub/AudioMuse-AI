@@ -3436,8 +3436,24 @@ the end of its file and the next song starts right after.
    tempo penalty below, minus 0.04 per standard deviation of intensity
    between the two songs (Album Creation's intensity: centred mood scores,
    energy and folded tempo, z-scored within the list), plus 0.1 times how much
-   more alike their MusiCNN embeddings are than the list's average pair. A
-   score under the median pair of the list counts twice as much. The order
+   more alike their MusiCNN embeddings are than the list's average pair.
+   The ending song's outro key and the next song's intro key break close
+   matches using the playlist orderer's circle-of-fifths distance. This adds
+   up to 0.025 for close keys and subtracts up to 0.025 for distant keys.
+   With `SMART_FADE_ADVANCED` on (section 19.4), library analysis collects
+   beat and downbeat timestamps in overlapping
+   Beat This! windows and stores a representative BPM from steady sections.
+   It also compares harmonic chroma with major and minor profiles on the
+   same scale, saving estimates for eight-second windows starting every
+   three seconds, the two edges and the whole decoded track. The windows
+   share five seconds of audio. Older profiles remain readable, and the next
+   analysis reuses their beat timestamps when refreshing the tonal data.
+   Low-confidence estimates can be absent.
+   Both endpoints read this data from the catalogue only while the switch
+   is on. With it off, or until a track is picked up by library analysis,
+   ordering uses the track's song-wide key and BPM and the transition runs
+   the online beat tracker, as before the switch existed.
+   A score under the median pair of the list counts twice as much. The order
    is one path from the first song through all the others that maximises the
    sum of its scores: the greedy chain (each song followed by its best
    unplaced song) is the start, then moving any run of 1 to 3 songs to
@@ -3461,8 +3477,8 @@ the end of its file and the next song starts right after.
    pair cosine (a weak signal, see below) and big intensity jumps of 16 to 24%
    instead of 16 to 18%; at 0.1 only 22 of 50 pop hand-overs were within 8%
    when measured on the audio, 38 at 0.5. The stored tempo is one value for
-   the whole song, so it only steers the order and the beat match measures
-   the tempo again where the songs meet. Measured on 200 random songs of a
+   the whole decoded song. The beat match fits the stored timestamps where
+   the songs meet. Measured on 200 random songs of a
    205k-song library: 0.06 s to read and decode the edges and 0.11 s to order
    them with the greedy chain alone (about 1 s on the first call after a
    restart); the start lands a median 13 s in and the end a
@@ -3497,10 +3513,14 @@ the end of its file and the next song starts right after.
    PyAV loader instead: before, every such pair answered 500 and played the
    default crossfade without a plan, 14 of 86 transition calls in one evening
    of listening.
-   A beat and downbeat tracker (`tasks/smart_fade_beats.py`: the small model
-   of a tracker from ISMIR 2024, MIT code and weights, `beat_this_small.onnx`
-   from the model release, one onnxruntime call per window) finds the beats and
-   downbeats of each window. A line fitted through the beats of the span
+   The planner reads the beats and downbeats covering the requested windows.
+   Tracks awaiting analysis and requests outside the stored coverage use
+   the online beat tracker. When both songs have stored keys, an aligned
+   beat lock whose two overlapping sections clearly clash (four or more
+   steps apart on the circle of fifths, a minor key counted as its relative
+   major) is dropped as long as another lock remains. The other locks keep
+   their order (requested end first, then the strong cue, longest first) and
+   the loudness preference; an unknown key never drops a lock. A line fitted through the beats of the span
    where the mix can happen (numbered by whole periods, Huber weights) gives
    the local tempo; its residual (at most 40 ms) and coverage (80% of the
    grid) say whether the beat is steady, and the downbeats in that span give
@@ -4168,11 +4188,17 @@ the end of its file and the next song starts right after.
 
 - `NEURAL_FINGERPRINT_ENABLED` (section 17.4): Smart fade needs it. Without it
   the option is not shown and the two endpoints answer 503.
+- `SMART_FADE_ADVANCED` (`false`): the last switch of the setup wizard's
+  Machine Learning Models, locked while the neural fingerprint is off. On,
+  the analysis saves each song's beats, BPM and keys (section 19.1), about
+  10 s of CPU per song, and the next run visits every song once more. Off,
+  nothing is read back: the song-wide tempo and key and the online beat
+  tracker work as before.
 - `BEAT_THIS_MODEL_PATH` (`/app/model/beat_this_small.onnx`, downloaded from
   the model release like the other models; MIT, see LICENSE):
-  the beat and downbeat tracker of the transition API. Set from the
-  environment only, never stored in the database; without the file every
-  pair plays the default crossfade.
+  the beat and downbeat tracker used by library analysis and the online
+  fallback. Set it in the environment. The Transition API can fit grids
+  from stored timestamps even when the model file is unavailable.
 - `SMART_FADE_BEAT_MIX_ENABLED`, `SMART_FADE_BEAT_RISE_ENABLED`,
   `SMART_FADE_PERCUSSION_MIX_ENABLED`, `SMART_FADE_EQ_BLEND_ENABLED`,
   `SMART_FADE_FILTER_RISE_ENABLED` and `SMART_FADE_VOCAL_HANDOFF_ENABLED`

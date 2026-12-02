@@ -606,7 +606,7 @@ var ADVANCED_SECTIONS = [
 ];
 var ADVANCED_OTHER_TITLE = 'Other parameters';
 
-var ML_MODEL_FLAGS = ['CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED'];
+var ML_MODEL_FLAGS = ['CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED', 'SMART_FADE_ADVANCED'];
 var SMART_FADE_FLAGS = [
     'SMART_FADE_BEAT_MIX_ENABLED', 'SMART_FADE_BEAT_RISE_ENABLED', 'SMART_FADE_PERCUSSION_MIX_ENABLED',
     'SMART_FADE_EQ_BLEND_ENABLED', 'SMART_FADE_FILTER_RISE_ENABLED', 'SMART_FADE_VOCAL_HANDOFF_ENABLED'
@@ -658,6 +658,13 @@ function updateSmartFadeAvailability() {
 
 function updateModelSwitchDependencies() {
     updateSmartFadeAvailability();
+    var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
+    var advanced = modelSwitchFor('SMART_FADE_ADVANCED');
+    if (neural && advanced) {
+        var neuralOn = neural.checked;
+        advanced.disabled = !neuralOn;
+        advanced.closest('.ml-model-row')?.classList.toggle('is-locked', !neuralOn);
+    }
     var lyrics = modelSwitchFor('LYRICS_ENABLED');
     var whisper = modelSwitchFor('LYRICS_ASR_ENABLE');
     if (!lyrics || !whisper) {

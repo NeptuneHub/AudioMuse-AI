@@ -23,6 +23,8 @@ Main Features:
 * No model name carries a tooltip any more; the list under the model explains it
 * The flags are no longer listed in ADVANCED_SECTIONS nor rendered as leftovers
 * The Whisper switch is locked whenever the GTE Lyrics switch is off
+* Smart Fade Advanced is the last model, ships off and is locked while the
+  Neural Fingerprint switch is off
 * A boolean advanced field saved as 'True' counts as unchanged, so Save sends only
   what the user changed
 """
@@ -34,9 +36,9 @@ REPO_ROOT = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
 )
 
-MODEL_FLAGS = ('CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED')
+MODEL_FLAGS = ('CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED', 'SMART_FADE_ADVANCED')
 
-MODELS = ('musicnn', 'clap', 'lyrics', 'whisper', 'neural-fingerprint')
+MODELS = ('musicnn', 'clap', 'lyrics', 'whisper', 'neural-fingerprint', 'smart-fade-advanced')
 
 
 def _read(rel_path):
@@ -144,6 +146,19 @@ def test_the_whisper_switch_is_locked_whenever_the_lyrics_switch_is_off():
     assert "modelSwitchFor('LYRICS_ASR_ENABLE')" in body
     assert 'whisper.disabled = !lyricsOn' in body
     assert "classList.toggle('is-locked', !lyricsOn)" in body
+
+
+def test_smart_fade_advanced_is_the_last_model_ships_off_and_is_locked_while_the_neural_fingerprint_is_off():
+    section = _section(_template())
+    rows = re.findall(r'<div class="ml-model-row[^"]*" data-model="([a-z-]+)">', section)
+    assert rows[-1] == 'smart-fade-advanced'
+    _info, switch = _row(section, 'smart-fade-advanced')
+    assert 'name="SMART_FADE_ADVANCED" value="false"' in switch
+    source = _setup_js()
+    body = source[source.index('function updateModelSwitchDependencies'):source.index('function renderModelSwitches')]
+    assert "modelSwitchFor('SMART_FADE_ADVANCED')" in body
+    assert 'advanced.disabled = !neuralOn' in body
+    assert "classList.toggle('is-locked', !neuralOn)" in body
 
 
 def test_a_disabled_switch_is_greyed_out_by_the_shared_stylesheet():
