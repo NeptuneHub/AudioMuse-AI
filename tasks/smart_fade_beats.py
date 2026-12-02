@@ -33,13 +33,14 @@ Main Features:
   downbeat gaps and of the phase votes, and a bar length within BAR_TOLERANCE
   of four periods; otherwise it is None.
 * One CPU session capped at THREADS, created once and shared by the
-  planner's two threads. A missing or failing model raises BeatModelError, a
-  ValueError, so the caller plays the default crossfade, and it is logged
-  every time.
+  planner's two threads; track_events runs TRACK_WINDOWS windows at once (same
+  output). A missing or failing model raises BeatModelError, a ValueError, so
+  the caller plays the default crossfade, and it is logged every time.
 """
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -61,7 +62,8 @@ USABLE_FRAMES = FRAMES - 2 * BORDER
 WINDOW_SECONDS = (USABLE_FRAMES - 1) * HOP / RATE
 PEAK_FRAMES = 3
 THREADS = 4
-VERSION = 'beat_this_small0_v1'
+TRACK_WINDOWS = 2
+VERSION ='beat_this_small0_v1'
 MIN_BEATS = 4
 MIN_FIT_BEATS = 12
 STEADY_SECONDS = 0.04
@@ -140,7 +142,8 @@ def logits(audio, rate):
     except BeatModelError:
         raise
     except Exception as exc:
-        logger.exception('Smart fade beat model failed on a window; this transition plays the default crossfade')
+        logger.exception('Smart fade beat model failed on a window; a transition plays the default crossfade, '
+                         'an analysis leaves the song for the next run')
         raise BeatModelError('The beat model failed.') from exc
     return beat[0, BORDER:BORDER + spect.shape[0]], downbeat[0, BORDER:BORDER + spect.shape[0]]
 
@@ -181,19 +184,19 @@ def track_events(audio, rate):
     margin = round(2 * FPS)
     step = USABLE_FRAMES - 2 * margin
     count = int((audio.size - 1) * FPS / rate) + 1
-    beat_parts, downbeat_parts = [], []
+    windows = []
     for frame in range(0, count, step):
         left = max(0, frame - margin)
         right = min(count, frame + step + margin)
         start = round(left * rate / FPS)
         end = min(audio.size, round(right * rate / FPS))
-        beat, downbeat = logits(audio[start:end], rate)
-        keep = slice(frame - left, min(count, frame + step) - left)
-        beat_parts.append(beat[keep])
-        downbeat_parts.append(downbeat[keep])
-    if not beat_parts:
+        windows.append((audio[start:end], slice(frame - left, min(count, frame + step) - left)))
+    if not windows:
         return _events_from_logits(np.empty(0), np.empty(0))
-    return _events_from_logits(np.concatenate(beat_parts), np.concatenate(downbeat_parts))
+    with ThreadPoolExecutor(max_workers=TRACK_WINDOWS, thread_name_prefix='smart-fade-windows') as pool:
+        found = list(pool.map(lambda window: logits(window[0], rate), windows))
+    return _events_from_logits(np.concatenate([beat[keep] for (beat, _), (_, keep) in zip(found, windows)]),
+                               np.concatenate([downbeat[keep] for (_, downbeat), (_, keep) in zip(found, windows)]))
 
 
 def _numbered(beats, period):

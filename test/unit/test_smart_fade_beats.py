@@ -60,29 +60,29 @@ def test_full_track_inference_stitches_overlaps_without_missing_or_repeating_bea
     assert len(starts) == 3
 
 
-def test_tonal_windows_reuse_beats_and_overlap_by_five_seconds(monkeypatch):
+def test_tonal_windows_overlap_by_five_seconds_and_the_beat_model_runs_once(monkeypatch):
     from tasks import smart_fade_analysis as analysis
 
     duration = 14
     steps = 1 + (duration * analysis.RATE - analysis.CHROMA_FFT) // analysis.CHROMA_HOP
-    previous = {'version': analysis.LEGACY_VERSION, 'seconds': duration,
-                'summary': {'bpm': 120.0}, 'beats': [0.0, 0.5], 'downbeats': [0.0]}
-    sums = []
+    sums, tracked = [], []
 
     def key(chroma):
         sums.append(int(chroma[0]))
         return ['C', 'major', 0.2]
 
-    def no_beat_model(*args):
-        pytest.fail('A key-only refresh must reuse the saved beat timestamps')
+    def track(signal, rate):
+        tracked.append(signal.size)
+        return {'beats': np.array([0.0, 0.5]), 'downbeats': np.array([0.0])}
 
     monkeypatch.setattr(analysis, '_chroma_frames', lambda audio: np.ones((12, steps), dtype=np.float32))
     monkeypatch.setattr(analysis, '_tone', key)
-    monkeypatch.setattr(beats, 'track_events', no_beat_model)
-    result = analysis.analyze(np.zeros(duration * analysis.RATE, dtype=np.float32), analysis.RATE, previous=previous)
+    monkeypatch.setattr(beats, 'track_events', track)
+    result = analysis.analyze(np.zeros(duration * analysis.RATE, dtype=np.float32), analysis.RATE)
+    assert tracked == [duration * analysis.RATE]
     assert result['version'] == analysis.VERSION
-    assert result['summary']['bpm'] == previous['summary']['bpm']
-    assert result['beats'] == previous['beats'] and result['downbeats'] == previous['downbeats']
+    assert result['summary']['bpm'] is None
+    assert result['beats'] == [0.0, 0.5] and result['downbeats'] == [0.0]
     assert len(result['tones']) == 3
     assert sums[0] == steps
     centers = (np.arange(steps) * analysis.CHROMA_HOP + analysis.CHROMA_FFT / 2) / analysis.RATE
@@ -109,6 +109,32 @@ def test_tonal_region_resolves_centers_on_the_correct_timeline():
     assert analysis.region_key(profile, 16, 20) is None
     legacy = {**profile, 'version': analysis.LEGACY_VERSION, 'tones': [c_major, g_major]}
     assert analysis.region_key(legacy, 6.5, 8) == ['C', 'major']
+
+
+def test_an_incomplete_song_stores_no_outro_key_nor_outro_tempo(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    duration = 120
+    steps = 1 + (duration * analysis.RATE - analysis.CHROMA_FFT) // analysis.CHROMA_HOP
+    monkeypatch.setattr(analysis, '_chroma_frames', lambda audio: np.ones((12, steps), dtype=np.float32))
+    monkeypatch.setattr(analysis, '_tone', lambda chroma: ['C', 'major', 0.2])
+    monkeypatch.setattr(beats, 'track_events', lambda signal, rate: {'beats': np.arange(0.0, 120.0, 0.5), 'downbeats': np.arange(0.0, 120.0, 2.0)})
+    audio = np.zeros(duration * analysis.RATE, dtype=np.float32)
+    full, cut = analysis.analyze(audio, analysis.RATE), analysis.analyze(audio, analysis.RATE, complete=False)
+    assert full['summary']['outro'] == ['C', 'major', 0.2] and full['summary']['outro_bpm'] == pytest.approx(120.0)
+    assert cut['summary']['outro'] is None and cut['summary']['outro_bpm'] is None
+    assert cut['summary']['intro'] == full['summary']['intro'] and cut['summary']['intro_bpm'] == full['summary']['intro_bpm']
+    assert cut['beats'] == full['beats'] and cut['tones'] == full['tones']
+
+
+def test_the_first_and_last_30_seconds_keep_their_own_tempo_and_a_short_unsteady_edge_has_none():
+    from tasks import smart_fade_analysis as analysis
+
+    beats = np.concatenate([np.arange(0.0, 60.0, 0.5), 60.0 + np.arange(0.0, 60.0, 0.6)])
+    tempos = analysis._edge_tempos(beats, 120.0)
+    assert tempos['intro_bpm'] == pytest.approx(120.0, abs=0.1)
+    assert tempos['outro_bpm'] == pytest.approx(100.0, abs=0.1)
+    assert analysis._edge_tempos(np.arange(0.0, 2.0, 0.5), 2.0) == {'intro_bpm': None, 'outro_bpm': None}
 
 
 def test_only_keys_far_apart_on_the_circle_of_fifths_clash_and_a_minor_counts_as_its_relative_major():

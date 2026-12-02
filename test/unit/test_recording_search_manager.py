@@ -33,9 +33,10 @@ Main Features:
   than 30 s before the end, never fades through silent rows (consecutive rows
   that are nearly identical), lets the last song play to its end and puts songs
   without a fingerprint last; a close fingerprint match goes to the song whose
-  stored tempo can be stretched (half or double time too), whose intensity is
-  nearer or whose MusiCNN sound is closer; a clearly better match still wins,
-  unknown values never count, and one path through all the songs replaces the
+  stored tempo can be stretched (half or double time too) or whose key fits,
+  whose intensity is nearer or whose MusiCNN sound is closer; tempo and key
+  weigh in units of the list's fingerprint spread (clamped), a clearly better
+  match still wins, an unknown tempo or key is neutral, and one path replaces the
   greedy chain's weak last step; smart_fade_playlist reads only the stored
   edges, tempos and traits (one query) of the given songs
 * with keep_order (a path, an album) the order is kept and only each pair is
@@ -356,8 +357,9 @@ def test_smart_fade_breaks_a_close_fingerprint_match_on_the_stored_tempo(monkeyp
     assert _order(close) == [0, 1, 2]
     assert _order(close, [120.0, 150.0, 123.0]) == [0, 2, 1]
     assert _order(close, [120.0, 150.0, 246.0]) == [0, 2, 1]
-    assert _order(close, [120.0, None, 123.0]) == [0, 1, 2]
-    assert _order(close, [120.0, 0.0, 123.0]) == [0, 1, 2]
+    assert _order(close, [120.0, None, 123.0]) == [0, 2, 1], 'a measured match beats an unknown tempo'
+    assert _order(close, [120.0, None, 150.0]) == [0, 1, 2], 'an unknown tempo beats a measured mismatch'
+    assert _order(close, [120.0, 0.0, 150.0]) == [0, 1, 2]
     assert _order(distant, [120.0, 150.0, 123.0]) == [0, 1, 2]
 
 
@@ -462,18 +464,48 @@ def test_with_smart_fade_advanced_off_the_order_reads_only_the_song_wide_tempo_a
     assert rsm._harmonic_matrix(traits)[0, 1] > 0
 
 
-def test_order_harmonic_score_compares_outro_to_intro():
+def test_the_tempo_similarity_compares_the_ending_with_the_next_start_and_falls_back_to_the_whole_song():
+    traits = [{'tonal': {'outro_bpm': 100.0, 'intro_bpm': 120.0}},
+              {'tonal': {'intro_bpm': 100.0, 'outro_bpm': 130.0}},
+              {'tonal': None}]
+    outgoing, incoming = rsm._edge_tempos(traits, [120.0, 120.0, 120.0])
+    assert outgoing == [100.0, 130.0, 120.0] and incoming == [120.0, 100.0, 120.0]
+    tempo = rsm._tempo_matrix(outgoing, incoming)
+    assert tempo[0, 1] == 1.0 and tempo[2, 0] == 1.0
+    assert tempo[1, 0] == -1.0 and tempo[0, 2] == -1.0
+    graded = rsm._tempo_matrix([120.0, 60.0, 121.0, None])
+    assert graded[0, 1] == 1.0, 'half time beat-matches like the same tempo'
+    assert graded[0, 2] == pytest.approx(1.0 - 0.5 * 1200 * np.log2(121 / 120) / 60, abs=1e-5)
+    assert graded[0, 3] == 0.0 and graded[3, 0] == 0.0, 'an unknown tempo is neutral'
+    assert (rsm._tempo_matrix([120.0, 100.0]) == rsm._tempo_matrix([120.0, 100.0], [120.0, 100.0])).all()
+
+
+def test_the_tempo_and_key_terms_scale_with_the_fingerprint_spread_within_bounds():
+    rng = np.random.default_rng(5)
+    best = rng.normal(0.3, 0.088, (40, 40)).astype(np.float32)
+    assert rsm._fade_spread(best) == pytest.approx(0.088, abs=0.01)
+    assert rsm._fade_spread(np.full((3, 3), 0.9, dtype=np.float32)) == rsm._FADE_SPREAD_RANGE[0]
+    assert rsm._fade_spread(np.array([[0, 1, 0], [0, 0, 1], [0, 0, 0]], dtype=np.float32)) == rsm._FADE_SPREAD_RANGE[1]
+
+
+def test_order_harmonic_score_uses_the_circle_of_fifths_with_a_minor_key_as_its_relative_major():
     traits = [
         {'key': 'C', 'scale': 'major', 'tonal': {'intro': ['F#', 'major', 0.2], 'outro': ['C', 'major', 0.2]}},
         {'key': 'C', 'scale': 'major', 'tonal': {'intro': ['C', 'major', 0.2], 'outro': ['C', 'major', 0.2]}},
         {'key': 'F#', 'scale': 'major', 'tonal': {}},
         {'key': None, 'scale': None, 'tonal': {}},
+        {'key': 'A', 'scale': 'minor', 'tonal': None},
+        {'key': 'Bb', 'scale': 'major', 'tonal': None},
+        {'key': 'G', 'scale': 'major', 'tonal': None},
     ]
     harmony = rsm._harmonic_matrix(traits)
-    assert harmony[0, 1] == 0.5
-    assert harmony[1, 0] < 0
-    assert harmony[0, 2] < 0, 'a profile without a key falls back to the song-wide key'
+    assert harmony[0, 1] == pytest.approx(1.0)
+    assert harmony[1, 0] == pytest.approx(-1.0)
+    assert harmony[0, 2] == pytest.approx(-1.0), 'a profile without a key falls back to the song-wide key'
     assert harmony[0, 3] == 0
+    assert harmony[0, 4] == pytest.approx(1.0), 'A minor shares every note of C major'
+    assert harmony[0, 6] == pytest.approx(np.cos(np.pi / 6)), 'one fifth apart'
+    assert harmony[0, 5] == pytest.approx(np.cos(np.pi / 3)), 'a flat name folds onto its sharp'
 
 
 def test_smart_fade_in_a_fixed_order_only_times_each_pair_and_keeps_every_song_in_place():

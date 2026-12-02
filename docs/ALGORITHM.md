@@ -3432,23 +3432,44 @@ the end of its file and the next song starts right after.
    cosine of the 2 seconds before and after, gets up to 0.02 more, so a near
    tie goes to the change: on 200 random pairs of annotated songs, fade-in
    points within 2 seconds of a section boundary went from 61 to 64 and
-   fade-out points from 51 to 54, within noise), minus the
-   tempo penalty below, minus 0.04 per standard deviation of intensity
+   fade-out points from 51 to 54, within noise), plus the tempo and key
+   terms below, minus 0.04 per standard deviation of intensity
    between the two songs (Album Creation's intensity: centred mood scores,
    energy and folded tempo, z-scored within the list), plus 0.1 times how much
    more alike their MusiCNN embeddings are than the list's average pair.
-   The ending song's outro key and the next song's intro key break close
-   matches using the playlist orderer's circle-of-fifths distance. This adds
-   up to 0.025 for close keys and subtracts up to 0.025 for distant keys.
+   Tempo and key are weighed in units of the fingerprint's own spread: the
+   standard deviation of the pair cosine over the list (0.085 to 0.088 on
+   lists of 10 to 100 similar songs, clamped to 0.06-0.11 because a 3-song
+   list gives anything from 0.01 to 0.14), so the fingerprint keeps the lead
+   on every list. Tempo is a similarity: 1 at the same tempo, 0.5 at the 60
+   cent lock limit, -1 beyond it (half or double time allowed), 0 when a
+   tempo is unknown, weight 1.75. Key is the cosine of the distance on the
+   circle of fifths between the ending song's outro key and the next song's
+   intro key, a minor key placed on its relative major (A minor sits on C
+   major, they share every note): 1 for the same or the relative key, 0.87
+   one fifth apart, -1 opposite, 0 unknown, weight 2.
    With `SMART_FADE_ADVANCED` on (section 19.4), library analysis collects
    beat and downbeat timestamps in overlapping
-   Beat This! windows and stores a representative BPM from steady sections.
+   Beat This! windows and stores a representative BPM from steady sections,
+   plus the tempo of the first and last 30 s when it is steady there. The
+   tempo term then compares the ending song's last 30 s with the next
+   song's first 30 s, where the beat match happens; a song drifts, so its
+   whole-song BPM can match the next one while its ending does not (on 99
+   live neighbours, 29 of 33 pairs the beat match refused for the tempo had
+   whole-song BPMs within 60 cents, 15 had edge tempos within it). A missing
+   edge tempo falls back to the whole-song BPM.
    It also compares harmonic chroma with major and minor profiles on the
    same scale, saving estimates for eight-second windows starting every
    three seconds, the two edges and the whole decoded track. The windows
-   share five seconds of audio. Older profiles remain readable, and the next
-   analysis reuses their beat timestamps when refreshing the tonal data.
-   Low-confidence estimates can be absent.
+   share five seconds of audio. Low-confidence estimates can be absent, and a
+   song cut at `AUDIO_LOAD_TIMEOUT` stores no outro key nor outro tempo (its
+   ending was not heard). The analysis plans a song by whether it has a
+   profile at all (`IS NOT NULL`) and never reads one back, so the scan at
+   the start of a run stays as cheap as without the switch; a new profile
+   version therefore needs the column cleared, while older profiles stay
+   readable. The beat model runs two windows at once beside the key part,
+   whose median filters run over threads: the same output, a 4-minute song
+   in 5.7 s instead of 9.7 s on the test machine.
    Both endpoints read this data from the catalogue only while the switch
    is on. With it off, or until a track is picked up by library analysis,
    ordering uses the track's song-wide key and BPM and the transition runs
@@ -3467,18 +3488,26 @@ the end of its file and the next song starts right after.
    transitions faded through silence before this rule and 1 after. A quiet
    fade-out is not silence to the fingerprint, which brings every half second
    to its own level, so it can still be picked. The fingerprint knows nothing
-   of tempo, so the stored tempo breaks near ties: a next song whose tempo
-   cannot be beat-matched in tune with the current one (more than 60 cents,
-   3.5%, apart, half or double time allowed; it was 8% until the page matched
-   tempo by speed, which moves the pitch) loses 0.5 of cosine. That weight is set so about half of
-   the hand-overs of a 50-song similar list can be beat-matched: on three such
-   lists (pop, Italian rock, synthwave) neighbours with compatible stored
-   tempos went from 64-70% at 0.1 to 96-100% at 0.5, for 10 to 14% less mean
-   pair cosine (a weak signal, see below) and big intensity jumps of 16 to 24%
-   instead of 16 to 18%; at 0.1 only 22 of 50 pop hand-overs were within 8%
-   when measured on the audio, 38 at 0.5. The stored tempo is one value for
-   the whole decoded song. The beat match fits the stored timestamps where
-   the songs meet. Measured on 200 random songs of a
+   of tempo or key, so the two terms above carry them. Before, a pair that
+   could not be beat-matched in tune (more than 60 cents, 3.5%, apart; it was
+   8% until the page matched tempo by speed, which moves the pitch) lost a
+   flat 0.5 of cosine, about six times the fingerprint's spread, and the key
+   moved a pair by at most 0.025 with a distance that put a minor key far from
+   its relative major. On a real 100-song similar list (one seed and its 99
+   nearest songs, all with stored beats and keys, the 99 transitions planned
+   live) that order kept 78% of the fingerprint flow of a fingerprint-only
+   order (mean pair cosine along the path), left 16 joins under the list's
+   median cosine and put clashing keys (4 or more fifths apart) at 10 of 75
+   joins; the transitions found 51 beat mixes. With tempo 1.75 and key 2 in
+   spread units: 83% of the flow, 11 weak joins, no clashing key (0 of 77,
+   69 of 77 one fifth apart or closer), 44 beat mixes, and 2 clashing
+   overlaps of 40 at the mix instead of 9 of 42 (the order before the switch:
+   46 beat mixes, 12 clashing joins). A lighter tempo (1, key 1.5) kept 90%
+   of the flow but only 36 beat mixes; past 1.75 each extra beat mix costs
+   about one point of flow. On 40 random 50-song sub-lists the old weights
+   put clashing keys at 16% of the joins, more than the fingerprint alone
+   (8.5%), and tempo 1 with key 1.5 at 1.5%. The beat match fits the stored
+   timestamps where the songs meet. Measured on 200 random songs of a
    205k-song library: 0.06 s to read and decode the edges and 0.11 s to order
    them with the greedy chain alone (about 1 s on the first call after a
    restart); the start lands a median 13 s in and the end a
@@ -4191,7 +4220,7 @@ the end of its file and the next song starts right after.
 - `SMART_FADE_ADVANCED` (`false`): the last switch of the setup wizard's
   Machine Learning Models, locked while the neural fingerprint is off. On,
   the analysis saves each song's beats, BPM and keys (section 19.1), about
-  10 s of CPU per song, and the next run visits every song once more. Off,
+  6 s for a 4-minute song, and the next run visits every song once more. Off,
   nothing is read back: the song-wide tempo and key and the online beat
   tracker work as before.
 - `BEAT_THIS_MODEL_PATH` (`/app/model/beat_this_small.onnx`, downloaded from
@@ -4226,7 +4255,8 @@ the end of its file and the next song starts right after.
   `THREADS` 4), of `tasks/smart_fade_cues.py` (`MIN_Z` 3.4, `FULL_Z` 5.5,
   `MAX_CUES` 5, `FADE_DEPTH_DB` 6, `FADE_DB_PER_SECOND` 1, `HYSTERESIS_DB`
   1.5), of `tasks/smart_fade_voice.py` (`CUE_WEIGHT` 0.5, `PHRASE_CUT_COST`
-  0.3), of `tasks/recording_search_manager.py` (`_FADE_TEMPO_PENALTY` 0.5,
-  `_FADE_INTENSITY_WEIGHT` 0.04, `_FADE_SOUND_WEIGHT` 0.1, `_FADE_WEAK_WEIGHT`
+  0.3), of `tasks/recording_search_manager.py` (`_FADE_TEMPO_WEIGHT` 1.75,
+  `_FADE_KEY_WEIGHT` 2 and `_FADE_SPREAD_RANGE` 0.06-0.11, in fingerprint
+  spread units, `_FADE_INTENSITY_WEIGHT` 0.04, `_FADE_SOUND_WEIGHT` 0.1, `_FADE_WEAK_WEIGHT`
   1, `_FADE_BOUNDARY_WEIGHT` 0.02) and of `static/song_player.js` (`SMART_CROSSFADE_SECONDS` 7.5,
   `TARGET_LUFS` -14, `PEAK_CEILING` 0.891).

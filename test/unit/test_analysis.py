@@ -3395,27 +3395,52 @@ def _run_single_track(plan, calls, monkeypatch, overrides=None):
     return calls
 
 
-def test_successful_smart_fade_save_logs_bpm_and_key_once(monkeypatch, caplog):
+def test_successful_smart_fade_save_logs_bpm_and_key_once_without_reading_a_stored_profile(monkeypatch, caplog):
     import logging
 
     from tasks.analysis import album
 
-    prior = {'beats': []}
     profile = {'summary': {'bpm': 104.0, 'key': ['C', 'major', 0.2]}}
-    monkeypatch.setattr(album.smart_fade_analysis, 'stored', lambda ids: {'track-1': prior})
+    seen = []
+    monkeypatch.setattr(album.smart_fade_analysis, 'stored', lambda ids: pytest.fail('the stage must not read a stored profile'))
 
-    def analyze(audio, rate, previous):
-        assert previous is prior
+    def analyze(audio, rate, complete):
+        seen.append(complete)
         return profile
 
     monkeypatch.setattr(album.smart_fade_analysis, 'analyze', analyze)
     monkeypatch.setattr(album.smart_fade_analysis, 'persist', lambda item_id, profile: True)
     with caplog.at_level(logging.INFO):
-        assert album._stage_smart_fade('track-1', 'Abracadabra', [], 22_050)
+        assert album._stage_smart_fade('track-1', 'Song 1', np.zeros(22_050, dtype=np.float32), 22_050)
+    assert seen == [True]
     assert [record.getMessage().strip() for record in caplog.records] == [
-        "- Smart Fade BPM saved for 'Abracadabra' (104.00)",
-        "- Smart Fade key saved for 'Abracadabra' (C major)",
+        "- Smart Fade BPM saved for 'Song 1' (104.00)",
+        "- Smart Fade key saved for 'Song 1' (C major)",
     ]
+
+
+def test_a_song_cut_at_the_load_timeout_is_analysed_as_incomplete_and_a_missing_score_row_is_logged(monkeypatch, caplog):
+    import logging
+
+    from tasks.analysis import album
+
+    seen = []
+    monkeypatch.setattr(album, 'AUDIO_LOAD_TIMEOUT', 600)
+    monkeypatch.setattr(album.smart_fade_analysis, 'analyze',
+                        lambda audio, rate, complete: seen.append(complete) or {'summary': {'bpm': None, 'key': None}})
+    monkeypatch.setattr(album.smart_fade_analysis, 'persist', lambda item_id, profile: False)
+    with caplog.at_level(logging.WARNING):
+        assert not album._stage_smart_fade('track-1', 'Song 1', np.zeros(600 * 100, dtype=np.float32), 100)
+    assert seen == [False]
+    assert "Smart Fade analysis of 'Song 1' was not saved: no score row for track-1" in caplog.text
+
+
+def test_the_analysis_only_checks_whether_a_smart_fade_profile_exists():
+    from tasks.analysis import helper
+
+    for sql in helper._work_sql(False, False, False, True):
+        assert 'smart_fade_analysis IS NOT NULL' in sql
+        assert 'smart_fade_analysis->' not in sql
 
 
 class TestAudioIsFetchedOncePerTrack:

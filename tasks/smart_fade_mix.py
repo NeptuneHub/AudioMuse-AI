@@ -341,7 +341,7 @@ def _level(audio, start, seconds):
     return 10.0 * np.log10(float(np.mean(part * part)) + 1e-12) if part.size else -120.0
 
 
-def _medians(magnitude):
+def _medians(magnitude, kernel=HPSS_KERNEL):
     from scipy.ndimage import median_filter
 
     harmonic, percussive = np.empty_like(magnitude), np.empty_like(magnitude)
@@ -352,7 +352,7 @@ def _medians(magnitude):
 
     rows = [np.s_[chunk[0]:chunk[-1] + 1] for chunk in np.array_split(np.arange(magnitude.shape[0]), HPSS_THREADS) if chunk.size]
     columns = [np.s_[:, chunk[0]:chunk[-1] + 1] for chunk in np.array_split(np.arange(magnitude.shape[1]), HPSS_THREADS) if chunk.size]
-    jobs = [(harmonic, (1, HPSS_KERNEL), part) for part in rows] + [(percussive, (HPSS_KERNEL, 1), part) for part in columns]
+    jobs = [(harmonic, (1, kernel), part) for part in rows] + [(percussive, (kernel, 1), part) for part in columns]
     with ThreadPoolExecutor(max_workers=HPSS_THREADS, thread_name_prefix='smart-fade-hpss') as pool:
         list(pool.map(filtered, jobs))
     return harmonic, percussive

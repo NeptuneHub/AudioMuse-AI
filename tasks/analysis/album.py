@@ -40,6 +40,7 @@ import uuid
 import taskqueue
 
 from config import (
+    AUDIO_LOAD_TIMEOUT,
     TEMP_DIR,
     MOOD_LABELS,
     EMBEDDING_MODEL_PATH,
@@ -299,15 +300,16 @@ def _stage_neural_fingerprint(track_id_str, track_name_full, native_audio, nativ
 
 
 def _stage_smart_fade(track_id, name, audio, rate):
-    previous = smart_fade_analysis.stored([track_id]).get(track_id)
+    complete = not AUDIO_LOAD_TIMEOUT or len(audio) / rate < AUDIO_LOAD_TIMEOUT - 1
     try:
-        profile = smart_fade_analysis.analyze(audio, rate, previous=previous)
+        profile = smart_fade_analysis.analyze(audio, rate, complete=complete)
     except BeatModelError:
         return False
     except Exception:
         logger.exception("Smart Fade analysis failed for '%s'", name)
         return False
     if not smart_fade_analysis.persist(track_id, profile):
+        logger.warning("Smart Fade analysis of '%s' was not saved: no score row for %s", name, track_id)
         return False
     bpm = profile['summary']['bpm']
     key = profile['summary']['key']

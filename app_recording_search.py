@@ -861,7 +861,7 @@ def recording_search_transition_api():
             return json_error(ERR_INVALID_REQUEST, f'transitions is a comma list of: {", ".join(styles)}.')
         switches = switched_on({styles[name] for name in names})
     canonical = app_server_context.resolve_input_item_ids([from_id, to_id]) if config.SMART_FADE_ADVANCED else {}
-    folder =tempfile.mkdtemp(prefix='audiomuse_mix_')
+    folder = tempfile.mkdtemp(prefix='audiomuse_mix_')
     marked = perf_counter()
     timings = {'setup': (marked - started) * 1000.0}
     try:

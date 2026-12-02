@@ -1401,7 +1401,7 @@ SMART_FADE_FILTER_RISE_ENABLED = os.environ.get("SMART_FADE_FILTER_RISE_ENABLED"
 SMART_FADE_VOCAL_HANDOFF_ENABLED = os.environ.get("SMART_FADE_VOCAL_HANDOFF_ENABLED", "true").lower() == "true"
 # Smart Fade Advanced (setup wizard, Machine Learning Models; needs the neural fingerprint).
 # On: the analysis saves each song's beats, BPM and keys (overlapping 8-second windows,
-# intro, outro), about 10 s of CPU per song, and the next run revisits every song once.
+# intro, outro), about 6 s for a 4-minute song, and the next run revisits every song once.
 # Off, or for a song not revisited yet: the song-wide tempo and key and the online tracker.
 SMART_FADE_ADVANCED = os.environ.get("SMART_FADE_ADVANCED", "false").lower() == "true"
 # Beat and downbeat tracker of smart fade: the transition runs it on its two 30-second

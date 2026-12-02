@@ -545,9 +545,7 @@ def _work_feature_parts(clap_available, lyrics_enabled, key_column):
 
 
 def _smart_fade_analyzed():
-    from ..smart_fade_analysis import VERSION
-
-    return f"COALESCE(s.smart_fade_analysis->>'version' = '{VERSION}', FALSE)"
+    return "(s.smart_fade_analysis IS NOT NULL)"
 
 
 def _work_tail_selects(neural_available, smart_fade_available):

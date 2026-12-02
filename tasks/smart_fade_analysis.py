@@ -16,18 +16,24 @@ the online beat tracker.
 
 Main Features:
 * Beat and downbeat timestamps over the whole song plus a BPM from its steady
-  sections; an earlier profile of the same length keeps its beats
-* Keys of overlapping eight-second windows, the intro, the outro and the song
+  sections and one for its first and last EDGE_SECONDS (where the mixes
+  happen); the beat model runs beside the key part, same output as in turn
+* Keys of overlapping eight-second windows, the intro, the outro and the song;
+  a song cut at AUDIO_LOAD_TIMEOUT stores no outro key nor outro BPM
+* The analysis plans a song by whether it has a profile (IS NOT NULL), so it
+  never reads one back; a new VERSION needs the column cleared
 * clashes() tells a beat lock whose overlapping keys sit far apart on the
   circle of fifths, a minor key counted as its relative major
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 import config
 from . import smart_fade_beats
+from .smart_fade_mix import EDGE_SECONDS, _medians
 
 LEGACY_VERSION = f"{smart_fade_beats.VERSION}:1"
 VERSION = f"{smart_fade_beats.VERSION}:2"
@@ -41,7 +47,8 @@ CHROMA_MEDIAN = 13
 CHROMA_BATCH_FRAMES = 512
 MIN_KEY_MARGIN = 0.06
 CLASH_STEPS = 4
-NOTES =('C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B')
+NOTES = ('C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B')
+FLATS = {'DB': 'C#', 'EB': 'D#', 'GB': 'F#', 'AB': 'G#', 'BB': 'A#'}
 _PROFILES = np.stack([
     np.roll(profile, tonic)
     for profile in (
@@ -83,7 +90,6 @@ def _tone(chroma):
 
 def _chroma_frames(audio):
     import librosa
-    from scipy.ndimage import median_filter
 
     count = max(0, 1 + (audio.size - CHROMA_FFT) // CHROMA_HOP)
     chroma = np.empty((12, count), dtype=np.float32)
@@ -93,8 +99,7 @@ def _chroma_frames(audio):
         left, right = max(0, start - margin), min(count, stop + margin)
         samples = audio[left * CHROMA_HOP:(right - 1) * CHROMA_HOP + CHROMA_FFT]
         frames = np.abs(librosa.stft(samples, n_fft=CHROMA_FFT, hop_length=CHROMA_HOP, center=False))
-        harmonic = median_filter(frames, size=(1, CHROMA_MEDIAN))
-        transient = median_filter(frames, size=(CHROMA_MEDIAN, 1))
+        harmonic, transient = _medians(frames, CHROMA_MEDIAN)
         harmonic **= 2
         frames *= harmonic / np.maximum(harmonic + transient ** 2, 1e-12)
         frames = frames[:, start - left:stop - left]
@@ -123,43 +128,52 @@ def _track_tones(signal):
     return summary, tones
 
 
+def _section_tempo(beats, start, end):
+    beats = np.asarray(beats, dtype=np.float64)
+    section = beats[(beats >= start) & (beats < end)]
+    if section.size < smart_fade_beats.MIN_BEATS:
+        return None
+    try:
+        fit = smart_fade_beats.rhythm(section - section[0], ())
+    except ValueError:
+        return None
+    return float(fit['tempo']) if fit['steady'] else None
+
+
 def _track_tempo(beats):
-    tempos = []
-    sections = np.split(beats, np.flatnonzero(np.diff(beats // 30)) + 1)
-    for section in sections:
-        if section.size < smart_fade_beats.MIN_BEATS:
-            continue
-        try:
-            fit = smart_fade_beats.rhythm(section - section[0], ())
-        except ValueError:
-            continue
-        if fit['steady']:
-            tempos.append(fit['tempo'])
+    beats = np.asarray(beats, dtype=np.float64)
+    tempos = [_section_tempo(beats, start, start + 30) for start in np.unique(beats // 30) * 30]
+    tempos = [tempo for tempo in tempos if tempo is not None]
     return round(float(np.quantile(tempos, 0.5, method='nearest')), 2) if tempos else None
 
 
-def analyze(audio, rate, previous=None):
+def _edge_tempos(beats, seconds):
+    edge = min(EDGE_SECONDS, seconds / 2)
+    intro, outro = _section_tempo(beats, 0.0, edge), _section_tempo(beats, seconds - edge, seconds + 1.0)
+    return {'intro_bpm': None if intro is None else round(intro, 2), 'outro_bpm': None if outro is None else round(outro, 2)}
+
+
+def analyze(audio, rate, complete=True):
     import soxr
 
     signal = np.asarray(audio, dtype=np.float32)
     if rate != RATE:
         signal = soxr.resample(signal, rate, RATE)
     seconds = round(signal.size / RATE, 4)
-    if _usable(previous) and abs(previous['seconds'] - seconds) <= 0.02:
-        bpm = previous['summary']['bpm']
-        beats, downbeats = previous['beats'], previous['downbeats']
-    else:
-        events = smart_fade_beats.track_events(signal, RATE)
-        bpm = _track_tempo(events['beats'])
-        beats = np.round(events['beats'], 4).tolist()
-        downbeats = np.round(events['downbeats'], 4).tolist()
-    summary, tones = _track_tones(signal)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='smart-fade-track-beats') as pool:
+        tracked = pool.submit(smart_fade_beats.track_events, signal, RATE)
+        summary, tones = _track_tones(signal)
+        events = tracked.result()
+    beats = np.round(events['beats'], 4).tolist()
+    summary = {'bpm': _track_tempo(events['beats']), **_edge_tempos(beats, seconds), **summary}
+    if not complete:
+        summary['outro'] = summary['outro_bpm'] = None
     return {
         'version': VERSION,
         'seconds': seconds,
-        'summary': {'bpm': bpm, **summary},
+        'summary': summary,
         'beats': beats,
-        'downbeats': downbeats,
+        'downbeats': np.round(events['downbeats'], 4).tolist(),
         'tones': tones,
     }
 
@@ -187,15 +201,27 @@ def region_key(profile, start, end):
     return found[0][:2]
 
 
-def _wheel(tone):
-    return 7 * (NOTES.index(tone[0]) + (3 if tone[1] == 'minor' else 0)) % 12
+def wheel(note, scale):
+    name = str(note or '').upper().replace(' ', '')
+    name = FLATS.get(name, name)
+    mode = str(scale or '').lower()
+    if name not in NOTES or mode not in ('major', 'minor'):
+        return None
+    return 7 * (NOTES.index(name) + (3 if mode == 'minor' else 0)) % 12
+
+
+def wheel_steps(first, second):
+    if not first or not second:
+        return None
+    a, b = wheel(*first[:2]), wheel(*second[:2])
+    if a is None or b is None:
+        return None
+    return min(abs(a - b), 12 - abs(a - b))
 
 
 def clashes(first, second):
-    if not first or not second or first[0] not in NOTES or second[0] not in NOTES:
-        return False
-    steps = abs(_wheel(first) - _wheel(second))
-    return min(steps, 12 - steps) >= CLASH_STEPS
+    steps = wheel_steps(first, second)
+    return steps is not None and steps >= CLASH_STEPS
 
 
 def persist(item_id, profile):

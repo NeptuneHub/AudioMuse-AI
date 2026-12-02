@@ -38,9 +38,9 @@ Main Features:
   song or a kept result (same title and author, or a fingerprint twin: mean
   cosine plus a 20 s alignment) and caps MAX_SONGS_PER_ARTIST, with an index
   margin so the count holds. No audio is decoded and no model runs.
-* smart_fade_order: one path by end/start match, BPM, intensity, sound and key (30 s
-  edges, no silence) or a kept order; a window next to a change of fingerprint
-  (_FADE_BOUNDARY_WEIGHT) wins a near tie
+* smart_fade_order: one path by end/start match, outro/intro BPM,
+  intensity, sound, key (30 s edges, no silence) or a kept order; a window
+  by a fingerprint change (_FADE_BOUNDARY_WEIGHT) wins a near tie
 * warmup_recording_models maps the index if Flask has not, preloads the encoder
   and arms the idle timer (every search re-arms it) that frees the session and
   the cell cache after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
@@ -57,9 +57,9 @@ import config
 from tasks.album_creation_manager import INTENSITY_WEIGHTS, arousal_of, centered_moods, folded_tempo, zscores
 from tasks.idle_unload import IdleUnloadTimer
 from tasks.memory_utils import release_memory_to_os
-from tasks.playlist_ordering import _key_distance
 from tasks.search_shaping import name_key_for
-from tasks.smart_fade_mix import EDGE_SECONDS, tempos_match
+from tasks.smart_fade_analysis import wheel
+from tasks.smart_fade_mix import EDGE_SECONDS, MAX_LOCK_CENTS, OCTAVES
 
 logger = logging.getLogger(__name__)
 
@@ -212,10 +212,11 @@ _FADE_SILENCE_COSINE = 0.95
 _FADE_BOUNDARY_ROWS = 4
 _FADE_BOUNDARY_WEIGHT = 0.02
 _FADE_SEGMENT_ROWS = 2
-_FADE_TEMPO_PENALTY = 0.5
+_FADE_TEMPO_WEIGHT = 1.75
+_FADE_SPREAD_RANGE = (0.06, 0.11)
 _FADE_INTENSITY_WEIGHT = 0.04
 _FADE_SOUND_WEIGHT = 0.1
-_FADE_KEY_WEIGHT = 0.05
+_FADE_KEY_WEIGHT = 2.0
 _FADE_WEAK_WEIGHT = 1.0
 _FADE_SEGMENT = 3
 _FADE_MOVES_PER_SONG = 2
@@ -352,12 +353,31 @@ def _stored_tempos(item_ids):
         cur.close()
 
 
-def _tempo_penalty(tempos):
-    values = np.array([float(tempo or 0.0) for tempo in tempos])
-    known = values > 0.0
-    values = np.where(known, values, 1.0)
-    clash = ~tempos_match(values[:, None], values[None, :]) & known[:, None] & known[None, :]
-    return _FADE_TEMPO_PENALTY * clash.astype(np.float32)
+def _fade_spread(best):
+    others = ~np.eye(best.shape[0], dtype=bool)
+    others[:, 0] = False
+    spread = float(np.std(best[others])) if others.any() else 0.0
+    return float(np.clip(spread, *_FADE_SPREAD_RANGE))
+
+
+def _tempo_matrix(tempos, incoming=None):
+    outgoing = np.array([float(tempo or 0.0) for tempo in tempos])
+    incoming = outgoing if incoming is None else np.array([float(tempo or 0.0) for tempo in incoming])
+    known = (outgoing > 0.0)[:, None] & (incoming > 0.0)[None, :]
+    ratio = np.where(outgoing > 0.0, outgoing, 1.0)[:, None] / np.where(incoming > 0.0, incoming, 1.0)[None, :]
+    cents = np.min([np.abs(1200.0 * np.log2(ratio * relation)) for relation in OCTAVES], axis=0)
+    similarity = np.where(cents <= MAX_LOCK_CENTS, 1.0 - 0.5 * cents / MAX_LOCK_CENTS, -1.0)
+    similarity = np.where(known, similarity, 0.0)
+    np.fill_diagonal(similarity, 0.0)
+    return similarity.astype(np.float32)
+
+
+def _edge_tempos(traits, tempos):
+    def edge(trait, name, tempo):
+        return ((trait or {}).get('tonal') or {}).get(name) or tempo
+
+    return ([edge(trait, 'outro_bpm', tempo) for trait, tempo in zip(traits, tempos)],
+            [edge(trait, 'intro_bpm', tempo) for trait, tempo in zip(traits, tempos)])
 
 
 def _fade_windows(vectors, width):
@@ -490,21 +510,19 @@ def _sound_matrix(traits):
 
 
 def _harmonic_matrix(traits):
-    def key_at(trait, edge):
+    def position(trait, edge):
         summary = trait.get('tonal') or {}
         tone = summary.get(edge) or summary.get('key')
-        return tuple(tone[:2]) if tone else (trait.get('key'), trait.get('scale'))
+        found = wheel(*tone[:2]) if tone else wheel(trait.get('key'), trait.get('scale'))
+        return np.nan if found is None else float(found)
 
-    incoming = [key_at(trait or {}, 'intro') for trait in traits]
-    outgoing = [key_at(trait or {}, 'outro') for trait in traits]
-    key_indices = {key: index for index, key in enumerate(dict.fromkeys(incoming + outgoing))}
-    scores = np.array([
-        [0.5 - _key_distance(key_a, scale_a, key_b, scale_b) for key_b, scale_b in key_indices]
-        for key_a, scale_a in key_indices
-    ], dtype=np.float32)
-    rows = np.array([key_indices[key] for key in outgoing])
-    cols = np.array([key_indices[key] for key in incoming])
-    return scores[rows[:, None], cols[None, :]]
+    outgoing = np.array([position(trait or {}, 'outro') for trait in traits])
+    incoming = np.array([position(trait or {}, 'intro') for trait in traits])
+    distance = np.abs(outgoing[:, None] - incoming[None, :])
+    similarity = np.cos(2.0 * np.pi * np.minimum(distance, 12.0 - distance) / 12.0)
+    similarity = np.where(np.isnan(similarity), 0.0, similarity)
+    np.fill_diagonal(similarity, 0.0)
+    return similarity.astype(np.float32)
 
 
 def _path_gain(score):
@@ -563,12 +581,13 @@ def smart_fade_order(edges, tempos=None, keep_order=False, traits=None):
     profiles = [_fade_profile(edges[index]) for index in usable]
     best, outro_at, intro_at = _pair_matrix(profiles)
     intensity = _intensity(known_traits, known_tempos)
+    musical = (_FADE_TEMPO_WEIGHT * _tempo_matrix(*_edge_tempos(known_traits, known_tempos))
+               + _FADE_KEY_WEIGHT * _harmonic_matrix(known_traits))
     score = (
         best
-        - _tempo_penalty(known_tempos)
+        + _fade_spread(best) * musical
         - _FADE_INTENSITY_WEIGHT * np.abs(intensity[:, None] - intensity[None, :])
         + _FADE_SOUND_WEIGHT * _sound_matrix(known_traits)
-        + _FADE_KEY_WEIGHT * _harmonic_matrix(known_traits)
     )
     gain = _path_gain(score)
     path = _better_path(_greedy_path(gain), gain) if len(usable) > 2 else _greedy_path(gain)
