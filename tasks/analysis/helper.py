@@ -300,7 +300,7 @@ def get_missing_smart_fade_ids(track_ids):
         return ids
     with get_db() as conn, conn.cursor() as cur:
         cur.execute(
-            f"SELECT s.item_id FROM score s WHERE s.item_id = ANY(%s) AND {_smart_fade_analyzed()}",
+            "SELECT s.item_id FROM score s WHERE s.item_id = ANY(%s) AND s.smart_fade_analysis IS NOT NULL",
             (list(ids),),
         )
         return ids - {row[0] for row in cur.fetchall()}
