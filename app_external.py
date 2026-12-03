@@ -14,6 +14,8 @@ returning per-track scores/embeddings and running unified similarity search via
 
 Main Features:
 * Routes: `/get_score`, `/get_embedding` (by item id) and `/search` (similarity).
+* `/get_score` leaves out INTERNAL_SCORE_COLUMNS (the Smart Fade profile), so
+  its answer keeps the published columns whatever the analysis stores.
 * Imports `get_db` lazily inside each handler to avoid a circular import.
 """
 
@@ -39,6 +41,8 @@ logger = logging.getLogger(__name__)
 # Create a Blueprint for external API routes
 external_bp = Blueprint('external_bp', __name__)
 
+INTERNAL_SCORE_COLUMNS = ('smart_fade_analysis',)
+
 
 def _resolve_external_id(raw_id):
     """Resolve a caller-supplied track id to the canonical catalogue id.
@@ -59,6 +63,11 @@ def _decode_embedding_bytes(payload):
     for column in ('embedding', 'poincare_embedding'):
         if payload.get(column):
             payload[column] = np.frombuffer(payload[column], dtype=np.float32).tolist()
+
+
+def _without_internal_score_columns(payload):
+    for column in INTERNAL_SCORE_COLUMNS:
+        payload.pop(column, None)
 
 
 def _external_row_response(sql, label, decode=None):
@@ -126,7 +135,7 @@ def get_score_endpoint():
       500:
         description: Internal server error.
     """
-    return _external_row_response("SELECT * FROM score WHERE item_id = %s", 'Score')
+    return _external_row_response("SELECT * FROM score WHERE item_id = %s", 'Score', _without_internal_score_columns)
 
 
 @external_bp.route('/get_embedding', methods=['GET'])

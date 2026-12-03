@@ -533,7 +533,7 @@ def prepare_song(path):
         return source, _remembered(path, source)
 
 
-def transition(path_out, path_in, plan, prepared=None):
+def transition(path_out, path_in, plan, prepared=None, assess=False):
     rate = mix.RATE
     style = plan['style']
     sources, songs = zip(*(prepared if prepared is not None else [prepare_song(path_out), prepare_song(path_in)]))
@@ -645,6 +645,34 @@ def transition(path_out, path_in, plan, prepared=None):
     for key in ('beat_rejection', 'selection_reason'):
         if key in plan:
             answer['info'][key] = plan[key]
+    if 'beat_source' in plan:
+        answer['info']['beat_source'] = plan['beat_source']
+    if assess:
+        ap = sa * np.interp(t, points, fade_from)
+        bp = sb * np.interp(t, points, fade_to)
+        rendered = (ap + bp)[:, zero:]
+        floor = 10 ** (SILENT_DB / 10)
+        level = 10 * np.log10(np.maximum(floor, _block_energy(ap + bp, zero, points)))
+        anchors = np.maximum(floor, [before * gain_a ** 2, after * gain_b ** 2])
+        reference = np.interp(points, (0.0, seconds), 10 * np.log10(anchors))
+        error = reference - level
+        deepest = int(np.argmax(error))
+        dip_db = round(float(max(0.0, error[deepest])), 3)
+        answer['info']['mix_quality'] = {
+            'level_error_db': round(float(np.mean(np.abs(error))), 3),
+            'level_dip_db': dip_db,
+            'peak': round(float(np.max(np.abs(rendered), initial=0.0)), 4),
+            'phrase_cuts': plan['phrase_cuts'],
+            'vocal_overlap': round(plan['vocal_overlap'], 4),
+        }
+        advice = {'deepest_dip_at_s': round(float(points[deepest]), 2) if dip_db > 0 else None}
+        if 'vocal_overlap_windows' in plan:
+            times = beat_times if beat_times is not None else (0.0, seconds)
+            progress = np.linspace(0.0, 1.0, len(times))
+            advice['vocal_overlap_windows_s'] = [
+                _rounded(np.interp(span, progress, times), 2) for span in plan['vocal_overlap_windows']
+            ]
+        answer['info']['advice'] = advice
     return answer
 
 

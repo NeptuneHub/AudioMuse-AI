@@ -245,14 +245,15 @@ class TrackPlan(NamedTuple):
     lyrics: bool
     base: bool = False
     neural: bool = False
+    smart_fade: bool = False
 
     @property
     def any_stage(self):
-        return self.musicnn or self.clap or self.lyrics or self.base or self.neural
+        return self.musicnn or self.clap or self.lyrics or self.base or self.neural or self.smart_fade
 
     @property
     def needs_audio(self):
-        return self.musicnn or self.clap or self.base or self.neural
+        return self.musicnn or self.clap or self.base or self.neural or self.smart_fade
 
     def describe(self):
         wanted = [
@@ -263,6 +264,7 @@ class TrackPlan(NamedTuple):
                 ('Lyrics', self.lyrics),
                 ('Base', self.base),
                 ('Neural fingerprint', self.neural),
+                ('Smart Fade', self.smart_fade),
             )
             if on
         ]
@@ -270,7 +272,8 @@ class TrackPlan(NamedTuple):
 
 
 def plan_track_stages(track_id, existing_ids, missing_clap_ids, missing_lyrics_ids,
-                      missing_base_ids, lyrics_enabled, missing_neural_ids=frozenset()):
+                      missing_base_ids, lyrics_enabled, missing_neural_ids=frozenset(),
+                      missing_smart_fade_ids=frozenset()):
     musicnn = track_id not in existing_ids
     return TrackPlan(
         musicnn,
@@ -278,6 +281,7 @@ def plan_track_stages(track_id, existing_ids, missing_clap_ids, missing_lyrics_i
         bool(lyrics_enabled) and track_id in missing_lyrics_ids,
         bool(not musicnn and track_id in missing_base_ids),
         track_id in missing_neural_ids,
+        track_id in missing_smart_fade_ids,
     )
 
 
@@ -290,6 +294,18 @@ def get_missing_neural_ids(track_ids):
     return set(ids) - get_ids_with_neural_fingerprint(ids)
 
 
+def get_missing_smart_fade_ids(track_ids):
+    ids = set(_str_ids(track_ids))
+    if not ids:
+        return ids
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT s.item_id FROM score s WHERE s.item_id = ANY(%s) AND " + _smart_fade_analyzed(),
+            (list(ids),),
+        )
+        return ids - {row[0] for row in cur.fetchall()}
+
+
 def replan_for_catalogue_row(plan, item_id):
     return TrackPlan(
         False,
@@ -297,6 +313,7 @@ def replan_for_catalogue_row(plan, item_id):
         plan.lyrics and bool(get_missing_ids_in_table('lyrics_embedding', [item_id])),
         bool(get_missing_base_ids([item_id])),
         plan.neural and bool(get_missing_neural_ids([item_id])),
+        plan.smart_fade and bool(get_missing_smart_fade_ids([item_id])),
     )
 
 
@@ -370,7 +387,7 @@ def _prior_moods_for_lyrics(track_ids, existing_ids, missing_lyrics_ids, top_n_m
 
 
 def build_album_plan(album_name, tracks, top_n_moods, lyrics_enabled):
-    from .. import clap_analyzer, neural_fingerprint
+    from .. import clap_analyzer, neural_fingerprint, smart_fade_analysis
 
     attach_catalog_item_ids(tracks)
     from .song import catalog_item_id
@@ -399,6 +416,7 @@ def build_album_plan(album_name, tracks, top_n_moods, lyrics_enabled):
         len(missing_neural_ids),
         len(tracks),
     )
+    missing_smart_fade_ids = get_missing_smart_fade_ids(track_ids) if smart_fade_analysis.available() else set()
     clap_label_embeddings = _album_clap_label_embeddings(
         len(tracks), existing_ids, missing_clap_ids
     )
@@ -407,7 +425,7 @@ def build_album_plan(album_name, tracks, top_n_moods, lyrics_enabled):
     )
     return (
         existing_ids, missing_clap_ids, missing_lyrics_ids, missing_base_ids,
-        clap_label_embeddings, prior_moods, missing_neural_ids,
+        clap_label_embeddings, prior_moods, missing_neural_ids, missing_smart_fade_ids,
     )
 
 
@@ -487,15 +505,17 @@ WORK_BASE = 8
 
 
 WORK_NEURAL = 16
+WORK_SMART_FADE = 32
 
 
-def work_done_bits(clap_available, lyrics_enabled, neural_available=False):
+def work_done_bits(clap_available, lyrics_enabled, neural_available=False, smart_fade_available=False):
     return (
         WORK_MUSICNN
         | WORK_BASE
         | (WORK_CLAP if clap_available else 0)
         | (WORK_LYRICS if lyrics_enabled else 0)
         | (WORK_NEURAL if neural_available else 0)
+        | (WORK_SMART_FADE if smart_fade_available else 0)
     )
 
 
@@ -524,15 +544,25 @@ def _work_feature_parts(clap_available, lyrics_enabled, key_column):
     return selects, " ".join(joins)
 
 
-def _work_tail_selects(neural_available):
+def _smart_fade_analyzed():
+    from ..smart_fade_analysis import VERSION
+
+    return f"COALESCE(s.smart_fade_analysis->>'version' = '{VERSION}', FALSE)"
+
+
+def _work_tail_selects(neural_available, smart_fade_available):
     tail = f"({_BASE_ANALYZED})"
     if neural_available:
         tail += ", (e.neural_fingerprint IS NOT NULL)"
+    elif smart_fade_available:
+        tail += ", TRUE"
+    if smart_fade_available:
+        tail += f", {_smart_fade_analyzed()}"
     return tail
 
 
 def _apply_work_bits(work_map, provider_id, has_musicnn, has_clap, has_lyrics, has_base,
-                     has_neural=True):
+                     has_neural=True, has_smart_fade=False):
     key = str(provider_id)
     mask = WORK_MUSICNN if has_musicnn else 0
     if has_clap:
@@ -543,6 +573,8 @@ def _apply_work_bits(work_map, provider_id, has_musicnn, has_clap, has_lyrics, h
         mask |= WORK_BASE
     if has_neural:
         mask |= WORK_NEURAL
+    if has_smart_fade:
+        mask |= WORK_SMART_FADE
     work_map[key] = work_map.get(key, 0) | mask
 
 
@@ -554,8 +586,8 @@ def _work_map_scan(conn, name, sql, params, work_map, chunk_size):
             _apply_work_bits(work_map, *row)
 
 
-def _work_sql(clap_available, lyrics_enabled, neural_available=False):
-    tail = _work_tail_selects(neural_available)
+def _work_sql(clap_available, lyrics_enabled, neural_available=False, smart_fade_available=False):
+    tail = _work_tail_selects(neural_available, smart_fade_available)
     mapped_selects, mapped_joins = _work_feature_parts(clap_available, lyrics_enabled, 'm.item_id')
     mapped_sql = (
         "SELECT m.provider_track_id, "
@@ -585,8 +617,8 @@ def _is_default_server(server_id):
 
 
 def load_server_work_map(server_id, clap_available, lyrics_enabled, chunk_size=20000,
-                         neural_available=False):
-    mapped_sql, legacy_sql = _work_sql(clap_available, lyrics_enabled, neural_available)
+                         neural_available=False, smart_fade_available=False):
+    mapped_sql, legacy_sql = _work_sql(clap_available, lyrics_enabled, neural_available, smart_fade_available)
     work_map = {}
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -601,11 +633,11 @@ def load_server_work_map(server_id, clap_available, lyrics_enabled, chunk_size=2
 
 
 def album_work_masks(provider_ids, server_id, clap_available, lyrics_enabled,
-                     neural_available=False):
+                     neural_available=False, smart_fade_available=False):
     ids = _str_ids(provider_ids)
     if not ids:
         return {}
-    mapped_sql, legacy_sql = _work_sql(clap_available, lyrics_enabled, neural_available)
+    mapped_sql, legacy_sql = _work_sql(clap_available, lyrics_enabled, neural_available, smart_fade_available)
     work_map = {}
     with get_db() as conn, conn.cursor() as cur:
         if server_id:
@@ -816,7 +848,7 @@ def claim_new_canonical_id(resolver, minted_id, embedding, duration=None, finger
 
 
 def build_feature_status_parts(clap_available, lyrics_enabled, include_check_marks=False,
-                               neural_available=False):
+                               neural_available=False, smart_fade_available=False):
     parts = ["Base", "MusiCNN"]
     if clap_available:
         parts.append("CLAP")
@@ -824,6 +856,8 @@ def build_feature_status_parts(clap_available, lyrics_enabled, include_check_mar
         parts.append("Lyrics")
     if neural_available:
         parts.append("Neural fingerprint")
+    if smart_fade_available:
+        parts.append("Smart Fade")
     if include_check_marks:
         return [f"{p}: OK" for p in parts]
     return parts

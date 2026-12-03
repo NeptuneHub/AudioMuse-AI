@@ -40,6 +40,7 @@ import uuid
 import taskqueue
 
 from config import (
+    AUDIO_LOAD_TIMEOUT,
     TEMP_DIR,
     MOOD_LABELS,
     EMBEDDING_MODEL_PATH,
@@ -75,7 +76,8 @@ from ..memory_utils import (
     SessionRecycler,
     comprehensive_memory_cleanup,
 )
-from .. import chromaprint, neural_fingerprint
+from .. import chromaprint, neural_fingerprint, smart_fade_analysis
+from ..smart_fade_beats import BeatModelError
 from database import (
     persist_chromaprint,
     get_chromaprint,
@@ -297,6 +299,25 @@ def _stage_neural_fingerprint(track_id_str, track_name_full, native_audio, nativ
     return True
 
 
+def _stage_smart_fade(track_id, name, audio, rate):
+    complete = not AUDIO_LOAD_TIMEOUT or len(audio) / rate < AUDIO_LOAD_TIMEOUT - 1
+    try:
+        profile = smart_fade_analysis.analyze(audio, rate, complete=complete)
+    except BeatModelError:
+        return False
+    except Exception:
+        logger.exception("Smart Fade analysis failed for '%s'", name)
+        return False
+    if not smart_fade_analysis.persist(track_id, profile):
+        logger.warning("Smart Fade analysis of '%s' was not saved: no score row for %s", name, track_id)
+        return False
+    bpm = profile['summary']['bpm']
+    key = profile['summary']['key']
+    logger.info("  - Smart Fade BPM saved for '%s' (%s)", name, f'{bpm:.2f}' if bpm is not None else 'unknown')
+    logger.info("  - Smart Fade key saved for '%s' (%s)", name, ' '.join(key[:2]) if key else 'unknown')
+    return True
+
+
 def _stage_lyrics(item, path, track_audio, track_sr, track_name_full, top_moods,
                   ensure_download):
     try:
@@ -406,6 +427,9 @@ def _analyze_single_track(
             produced = _stage_neural_fingerprint(
                 track_id_str, track_name_full, native_audio, native_sr
             ) or produced
+
+        if plan.smart_fade:
+            produced = _stage_smart_fade(track_id_str, track_name_full, native_audio, native_sr) or produced
 
         if plan.lyrics:
             if track_audio is None and native_audio is not None and native_sr:
@@ -539,6 +563,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                 clap_label_embeddings,
                 existing_top_moods_by_id,
                 missing_neural_ids_set,
+                missing_smart_fade_ids_set,
             ) = _ah.build_album_plan(album_name, tracks, top_n_moods, LYRICS_ENABLED)
             analysis_exclusions = _ah.load_album_analysis_exclusions(tracks)
 
@@ -574,6 +599,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                     missing_base_ids_set,
                     LYRICS_ENABLED,
                     missing_neural_ids_set,
+                    missing_smart_fade_ids_set,
                 )
 
                 if not plan.any_stage:
@@ -581,6 +607,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                     status_parts = _ah.build_feature_status_parts(
                         is_clap_available(), LYRICS_ENABLED, include_check_marks=True,
                         neural_available=neural_fingerprint.is_available(),
+                        smart_fade_available=smart_fade_analysis.available(),
                     )
                     logger.info(
                         f"Skipping '{track_name_full}' - all analyses complete ({', '.join(status_parts)})"

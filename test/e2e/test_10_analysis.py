@@ -19,6 +19,7 @@ Main Features:
 * score, embedding, clap_embedding, lyrics_embedding, chromaprint and
   track_server_map hold the expected rows with the expected columns filled
 * the broken file is recorded as an analysis exclusion, not a failed album
+* SMART_FADE_ADVANCED is off in this stack, so no Smart Fade profile is stored
 * a second run analyzes nothing new, and a start during a run answers 409
 """
 
@@ -109,6 +110,10 @@ def test_broken_file_is_excluded(stack, db, library, analyzed_library):
         assert match is not None, (key, exclusions)
         assert match[1] == library.track(key).title
         assert match[2]
+
+
+def test_no_smart_fade_profile_is_stored_while_smart_fade_advanced_is_off(stack, db, analyzed_library):
+    assert scalar(db, 'SELECT count(smart_fade_analysis) FROM score') == 0
 
 
 def test_rerun_is_idempotent_and_refuses_concurrency(stack, api, db, library, analyzed_library):

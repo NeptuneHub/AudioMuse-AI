@@ -17,10 +17,9 @@ identifies a phone recording from any part of a song.
 
 Main Features:
 * decode_clip streams the upload (bytes or a file-like object) to a temporary
-  file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying so a big
-  file never sits in RAM, decodes whatever container PyAV understands (the
-  browser's webm/opus recording, mp3, flac, m4a, a video's sound track)
-  through the analysis loader at the clip's native rate, and cuts it to
+  file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying (never
+  all in RAM), decodes any container PyAV reads (webm/opus, mp3, flac, m4a, a
+  video's sound) through the analysis loader at the native rate, cuts it to
   RECORDING_SEARCH_MAX_CLIP_SECONDS; the loader stops at AUDIO_LOAD_TIMEOUT s.
 * normalize_level brings the clip to RECORDING_SEARCH_TARGET_LEVEL_DB RMS,
   refusing a silent clip, and the level before the gain is reported with the
@@ -38,9 +37,10 @@ Main Features:
   song or a kept result (same title and author, or a fingerprint twin: mean
   cosine plus a 20 s alignment) and caps MAX_SONGS_PER_ARTIST, with an index
   margin so the count holds. No audio is decoded and no model runs.
-* smart_fade_order: one path by end/start match, BPM, intensity, MusiCNN (30 s
-  edges, no silence) or a kept order; a window next to a change of fingerprint
-  (_FADE_BOUNDARY_WEIGHT) wins a near tie
+* smart_fade_order: one path by end/start match, outro/intro BPM,
+  intensity, sound, key (30 s edges, no silence) or a kept order; a window
+  by a fingerprint change wins a near tie. A pair lacking two current
+  profiles keeps the old flat score.tempo penalty and no key
 * warmup_recording_models maps the index if Flask has not, preloads the encoder
   and arms the idle timer (every search re-arms it) that frees the session and
   the cell cache after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
@@ -58,7 +58,8 @@ from tasks.album_creation_manager import INTENSITY_WEIGHTS, arousal_of, centered
 from tasks.idle_unload import IdleUnloadTimer
 from tasks.memory_utils import release_memory_to_os
 from tasks.search_shaping import name_key_for
-from tasks.smart_fade_mix import EDGE_SECONDS, tempos_match
+from tasks.smart_fade_analysis import wheel
+from tasks.smart_fade_mix import EDGE_SECONDS, MAX_LOCK_CENTS, OCTAVES, tempos_match
 
 logger = logging.getLogger(__name__)
 
@@ -212,8 +213,11 @@ _FADE_BOUNDARY_ROWS = 4
 _FADE_BOUNDARY_WEIGHT = 0.02
 _FADE_SEGMENT_ROWS = 2
 _FADE_TEMPO_PENALTY = 0.5
+_FADE_TEMPO_WEIGHT = 1.75
+_FADE_SPREAD_RANGE = (0.06, 0.11)
 _FADE_INTENSITY_WEIGHT = 0.04
 _FADE_SOUND_WEIGHT = 0.1
+_FADE_KEY_WEIGHT = 2.0
 _FADE_WEAK_WEIGHT = 1.0
 _FADE_SEGMENT = 3
 _FADE_MOVES_PER_SONG = 2
@@ -335,10 +339,17 @@ def _without_repeats(item_id, ranked, limit):
 
 def _stored_tempos(item_ids):
     from database import get_db
+    from tasks.smart_fade_analysis import VERSION
 
     cur = get_db().cursor()
     try:
-        cur.execute('SELECT item_id, tempo FROM score WHERE item_id = ANY(%s)', (list(dict.fromkeys(item_ids)),))
+        cur.execute(
+
+            "SELECT item_id, COALESCE(CASE WHEN %s AND smart_fade_analysis->>'version' = %s "
+            "THEN (smart_fade_analysis->'summary'->>'bpm')::real END, tempo) "
+            "FROM score WHERE item_id = ANY(%s)",
+            (config.SMART_FADE_ADVANCED, VERSION, list(dict.fromkeys(item_ids))),
+        )
         return dict(cur.fetchall())
     finally:
         cur.close()
@@ -350,6 +361,33 @@ def _tempo_penalty(tempos):
     values = np.where(known, values, 1.0)
     clash = ~tempos_match(values[:, None], values[None, :]) & known[:, None] & known[None, :]
     return _FADE_TEMPO_PENALTY * clash.astype(np.float32)
+
+
+def _fade_spread(best):
+    others = ~np.eye(best.shape[0], dtype=bool)
+    others[:, 0] = False
+    spread = float(np.std(best[others])) if others.any() else 0.0
+    return float(np.clip(spread, *_FADE_SPREAD_RANGE))
+
+
+def _tempo_matrix(tempos, incoming=None):
+    outgoing = np.array([float(tempo or 0.0) for tempo in tempos])
+    incoming = outgoing if incoming is None else np.array([float(tempo or 0.0) for tempo in incoming])
+    known = (outgoing > 0.0)[:, None] & (incoming > 0.0)[None, :]
+    ratio = np.where(outgoing > 0.0, outgoing, 1.0)[:, None] / np.where(incoming > 0.0, incoming, 1.0)[None, :]
+    cents = np.min([np.abs(1200.0 * np.log2(ratio * relation)) for relation in OCTAVES], axis=0)
+    similarity = np.where(cents <= MAX_LOCK_CENTS, 1.0 - 0.5 * cents / MAX_LOCK_CENTS, -1.0)
+    similarity = np.where(known, similarity, 0.0)
+    np.fill_diagonal(similarity, 0.0)
+    return similarity.astype(np.float32)
+
+
+def _edge_tempos(traits, tempos):
+    def edge(trait, name, tempo):
+        return ((trait or {}).get('tonal') or {}).get(name) or tempo
+
+    return ([edge(trait, 'outro_bpm', tempo) for trait, tempo in zip(traits, tempos)],
+            [edge(trait, 'intro_bpm', tempo) for trait, tempo in zip(traits, tempos)])
 
 
 def _fade_windows(vectors, width):
@@ -481,6 +519,22 @@ def _sound_matrix(traits):
     return np.where(pairs, sims - float(sims[pairs].mean()), 0.0).astype(np.float32)
 
 
+def _harmonic_matrix(traits):
+    def position(trait, edge):
+        summary = trait.get('tonal') or {}
+        tone = summary.get(edge) or summary.get('key')
+        found = wheel(*tone[:2]) if tone else wheel(trait.get('key'), trait.get('scale'))
+        return np.nan if found is None else float(found)
+
+    outgoing = np.array([position(trait or {}, 'outro') for trait in traits])
+    incoming = np.array([position(trait or {}, 'intro') for trait in traits])
+    distance = np.abs(outgoing[:, None] - incoming[None, :])
+    similarity = np.cos(2.0 * np.pi * np.minimum(distance, 12.0 - distance) / 12.0)
+    similarity = np.where(np.isnan(similarity), 0.0, similarity)
+    np.fill_diagonal(similarity, 0.0)
+    return similarity.astype(np.float32)
+
+
 def _path_gain(score):
     others = ~np.eye(score.shape[0], dtype=bool)
     others[:, 0] = False
@@ -537,8 +591,15 @@ def smart_fade_order(edges, tempos=None, keep_order=False, traits=None):
     profiles = [_fade_profile(edges[index]) for index in usable]
     best, outro_at, intro_at = _pair_matrix(profiles)
     intensity = _intensity(known_traits, known_tempos)
-    score = (best - _tempo_penalty(known_tempos) - _FADE_INTENSITY_WEIGHT * np.abs(intensity[:, None] - intensity[None, :])
-             + _FADE_SOUND_WEIGHT * _sound_matrix(known_traits))
+    analyzed = np.array([bool((trait or {}).get('tonal')) for trait in known_traits])
+    musical = (_FADE_TEMPO_WEIGHT * _tempo_matrix(*_edge_tempos(known_traits, known_tempos))
+               + _FADE_KEY_WEIGHT * _harmonic_matrix(known_traits))
+    score = (
+        best
+        + np.where(analyzed[:, None] & analyzed[None, :], _fade_spread(best) * musical, -_tempo_penalty(known_tempos))
+        - _FADE_INTENSITY_WEIGHT * np.abs(intensity[:, None] - intensity[None, :])
+        + _FADE_SOUND_WEIGHT * _sound_matrix(known_traits)
+    )
     gain = _path_gain(score)
     path = _better_path(_greedy_path(gain), gain) if len(usable) > 2 else _greedy_path(gain)
     fade_in, fade_out = {int(path[0]): 0}, {}
@@ -551,17 +612,20 @@ def smart_fade_order(edges, tempos=None, keep_order=False, traits=None):
 
 def _stored_traits(item_ids):
     from database import get_db
+    from tasks.smart_fade_analysis import VERSION
 
     cur = get_db().cursor()
     try:
         cur.execute(
-            'SELECT s.item_id, s.energy, s.other_features, e.embedding FROM score s '
-            'LEFT JOIN embedding e ON e.item_id = s.item_id WHERE s.item_id = ANY(%s)',
-            (list(dict.fromkeys(item_ids)),),
+            "SELECT s.item_id, s.energy, s.other_features, e.embedding, s.key, s.scale, "
+            "CASE WHEN s.smart_fade_analysis->>'version' = %s THEN s.smart_fade_analysis->'summary' END "
+            "FROM score s LEFT JOIN embedding e ON e.item_id = s.item_id WHERE s.item_id = ANY(%s)",
+            (VERSION if config.SMART_FADE_ADVANCED else None, list(dict.fromkeys(item_ids))),
         )
         return {
-            item_id: {'energy': energy, 'moods': moods, 'sound': None if blob is None else np.frombuffer(bytes(blob), dtype=np.float32)}
-            for item_id, energy, moods, blob in cur.fetchall()
+            item_id: {'energy': energy, 'moods': moods, 'key': key, 'scale': scale, 'tonal': tonal,
+                      'sound': None if blob is None else np.frombuffer(bytes(blob), dtype=np.float32)}
+            for item_id, energy, moods, blob, key, scale, tonal in cur.fetchall()
         }
     finally:
         cur.close()

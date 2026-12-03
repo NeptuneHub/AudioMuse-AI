@@ -1,0 +1,156 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Unit tests for the Smart Fade transition planner and its beat source.
+
+Covers tasks.smart_fade_planner and the beat path of tasks.smart_fade_mix
+that feeds it, with the beat model and the AI provider stubbed out.
+
+Main Features:
+* The CASM decoder turns regular Beat This! logits into evenly spaced beats
+  and downbeats
+* Saved beat grids are reused without decoding; an unanalyzed track decodes
+* The audio gate rejects an alternative with a vocal cut or clipping even
+  when its levels are better
+* The AI may pick only among comparable mixes, and its status is reported
+* Candidate checks share one vocal read of the same window
+"""
+
+from concurrent.futures import Future
+import json
+
+import numpy as np
+
+from tasks import smart_fade_beats as beats, smart_fade_mix as mix, smart_fade_planner as planner
+
+
+def test_casm_decodes_existing_beat_this_logits(monkeypatch):
+    beat = np.full(601, -6.0)
+    beat[::25] = 5.0
+    downbeat = np.full_like(beat, -6.0)
+    downbeat[::100] = 5.0
+    monkeypatch.setattr(beats, 'logits', lambda *args: (beat, downbeat))
+    decoded = beats.events(None, beats.RATE)
+    assert np.allclose(np.diff(decoded['beats']), 0.5)
+    assert np.allclose(np.diff(decoded['downbeats']), 2.0)
+
+
+def test_casm_reuses_saved_grids_and_decodes_unanalyzed_tracks(monkeypatch):
+    beat = np.arange(0.0, 20.0, 0.5)
+    profile = {'seconds': 20, 'beats': beat, 'downbeats': beat[::4], 'tones': ['saved key']}
+    calls = []
+
+    def decode(*args):
+        calls.append(True)
+        return {'beats': beat, 'downbeats': beat[::4]}
+
+    monkeypatch.setattr(mix.smart_fade_cache, 'remember', lambda path, profile, measure: measure())
+    monkeypatch.setattr(beats, 'legacy_events', decode)
+    audio = np.zeros(mix.RATE * 22)
+    assert mix._rhythm('song', audio, 0, 20, analysis=profile)['source'] == 'stored_casm'
+    assert not calls
+    assert mix._rhythm('song', audio, 0, 20)['source'] == 'legacy_peaks'
+    assert calls == [True]
+
+
+def _result(error=1.0, cuts=0, overlap=0.1, peak=0.85):
+    return dict(type='beat_mix', start=12, duration=12, to={'start': 0}, info={'mix_quality': {
+        'level_error_db': error, 'level_dip_db': 3.0, 'phrase_cuts': cuts,
+        'vocal_overlap': overlap, 'peak': peak,
+    }})
+
+
+def test_audio_gate_rejects_vocal_cuts_and_clipping_even_with_better_levels():
+    before = _result()
+    assert not planner._safe(_result(error=0.2, cuts=1), before)
+    assert not planner._safe(_result(error=0.2, peak=1.01), before)
+    assert planner._safe(_result(error=0.2), before)
+
+
+def test_llm_can_choose_only_among_comparable_results(monkeypatch):
+    def reply(index):
+        value = Future()
+        value.set_result(index)
+        return value
+
+    options = {0: _result(error=1.0), 1: _result(error=1.2), 2: _result(error=2.0)}
+    monkeypatch.setattr(planner, '_start_advice', lambda choices: reply(1))
+    assert planner._choose(options, True) == (1, 'selected')
+    monkeypatch.setattr(planner, '_start_advice', lambda choices: reply(2))
+    assert planner._choose(options, True) == (0, 'unavailable')
+    assert planner._choose(options, False) == (0, 'disabled')
+
+
+def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
+    from tasks.ai import api
+
+    def generate(prompt, options, **kwargs):
+        instruction, payload = prompt.split('\n', 1)
+        assert 'seconds into the mix' in instruction
+        captured.extend(json.loads(payload))
+        return '2'
+
+    def render(path_out, path_in, plan, *, prepared, assess):
+        answer = _result(error=1.0 if plan['in_at'] == 0.0 else 1.2)
+        answer.update(start=plan['mix_at'], duration=plan['mix_seconds'],
+                      to={'start': plan['in_at'], 'continue_from': plan['resume_at']})
+        answer['info']['advice'] = {'deepest_dip_at_s': 6.5, 'vocal_overlap_windows_s': [[4.5, 5.0]]}
+        return answer
+
+    captured = []
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'OLLAMA')
+    monkeypatch.setattr(planner, 'AI_WAIT_SECONDS', 2.0)
+    monkeypatch.setattr(api, 'generate_text', generate)
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
+    plan = dict(mix._handoff('blend', 12.0, 0.0, 14.0, beat=0.5), phrase_cuts=0, vocal_overlap=0.1,
+                tempo_from=120, tempo_to=120, cues_in=[[0.0, 0.35], [2.0, 0.86]], cues_out=[[26.0, 0.7]],
+                ending='steady')
+    profiles = tuple(
+        {'seconds': 40.0, 'downbeats': list(range(0, 40, 2)), 'tones': [[note, 'major', 0.5]] * 12}
+        for note in ('C', 'G')
+    )
+
+    answer = planner.choose_transition(('a', 'b'), plan, None, profiles)
+
+    baseline, shorter, later_entry = captured
+    assert [choice['id'] for choice in captured] == [0, 1, 2]
+    assert [choice['incoming_cue_strength'] for choice in captured] == [0.35, 0.35, 0.86]
+    assert later_entry['beat_lock'] and later_entry['incoming_on_downbeat'] and later_entry['outgoing_on_downbeat']
+    assert later_entry['keys_in_overlap'] == ['C major', 'G major']
+    assert later_entry['key_wheel_distance'] == 1
+    assert later_entry['outgoing_end_cue_strength'] == 0.7
+    assert later_entry['outgoing_ending_shape'] == 'steady'
+    assert later_entry['deepest_dip_at_s'] == 6.5
+    assert later_entry['vocal_overlap_windows_s'] == [[4.5, 5.0]]
+    assert shorter['out'] == later_entry['out'] == 14.0 and baseline['out'] == 12.0
+    assert answer['to']['start'] == 2.0
+    assert answer['info']['planner']['ai'] == 'selected'
+    assert 'advice' not in answer['info']
+
+
+def test_candidate_checks_share_identical_vocal_windows(monkeypatch):
+    requested = []
+
+    def heard(path, start, duration):
+        requested.append((path, start, duration))
+
+    def clear_voice(path_out, path_in, plan, *, assess, hear):
+        hear(path_out, 10.0, 40.0)
+        return plan
+
+    monkeypatch.setattr(planner.voice, '_heard', heard)
+    monkeypatch.setattr(planner.voice, 'clear_voice', clear_voice)
+    monkeypatch.setattr(planner, 'transition', lambda *args, **kwargs: _result())
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('blend', 12.0, 0.0, 14.0, beat=0.5), phrase_cuts=0, vocal_overlap=0.1)
+
+    result = planner.choose_transition(('a', 'b'), plan, None, (None, None))
+
+    assert requested == [('a', 10.0, 40.0)]
+    assert result['info']['planner']['compared'] == 3

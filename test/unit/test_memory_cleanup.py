@@ -368,9 +368,8 @@ class TestAnalyzeAlbumMemoryCleanup:
 
 
 class TestIdleHeapTrim:
-    @pytest.fixture(autouse=True)
-    def _no_timer_thread_outlives_the_test(self):
-        yield
+    @staticmethod
+    def _stop_the_idle_timer():
         from tasks import memory_utils
 
         timer = getattr(memory_utils, '_IDLE_TRIM_TIMER', None)
@@ -381,6 +380,12 @@ class TestIdleHeapTrim:
         thread = getattr(timer, '_timer_thread', None)
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
+
+    @pytest.fixture(autouse=True)
+    def _no_timer_thread_outlives_the_test(self):
+        self._stop_the_idle_timer()
+        yield
+        self._stop_the_idle_timer()
 
     def _armed(self, monkeypatch, window):
         import config
@@ -728,9 +733,8 @@ class TestBackgroundContextsNeverStarveTheIdleTrim:
 
 
 class TestStatusPollsNeverStarveTheIdleTrim:
-    @pytest.fixture(autouse=True)
-    def _no_timer_thread_outlives_the_test(self):
-        yield
+    @staticmethod
+    def _stop_the_idle_timer():
         from tasks import memory_utils
 
         timer = getattr(memory_utils, '_IDLE_TRIM_TIMER', None)
@@ -741,6 +745,12 @@ class TestStatusPollsNeverStarveTheIdleTrim:
         thread = getattr(timer, '_timer_thread', None)
         if thread is not None and thread.is_alive():
             thread.join(timeout=3.0)
+
+    @pytest.fixture(autouse=True)
+    def _no_timer_thread_outlives_the_test(self):
+        self._stop_the_idle_timer()
+        yield
+        self._stop_the_idle_timer()
 
     def _counting(self, monkeypatch, window=60.0):
         import config

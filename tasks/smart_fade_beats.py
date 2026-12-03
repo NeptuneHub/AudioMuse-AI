@@ -6,10 +6,10 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Beats, downbeats and bar positions of one smart fade window.
+"""Beats, downbeats and bar positions for Smart Fade.
 
-tasks.smart_fade_mix asks it for each song's window (at most WINDOW_SECONDS)
-in the transition API. It runs the Beat This! small tracker (ISMIR 2024, code
+Library analysis runs overlapping windows across the song. The transition API
+can also run one window for a track without saved timestamps. Both use the Beat This! small tracker (ISMIR 2024, code
 and weights under the MIT licence) from beat_this_small.onnx
 (BEAT_THIS_MODEL_PATH, downloaded from the model release), exported by
 scripts/onnx_export/export_beat_this_to_onnx.py.
@@ -20,8 +20,8 @@ Main Features:
   slaney mel bands from 30 Hz to 11 kHz, log(1 + 1000 x). The window sits
   BORDER frames into the fixed 1500-frame input, padded with silence, as
   upstream's chunking does.
-* Peaks are logits above 0 that are the largest within +-PEAK_FRAMES frames,
-  adjacent frames merged; every downbeat moves to its nearest beat.
+* smart_fade_beat_decoder (CASM method) turns the activations into beat and
+  downbeat timestamps.
 * rhythm fits one regular grid through the beats, numbered by whole steps of
   the period so a missed or an extra beat keeps its place, with Huber weights,
   over the span where the mix can happen (the whole window when the span
@@ -33,17 +33,19 @@ Main Features:
   downbeat gaps and of the phase votes, and a bar length within BAR_TOLERANCE
   of four periods; otherwise it is None.
 * One CPU session capped at THREADS, created once and shared by the
-  planner's two threads. A missing or failing model raises BeatModelError, a
-  ValueError, so the caller plays the default crossfade, and it is logged
-  every time.
+  planner's two threads; track_events runs TRACK_WINDOWS windows at once (same
+  output). A missing or failing model raises BeatModelError, a ValueError, so
+  the caller plays the default crossfade, and it is logged every time.
 """
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 import config
+from tasks import smart_fade_beat_decoder
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +61,9 @@ FRAMES = 1500
 BORDER = 6
 USABLE_FRAMES = FRAMES - 2 * BORDER
 WINDOW_SECONDS = (USABLE_FRAMES - 1) * HOP / RATE
-PEAK_FRAMES = 3
 THREADS = 4
-VERSION = 'beat_this_small0_v1'
+TRACK_WINDOWS = 2
+VERSION = 'beat_this_casm_7f_v1'
 MIN_BEATS = 4
 MIN_FIT_BEATS = 12
 STEADY_SECONDS = 0.04
@@ -140,37 +142,60 @@ def logits(audio, rate):
     except BeatModelError:
         raise
     except Exception as exc:
-        logger.exception('Smart fade beat model failed on a window; this transition plays the default crossfade')
+        logger.exception('Smart fade beat model failed on a window; a transition plays the default crossfade, '
+                         'an analysis leaves the song for the next run')
         raise BeatModelError('The beat model failed.') from exc
     return beat[0, BORDER:BORDER + spect.shape[0]], downbeat[0, BORDER:BORDER + spect.shape[0]]
 
 
-def peaks(logit):
-    logit = np.asarray(logit, dtype=np.float64)
-    if not logit.size:
-        return np.zeros(0)
-    padded = np.pad(logit, PEAK_FRAMES, constant_values=-np.inf)
-    largest = np.lib.stride_tricks.sliding_window_view(padded, 2 * PEAK_FRAMES + 1).max(axis=1)
-    frames = np.flatnonzero((logit == largest) & (logit > 0.0))
-    merged, run = [], []
-    for frame in frames:
-        if run and frame - run[-1] > 1:
-            merged.append(float(np.mean(run)))
-            run = []
-        run.append(frame)
-    if run:
-        merged.append(float(np.mean(run)))
-    return np.asarray(merged)
-
-
 def events(audio, rate):
+    return _casm_from_logits(*logits(audio, rate))
+
+
+def legacy_events(audio, rate):
+    """The one-window peak picker used before catalogue beat analysis."""
     beat, downbeat = logits(audio, rate)
-    beats = peaks(beat) / FPS
-    downbeats = peaks(downbeat) / FPS
-    if beats.size and downbeats.size:
-        downbeats = np.unique(beats[np.abs(downbeats[:, None] - beats[None, :]).argmin(axis=1)])
-    strength = float(np.mean(1.0 / (1.0 + np.exp(-beat[np.round(beats * FPS).astype(int)])))) if beats.size else 0.0
-    return {'beats': beats, 'downbeats': downbeats, 'strength': strength}
+
+    def peaks(values):
+        if not values.size:
+            return np.empty(0)
+        windows = np.lib.stride_tricks.sliding_window_view(np.pad(values, 3, constant_values=-np.inf), 7)
+        frames = np.flatnonzero((values > 0.0) & (values == windows.max(axis=1)))
+        return np.asarray([group.mean() for group in np.split(frames, np.flatnonzero(np.diff(frames) > 1) + 1)
+                           if group.size]) / FPS
+
+    timestamps, downbeats = peaks(beat), peaks(downbeat)
+    if timestamps.size and downbeats.size:
+        downbeats = np.unique(timestamps[np.abs(downbeats[:, None] - timestamps).argmin(axis=1)])
+    return {'beats': timestamps, 'downbeats': downbeats}
+
+
+def _casm_from_logits(beat, downbeat):
+    try:
+        beats, downbeats = smart_fade_beat_decoder.decode(beat, downbeat, FPS)
+    except (ValueError, FloatingPointError) as exc:
+        logger.warning('Smart Fade CASM could not decode the beat activations', exc_info=True)
+        raise BeatModelError('CASM could not decode the beat activations.') from exc
+    return {'beats': beats, 'downbeats': downbeats}
+
+
+def track_events(audio, rate):
+    margin = round(2 * FPS)
+    step = USABLE_FRAMES - 2 * margin
+    count = int((audio.size - 1) * FPS / rate) + 1
+    windows = []
+    for frame in range(0, count, step):
+        left = max(0, frame - margin)
+        right = min(count, frame + step + margin)
+        start = round(left * rate / FPS)
+        end = min(audio.size, round(right * rate / FPS))
+        windows.append((audio[start:end], slice(frame - left, min(count, frame + step) - left)))
+    if not windows:
+        return _casm_from_logits(np.empty(0), np.empty(0))
+    with ThreadPoolExecutor(max_workers=TRACK_WINDOWS, thread_name_prefix='smart-fade-windows') as pool:
+        found = list(pool.map(lambda window: logits(window[0], rate), windows))
+    return _casm_from_logits(np.concatenate([beat[keep] for (beat, _), (_, keep) in zip(found, windows)]),
+                             np.concatenate([downbeat[keep] for (_, downbeat), (_, keep) in zip(found, windows)]))
 
 
 def _numbered(beats, period):

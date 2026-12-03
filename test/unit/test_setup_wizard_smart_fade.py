@@ -112,7 +112,9 @@ def test_the_switches_are_disabled_while_the_neural_fingerprint_is_off():
 
 def test_the_other_smart_fade_parameters_sit_in_the_panel_and_every_one_is_documented():
     source = _read('static', 'setup.js')
-    knobs = sorted(name for name in dir(config) if name.startswith('SMART_FADE_') and name not in FLAGS)
+    models = re.findall(r"'([A-Z_]+)'", re.search(r'var ML_MODEL_FLAGS = \[(.*?)\];', source).group(1))
+    assert 'SMART_FADE_ADVANCED' in models
+    knobs = sorted(name for name in dir(config) if name.startswith('SMART_FADE_') and name not in FLAGS and name not in models)
     tuning = re.findall(r"'([A-Z_]+)'", re.search(r'var SMART_FADE_TUNING = \[(.*?)\];', source, re.DOTALL).group(1))
     assert knobs and sorted(tuning) == knobs and len(tuning) == len(knobs)
     assert 'SMART_FADE_' not in _js_block(source, 'var ADVANCED_SECTIONS', 'var ADVANCED_OTHER_TITLE')

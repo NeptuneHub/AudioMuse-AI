@@ -100,6 +100,20 @@ def _click_audio(bpm, seconds, first=0.0, level=0.8, accent=None, bar=4):
     return audio
 
 
+def test_stored_beats_fit_the_local_grid_without_model_inference(monkeypatch):
+    def fail(audio):
+        pytest.fail('A current profile must bypass model inference')
+
+    monkeypatch.setattr(mix, '_events', fail)
+    beats = np.arange(0.125, 90, 0.5)
+    analysis = {'seconds': 90.0, 'beats': beats.tolist(), 'downbeats': beats[::4].tolist()}
+    result = mix._rhythm('unused', np.zeros(26 * mix.RATE), 36.0, 26.0, (1, 25), analysis=analysis)
+    assert result['tempo'] == pytest.approx(120.0)
+    assert result['steady']
+    assert result['grid'][0] == pytest.approx(0.125)
+    assert result['phase'] == 0
+
+
 def _accented(bpm, seconds, first, accent, bar=4):
     beat = 60.0 / bpm
     return np.array([first + k * beat for k in range(int((seconds - first) / beat) + 1) if (k - accent) % bar == 0])
@@ -140,9 +154,10 @@ def test_two_click_tracks_mix_on_the_beat_at_the_first_tempo(tmp_path):
     song_in = _clicks(tmp_path / 'b.wav', 122, 40.0, first=0.2)
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     assert sorted(plan) == [
-        'beat_seconds', 'confidence', 'cues_in', 'cues_out', 'ending', 'entry_bar', 'fade_seconds', 'in_at', 'mix_at', 'mix_seconds',
+        'beat_seconds', 'beat_source', 'confidence', 'cues_in', 'cues_out', 'ending', 'entry_bar', 'fade_seconds', 'in_at', 'mix_at', 'mix_seconds',
         'resume_at', 'stretch', 'style', 'swap_at', 'tempo_from', 'tempo_to',
     ]
+    assert plan['beat_source'] == ['legacy_peaks', 'legacy_peaks']
     assert plan['confidence'] == 'high'
     assert plan['style'] == 'blend'
     assert plan['beat_seconds'] == pytest.approx(0.5, abs=0.01)
@@ -679,6 +694,35 @@ def test_a_lock_takes_a_fuller_start_when_its_mix_dips_much_less(tmp_path, monke
     monkeypatch.setattr(mix, '_mix_floor', lambda ending, a_at, starting, b_at, seconds: 10.0 if b_at > first['in_at'] + 0.5 else 0.0)
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     assert plan['style'] == 'blend' and plan['in_at'] > first['in_at'] + 0.5
+
+
+def test_threaded_medians_match_scipy_for_any_kernel():
+    from scipy.ndimage import median_filter
+
+    magnitude = np.random.default_rng(7).random((70, 90)).astype(np.float32)
+    for kernel in (13, mix.HPSS_KERNEL):
+        harmonic, percussive = mix._medians(magnitude, kernel)
+        assert np.array_equal(harmonic, median_filter(magnitude, size=(1, kernel), mode='reflect'))
+        assert np.array_equal(percussive, median_filter(magnitude, size=(kernel, 1), mode='reflect'))
+
+
+def _key_choice(monkeypatch, keys_out, analysis=({'tones': []}, {'tones': []})):
+    from tasks import smart_fade_analysis
+
+    combos = [(0.0, 16, None, at, 8.0, 0) for at in sorted(keys_out)]
+    monkeypatch.setattr(mix, '_aligned_entry', lambda *args: 1.0)
+    monkeypatch.setattr(smart_fade_analysis, 'region_key',
+                        lambda profile, start, end: keys_out[start] if profile is analysis[0] else ['C', 'major'])
+    chosen, _aligned = mix._locked_choice(combos, None, None, 1.0, 0.5, None, 8.0, 0.0, 0.0, analysis=analysis)
+    return chosen[3]
+
+
+def test_a_stored_key_only_drops_a_lock_that_clearly_clashes_and_keeps_the_planner_order(monkeypatch):
+    assert _key_choice(monkeypatch, {0.0: ['F#', 'major'], 10.0: ['G', 'major'], 20.0: ['C', 'major']}) == 10.0
+    assert _key_choice(monkeypatch, {0.0: ['A', 'minor'], 10.0: ['C', 'major']}) == 0.0
+    assert _key_choice(monkeypatch, {0.0: None, 10.0: ['C', 'major']}) == 0.0
+    assert _key_choice(monkeypatch, {0.0: ['F#', 'major'], 10.0: ['E', 'major']}) == 0.0
+    assert _key_choice(monkeypatch, {0.0: ['F#', 'major'], 10.0: ['C', 'major']}, analysis=None) == 0.0
 
 
 def test_pickup_cues_enter_on_beat_3_or_4_against_the_same_beat_of_the_ending_song():

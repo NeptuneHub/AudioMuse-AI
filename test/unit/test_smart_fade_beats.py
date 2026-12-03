@@ -9,14 +9,15 @@
 """Beats, downbeats and bar positions of one smart fade window.
 
 Main Features:
-* Peaks are logits above zero that are the largest within PEAK_FRAMES, with
-  adjacent frames merged
+* CASM turns Beat This! activations into beat and downbeat timestamps
 * rhythm numbers beats by whole periods, so a missed or an extra beat keeps the
   tempo exact, and a Huber fit ignores one late beat; a wandering beat is not
   steady
 * The bar position comes from the downbeats inside the span only: four beats
   a bar at the voted phase, None for three beats a bar or scattered downbeats
 * A missing model raises BeatModelError, a ValueError, every time
+* backfill analyses and saves only songs still without a profile, cut songs
+  as incomplete, and logs and skips a song it cannot decode, analyse or save
 * The real beat_this_small.onnx finds the tempo and the bar of synthetic drum
   patterns (kick on 1 and 3, snare on 2 and 4, a chord change on 1) at every
   bar shift and at three tempos
@@ -31,14 +32,138 @@ import config
 from tasks import smart_fade_beats as beats
 
 
-def test_peaks_are_logits_above_zero_that_win_their_neighbourhood():
-    logit = np.full(40, -5.0)
-    logit[[5, 6]] = 2.0
-    logit[20] = 1.0
-    logit[22] = 0.5
-    logit[30] = -0.5
-    assert beats.peaks(logit).tolist() == [5.5, 20.0]
-    assert beats.peaks(np.zeros(0)).size == 0
+def test_full_track_inference_stitches_overlaps_without_missing_or_repeating_beats(monkeypatch):
+    length = int(65.5 * beats.RATE)
+    audio = np.arange(length, dtype=np.float32)
+    starts = []
+
+    def logits(segment, rate):
+        starts.append(segment[0] / rate)
+        first = round(segment[0] * beats.FPS / rate)
+        count = min(beats.USABLE_FRAMES, 1 + (segment.size - 1) // beats.HOP)
+        frames = np.arange(first, first + count)
+        return np.where(frames % 25 == 0, 2, -2), np.where(frames % 100 == 0, 2, -2)
+
+    monkeypatch.setattr(beats, 'logits', logits)
+    events = beats.track_events(audio, beats.RATE)
+    np.testing.assert_array_equal(events['beats'], np.arange(0, 65.5, 0.5))
+    np.testing.assert_array_equal(events['downbeats'], np.arange(0, 65.5, 2))
+    assert len(starts) == 3
+
+
+def test_tonal_windows_overlap_by_five_seconds_and_the_beat_model_runs_once(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    duration = 14
+    steps = 1 + (duration * analysis.RATE - analysis.CHROMA_FFT) // analysis.CHROMA_HOP
+    sums, tracked = [], []
+
+    def key(chroma):
+        sums.append(int(chroma[0]))
+        return ['C', 'major', 0.2]
+
+    def track(signal, rate):
+        tracked.append(signal.size)
+        return {'beats': np.array([0.0, 0.5]), 'downbeats': np.array([0.0])}
+
+    monkeypatch.setattr(analysis, '_chroma_frames', lambda audio: np.ones((12, steps), dtype=np.float32))
+    monkeypatch.setattr(analysis, '_tone', key)
+    monkeypatch.setattr(beats, 'track_events', track)
+    result = analysis.analyze(np.zeros(duration * analysis.RATE, dtype=np.float32), analysis.RATE)
+    assert tracked == [duration * analysis.RATE]
+    assert result['version'] == analysis.VERSION
+    assert result['summary']['bpm'] is None
+    assert result['beats'] == [0.0, 0.5] and result['downbeats'] == [0.0]
+    assert len(result['tones']) == 3
+    assert sums[0] == steps
+    centers = (np.arange(steps) * analysis.CHROMA_HOP + analysis.CHROMA_FFT / 2) / analysis.RATE
+    assert sums[-3:] == [int(((centers >= start) & (centers < start + 8)).sum()) for start in (0, 3, 6)]
+
+
+def test_chroma_batch_boundaries_preserve_the_same_pitch_frames(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    signal = np.random.default_rng(42).standard_normal(analysis.RATE).astype(np.float32)
+    expected = analysis._chroma_frames(signal)
+    monkeypatch.setattr(analysis, 'CHROMA_BATCH_FRAMES', 8)
+    np.testing.assert_allclose(analysis._chroma_frames(signal), expected, rtol=2e-6)
+
+
+def test_tonal_region_resolves_centers_on_the_correct_timeline():
+    from tasks import smart_fade_analysis as analysis
+
+    c_major, g_major = ['C', 'major', 0.2], ['G', 'major', 0.2]
+    profile = {'version': analysis.VERSION, 'seconds': 14.0, 'tones': [c_major, g_major, g_major]}
+    assert analysis.region_key(profile, 6.5, 8.5) == ['G', 'major']
+    assert analysis.region_key(profile, 3, 8) is None
+    assert analysis.region_key(profile, 12, 14) == ['G', 'major']
+    assert analysis.region_key(profile, 16, 20) is None
+
+
+def test_an_incomplete_song_stores_no_outro_key_nor_outro_tempo(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    duration = 120
+    steps = 1 + (duration * analysis.RATE - analysis.CHROMA_FFT) // analysis.CHROMA_HOP
+    monkeypatch.setattr(analysis, '_chroma_frames', lambda audio: np.ones((12, steps), dtype=np.float32))
+    monkeypatch.setattr(analysis, '_tone', lambda chroma: ['C', 'major', 0.2])
+    monkeypatch.setattr(beats, 'track_events', lambda signal, rate: {'beats': np.arange(0.0, 120.0, 0.5), 'downbeats': np.arange(0.0, 120.0, 2.0)})
+    audio = np.zeros(duration * analysis.RATE, dtype=np.float32)
+    full, cut = analysis.analyze(audio, analysis.RATE), analysis.analyze(audio, analysis.RATE, complete=False)
+    assert full['summary']['outro'] == ['C', 'major', 0.2] and full['summary']['outro_bpm'] == pytest.approx(120.0)
+    assert cut['summary']['outro'] is None and cut['summary']['outro_bpm'] is None
+    assert cut['summary']['intro'] == full['summary']['intro'] and cut['summary']['intro_bpm'] == full['summary']['intro_bpm']
+    assert cut['beats'] == full['beats'] and cut['tones'] == full['tones']
+
+
+def test_the_first_and_last_30_seconds_keep_their_own_tempo_and_a_short_unsteady_edge_has_none():
+    from tasks import smart_fade_analysis as analysis
+
+    beats = np.concatenate([np.arange(0.0, 60.0, 0.5), 60.0 + np.arange(0.0, 60.0, 0.6)])
+    tempos = analysis._edge_tempos(beats, 120.0)
+    assert tempos['intro_bpm'] == pytest.approx(120.0, abs=0.1)
+    assert tempos['outro_bpm'] == pytest.approx(100.0, abs=0.1)
+    assert analysis._edge_tempos(np.arange(0.0, 2.0, 0.5), 2.0) == {'intro_bpm': None, 'outro_bpm': None}
+
+
+def test_only_keys_far_apart_on_the_circle_of_fifths_clash_and_a_minor_counts_as_its_relative_major():
+    from tasks import smart_fade_analysis as analysis
+
+    c_major = ['C', 'major']
+    assert not analysis.clashes(c_major, ['A', 'minor'])
+    assert not analysis.clashes(c_major, ['G', 'major'])
+    assert not analysis.clashes(c_major, ['D', 'major'])
+    assert not analysis.clashes(c_major, ['C', 'minor'])
+    assert analysis.clashes(c_major, ['E', 'major'])
+    assert analysis.clashes(c_major, ['F#', 'major'])
+    assert analysis.clashes(['A', 'minor'], ['F#', 'major'])
+    assert not analysis.clashes(c_major, None) and not analysis.clashes(None, c_major)
+
+
+def test_with_smart_fade_advanced_off_nothing_is_analysed_nor_read_back(monkeypatch):
+    import config
+    import database
+    from tasks import neural_fingerprint
+    from tasks import smart_fade_analysis as analysis
+
+    monkeypatch.setattr(neural_fingerprint, 'is_enabled', lambda: True)
+    monkeypatch.setattr(analysis.os.path, 'isfile', lambda path: True)
+    monkeypatch.setattr(database, 'get_db', lambda: pytest.fail('switched off must not query the catalogue'))
+    monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', False)
+    assert not analysis.available()
+    assert analysis.stored(['a', 'b']) == {}
+    monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', True)
+    assert analysis.available()
+    monkeypatch.setattr(neural_fingerprint, 'is_enabled', lambda: False)
+    assert not analysis.available()
+
+
+def test_smart_fade_advanced_ships_off():
+    import os
+
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+    with open(os.path.join(root, 'config.py'), encoding='utf-8') as handle:
+        assert 'os.environ.get("SMART_FADE_ADVANCED", "false")' in handle.read()
 
 
 def test_a_missed_and_an_extra_beat_keep_the_tempo_exact():
@@ -151,3 +276,57 @@ def test_the_real_model_finds_the_tempo_and_the_bar_of_a_drum_pattern(bpm, phase
     assert result['steady']
     assert result['phase'] == (-phase) % 4
     assert result['grid'][0] == pytest.approx(0.3, abs=0.05)
+
+
+def test_backfill_analyses_and_saves_only_the_songs_still_without_a_profile(monkeypatch, caplog):
+    import logging
+
+    from tasks import smart_fade_analysis as analysis
+    from tasks.analysis import song
+
+    profile = {'version': analysis.VERSION, 'summary': {}}
+    decoded, saved, completes = [], [], []
+
+    def decode(path):
+        decoded.append(path)
+        if path == 'broken':
+            return None, None
+        return np.zeros(100, dtype=np.float32), 10
+
+    def analyze(audio, rate, complete):
+        completes.append(complete)
+        return profile
+
+    monkeypatch.setattr(config, 'AUDIO_LOAD_TIMEOUT', 5)
+    monkeypatch.setattr(analysis, 'stored', lambda ids: {'done': {'seconds': 1}})
+    monkeypatch.setattr(song, 'decode_audio_once', decode)
+    monkeypatch.setattr(analysis, 'analyze', analyze)
+    monkeypatch.setattr(analysis, 'persist', lambda item_id, found: saved.append(item_id) or item_id != 'orphan')
+    with caplog.at_level(logging.INFO):
+        found = analysis.backfill({'done': 'a', 'new': 'b', 'broken': 'broken', 'orphan': 'c'})
+    assert decoded == ['b', 'broken', 'c']
+    assert saved == ['new', 'orphan']
+    assert completes == [False, False]
+    assert found == {'done': {'seconds': 1}, 'new': profile}
+    assert 'could not decode broken' in caplog.text
+    assert 'analysed orphan now but did not save it' in caplog.text
+    assert 'analysed new now and saved its profile' in caplog.text
+
+
+def test_backfill_keeps_going_after_a_failed_analysis(monkeypatch, caplog):
+    from tasks import smart_fade_analysis as analysis
+    from tasks.analysis import song
+
+    monkeypatch.setattr(analysis, 'stored', lambda ids: {})
+    monkeypatch.setattr(song, 'decode_audio_once', lambda path: (np.zeros(10, dtype=np.float32), 10))
+
+    def analyze(audio, rate, complete):
+        if not hasattr(analyze, 'once'):
+            analyze.once = True
+            raise RuntimeError('boom')
+        raise beats.BeatModelError('model missing')
+
+    monkeypatch.setattr(analysis, 'analyze', analyze)
+    monkeypatch.setattr(analysis, 'persist', lambda *args: pytest.fail('nothing to save'))
+    assert analysis.backfill({'first': 'a', 'second': 'b'}) == {}
+    assert 'could not analyse first now' in caplog.text
