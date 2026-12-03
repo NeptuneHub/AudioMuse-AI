@@ -756,35 +756,52 @@ def test_play_refuses_a_song_outside_the_library_and_reports_a_failed_download(c
     assert client.get('/api/recording_search/play/42').status_code == 502 and seen['downloads'] == 2
 
 
-def test_transition_passes_stored_profiles_by_canonical_id(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize('covered, right', [(True, {'seconds': 230}), (False, None), (False, {'seconds': 4})])
+def test_transition_reuses_covered_profiles_and_runs_acoustic_checks(client, monkeypatch, tmp_path, covered, right):
     import app_server_context
-    from tasks import commons, smart_fade_analysis, smart_fade_levels, smart_fade_mix, smart_fade_voice
+    from tasks import commons, smart_fade_analysis, smart_fade_levels, smart_fade_mix, smart_fade_planner, smart_fade_voice
 
     import config
 
     _fake_media(monkeypatch, tmp_path, b'audio')
     monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', True)
+    monkeypatch.setattr(config, 'SMART_FADE_DJUSTIFY', True)
     monkeypatch.setattr(app_server_context, 'resolve_input_item_ids', lambda ids: {item_id: f'fp_{item_id}' for item_id in ids})
     monkeypatch.setattr(commons, 'fetch_track_metadata_map', lambda ids: {item_id: {} for item_id in ids})
-    left = {'beats': [1.0, 1.5]}
+    left = {'seconds': 210}
     seen = []
 
     def stored(ids):
         assert ids == ['fp_42', 'fp_43']
-        return {'fp_42': left}
+        return {'fp_42': left, 'fp_43': right} if right else {'fp_42': left}
 
-    def plan(*args, analysis):
-        seen.append(analysis)
+    def plan(*args, **kwargs):
+        seen.append(('plan', kwargs))
         return {'style': 'fade'}
+
+    def clear_voice(*args, **kwargs):
+        seen.append(('voice', kwargs))
+        return args[-1]
+
+    def choose_transition(paths, plan, prepared, analysis):
+        assert all(os.path.isfile(path) for path in paths)
+        assert prepared == ['measured', 'measured'] and analysis == (left, right)
+        return {'mix': 'djustify'}
 
     monkeypatch.setattr(smart_fade_analysis, 'stored', stored)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', plan)
-    monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: None)
-    monkeypatch.setattr(smart_fade_levels, 'transition', lambda *args, **kwargs: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda *args: args[-1])
+    monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: 'measured')
+    monkeypatch.setattr(smart_fade_levels, 'transition', lambda *args, **kwargs: {'mix': 'original'})
+    monkeypatch.setattr(smart_fade_planner, 'choose_transition', choose_transition)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', clear_voice)
     response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=5')
     assert response.status_code == 200
-    assert seen == [(left, None)]
+    if covered:
+        assert seen == [('plan', {'analysis': (left, right)}), ('voice', {'assess': True})]
+        assert response.get_json() == {'mix': 'djustify'}
+    else:
+        assert seen == [('plan', {}), ('voice', {})]
+        assert response.get_json() == {'mix': 'original'}
 
 
 def test_transition_with_smart_fade_advanced_off_plans_as_before_without_stored_profiles(client, monkeypatch, tmp_path):

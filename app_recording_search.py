@@ -883,8 +883,10 @@ def recording_search_transition_api():
             ids = [canonical.get(item_id, item_id) for item_id in (from_id, to_id)]
             profiles = stored(ids)
             analysis = tuple(profiles.get(item_id) for item_id in ids)
-            options = {'analysis': analysis} if any(analysis) else {}
-            assess = {'assess': True} if config.SMART_FADE_DJUSTIFY else {}
+            covered = (all(analysis) and out_seconds <= analysis[0]['seconds'] + 0.1
+                       and in_seconds < analysis[1]['seconds'])
+            options = {'analysis': analysis} if covered else {}
+            assess = {'assess': True} if covered and config.SMART_FADE_DJUSTIFY else {}
             with switches, ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-levels') as pool:
                 measured = [pool.submit(prepare_song, path) for path in paths]
                 try:

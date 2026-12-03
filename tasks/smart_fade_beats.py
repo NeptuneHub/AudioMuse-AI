@@ -152,6 +152,24 @@ def events(audio, rate):
     return _casm_from_logits(*logits(audio, rate))
 
 
+def legacy_events(audio, rate):
+    """The one-window peak picker used before catalogue beat analysis."""
+    beat, downbeat = logits(audio, rate)
+
+    def peaks(values):
+        if not values.size:
+            return np.empty(0)
+        windows = np.lib.stride_tricks.sliding_window_view(np.pad(values, 3, constant_values=-np.inf), 7)
+        frames = np.flatnonzero((values > 0.0) & (values == windows.max(axis=1)))
+        return np.asarray([group.mean() for group in np.split(frames, np.flatnonzero(np.diff(frames) > 1) + 1)
+                           if group.size]) / FPS
+
+    timestamps, downbeats = peaks(beat), peaks(downbeat)
+    if timestamps.size and downbeats.size:
+        downbeats = np.unique(timestamps[np.abs(downbeats[:, None] - timestamps).argmin(axis=1)])
+    return {'beats': timestamps, 'downbeats': downbeats}
+
+
 def _casm_from_logits(beat, downbeat):
     try:
         beats, downbeats = smart_fade_beat_decoder.decode(beat, downbeat, FPS)

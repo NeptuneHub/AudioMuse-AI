@@ -28,11 +28,11 @@ def test_casm_reuses_saved_grids_and_decodes_unanalyzed_tracks(monkeypatch):
         return {'beats': beat, 'downbeats': beat[::4]}
 
     monkeypatch.setattr(mix.smart_fade_cache, 'remember', lambda path, profile, measure: measure())
-    monkeypatch.setattr(beats, 'events', decode)
-    audio = np.zeros(mix.RATE * 20)
+    monkeypatch.setattr(beats, 'legacy_events', decode)
+    audio = np.zeros(mix.RATE * 22)
     assert mix._rhythm('song', audio, 0, 20, analysis=profile)['source'] == 'stored_casm'
     assert not calls
-    assert mix._rhythm('song', audio, 0, 20)['source'] == 'casm'
+    assert mix._rhythm('song', audio, 0, 20)['source'] == 'legacy_peaks'
     assert calls == [True]
 
 
@@ -62,3 +62,25 @@ def test_llm_can_choose_only_among_comparable_results(monkeypatch):
     monkeypatch.setattr(planner, '_start_advice', lambda choices: reply(2))
     assert planner._choose(options, True) == (0, 'unavailable')
     assert planner._choose(options, False) == (0, 'disabled')
+
+
+def test_candidate_checks_share_identical_vocal_windows(monkeypatch):
+    requested = []
+
+    def heard(path, start, duration):
+        requested.append((path, start, duration))
+
+    def clear_voice(path_out, path_in, plan, *, assess, hear):
+        hear(path_out, 10.0, 40.0)
+        return plan
+
+    monkeypatch.setattr(planner.voice, '_heard', heard)
+    monkeypatch.setattr(planner.voice, 'clear_voice', clear_voice)
+    monkeypatch.setattr(planner, 'transition', lambda *args, **kwargs: _result())
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('blend', 12.0, 0.0, 14.0, beat=0.5), phrase_cuts=0, vocal_overlap=0.1)
+
+    result = planner.choose_transition(('a', 'b'), plan, None, (None, None))
+
+    assert requested == [('a', 10.0, 40.0)]
+    assert result['info']['planner']['compared'] == 3

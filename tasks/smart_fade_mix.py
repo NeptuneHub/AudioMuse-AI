@@ -310,12 +310,12 @@ def _confidence(ending, mix_at, starting, in_at, seconds, in_seconds, locked):
 
 
 def _events(audio):
-    return smart_fade_beats.events(audio, RATE)
+    return smart_fade_beats.legacy_events(audio, RATE)
 
 
 def _rhythm(path, audio, start, seconds, span=None, analysis=None):
     end = start + audio.size / RATE
-    if analysis is not None and end <= analysis['seconds'] + 0.02:
+    if analysis is not None:
         beats = np.asarray(analysis['beats'])
         downbeats = np.asarray(analysis['downbeats'])
         return dict(smart_fade_beats.rhythm(
@@ -323,9 +323,9 @@ def _rhythm(path, audio, start, seconds, span=None, analysis=None):
             downbeats[(downbeats >= start) & (downbeats < end)] - start,
             span,
         ), source='stored_casm')
-    profile = ('rhythm', smart_fade_beats.VERSION, round(float(start), 3), round(float(seconds), 3))
+    profile = ('legacy_rhythm', round(float(start), 3), round(float(seconds), 3))
     found = smart_fade_cache.remember(path, profile, lambda: _events(audio))
-    return dict(smart_fade_beats.rhythm(found['beats'], found['downbeats'], span), source='casm')
+    return dict(smart_fade_beats.rhythm(found['beats'], found['downbeats'], span), source='legacy_peaks')
 
 
 def _stretch_rate(tempo_out, tempo_in, limit=MAX_LOCK_CENTS):

@@ -447,7 +447,7 @@ def _assessed(plan, ending, starting):
     return dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts)
 
 
-def _moved(path_out, path_in, plan, assess=False):
+def _moved(path_out, path_in, plan, assess=False, hear=None):
     step_out, step_in = _steps(plan)
     look = max(0.0, plan['mix_at'] - config.SMART_FADE_SEARCH_SECONDS)
     incoming_limit = max(0.0, config.SMART_FADE_ENTRY_LIMIT_SECONDS)
@@ -455,9 +455,10 @@ def _moved(path_out, path_in, plan, assess=False):
     look = min([look] + [option['mix_at'] for option in alternatives])
     incoming_end = max([plan['resume_at'], incoming_limit + plan['mix_seconds']]
                        + [option['resume_at'] for option in alternatives])
+    read = hear if hear is not None else _heard
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-voice') as pool:
-        ending = pool.submit(_heard, path_out, look, plan['mix_at'] + plan['mix_seconds'] + TAIL_READ_SECONDS - look)
-        starting = pool.submit(_heard, path_in, 0.0, incoming_end + 3.0)
+        ending = pool.submit(read, path_out, look, plan['mix_at'] + plan['mix_seconds'] + TAIL_READ_SECONDS - look)
+        starting = pool.submit(read, path_in, 0.0, incoming_end + 3.0)
         ending, starting = ending.result(), starting.result()
     if ending['bounds'] is None or starting['bounds'] is None:
         raise ValueError('No audible room for a crossfade.')
@@ -512,20 +513,27 @@ def _moved(path_out, path_in, plan, assess=False):
     out_weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     in_weights = np.maximum(0.05, np.sin(np.pi / 2 * share) ** 2)
     central = np.sin(np.pi * share) ** 2
-    outgoing_cost = {float(at): _energy_cost(ending, at + seconds * share, out_weights) for at in outgoing}
-    incoming_cost = {float(at): _energy_cost(starting, at + source_seconds * share, in_weights) for at in incoming}
+    incoming_points = incoming[:, None] + source_seconds * share
+    incoming_activity = _activity(starting, incoming_points)
+    incoming_cost = np.array([_energy_cost(starting, points, in_weights) for points in incoming_points])
+    incoming_move = np.abs(incoming - min(plan['in_at'], incoming_limit))
+    incoming_cue = np.array([_cue_bonus(cues_in, entry) for entry in incoming])
+    incoming_cut = np.array([_phrase_cut(starting, entry, -PHRASE_GAP_SECONDS) for entry in incoming])
 
-    def score(pair):
-        at, entry = pair
-        simultaneous = _activity(ending, at + seconds * share) & _activity(starting, entry + source_seconds * share)
-        clash = float(np.average(simultaneous, weights=central))
-        displacement = abs(at + seconds - original_end) + abs(entry - min(plan['in_at'], incoming_limit))
-        trim = max(0.0, original_end - at - seconds) + entry
-        cue = CUE_WEIGHT * (_cue_bonus(cues_out, at + seconds) + _cue_bonus(cues_in, entry))
-        cut = PHRASE_CUT_COST * (_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) + _phrase_cut(starting, entry, -PHRASE_GAP_SECONDS))
-        return 3.0 * (outgoing_cost[at] + incoming_cost[entry]) + 3.0 * clash + 0.12 * displacement + 0.025 * trim - cue + cut
+    def best_entry(at):
+        points = at + seconds * share
+        out_cost = _energy_cost(ending, points, out_weights)
+        simultaneous = _activity(ending, points) & incoming_activity
+        clash = np.average(simultaneous, axis=1, weights=central)
+        displacement = abs(at + seconds - original_end) + incoming_move
+        trim = max(0.0, original_end - at - seconds) + incoming
+        cue = CUE_WEIGHT * (_cue_bonus(cues_out, at + seconds) + incoming_cue)
+        cut = PHRASE_CUT_COST * (_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) + incoming_cut)
+        costs = 3.0 * (out_cost + incoming_cost) + 3.0 * clash + 0.12 * displacement + 0.025 * trim - cue + cut
+        best = int(costs.argmin())
+        return (costs[best], float(at), float(incoming[best]))
 
-    at, entry = min(((float(a), float(b)) for a in outgoing for b in incoming), key=score)
+    _, at, entry = min(map(best_entry, outgoing), key=lambda row: row[0])
     if locked and any(abs(value - anchor - round((value - anchor) / step) * step) > 0.001
                       for value, anchor, step in ((at, plan['mix_at'], step_out), (entry, plan['in_at'], step_in))):
         locked = False
@@ -598,8 +606,8 @@ def _clear_handoff(ending, starting, option):
     return not (outgoing & incoming).any()
 
 
-def clear_voice(path_out, path_in, plan, assess=False):
+def clear_voice(path_out, path_in, plan, assess=False, hear=None):
     try:
-        return _moved(path_out, path_in, plan, assess=assess)
+        return _moved(path_out, path_in, plan, assess=assess, hear=hear)
     except Exception as exc:
         raise ValueError('The songs could not be checked for an audible crossfade.') from exc

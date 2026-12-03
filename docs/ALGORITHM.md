@@ -4226,16 +4226,18 @@ the end of its file and the next song starts right after.
   the beat and downbeat tracker used by library analysis and the online
   fallback. Set it in the environment. The Transition API can fit grids
   from stored timestamps even when the model file is unavailable.
-- CASM decodes Beat This! logits for both catalogue analysis and transition
-  windows. With advanced analysis enabled, Smart Fade reads BPM and key from
-  the CASM profile and uses local CASM inference until the profile is ready.
+- CASM decodes Beat This! logits during catalogue analysis. With profiles
+  covering both requested cues, the Transition API reuses their beat grids
+  and keys. If either profile is unavailable for those cues, it runs the
+  original planner with short-window beat tracking. Both paths download and
+  inspect audio for vocals, loudness and EQ.
 - `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
   with up to two shorter mixes, measuring the combined audio after EQ and
   fades. An alternative must pass checks for vocal cuts, overlapping vocals,
   clipping, key compatibility and loudness. If an AI provider is configured,
-  it can choose among acoustically comparable mixes from their measurements.
-  Audio and lyrics stay local, and slow or invalid replies leave the decision
-  with the acoustic planner.
+  it has up to 350 ms to choose among acoustically comparable mixes from their
+  measurements. DJustify and AI advice run on the saved-profile path. Audio
+  and lyrics stay local.
 - `SMART_FADE_BEAT_MIX_ENABLED`, `SMART_FADE_BEAT_RISE_ENABLED`,
   `SMART_FADE_PERCUSSION_MIX_ENABLED`, `SMART_FADE_EQ_BLEND_ENABLED`,
   `SMART_FADE_FILTER_RISE_ENABLED` and `SMART_FADE_VOCAL_HANDOFF_ENABLED`

@@ -12,16 +12,18 @@ plans. It receives timings and musical measurements, never audio or lyrics.
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextvars import copy_context
+from functools import lru_cache
 from threading import BoundedSemaphore
 
 import config
 from . import smart_fade_mix as mix
 from .smart_fade_analysis import clashes, region_key
 from .smart_fade_levels import transition
-from .smart_fade_voice import clear_voice
+from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
-AI_WAIT_SECONDS = 1.5
+AI_WAIT_SECONDS = 0.35
 _ai_slots = BoundedSemaphore(2)
 _ai_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-ai')
 
@@ -50,12 +52,16 @@ def _timing(plan):
     return (plan['style'], *(round(plan[key], 2) for key in ('mix_at', 'in_at', 'mix_seconds', 'resume_at')))
 
 
+def _safe_voice(candidate, baseline):
+    return (candidate['phrase_cuts'] <= baseline['phrase_cuts']
+            and round(candidate['vocal_overlap'], 4) <= round(baseline['vocal_overlap'], 4) + 0.025)
+
+
 def _safe(result, baseline):
     info, old_info = result['info'], baseline['info']
     quality, old = info['mix_quality'], old_info['mix_quality']
-    return (quality['phrase_cuts'] <= old['phrase_cuts']
+    return (_safe_voice(quality, old)
             and quality['peak'] <= max(1.0, old['peak'])
-            and quality['vocal_overlap'] <= old['vocal_overlap'] + 0.025
             and (not info.get('beat_rejection') or bool(old_info.get('beat_rejection')))
             and quality['level_error_db'] <= old['level_error_db'] + 0.35
             and quality['level_dip_db'] <= old['level_dip_db'] + 1.0)
@@ -130,26 +136,37 @@ def _choose(rendered, use_ai):
 
 
 def choose_transition(paths, plan, prepared, analysis):
-    baseline = transition(*paths, plan, prepared=prepared, assess=True)
-    rendered = {0: baseline}
     seen = {_timing(plan)}
-    for number, variant in enumerate(_alternatives(plan), 1):
+    pending = {}
+    hear = lru_cache(maxsize=4)(voice._heard)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
+        original = pool.submit(copy_context().run, transition, *paths, plan, prepared=prepared, assess=True)
+        for number, variant in enumerate(_alternatives(plan), 1):
+            try:
+                candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear)
+                timing = _timing(candidate)
+                if timing in seen:
+                    continue
+                seen.add(timing)
+                if candidate['mix_at'] + candidate['mix_seconds'] < plan['mix_at'] + plan['mix_seconds'] - 0.5:
+                    continue
+                if plan.get('beat_seconds') and not candidate.get('beat_seconds'):
+                    continue
+                if not _safe_voice(candidate, plan) or (candidate.get('beat_rejection') and not plan.get('beat_rejection')):
+                    continue
+                if all(analysis) and clashes(
+                    region_key(analysis[0], candidate['mix_at'], candidate['mix_at'] + candidate['mix_seconds']),
+                    region_key(analysis[1], candidate['in_at'], candidate['resume_at']),
+                ):
+                    continue
+                pending[number] = pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
+            except ValueError:
+                continue
+    baseline = original.result()
+    rendered = {0: baseline}
+    for number, future in pending.items():
         try:
-            candidate = clear_voice(*paths, variant, assess=True)
-            timing = _timing(candidate)
-            if timing in seen:
-                continue
-            seen.add(timing)
-            if candidate['mix_at'] + candidate['mix_seconds'] < plan['mix_at'] + plan['mix_seconds'] - 0.5:
-                continue
-            if plan.get('beat_seconds') and not candidate.get('beat_seconds'):
-                continue
-            if all(analysis) and clashes(
-                region_key(analysis[0], candidate['mix_at'], candidate['mix_at'] + candidate['mix_seconds']),
-                region_key(analysis[1], candidate['in_at'], candidate['resume_at']),
-            ):
-                continue
-            result = transition(*paths, candidate, prepared=prepared, assess=True)
+            result = future.result()
         except ValueError:
             continue
         if _safe(result, baseline):
