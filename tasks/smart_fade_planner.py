@@ -1,12 +1,27 @@
 # AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
 # Copyright (C) 2025 NeptuneHub
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
 """Compare finished transition plans using the acoustic checks of Smart Fade.
 
 Inspired by DJustify (arXiv:2610.33434). The current transition is always a
 candidate. An optional LLM can advise on the choice among acoustically viable
 plans. It receives timings and musical measurements, never audio or lyrics.
+
+Main Features:
+* choose_transition renders the original plan and up to two shorter ones (one
+  bar shorter on a beat grid), skipping a repeat timing, a lost beat grid, a
+  new vocal cut or overlap, and a key clash in the saved profiles.
+* An alternative stays only if it is no worse than the original on vocal cuts,
+  overlap, clipping, beat rejection, level error and level dip (_safe); the
+  best is ranked by phrase cuts, then a level and overlap cost.
+* With an AI provider, mixes within 0.4 of the best cost may go to the model,
+  which has AI_WAIT_SECONDS to answer; busy, timeout or an unknown id keep the
+  best. info.planner records what was compared and the AI outcome.
 """
 
 import json

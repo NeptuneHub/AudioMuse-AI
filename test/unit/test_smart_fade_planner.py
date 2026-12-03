@@ -1,4 +1,25 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
 # SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Unit tests for the Smart Fade transition planner and its beat source.
+
+Covers tasks.smart_fade_planner and the beat path of tasks.smart_fade_mix
+that feeds it, with the beat model and the AI provider stubbed out.
+
+Main Features:
+* The CASM decoder turns regular Beat This! logits into evenly spaced beats
+  and downbeats
+* Saved beat grids are reused without decoding; an unanalyzed track decodes
+* The audio gate rejects an alternative with a vocal cut or clipping even
+  when its levels are better
+* The AI may pick only among comparable mixes, and its status is reported
+* Candidate checks share one vocal read of the same window
+"""
 
 from concurrent.futures import Future
 
