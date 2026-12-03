@@ -448,7 +448,6 @@ def _assessed(plan, ending, starting):
     assessed = dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts)
     if ending['spans'] is not None and starting['spans'] is not None:
         edges = np.flatnonzero(np.diff(simultaneous, prepend=False, append=False))
-        # Estimate edges between samples and keep the four longest windows for the prompt.
         windows = np.clip((edges - 0.5) / (share.size - 1), 0.0, 1.0).reshape(-1, 2)
         longest = sorted(windows, key=lambda span: span[0] - span[1])[:4]
         assessed['vocal_overlap_windows'] = sorted(longest, key=lambda span: span[0])

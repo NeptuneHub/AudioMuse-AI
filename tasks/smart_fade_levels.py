@@ -667,7 +667,6 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
         }
         advice = {'deepest_dip_at_s': round(float(points[deepest]), 2) if dip_db > 0 else None}
         if 'vocal_overlap_windows' in plan:
-            # Voice checks sample by track progress. Map it to the rendered mix clock.
             times = beat_times if beat_times is not None else (0.0, seconds)
             progress = np.linspace(0.0, 1.0, len(times))
             advice['vocal_overlap_windows_s'] = [
