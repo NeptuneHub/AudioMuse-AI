@@ -17,10 +17,9 @@ identifies a phone recording from any part of a song.
 
 Main Features:
 * decode_clip streams the upload (bytes or a file-like object) to a temporary
-  file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying so a big
-  file never sits in RAM, decodes whatever container PyAV understands (the
-  browser's webm/opus recording, mp3, flac, m4a, a video's sound track)
-  through the analysis loader at the clip's native rate, and cuts it to
+  file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying (never
+  all in RAM), decodes any container PyAV reads (webm/opus, mp3, flac, m4a, a
+  video's sound) through the analysis loader at the native rate, cuts it to
   RECORDING_SEARCH_MAX_CLIP_SECONDS; the loader stops at AUDIO_LOAD_TIMEOUT s.
 * normalize_level brings the clip to RECORDING_SEARCH_TARGET_LEVEL_DB RMS,
   refusing a silent clip, and the level before the gain is reported with the
@@ -40,7 +39,8 @@ Main Features:
   margin so the count holds. No audio is decoded and no model runs.
 * smart_fade_order: one path by end/start match, outro/intro BPM,
   intensity, sound, key (30 s edges, no silence) or a kept order; a window
-  by a fingerprint change (_FADE_BOUNDARY_WEIGHT) wins a near tie
+  by a fingerprint change wins a near tie. A pair lacking two current
+  profiles keeps the old flat score.tempo penalty and no key
 * warmup_recording_models maps the index if Flask has not, preloads the encoder
   and arms the idle timer (every search re-arms it) that frees the session and
   the cell cache after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
@@ -59,7 +59,7 @@ from tasks.idle_unload import IdleUnloadTimer
 from tasks.memory_utils import release_memory_to_os
 from tasks.search_shaping import name_key_for
 from tasks.smart_fade_analysis import wheel
-from tasks.smart_fade_mix import EDGE_SECONDS, MAX_LOCK_CENTS, OCTAVES
+from tasks.smart_fade_mix import EDGE_SECONDS, MAX_LOCK_CENTS, OCTAVES, tempos_match
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +212,7 @@ _FADE_SILENCE_COSINE = 0.95
 _FADE_BOUNDARY_ROWS = 4
 _FADE_BOUNDARY_WEIGHT = 0.02
 _FADE_SEGMENT_ROWS = 2
+_FADE_TEMPO_PENALTY = 0.5
 _FADE_TEMPO_WEIGHT = 1.75
 _FADE_SPREAD_RANGE = (0.06, 0.11)
 _FADE_INTENSITY_WEIGHT = 0.04
@@ -343,14 +344,23 @@ def _stored_tempos(item_ids):
     cur = get_db().cursor()
     try:
         cur.execute(
-            "SELECT item_id, CASE WHEN NOT %s THEN tempo "
-            "WHEN smart_fade_analysis->>'version' = %s THEN (smart_fade_analysis->'summary'->>'bpm')::real END "
+
+            "SELECT item_id, COALESCE(CASE WHEN %s AND smart_fade_analysis->>'version' = %s "
+            "THEN (smart_fade_analysis->'summary'->>'bpm')::real END, tempo) "
             "FROM score WHERE item_id = ANY(%s)",
             (config.SMART_FADE_ADVANCED, VERSION, list(dict.fromkeys(item_ids))),
         )
         return dict(cur.fetchall())
     finally:
         cur.close()
+
+
+def _tempo_penalty(tempos):
+    values = np.array([float(tempo or 0.0) for tempo in tempos])
+    known = values > 0.0
+    values = np.where(known, values, 1.0)
+    clash = ~tempos_match(values[:, None], values[None, :]) & known[:, None] & known[None, :]
+    return _FADE_TEMPO_PENALTY * clash.astype(np.float32)
 
 
 def _fade_spread(best):
@@ -581,11 +591,12 @@ def smart_fade_order(edges, tempos=None, keep_order=False, traits=None):
     profiles = [_fade_profile(edges[index]) for index in usable]
     best, outro_at, intro_at = _pair_matrix(profiles)
     intensity = _intensity(known_traits, known_tempos)
+    analyzed = np.array([bool((trait or {}).get('tonal')) for trait in known_traits])
     musical = (_FADE_TEMPO_WEIGHT * _tempo_matrix(*_edge_tempos(known_traits, known_tempos))
                + _FADE_KEY_WEIGHT * _harmonic_matrix(known_traits))
     score = (
         best
-        + _fade_spread(best) * musical
+        + np.where(analyzed[:, None] & analyzed[None, :], _fade_spread(best) * musical, -_tempo_penalty(known_tempos))
         - _FADE_INTENSITY_WEIGHT * np.abs(intensity[:, None] - intensity[None, :])
         + _FADE_SOUND_WEIGHT * _sound_matrix(known_traits)
     )

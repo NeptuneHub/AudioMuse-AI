@@ -349,6 +349,10 @@ def _order(songs, tempos=None, traits=None):
     return [index for index, _fade in rsm.smart_fade_order(_edges(*songs), tempos, traits=traits)]
 
 
+def _profiled(tempos):
+    return [{'tonal': {'bpm': tempo}} for tempo in tempos]
+
+
 def test_smart_fade_breaks_a_close_fingerprint_match_on_the_stored_tempo(monkeypatch):
     monkeypatch.setattr(rsm, '_FADE_INTENSITY_WEIGHT', 0.0)
     rng = np.random.default_rng(11)
@@ -357,10 +361,24 @@ def test_smart_fade_breaks_a_close_fingerprint_match_on_the_stored_tempo(monkeyp
     assert _order(close) == [0, 1, 2]
     assert _order(close, [120.0, 150.0, 123.0]) == [0, 2, 1]
     assert _order(close, [120.0, 150.0, 246.0]) == [0, 2, 1]
-    assert _order(close, [120.0, None, 123.0]) == [0, 2, 1], 'a measured match beats an unknown tempo'
-    assert _order(close, [120.0, None, 150.0]) == [0, 1, 2], 'an unknown tempo beats a measured mismatch'
-    assert _order(close, [120.0, 0.0, 150.0]) == [0, 1, 2]
+    assert _order(close, [120.0, None, 123.0]) == [0, 1, 2], 'without profiles an unknown tempo is no clash'
+    assert _order(close, [120.0, 0.0, 123.0]) == [0, 1, 2]
     assert _order(distant, [120.0, 150.0, 123.0]) == [0, 1, 2]
+    tempos = [120.0, None, 123.0]
+    assert _order(close, tempos, _profiled(tempos)) == [0, 2, 1], 'with profiles a measured match beats an unknown tempo'
+    tempos = [120.0, None, 150.0]
+    assert _order(close, tempos, _profiled(tempos)) == [0, 1, 2], 'an unknown tempo beats a measured mismatch'
+
+
+def test_a_pair_without_two_profiles_scores_tempo_as_before_and_ignores_the_key():
+    rng = np.random.default_rng(16)
+    close = _rivals(rng, 0.995)
+    keys = [{'key': key, 'scale': 'major'} for key in ('C', 'F#', 'C')]
+    assert _order(close, [120.0, 120.0, 120.0], keys) == _order(close, [120.0, 120.0, 120.0]) == [0, 1, 2]
+    one = [keys[0], dict(keys[1], tonal={'bpm': 120.0}), keys[2]]
+    assert _order(close, [120.0, 120.0, 120.0], one) == [0, 1, 2], 'one profile is not a profiled pair'
+    both = [dict(keys[0], tonal={'bpm': 120.0}), keys[1], dict(keys[2], tonal={'bpm': 120.0})]
+    assert _order(close, [120.0, 120.0, 120.0], both) == [0, 2, 1], 'a profiled pair keeps the key and tempo balance'
 
 
 def test_smart_fade_breaks_a_close_match_on_the_intensity_step_and_the_musicnn_sound():
@@ -381,7 +399,7 @@ def test_smart_fade_prefers_compatible_keys_for_a_close_match():
     rng = np.random.default_rng(16)
     close = _rivals(rng, 0.995)
     distant = _rivals(rng, 0.3)
-    traits = [{'key': key, 'scale': 'major'} for key in ('C', 'F#', 'C')]
+    traits = [{'key': key, 'scale': 'major', 'tonal': {'bpm': 120.0}} for key in ('C', 'F#', 'C')]
     assert _order(close) == [0, 1, 2]
     assert _order(close, [120.0, 120.0, 120.0], traits) == [0, 2, 1]
     assert _order(distant, [120.0, 120.0, 120.0], traits) == [0, 1, 2]
