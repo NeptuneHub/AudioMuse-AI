@@ -4226,11 +4226,14 @@ the end of its file and the next song starts right after.
   the beat and downbeat tracker used by library analysis and the online
   fallback. Set it in the environment. The Transition API can fit grids
   from stored timestamps even when the model file is unavailable.
-- CASM decodes Beat This! logits during catalogue analysis. With profiles
-  covering both requested cues, the Transition API reuses their beat grids
-  and keys. If either profile is unavailable for those cues, it runs the
-  original planner with short-window beat tracking. Both paths download and
-  inspect audio for vocals, loudness and EQ.
+- CASM decodes Beat This! logits during catalogue analysis. A song of the
+  transition without a current profile is analysed the same way on the
+  spot, one song at a time, and saved, so the next transition and order
+  read it too. With profiles covering both requested cues, the Transition
+  API reuses their beat grids and keys. If either profile is unavailable
+  for those cues, it runs the original planner with short-window beat
+  tracking. Both paths download and inspect audio for vocals, loudness
+  and EQ.
 - `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
   with up to two shorter mixes, measuring the combined audio after EQ and
   fades. An alternative must pass checks for vocal cuts, overlapping vocals,

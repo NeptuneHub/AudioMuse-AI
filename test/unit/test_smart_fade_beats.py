@@ -16,6 +16,8 @@ Main Features:
 * The bar position comes from the downbeats inside the span only: four beats
   a bar at the voted phase, None for three beats a bar or scattered downbeats
 * A missing model raises BeatModelError, a ValueError, every time
+* backfill analyses and saves only songs still without a profile, cut songs
+  as incomplete, and logs and skips a song it cannot decode, analyse or save
 * The real beat_this_small.onnx finds the tempo and the bar of synthetic drum
   patterns (kick on 1 and 3, snare on 2 and 4, a chord change on 1) at every
   bar shift and at three tempos
@@ -274,3 +276,57 @@ def test_the_real_model_finds_the_tempo_and_the_bar_of_a_drum_pattern(bpm, phase
     assert result['steady']
     assert result['phase'] == (-phase) % 4
     assert result['grid'][0] == pytest.approx(0.3, abs=0.05)
+
+
+def test_backfill_analyses_and_saves_only_the_songs_still_without_a_profile(monkeypatch, caplog):
+    import logging
+
+    from tasks import smart_fade_analysis as analysis
+    from tasks.analysis import song
+
+    profile = {'version': analysis.VERSION, 'summary': {}}
+    decoded, saved, completes = [], [], []
+
+    def decode(path):
+        decoded.append(path)
+        if path == 'broken':
+            return None, None
+        return np.zeros(100, dtype=np.float32), 10
+
+    def analyze(audio, rate, complete):
+        completes.append(complete)
+        return profile
+
+    monkeypatch.setattr(config, 'AUDIO_LOAD_TIMEOUT', 5)
+    monkeypatch.setattr(analysis, 'stored', lambda ids: {'done': {'seconds': 1}})
+    monkeypatch.setattr(song, 'decode_audio_once', decode)
+    monkeypatch.setattr(analysis, 'analyze', analyze)
+    monkeypatch.setattr(analysis, 'persist', lambda item_id, found: saved.append(item_id) or item_id != 'orphan')
+    with caplog.at_level(logging.INFO):
+        found = analysis.backfill({'done': 'a', 'new': 'b', 'broken': 'broken', 'orphan': 'c'})
+    assert decoded == ['b', 'broken', 'c']
+    assert saved == ['new', 'orphan']
+    assert completes == [False, False]
+    assert found == {'done': {'seconds': 1}, 'new': profile}
+    assert 'could not decode broken' in caplog.text
+    assert 'analysed orphan now but did not save it' in caplog.text
+    assert 'analysed new now and saved its profile' in caplog.text
+
+
+def test_backfill_keeps_going_after_a_failed_analysis(monkeypatch, caplog):
+    from tasks import smart_fade_analysis as analysis
+    from tasks.analysis import song
+
+    monkeypatch.setattr(analysis, 'stored', lambda ids: {})
+    monkeypatch.setattr(song, 'decode_audio_once', lambda path: (np.zeros(10, dtype=np.float32), 10))
+
+    def analyze(audio, rate, complete):
+        if not hasattr(analyze, 'once'):
+            analyze.once = True
+            raise RuntimeError('boom')
+        raise beats.BeatModelError('model missing')
+
+    monkeypatch.setattr(analysis, 'analyze', analyze)
+    monkeypatch.setattr(analysis, 'persist', lambda *args: pytest.fail('nothing to save'))
+    assert analysis.backfill({'first': 'a', 'second': 'b'}) == {}
+    assert 'could not analyse first now' in caplog.text

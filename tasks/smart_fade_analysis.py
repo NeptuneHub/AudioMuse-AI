@@ -10,8 +10,9 @@
 
 Library analysis (tasks/analysis/album.py) runs it once per song when
 SMART_FADE_ADVANCED is on and saves the result in score.smart_fade_analysis.
-The transition API and the Smart Fade order read it back; a song without it,
-or every song while the switch is off, keeps the song-wide tempo and key and
+The transition API and the Smart Fade order read it back; the transition API
+also builds a missing one on the fly (backfill). Every song while the switch
+is off, or one that cannot be analysed, keeps the song-wide tempo and key and
 the online beat tracker.
 
 Main Features:
@@ -22,11 +23,15 @@ Main Features:
   a song cut at AUDIO_LOAD_TIMEOUT stores no outro key nor outro BPM
 * The analysis plans a song by whether it has a profile (IS NOT NULL), so it
   never reads one back; a new VERSION needs the column cleared
+* backfill() decodes, analyses and saves the transition's songs that lack a
+  current profile, exactly as the analysis does, one song at a time (lock)
 * clashes() tells a beat lock whose overlapping keys sit far apart on the
   circle of fifths, a minor key counted as its relative major
 """
 
+import logging
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -34,6 +39,9 @@ import numpy as np
 import config
 from . import smart_fade_beats
 from .smart_fade_mix import EDGE_SECONDS, _medians
+
+logger = logging.getLogger(__name__)
+_backfill_lock = threading.Lock()
 
 VERSION = smart_fade_beats.VERSION
 RATE = smart_fade_beats.RATE
@@ -234,3 +242,31 @@ def stored(item_ids):
         cur.execute("SELECT item_id, smart_fade_analysis FROM score WHERE item_id = ANY(%s) "
                     "AND smart_fade_analysis->>'version' = %s", (list(item_ids), VERSION))
         return dict(cur)
+
+
+def backfill(songs):
+    from .analysis.song import decode_audio_once
+
+    with _backfill_lock:
+        found = stored(list(songs))
+        for item_id, path in songs.items():
+            if item_id in found:
+                continue
+            try:
+                audio, rate = decode_audio_once(path)
+                if audio is None:
+                    logger.warning('Smart Fade could not decode %s to analyse it now; it keeps the song-wide values', item_id)
+                    continue
+                complete = not config.AUDIO_LOAD_TIMEOUT or len(audio) / rate < config.AUDIO_LOAD_TIMEOUT - 1
+                profile = analyze(audio, rate, complete=complete)
+            except smart_fade_beats.BeatModelError:
+                continue
+            except Exception:
+                logger.exception('Smart Fade could not analyse %s now; it keeps the song-wide values', item_id)
+                continue
+            if not persist(item_id, profile):
+                logger.warning('Smart Fade analysed %s now but did not save it: no score row', item_id)
+                continue
+            logger.info('Smart Fade analysed %s now and saved its profile', item_id)
+            found[item_id] = profile
+    return found

@@ -837,7 +837,7 @@ def recording_search_transition_api():
         description: The media server did not deliver a song.
     """
     started = perf_counter()
-    from tasks.smart_fade_analysis import stored
+    from tasks.smart_fade_analysis import available, backfill, stored
     from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
     from tasks.smart_fade_mix import plan_transition, release, switched_on
     from tasks.smart_fade_voice import clear_voice
@@ -882,6 +882,11 @@ def recording_search_transition_api():
         try:
             ids = [canonical.get(item_id, item_id) for item_id in (from_id, to_id)]
             profiles = stored(ids)
+            missing = {item_id: path for item_id, path in zip(ids, paths) if item_id not in profiles}
+            if missing and available():
+                profiles.update(backfill(missing))
+                timings['backfill'] = (perf_counter() - fetched) * 1000.0
+                fetched = perf_counter()
             analysis = tuple(profiles.get(item_id) for item_id in ids)
             covered = (all(analysis) and out_seconds <= analysis[0]['seconds'] + 0.1
                        and in_seconds < analysis[1]['seconds'])
