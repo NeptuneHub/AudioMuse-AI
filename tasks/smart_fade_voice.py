@@ -441,10 +441,18 @@ def _assessed(plan, ending, starting):
     finish = plan['mix_at'] + plan['mix_seconds']
     outgoing = _activity(ending, plan['mix_at'] + share * plan['mix_seconds'])
     incoming = _activity(starting, np.linspace(plan['in_at'], plan['resume_at'], len(share)))
-    vocal_overlap = float(np.average(outgoing & incoming, weights=np.sin(np.pi * share) ** 2))
+    simultaneous = outgoing & incoming
+    vocal_overlap = float(np.average(simultaneous, weights=np.sin(np.pi * share) ** 2))
     cuts = int(_phrase_cut(ending, finish, PHRASE_GAP_SECONDS))
     cuts += int(_phrase_cut(starting, plan['in_at'], -PHRASE_GAP_SECONDS))
-    return dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts)
+    assessed = dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts)
+    if ending['spans'] is not None and starting['spans'] is not None:
+        edges = np.flatnonzero(np.diff(simultaneous, prepend=False, append=False))
+        # Estimate edges between samples and keep the four longest windows for the prompt.
+        windows = np.clip((edges - 0.5) / (share.size - 1), 0.0, 1.0).reshape(-1, 2)
+        longest = sorted(windows, key=lambda span: span[0] - span[1])[:4]
+        assessed['vocal_overlap_windows'] = sorted(longest, key=lambda span: span[0])
+    return assessed
 
 
 def _moved(path_out, path_in, plan, assess=False, hear=None):

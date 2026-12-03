@@ -26,6 +26,7 @@ Main Features:
 
 import json
 import logging
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextvars import copy_context
 from functools import lru_cache
@@ -33,7 +34,8 @@ from threading import BoundedSemaphore
 
 import config
 from . import smart_fade_mix as mix
-from .smart_fade_analysis import clashes, region_key
+from .smart_fade_analysis import clashes, region_key, wheel_steps
+from .smart_fade_beats import STEADY_SECONDS
 from .smart_fade_levels import transition
 from . import smart_fade_voice as voice
 
@@ -88,6 +90,36 @@ def _rank(answer):
     return quality['phrase_cuts'], round(cost, 3)
 
 
+def _on_downbeat(profile, at):
+    downbeats = profile.get('downbeats', ()) if profile else ()
+    if not len(downbeats) or not 0.0 <= at <= profile['seconds']:
+        return None
+    index = bisect_left(downbeats, at)
+    return any(abs(at - beat) <= STEADY_SECONDS for beat in downbeats[max(0, index - 1):index + 1])
+
+
+def _cue_context(answer, plan, analysis):
+    out_start, in_start = answer['start'], answer['to']['start']
+    out_end = plan['mix_at'] + plan['mix_seconds']
+    out_profile, in_profile = analysis
+    out_key = region_key(out_profile, out_start, out_end) if out_profile else None
+    in_key = region_key(in_profile, in_start, answer['to']['continue_from']) if in_profile else None
+    return {
+        'outgoing_end': round(out_end, 4),
+        'beat_lock': (plan['style'] in mix.LOCKED_STYLES and bool(plan.get('beat_seconds'))
+                      and not plan.get('beat_rejection')),
+        'tempo_from_bpm': plan.get('tempo_from'),
+        'tempo_to_bpm': plan.get('tempo_to'),
+        'outgoing_on_downbeat': _on_downbeat(out_profile, out_start),
+        'incoming_on_downbeat': _on_downbeat(in_profile, in_start),
+        'outgoing_end_cue_strength': round(voice._cue_bonus(plan.get('cues_out'), out_end), 3),
+        'incoming_cue_strength': round(voice._cue_bonus(plan.get('cues_in'), in_start), 3),
+        'outgoing_ending_shape': plan.get('ending'),
+        'keys_in_overlap': [' '.join(key) if key else None for key in (out_key, in_key)],
+        'key_wheel_distance': wheel_steps(out_key, in_key),
+    }
+
+
 def _ai_prompt(choices):
     from .ai.api import generate_text
 
@@ -100,9 +132,13 @@ def _ai_prompt(choices):
         'gemini_model': config.GEMINI_MODEL_NAME, 'mistral_key': config.MISTRAL_API_KEY,
         'mistral_model': config.MISTRAL_MODEL_NAME,
     }
-    prompt = ('Choose the most natural transition between these two songs. Favor complete vocal phrases, '
-              'steady loudness, and a musically effective cue. A tracked beat grid is valuable. '
-              'The data are measurements from a local render. Reply with only the integer id.\n'
+    prompt = ('Choose the most natural transition between these two songs. The candidates passed local checks. '
+              'Favor complete vocal phrases, steady loudness, and musically effective cues. '
+              'Consider when vocals overlap and when the deepest loudness dip occurs, especially near the middle. '
+              'Vocal overlap windows and dip times are seconds into the mix. Cue strengths range from 0 to 1 '
+              'and account for distance to a detected musical boundary. Favor confirmed beat alignment and '
+              'nearby keys on the harmonic wheel. Null indicates no measurement or no dip. '
+              'Reply with only the integer id.\n'
               + json.dumps(choices, separators=(',', ':')))
     response = generate_text(prompt, options, skip_delay=True, temperature=0.0, max_tokens=8)
     try:
@@ -123,7 +159,7 @@ def _start_advice(choices):
     return future
 
 
-def _choose(rendered, use_ai):
+def _choose(rendered, use_ai, *, plans=None, analysis=(None, None)):
     winner = min(rendered, key=lambda number: _rank(rendered[number]))
     cuts, cost = _rank(rendered[winner])
     if not use_ai:
@@ -134,9 +170,12 @@ def _choose(rendered, use_ai):
         if answer_cuts == cuts and answer_cost <= cost + 0.4:
             comparable[number] = dict(id=number, style=answer['type'], out=answer['start'],
                                       duration=answer['duration'], incoming=answer['to']['start'],
-                                      **answer['info']['mix_quality'])
+                                      **answer['info']['mix_quality'], **answer['info'].get('advice', {}))
     if len(comparable) < 2:
         return winner, 'no_comparable_mix'
+    if plans is not None:
+        for number, payload in comparable.items():
+            payload.update(_cue_context(rendered[number], plans[number], analysis))
     advice = _start_advice(list(comparable.values()))
     if advice is None:
         return winner, 'busy'
@@ -152,6 +191,7 @@ def _choose(rendered, use_ai):
 
 def choose_transition(paths, plan, prepared, analysis):
     seen = {_timing(plan)}
+    plans = {0: plan}
     pending = {}
     hear = lru_cache(maxsize=4)(voice._heard)
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
@@ -175,6 +215,7 @@ def choose_transition(paths, plan, prepared, analysis):
                 ):
                     continue
                 pending[number] = pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
+                plans[number] = candidate
             except ValueError:
                 continue
     baseline = original.result()
@@ -186,8 +227,10 @@ def choose_transition(paths, plan, prepared, analysis):
             continue
         if _safe(result, baseline):
             rendered[number] = result
-    winner, ai_status = _choose(rendered, config.AI_MODEL_PROVIDER not in ('', 'NONE'))
+    winner, ai_status = _choose(rendered, config.AI_MODEL_PROVIDER not in ('', 'NONE'),
+                                plans=plans, analysis=analysis)
     answer = rendered[winner]
+    answer['info'].pop('advice', None)
     answer['info']['planner'] = {
         'compared': len(seen), 'viable': len(rendered), 'alternative': winner != 0, 'ai': ai_status,
         'original_quality': baseline['info']['mix_quality'],

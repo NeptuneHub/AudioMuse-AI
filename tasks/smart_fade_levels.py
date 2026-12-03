@@ -655,13 +655,25 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
         level = 10 * np.log10(np.maximum(floor, _block_energy(ap + bp, zero, points)))
         anchors = np.maximum(floor, [before * gain_a ** 2, after * gain_b ** 2])
         reference = np.interp(points, (0.0, seconds), 10 * np.log10(anchors))
+        error = reference - level
+        deepest = int(np.argmax(error))
+        dip_db = round(float(max(0.0, error[deepest])), 3)
         answer['info']['mix_quality'] = {
-            'level_error_db': round(float(np.mean(np.abs(level - reference))), 3),
-            'level_dip_db': round(float(max(0.0, np.max(reference - level))), 3),
+            'level_error_db': round(float(np.mean(np.abs(error))), 3),
+            'level_dip_db': dip_db,
             'peak': round(float(np.max(np.abs(rendered), initial=0.0)), 4),
             'phrase_cuts': plan['phrase_cuts'],
             'vocal_overlap': round(plan['vocal_overlap'], 4),
         }
+        advice = {'deepest_dip_at_s': round(float(points[deepest]), 2) if dip_db > 0 else None}
+        if 'vocal_overlap_windows' in plan:
+            # Voice checks sample by track progress. Map it to the rendered mix clock.
+            times = beat_times if beat_times is not None else (0.0, seconds)
+            progress = np.linspace(0.0, 1.0, len(times))
+            advice['vocal_overlap_windows_s'] = [
+                _rounded(np.interp(span, progress, times), 2) for span in plan['vocal_overlap_windows']
+            ]
+        answer['info']['advice'] = advice
     return answer
 
 

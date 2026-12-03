@@ -22,6 +22,7 @@ Main Features:
 """
 
 from concurrent.futures import Future
+import json
 
 import numpy as np
 
@@ -83,6 +84,54 @@ def test_llm_can_choose_only_among_comparable_results(monkeypatch):
     monkeypatch.setattr(planner, '_start_advice', lambda choices: reply(2))
     assert planner._choose(options, True) == (0, 'unavailable')
     assert planner._choose(options, False) == (0, 'disabled')
+
+
+def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
+    from tasks.ai import api
+
+    def generate(prompt, options, **kwargs):
+        instruction, payload = prompt.split('\n', 1)
+        assert 'seconds into the mix' in instruction
+        captured.extend(json.loads(payload))
+        return '2'
+
+    def render(path_out, path_in, plan, *, prepared, assess):
+        answer = _result(error=1.0 if plan['in_at'] == 0.0 else 1.2)
+        answer.update(start=plan['mix_at'], duration=plan['mix_seconds'],
+                      to={'start': plan['in_at'], 'continue_from': plan['resume_at']})
+        answer['info']['advice'] = {'deepest_dip_at_s': 6.5, 'vocal_overlap_windows_s': [[4.5, 5.0]]}
+        return answer
+
+    captured = []
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'OLLAMA')
+    monkeypatch.setattr(planner, 'AI_WAIT_SECONDS', 2.0)
+    monkeypatch.setattr(api, 'generate_text', generate)
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
+    plan = dict(mix._handoff('blend', 12.0, 0.0, 14.0, beat=0.5), phrase_cuts=0, vocal_overlap=0.1,
+                tempo_from=120, tempo_to=120, cues_in=[[0.0, 0.35], [2.0, 0.86]], cues_out=[[26.0, 0.7]],
+                ending='steady')
+    profiles = tuple(
+        {'seconds': 40.0, 'downbeats': list(range(0, 40, 2)), 'tones': [[note, 'major', 0.5]] * 12}
+        for note in ('C', 'G')
+    )
+
+    answer = planner.choose_transition(('a', 'b'), plan, None, profiles)
+
+    baseline, shorter, later_entry = captured
+    assert [choice['id'] for choice in captured] == [0, 1, 2]
+    assert [choice['incoming_cue_strength'] for choice in captured] == [0.35, 0.35, 0.86]
+    assert later_entry['beat_lock'] and later_entry['incoming_on_downbeat'] and later_entry['outgoing_on_downbeat']
+    assert later_entry['keys_in_overlap'] == ['C major', 'G major']
+    assert later_entry['key_wheel_distance'] == 1
+    assert later_entry['outgoing_end_cue_strength'] == 0.7
+    assert later_entry['outgoing_ending_shape'] == 'steady'
+    assert later_entry['deepest_dip_at_s'] == 6.5
+    assert later_entry['vocal_overlap_windows_s'] == [[4.5, 5.0]]
+    assert shorter['out'] == later_entry['out'] == 14.0 and baseline['out'] == 12.0
+    assert answer['to']['start'] == 2.0
+    assert answer['info']['planner']['ai'] == 'selected'
+    assert 'advice' not in answer['info']
 
 
 def test_candidate_checks_share_identical_vocal_windows(monkeypatch):

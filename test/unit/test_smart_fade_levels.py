@@ -52,6 +52,7 @@ import threading
 
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_mix as mix
+from tasks import smart_fade_voice as voice
 from test.unit.conftest import smart_fade_click_events
 
 
@@ -382,13 +383,23 @@ def test_a_percussion_mix_plays_executable_curves_on_the_original_audio(tmp_path
     plan = dict(mix._handoff('percussion_mix', 3.0, 1.0, 10.0, 120 / 124, 0.5),
                 tempo_from=120, tempo_to=124, confidence='high', beat_rejection='beat_tracking',
                 selection_reason='percussion_mix')
+    plan = voice._assessed(plan, {'at': 0.0, 'spans': [(5.5, 8.0)]},
+                           {'at': 0.0, 'spans': [(0.0, 20.0)]})
 
-    answer = levels.transition(outgoing, incoming, plan)
+    answer = levels.transition(outgoing, incoming, plan, assess=True)
 
     assert answer['type'] == 'percussion_mix' and answer['to']['highpass_hz'] is None
     assert 'lowpass_hz' not in answer['from'] and 'delay' not in answer['to']
     assert min(answer['from']['bass_db']) < -15 and min(answer['to']['bass_db']) < -15
+    advice = answer['info'].pop('advice')
+    quality = answer['info'].pop('mix_quality')
     _assert_executable(plan, answer)
+    assert quality['level_dip_db'] > 0
+    assert 0.0 <= advice['deepest_dip_at_s'] <= answer['duration']
+    window, = advice['vocal_overlap_windows_s']
+    _, _, lead, _, _ = levels.time_maps(plan)
+    assert lead(window[0]) == pytest.approx(5.5, abs=0.07)
+    assert lead(window[1]) == pytest.approx(8.0, abs=0.07)
 
 
 def test_beatless_crossfade_catches_a_late_energy_dip_without_changing_cues(tmp_path, monkeypatch):
