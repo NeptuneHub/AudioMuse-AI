@@ -806,6 +806,45 @@ def test_transition_reuses_covered_profiles_and_runs_acoustic_checks(client, mon
         assert response.get_json() == {'mix': 'original'}
 
 
+@pytest.mark.parametrize('provider', ['NONE', ''])
+def test_transition_returns_the_local_winner_without_an_ai_provider(client, monkeypatch, tmp_path, provider):
+    import app_server_context
+    import config
+    from tasks import commons, smart_fade_analysis, smart_fade_levels, smart_fade_mix, smart_fade_planner, smart_fade_voice
+
+    _fake_media(monkeypatch, tmp_path, b'audio')
+    monkeypatch.setattr(config, 'AI_MODEL_PROVIDER', provider)
+    monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', True)
+    monkeypatch.setattr(config, 'SMART_FADE_DJUSTIFY', True)
+    monkeypatch.setattr(app_server_context, 'resolve_input_item_ids', lambda ids: {})
+    monkeypatch.setattr(commons, 'fetch_track_metadata_map', lambda ids: {item_id: {} for item_id in ids})
+    monkeypatch.setattr(smart_fade_analysis, 'stored',
+                        lambda ids: {item_id: {'seconds': 230, 'tones': []} for item_id in ids})
+    plan = dict(smart_fade_mix._handoff('blend', 186.0, 5.0, 14.0, beat=0.5),
+                phrase_cuts=0, vocal_overlap=0.0)
+    monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args, **kwargs: plan.copy())
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, candidate, **kwargs: candidate)
+    monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: None)
+    monkeypatch.setattr(smart_fade_planner, '_start_advice', lambda choices: pytest.fail('AI provider is disabled'))
+
+    def render(path_out, path_in, candidate, *, prepared, assess):
+        assert assess
+        error = 0.7 if candidate['in_at'] == 7.0 else 1.0
+        return {
+            'type': 'beat_mix', 'start': candidate['mix_at'], 'duration': candidate['mix_seconds'],
+            'to': {'start': candidate['in_at']},
+            'info': {'mix_quality': {'level_error_db': error, 'level_dip_db': 0.2, 'peak': 0.8,
+                                     'phrase_cuts': 0, 'vocal_overlap': 0.0}},
+        }
+
+    monkeypatch.setattr(smart_fade_planner, 'transition', render)
+    response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=5')
+    assert response.status_code == 200
+    assert response.get_json() == {
+        'type': 'beat_mix', 'start': 188.0, 'duration': 12.0, 'to': {'start': 7.0}, 'info': {},
+    }
+
+
 @pytest.mark.parametrize('ready', [True, False])
 def test_transition_analyses_a_song_without_a_profile_on_the_fly_and_plans_with_it(client, monkeypatch, tmp_path, ready):
     import app_server_context
