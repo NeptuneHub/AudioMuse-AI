@@ -49,6 +49,7 @@ Main Features:
 import importlib.util
 import io
 import json
+import logging
 import os
 import sys
 import threading
@@ -860,6 +861,39 @@ def test_transition_with_smart_fade_advanced_off_plans_as_before_without_stored_
     response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=5')
     assert response.status_code == 200
     assert seen == [{}]
+
+
+@pytest.mark.parametrize('djustify', [True, False])
+def test_transition_answer_keeps_the_main_info_keys_and_logs_the_planner_diagnostics(client, monkeypatch, tmp_path, caplog, djustify):
+    import app_server_context
+    import config
+    from tasks import commons, smart_fade_analysis, smart_fade_levels, smart_fade_mix, smart_fade_planner, smart_fade_voice
+
+    _fake_media(monkeypatch, tmp_path, b'audio')
+    monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', True)
+    monkeypatch.setattr(config, 'SMART_FADE_DJUSTIFY', djustify)
+    monkeypatch.setattr(app_server_context, 'resolve_input_item_ids', lambda ids: {})
+    monkeypatch.setattr(commons, 'fetch_track_metadata_map', lambda ids: {item_id: {} for item_id in ids})
+    profiles = {'42': {'seconds': 210}, '43': {'seconds': 230}}
+    diagnostics = {'beat_source': ['stored_casm', 'stored_casm'], 'mix_quality': {'peak': 0.9},
+                   'planner': {'compared': 2, 'ai': 'disabled'}}
+
+    def mixed(*args, **kwargs):
+        return {'type': 'beat_mix', 'info': dict(diagnostics, selection_reason='beat_mix', tempo_from=120.0)}
+
+    monkeypatch.setattr(smart_fade_analysis, 'stored', lambda ids: profiles)
+    monkeypatch.setattr(smart_fade_analysis, 'available', lambda: False)
+    monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args, **kwargs: {'style': 'fade'})
+    monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: None)
+    monkeypatch.setattr(smart_fade_levels, 'transition', mixed)
+    monkeypatch.setattr(smart_fade_planner, 'choose_transition', mixed)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda *args, **kwargs: args[-1])
+    with caplog.at_level(logging.INFO, logger='app_recording_search'):
+        response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=5')
+    assert response.status_code == 200
+    assert response.get_json() == {'type': 'beat_mix', 'info': {'selection_reason': 'beat_mix', 'tempo_from': 120.0}}
+    logged = [record.getMessage() for record in caplog.records if 'transition diagnostics' in record.getMessage()]
+    assert len(logged) == 1 and all(key in logged[0] for key in diagnostics)
 
 
 def test_transition_answers_what_to_play_in_order_and_a_pair_without_a_beat_gets_the_crossfade(client, monkeypatch, tmp_path):

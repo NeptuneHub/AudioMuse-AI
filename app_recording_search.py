@@ -926,10 +926,23 @@ def recording_search_transition_api():
     finally:
         release(paths)
         shutil.rmtree(folder, ignore_errors=True)
-    response = Response(json.dumps(answer), mimetype='application/json')
+    response = Response(json.dumps(_without_internal_info(answer)), mimetype='application/json')
     timings['total'] = (perf_counter() - started) * 1000.0
     response.headers['Server-Timing'] = ', '.join(f'{name};dur={value:.2f}' for name, value in timings.items())
     return response
+
+
+_INTERNAL_INFO_KEYS = ('beat_source', 'mix_quality', 'planner')
+
+
+def _without_internal_info(answer):
+    info = answer.get('info')
+    if not isinstance(info, dict):
+        return answer
+    internal = {key: info.pop(key) for key in _INTERNAL_INFO_KEYS if key in info}
+    if internal:
+        logger.info('Smart fade transition diagnostics: %s', json.dumps(internal, separators=(',', ':')))
+    return answer
 
 
 def _planned_without_lock(paths, out_seconds, in_seconds, lost, *, assess=False, **options):
