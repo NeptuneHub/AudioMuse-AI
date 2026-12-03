@@ -20,8 +20,8 @@ Main Features:
   slaney mel bands from 30 Hz to 11 kHz, log(1 + 1000 x). The window sits
   BORDER frames into the fixed 1500-frame input, padded with silence, as
   upstream's chunking does.
-* Peaks are logits above 0 that are the largest within +-PEAK_FRAMES frames,
-  adjacent frames merged; every downbeat moves to its nearest beat.
+* smart_fade_beat_decoder (CASM method) turns the activations into beat and
+  downbeat timestamps.
 * rhythm fits one regular grid through the beats, numbered by whole steps of
   the period so a missed or an extra beat keeps its place, with Huber weights,
   over the span where the mix can happen (the whole window when the span
@@ -45,6 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import config
+from tasks import smart_fade_beat_decoder
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +61,9 @@ FRAMES = 1500
 BORDER = 6
 USABLE_FRAMES = FRAMES - 2 * BORDER
 WINDOW_SECONDS = (USABLE_FRAMES - 1) * HOP / RATE
-PEAK_FRAMES = 3
 THREADS = 4
 TRACK_WINDOWS = 2
-VERSION ='beat_this_small0_v1'
+VERSION = 'beat_this_casm_7f_v1'
 MIN_BEATS = 4
 MIN_FIT_BEATS = 12
 STEADY_SECONDS = 0.04
@@ -148,36 +148,17 @@ def logits(audio, rate):
     return beat[0, BORDER:BORDER + spect.shape[0]], downbeat[0, BORDER:BORDER + spect.shape[0]]
 
 
-def peaks(logit):
-    logit = np.asarray(logit, dtype=np.float64)
-    if not logit.size:
-        return np.zeros(0)
-    padded = np.pad(logit, PEAK_FRAMES, constant_values=-np.inf)
-    largest = np.lib.stride_tricks.sliding_window_view(padded, 2 * PEAK_FRAMES + 1).max(axis=1)
-    frames = np.flatnonzero((logit == largest) & (logit > 0.0))
-    merged, run = [], []
-    for frame in frames:
-        if run and frame - run[-1] > 1:
-            merged.append(float(np.mean(run)))
-            run = []
-        run.append(frame)
-    if run:
-        merged.append(float(np.mean(run)))
-    return np.asarray(merged)
-
-
 def events(audio, rate):
-    beat, downbeat = logits(audio, rate)
-    return _events_from_logits(beat, downbeat)
+    return _casm_from_logits(*logits(audio, rate))
 
 
-def _events_from_logits(beat, downbeat):
-    beats = peaks(beat) / FPS
-    downbeats = peaks(downbeat) / FPS
-    if beats.size and downbeats.size:
-        downbeats = np.unique(beats[np.abs(downbeats[:, None] - beats[None, :]).argmin(axis=1)])
-    strength = float(np.mean(1.0 / (1.0 + np.exp(-beat[np.round(beats * FPS).astype(int)])))) if beats.size else 0.0
-    return {'beats': beats, 'downbeats': downbeats, 'strength': strength}
+def _casm_from_logits(beat, downbeat):
+    try:
+        beats, downbeats = smart_fade_beat_decoder.decode(beat, downbeat, FPS)
+    except (ValueError, FloatingPointError) as exc:
+        logger.warning('Smart Fade CASM could not decode the beat activations', exc_info=True)
+        raise BeatModelError('CASM could not decode the beat activations.') from exc
+    return {'beats': beats, 'downbeats': downbeats}
 
 
 def track_events(audio, rate):
@@ -192,11 +173,11 @@ def track_events(audio, rate):
         end = min(audio.size, round(right * rate / FPS))
         windows.append((audio[start:end], slice(frame - left, min(count, frame + step) - left)))
     if not windows:
-        return _events_from_logits(np.empty(0), np.empty(0))
+        return _casm_from_logits(np.empty(0), np.empty(0))
     with ThreadPoolExecutor(max_workers=TRACK_WINDOWS, thread_name_prefix='smart-fade-windows') as pool:
         found = list(pool.map(lambda window: logits(window[0], rate), windows))
-    return _events_from_logits(np.concatenate([beat[keep] for (beat, _), (_, keep) in zip(found, windows)]),
-                               np.concatenate([downbeat[keep] for (_, downbeat), (_, keep) in zip(found, windows)]))
+    return _casm_from_logits(np.concatenate([beat[keep] for (beat, _), (_, keep) in zip(found, windows)]),
+                             np.concatenate([downbeat[keep] for (_, downbeat), (_, keep) in zip(found, windows)]))
 
 
 def _numbered(beats, period):

@@ -412,7 +412,7 @@ def test_smart_fade_finds_one_path_instead_of_leaving_the_weak_step_for_the_end(
 
 def test_stored_traits_read_energy_moods_key_and_the_musicnn_vector_in_one_query(monkeypatch):
     import database
-    from tasks.smart_fade_analysis import SUPPORTED_VERSIONS
+    from tasks.smart_fade_analysis import VERSION
 
     vector = np.arange(4, dtype=np.float32)
     tonal = {'intro': ['F', 'minor', 0.1]}
@@ -432,7 +432,7 @@ def test_stored_traits_read_energy_moods_key_and_the_musicnn_vector_in_one_query
     monkeypatch.setattr(database, 'get_db', lambda: type('Db', (), {'cursor': lambda self: Cursor()})())
     monkeypatch.setattr(rsm.config, 'SMART_FADE_ADVANCED', True)
     traits = rsm._stored_traits(['a', 'b', 'a'])
-    assert seen[0][1] == (list(SUPPORTED_VERSIONS), ['a', 'b']) and 'LEFT JOIN embedding' in seen[0][0] and seen[-1] == 'closed'
+    assert seen[0][1] == (VERSION, ['a', 'b']) and 'LEFT JOIN embedding' in seen[0][0] and seen[-1] == 'closed'
     assert traits['a']['energy'] == 0.7 and traits['a']['moods'] == 'party:0.2'
     assert traits['a']['sound'].tolist() == [0.0, 1.0, 2.0, 3.0]
     assert traits['a']['key'] == 'C' and traits['a']['scale'] == 'major'
@@ -459,7 +459,7 @@ def test_with_smart_fade_advanced_off_the_order_reads_only_the_song_wide_tempo_a
     monkeypatch.setattr(rsm.config, 'SMART_FADE_ADVANCED', False)
     rsm._stored_traits(['a'])
     rsm._stored_tempos(['a'])
-    assert seen == [[], []]
+    assert seen == [None, False]
     traits = [{'key': 'C', 'scale': 'major', 'tonal': None}, {'key': 'G', 'scale': 'major', 'tonal': None}]
     assert rsm._harmonic_matrix(traits)[0, 1] > 0
 

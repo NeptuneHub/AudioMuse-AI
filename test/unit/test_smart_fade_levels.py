@@ -354,7 +354,8 @@ def _assert_executable(plan, answer):
     assert list(answer['from']) == ['gain', 'speed', 'volume', 'high_db', 'mid_db', 'bass_db']
     assert list(answer['to']) == ['gain', 'start', 'speed', 'volume', 'high_db', 'mid_db', 'bass_db', 'highpass_hz', 'continue_from']
     assert list(answer['info']) == ['tempo_from', 'tempo_to', 'confidence', 'loudness_from', 'loudness_to',
-                                   *[key for key in ('beat_rejection', 'selection_reason') if key in plan]]
+                                   *[key for key in ('beat_rejection', 'selection_reason', 'beat_source') if key in plan]]
+    assert answer['info'].get('beat_source') == plan.get('beat_source')
     assert list(answer['filters'].items()) == [('high_hz', levels.HIGH_HZ), ('mid_hz', levels.MID_HZ), ('mid_q', levels.MID_Q), ('bass_hz', levels.BASS_HZ)]
     current, upcoming = answer['from'], answer['to']
     count = len(current['volume'])

@@ -1404,6 +1404,7 @@ SMART_FADE_VOCAL_HANDOFF_ENABLED = os.environ.get("SMART_FADE_VOCAL_HANDOFF_ENAB
 # intro, outro), about 6 s for a 4-minute song, and the next run revisits every song once.
 # Off, or for a song not revisited yet: the song-wide tempo and key and the online tracker.
 SMART_FADE_ADVANCED = os.environ.get("SMART_FADE_ADVANCED", "false").lower() == "true"
+SMART_FADE_DJUSTIFY = os.environ.get("SMART_FADE_DJUSTIFY", "true").lower() == "true"
 # Beat and downbeat tracker of smart fade: the transition runs it on its two 30-second
 # windows, and the analysis over the whole song with SMART_FADE_ADVANCED (Beat This! small,
 # ISMIR 2024, code and weights under the MIT licence; exported by

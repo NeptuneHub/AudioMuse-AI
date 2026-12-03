@@ -671,6 +671,9 @@ the following terms:
 10. BEAT THIS! SMALL MODEL (ONNX export, smart fade beat and downbeat tracking):
    - License: MIT (code and model weights)
    - Official Project: https://github.com/CPJKU/beat_this
+   - Includes BS-RoFormer code (adapted in the Beat This! transformer blocks):
+     - License: MIT
+     - Official Project: https://github.com/lucidrains/BS-RoFormer
 
 To maintain a clear distinction between the open-source code and the 
 model weights, all machine learning models are treated as distinct assets. 

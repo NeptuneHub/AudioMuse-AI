@@ -318,14 +318,14 @@ def _rhythm(path, audio, start, seconds, span=None, analysis=None):
     if analysis is not None and end <= analysis['seconds'] + 0.02:
         beats = np.asarray(analysis['beats'])
         downbeats = np.asarray(analysis['downbeats'])
-        return smart_fade_beats.rhythm(
+        return dict(smart_fade_beats.rhythm(
             beats[(beats >= start) & (beats < end)] - start,
             downbeats[(downbeats >= start) & (downbeats < end)] - start,
             span,
-        )
+        ), source='stored_casm')
     profile = ('rhythm', smart_fade_beats.VERSION, round(float(start), 3), round(float(seconds), 3))
     found = smart_fade_cache.remember(path, profile, lambda: _events(audio))
-    return smart_fade_beats.rhythm(found['beats'], found['downbeats'], span)
+    return dict(smart_fade_beats.rhythm(found['beats'], found['downbeats'], span), source='casm')
 
 
 def _stretch_rate(tempo_out, tempo_in, limit=MAX_LOCK_CENTS):
@@ -813,4 +813,5 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True, analy
         plan['alternatives'] = alternatives
     if reason:
         plan['beat_rejection'] = reason
+    plan['beat_source'] = [rhythm_out['source'], rhythm_in['source']]
     return plan

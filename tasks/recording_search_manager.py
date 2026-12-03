@@ -338,15 +338,15 @@ def _without_repeats(item_id, ranked, limit):
 
 def _stored_tempos(item_ids):
     from database import get_db
-    from tasks.smart_fade_analysis import readable_versions
+    from tasks.smart_fade_analysis import VERSION
 
     cur = get_db().cursor()
     try:
         cur.execute(
-            "SELECT item_id, COALESCE(CASE WHEN smart_fade_analysis->>'version' = ANY(%s) "
-            "THEN (smart_fade_analysis->'summary'->>'bpm')::real END, tempo) "
+            "SELECT item_id, CASE WHEN NOT %s THEN tempo "
+            "WHEN smart_fade_analysis->>'version' = %s THEN (smart_fade_analysis->'summary'->>'bpm')::real END "
             "FROM score WHERE item_id = ANY(%s)",
-            (readable_versions(), list(dict.fromkeys(item_ids))),
+            (config.SMART_FADE_ADVANCED, VERSION, list(dict.fromkeys(item_ids))),
         )
         return dict(cur.fetchall())
     finally:
@@ -601,15 +601,15 @@ def smart_fade_order(edges, tempos=None, keep_order=False, traits=None):
 
 def _stored_traits(item_ids):
     from database import get_db
-    from tasks.smart_fade_analysis import readable_versions
+    from tasks.smart_fade_analysis import VERSION
 
     cur = get_db().cursor()
     try:
         cur.execute(
             "SELECT s.item_id, s.energy, s.other_features, e.embedding, s.key, s.scale, "
-            "CASE WHEN s.smart_fade_analysis->>'version' = ANY(%s) THEN s.smart_fade_analysis->'summary' END "
+            "CASE WHEN s.smart_fade_analysis->>'version' = %s THEN s.smart_fade_analysis->'summary' END "
             "FROM score s LEFT JOIN embedding e ON e.item_id = s.item_id WHERE s.item_id = ANY(%s)",
-            (readable_versions(), list(dict.fromkeys(item_ids))),
+            (VERSION if config.SMART_FADE_ADVANCED else None, list(dict.fromkeys(item_ids))),
         )
         return {
             item_id: {'energy': energy, 'moods': moods, 'key': key, 'scale': scale, 'tonal': tonal,

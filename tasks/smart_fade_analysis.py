@@ -35,9 +35,7 @@ import config
 from . import smart_fade_beats
 from .smart_fade_mix import EDGE_SECONDS, _medians
 
-LEGACY_VERSION = f"{smart_fade_beats.VERSION}:1"
-VERSION = f"{smart_fade_beats.VERSION}:2"
-SUPPORTED_VERSIONS = (VERSION, LEGACY_VERSION)
+VERSION = smart_fade_beats.VERSION
 RATE = smart_fade_beats.RATE
 TONAL_SECONDS = 8
 TONAL_STEP_SECONDS = 3
@@ -65,14 +63,6 @@ def available():
     from .neural_fingerprint import is_enabled
 
     return bool(config.SMART_FADE_ADVANCED) and is_enabled() and os.path.isfile(config.BEAT_THIS_MODEL_PATH)
-
-
-def readable_versions():
-    return list(SUPPORTED_VERSIONS) if config.SMART_FADE_ADVANCED else []
-
-
-def _usable(profile):
-    return isinstance(profile, dict) and profile.get('version') in SUPPORTED_VERSIONS
 
 
 def _tone(chroma):
@@ -153,25 +143,29 @@ def _edge_tempos(beats, seconds):
     return {'intro_bpm': None if intro is None else round(intro, 2), 'outro_bpm': None if outro is None else round(outro, 2)}
 
 
-def analyze(audio, rate, complete=True):
+def _signal(audio, rate):
     import soxr
 
     signal = np.asarray(audio, dtype=np.float32)
-    if rate != RATE:
-        signal = soxr.resample(signal, rate, RATE)
+    return signal if rate == RATE else soxr.resample(signal, rate, RATE)
+
+
+def analyze(audio, rate, complete=True):
+    signal = _signal(audio, rate)
     seconds = round(signal.size / RATE, 4)
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='smart-fade-track-beats') as pool:
         tracked = pool.submit(smart_fade_beats.track_events, signal, RATE)
-        summary, tones = _track_tones(signal)
+        keys, tones = _track_tones(signal)
         events = tracked.result()
     beats = np.round(events['beats'], 4).tolist()
-    summary = {'bpm': _track_tempo(events['beats']), **_edge_tempos(beats, seconds), **summary}
+    bpm = {'bpm': _track_tempo(events['beats']), **_edge_tempos(beats, seconds)}
     if not complete:
-        summary['outro'] = summary['outro_bpm'] = None
+        keys['outro'] = None
+        bpm['outro_bpm'] = None
     return {
         'version': VERSION,
         'seconds': seconds,
-        'summary': summary,
+        'summary': {**bpm, **keys},
         'beats': beats,
         'downbeats': np.round(events['downbeats'], 4).tolist(),
         'tones': tones,
@@ -182,19 +176,15 @@ def region_key(profile, start, end):
     tones = profile['tones']
     if end <= start or not tones:
         return None
-    if profile.get('version') == VERSION:
-        starts = np.arange(len(tones)) * TONAL_STEP_SECONDS
-        centers = (starts + np.minimum(starts + TONAL_SECONDS, profile['seconds'])) / 2
-        start, end = max(0.0, start), min(profile['seconds'], end)
-        if end <= start:
-            return None
-        first, last = np.searchsorted(centers, (start, end))
-        if first == last:
-            first = int(np.argmin(np.abs(centers - ((start + end) / 2))))
-            last = first + 1
-    else:
-        first = max(0, int(start // TONAL_SECONDS))
-        last = min(len(tones), int(np.ceil(end / TONAL_SECONDS)))
+    starts = np.arange(len(tones)) * TONAL_STEP_SECONDS
+    centers = (starts + np.minimum(starts + TONAL_SECONDS, profile['seconds'])) / 2
+    start, end = max(0.0, start), min(profile['seconds'], end)
+    if end <= start:
+        return None
+    first, last = np.searchsorted(centers, (start, end))
+    if first == last:
+        first = int(np.argmin(np.abs(centers - ((start + end) / 2))))
+        last = first + 1
     found = [tone for tone in tones[first:last] if tone is not None]
     if not found or any(tone[:2] != found[0][:2] for tone in found):
         return None
@@ -241,5 +231,6 @@ def stored(item_ids):
     if not item_ids or not config.SMART_FADE_ADVANCED:
         return {}
     with get_db().cursor() as cur:
-        cur.execute('SELECT item_id, smart_fade_analysis FROM score WHERE item_id = ANY(%s)', (list(item_ids),))
-        return {item_id: profile for item_id, profile in cur if _usable(profile)}
+        cur.execute("SELECT item_id, smart_fade_analysis FROM score WHERE item_id = ANY(%s) "
+                    "AND smart_fade_analysis->>'version' = %s", (list(item_ids), VERSION))
+        return dict(cur)

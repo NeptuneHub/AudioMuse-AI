@@ -300,7 +300,7 @@ def get_missing_smart_fade_ids(track_ids):
         return ids
     with get_db() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT s.item_id FROM score s WHERE s.item_id = ANY(%s) AND s.smart_fade_analysis IS NOT NULL",
+            "SELECT s.item_id FROM score s WHERE s.item_id = ANY(%s) AND " + _smart_fade_analyzed(),
             (list(ids),),
         )
         return ids - {row[0] for row in cur.fetchall()}
@@ -545,7 +545,9 @@ def _work_feature_parts(clap_available, lyrics_enabled, key_column):
 
 
 def _smart_fade_analyzed():
-    return "(s.smart_fade_analysis IS NOT NULL)"
+    from ..smart_fade_analysis import VERSION
+
+    return f"COALESCE(s.smart_fade_analysis->>'version' = '{VERSION}', FALSE)"
 
 
 def _work_tail_selects(neural_available, smart_fade_available):

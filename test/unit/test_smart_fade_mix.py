@@ -154,9 +154,10 @@ def test_two_click_tracks_mix_on_the_beat_at_the_first_tempo(tmp_path):
     song_in = _clicks(tmp_path / 'b.wav', 122, 40.0, first=0.2)
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     assert sorted(plan) == [
-        'beat_seconds', 'confidence', 'cues_in', 'cues_out', 'ending', 'entry_bar', 'fade_seconds', 'in_at', 'mix_at', 'mix_seconds',
+        'beat_seconds', 'beat_source', 'confidence', 'cues_in', 'cues_out', 'ending', 'entry_bar', 'fade_seconds', 'in_at', 'mix_at', 'mix_seconds',
         'resume_at', 'stretch', 'style', 'swap_at', 'tempo_from', 'tempo_to',
     ]
+    assert plan['beat_source'] == ['casm', 'casm']
     assert plan['confidence'] == 'high'
     assert plan['style'] == 'blend'
     assert plan['beat_seconds'] == pytest.approx(0.5, abs=0.01)

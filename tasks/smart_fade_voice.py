@@ -436,7 +436,18 @@ def _later_ending(ending, starting, plan):
     return plan
 
 
-def _moved(path_out, path_in, plan):
+def _assessed(plan, ending, starting):
+    share = np.linspace(0.0, 1.0, 81)
+    finish = plan['mix_at'] + plan['mix_seconds']
+    outgoing = _activity(ending, plan['mix_at'] + share * plan['mix_seconds'])
+    incoming = _activity(starting, np.linspace(plan['in_at'], plan['resume_at'], len(share)))
+    vocal_overlap = float(np.average(outgoing & incoming, weights=np.sin(np.pi * share) ** 2))
+    cuts = int(_phrase_cut(ending, finish, PHRASE_GAP_SECONDS))
+    cuts += int(_phrase_cut(starting, plan['in_at'], -PHRASE_GAP_SECONDS))
+    return dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts)
+
+
+def _moved(path_out, path_in, plan, assess=False):
     step_out, step_in = _steps(plan)
     look = max(0.0, plan['mix_at'] - config.SMART_FADE_SEARCH_SECONDS)
     incoming_limit = max(0.0, config.SMART_FADE_ENTRY_LIMIT_SECONDS)
@@ -454,7 +465,7 @@ def _moved(path_out, path_in, plan):
         if _clear_handoff(ending, starting, option):
             chosen = dict(plan, **option, confidence='high' if option['beat_seconds'] else 'medium',
                           selection_reason=option['style'])
-            return chosen
+            return _assessed(chosen, ending, starting) if assess else chosen
     audible_end = look + ending['bounds'][1]
     incoming_end = starting['bounds'][1]
     incoming_limit += starting['bounds'][0]
@@ -549,7 +560,7 @@ def _moved(path_out, path_in, plan):
         moved = dict(_crossfade_instead(moved, incoming_end), beat_rejection='bar_phase')
     logger.info("Smart crossfade at %.2f s for %.2f s, incoming cue %.2f s, audible tail %.2f s, vocal competition %.2f",
                 moved['mix_at'], seconds, moved['in_at'], moved['voice']['end_margin'], moved['voice']['overlap'])
-    return moved
+    return _assessed(moved, ending, starting) if assess else moved
 
 
 def _crossfade_instead(moved, incoming_end):
@@ -587,8 +598,8 @@ def _clear_handoff(ending, starting, option):
     return not (outgoing & incoming).any()
 
 
-def clear_voice(path_out, path_in, plan):
+def clear_voice(path_out, path_in, plan, assess=False):
     try:
-        return _moved(path_out, path_in, plan)
+        return _moved(path_out, path_in, plan, assess=assess)
     except Exception as exc:
         raise ValueError('The songs could not be checked for an audible crossfade.') from exc

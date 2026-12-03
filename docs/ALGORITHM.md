@@ -3463,11 +3463,9 @@ the end of its file and the next song starts right after.
    three seconds, the two edges and the whole decoded track. The windows
    share five seconds of audio. Low-confidence estimates can be absent, and a
    song cut at `AUDIO_LOAD_TIMEOUT` stores no outro key nor outro tempo (its
-   ending was not heard). The analysis plans a song by whether it has a
-   profile at all (`IS NOT NULL`) and never reads one back, so the scan at
-   the start of a run stays as cheap as without the switch; a new profile
-   version therefore needs the column cleared, while older profiles stay
-   readable. The beat model runs two windows at once beside the key part,
+   ending was not heard). The analysis checks the profile version during
+   its catalogue scan and refreshes missing or outdated profiles. The beat
+   model runs two windows at once beside the key part,
    whose median filters run over threads: the same output, a 4-minute song
    in 5.7 s instead of 9.7 s on the test machine.
    Both endpoints read this data from the catalogue only while the switch
@@ -4228,6 +4226,16 @@ the end of its file and the next song starts right after.
   the beat and downbeat tracker used by library analysis and the online
   fallback. Set it in the environment. The Transition API can fit grids
   from stored timestamps even when the model file is unavailable.
+- CASM decodes Beat This! logits for both catalogue analysis and transition
+  windows. With advanced analysis enabled, Smart Fade reads BPM and key from
+  the CASM profile and uses local CASM inference until the profile is ready.
+- `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
+  with up to two shorter mixes, measuring the combined audio after EQ and
+  fades. An alternative must pass checks for vocal cuts, overlapping vocals,
+  clipping, key compatibility and loudness. If an AI provider is configured,
+  it can choose among acoustically comparable mixes from their measurements.
+  Audio and lyrics stay local, and slow or invalid replies leave the decision
+  with the acoustic planner.
 - `SMART_FADE_BEAT_MIX_ENABLED`, `SMART_FADE_BEAT_RISE_ENABLED`,
   `SMART_FADE_PERCUSSION_MIX_ENABLED`, `SMART_FADE_EQ_BLEND_ENABLED`,
   `SMART_FADE_FILTER_RISE_ENABLED` and `SMART_FADE_VOCAL_HANDOFF_ENABLED`

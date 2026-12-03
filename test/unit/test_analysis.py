@@ -3435,12 +3435,12 @@ def test_a_song_cut_at_the_load_timeout_is_analysed_as_incomplete_and_a_missing_
     assert "Smart Fade analysis of 'Song 1' was not saved: no score row for track-1" in caplog.text
 
 
-def test_the_analysis_only_checks_whether_a_smart_fade_profile_exists():
+def test_the_analysis_accepts_only_the_current_smart_fade_profile():
     from tasks.analysis import helper
+    from tasks.smart_fade_analysis import VERSION
 
     for sql in helper._work_sql(False, False, False, True):
-        assert 'smart_fade_analysis IS NOT NULL' in sql
-        assert 'smart_fade_analysis->' not in sql
+        assert f"smart_fade_analysis->>'version' = '{VERSION}'" in sql
 
 
 class TestAudioIsFetchedOncePerTrack:

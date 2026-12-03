@@ -73,8 +73,10 @@ def _load_bp_module():
 
 
 @pytest.fixture
-def bp_mod():
-    return _load_bp_module()
+def bp_mod(monkeypatch):
+    module = _load_bp_module()
+    monkeypatch.setattr(module.config, 'SMART_FADE_DJUSTIFY', False)
+    return module
 
 
 @pytest.fixture

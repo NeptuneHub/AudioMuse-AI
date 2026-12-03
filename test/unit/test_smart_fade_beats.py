@@ -9,8 +9,7 @@
 """Beats, downbeats and bar positions of one smart fade window.
 
 Main Features:
-* Peaks are logits above zero that are the largest within PEAK_FRAMES, with
-  adjacent frames merged
+* CASM turns Beat This! activations into beat and downbeat timestamps
 * rhythm numbers beats by whole periods, so a missed or an extra beat keeps the
   tempo exact, and a Huber fit ignores one late beat; a wandering beat is not
   steady
@@ -29,16 +28,6 @@ import pytest
 
 import config
 from tasks import smart_fade_beats as beats
-
-
-def test_peaks_are_logits_above_zero_that_win_their_neighbourhood():
-    logit = np.full(40, -5.0)
-    logit[[5, 6]] = 2.0
-    logit[20] = 1.0
-    logit[22] = 0.5
-    logit[30] = -0.5
-    assert beats.peaks(logit).tolist() == [5.5, 20.0]
-    assert beats.peaks(np.zeros(0)).size == 0
 
 
 def test_full_track_inference_stitches_overlaps_without_missing_or_repeating_beats(monkeypatch):
@@ -107,8 +96,6 @@ def test_tonal_region_resolves_centers_on_the_correct_timeline():
     assert analysis.region_key(profile, 3, 8) is None
     assert analysis.region_key(profile, 12, 14) == ['G', 'major']
     assert analysis.region_key(profile, 16, 20) is None
-    legacy = {**profile, 'version': analysis.LEGACY_VERSION, 'tones': [c_major, g_major]}
-    assert analysis.region_key(legacy, 6.5, 8) == ['C', 'major']
 
 
 def test_an_incomplete_song_stores_no_outro_key_nor_outro_tempo(monkeypatch):
@@ -163,10 +150,8 @@ def test_with_smart_fade_advanced_off_nothing_is_analysed_nor_read_back(monkeypa
     monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', False)
     assert not analysis.available()
     assert analysis.stored(['a', 'b']) == {}
-    assert analysis.readable_versions() == []
     monkeypatch.setattr(config, 'SMART_FADE_ADVANCED', True)
     assert analysis.available()
-    assert analysis.readable_versions() == list(analysis.SUPPORTED_VERSIONS)
     monkeypatch.setattr(neural_fingerprint, 'is_enabled', lambda: False)
     assert not analysis.available()
 
