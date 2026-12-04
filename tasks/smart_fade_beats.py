@@ -32,19 +32,20 @@ Main Features:
   does not matter. It needs BAR_BEATS beats a bar on BAR_AGREEMENT of the
   downbeat gaps and of the phase votes, and a bar length within BAR_TOLERANCE
   of four periods; otherwise it is None.
-* One CPU session capped at THREADS, created once and shared by the
-  planner's two threads; track_events runs TRACK_WINDOWS windows at once (same
-  output). A missing or failing model raises BeatModelError, a ValueError, so
-  the caller plays the default crossfade, and it is logged every time.
+* The transition planner shares one CPU session capped at THREADS. Album
+  workers can run whole-track inference one CUDA window at a time, alongside
+  CPU key detection. CPU inference runs TRACK_WINDOWS windows concurrently.
 """
 
 import logging
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
 import config
+from service_roles import ROLE_ENV, WORKER_ENV_VALUE
 from tasks import smart_fade_beat_decoder
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ USABLE_FRAMES = FRAMES - 2 * BORDER
 WINDOW_SECONDS = (USABLE_FRAMES - 1) * HOP / RATE
 THREADS = 4
 TRACK_WINDOWS = 2
+CUDA_ARENA_BYTES = 768 * 1024 * 1024
 VERSION = 'beat_this_casm_7f_v1'
 MIN_BEATS = 4
 MIN_FIT_BEATS = 12
@@ -79,6 +81,8 @@ FIT_PASSES = 3
 NO_STEADY_BEAT = 'No steady beat to match.'
 
 _session = None
+_worker_cuda_session = None
+_worker_cuda_failed = False
 _lock = threading.Lock()
 _front = None
 
@@ -108,6 +112,61 @@ def _model():
         return _session
 
 
+def _worker_cuda_model():
+    global _worker_cuda_session, _worker_cuda_failed
+
+    if os.environ.get(ROLE_ENV) != WORKER_ENV_VALUE:
+        return None
+
+    with _lock:
+        if _worker_cuda_session is not None or _worker_cuda_failed:
+            return _worker_cuda_session
+
+        import onnxruntime as ort
+
+        if 'CUDAExecutionProvider' not in ort.get_available_providers():
+            _worker_cuda_failed = True
+            return None
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        options.enable_cpu_mem_arena = False
+        options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+        try:
+            session = ort.InferenceSession(config.BEAT_THIS_MODEL_PATH, sess_options=options, providers=[
+                ('CUDAExecutionProvider', {
+                    'device_id': '0',
+                    'arena_extend_strategy': 'kSameAsRequested',
+                    'cudnn_conv_algo_search': 'HEURISTIC',
+                    'cudnn_conv_use_max_workspace': '0',
+                    'gpu_mem_limit': str(CUDA_ARENA_BYTES),
+                    'use_tf32': '0',
+                }),
+                'CPUExecutionProvider',
+            ])
+            if session.get_providers()[0] != 'CUDAExecutionProvider':
+                _worker_cuda_failed = True
+                return None
+            session.disable_fallback()
+        except Exception:
+            _worker_cuda_failed = True
+            logger.warning('Smart Fade CUDA session could not start; using CPU for this album', exc_info=True)
+            return None
+
+        _worker_cuda_session = session
+        logger.info('Smart Fade Beat This! is running on CUDA with one active window')
+        return _worker_cuda_session
+
+
+def release_worker_cuda_model():
+    """Release the worker's beat model at the end of the album job."""
+    global _worker_cuda_session, _worker_cuda_failed
+    with _lock:
+        _worker_cuda_session = None
+        _worker_cuda_failed = False
+
+
 def _filters():
     global _front
     if _front is None:
@@ -128,7 +187,7 @@ def log_mel(audio):
     return np.log1p(LOG_MULTIPLIER * (bank @ spectrum)).T.astype(np.float32)
 
 
-def logits(audio, rate):
+def logits(audio, rate, *, session=None):
     import soxr
 
     signal = np.asarray(audio, dtype=np.float32)
@@ -138,10 +197,13 @@ def logits(audio, rate):
     window = np.zeros((1, FRAMES, MELS), dtype=np.float32)
     window[0, BORDER:BORDER + spect.shape[0]] = spect
     try:
-        beat, downbeat = _model().run(None, {'spect': window})
+        model = session if session is not None else _model()
+        beat, downbeat = model.run(None, {'spect': window})
     except BeatModelError:
         raise
     except Exception as exc:
+        if session is not None:
+            raise
         logger.exception('Smart fade beat model failed on a window; a transition plays the default crossfade, '
                          'an analysis leaves the song for the next run')
         raise BeatModelError('The beat model failed.') from exc
@@ -179,6 +241,24 @@ def _casm_from_logits(beat, downbeat):
     return {'beats': beats, 'downbeats': downbeats}
 
 
+def _track_logits(windows, rate):
+    global _worker_cuda_session, _worker_cuda_failed
+
+    session = _worker_cuda_model()
+    if session is not None:
+        try:
+            return [logits(audio, rate, session=session) for audio, _ in windows]
+        except Exception:
+            logger.warning('Smart Fade CUDA inference failed; retrying the track on CPU', exc_info=True)
+            with _lock:
+                _worker_cuda_session = None
+                _worker_cuda_failed = True
+        session = None
+
+    with ThreadPoolExecutor(max_workers=TRACK_WINDOWS, thread_name_prefix='smart-fade-windows') as pool:
+        return list(pool.map(lambda window: logits(window[0], rate), windows))
+
+
 def track_events(audio, rate):
     margin = round(2 * FPS)
     step = USABLE_FRAMES - 2 * margin
@@ -192,8 +272,7 @@ def track_events(audio, rate):
         windows.append((audio[start:end], slice(frame - left, min(count, frame + step) - left)))
     if not windows:
         return _casm_from_logits(np.empty(0), np.empty(0))
-    with ThreadPoolExecutor(max_workers=TRACK_WINDOWS, thread_name_prefix='smart-fade-windows') as pool:
-        found = list(pool.map(lambda window: logits(window[0], rate), windows))
+    found = _track_logits(windows, rate)
     return _casm_from_logits(np.concatenate([beat[keep] for (beat, _), (_, keep) in zip(found, windows)]),
                              np.concatenate([downbeat[keep] for (_, downbeat), (_, keep) in zip(found, windows)]))
 

@@ -3459,6 +3459,9 @@ the end of its file and the next song starts right after.
    live neighbours, 29 of 33 pairs the beat match refused for the tempo had
    whole-song BPMs within 60 cents, 15 had edge tempos within it). A missing
    edge tempo falls back to the whole-song BPM.
+   On a CUDA worker, Beat This! runs one window at a time on the GPU while
+   the CPU estimates keys. The album releases the CUDA session after analysis.
+   If CUDA is unavailable or fails, the worker analyzes the track on CPU.
    It also compares harmonic chroma with major and minor profiles on the
    same scale, saving estimates for eight-second windows starting every
    three seconds, the two edges and the whole decoded track. The windows

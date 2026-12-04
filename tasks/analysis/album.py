@@ -82,7 +82,7 @@ from ..memory_utils import (
     comprehensive_memory_cleanup,
 )
 from .. import chromaprint, neural_fingerprint, smart_fade_analysis
-from ..smart_fade_beats import BeatModelError
+from ..smart_fade_beats import BeatModelError, release_worker_cuda_model
 from database import (
     persist_chromaprint,
     get_chromaprint,
@@ -803,6 +803,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
             raise
         finally:
             close_cancel()
+            release_worker_cuda_model()
             if prefetch is not None:
                 prefetch.close()
             cleanup_musicnn_sessions(onnx_sessions, context="finally")
