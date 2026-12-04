@@ -23,6 +23,8 @@ Main Features:
 
 import logging
 import sys
+from pathlib import Path
+from threading import Event
 
 import librosa
 import numpy as np
@@ -319,7 +321,7 @@ _FAKE_EMBEDDING = np.sin(np.arange(1, 201, dtype=np.float32))
 def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map_upserts,
                     analyzed_embedding=None, existing_ids_fn=None, persist_calls=None,
                     tracks=None, job=None, clap_broken=False, lyrics_enabled=False,
-                    download_fn=None):
+                    download_fn=None, decode_fn=None):
     import importlib
     import tasks.analysis.album as analysis
     import tasks.analysis.helper as helper
@@ -330,16 +332,19 @@ def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map
     registry = importlib.import_module('tasks.mediaserver.registry')
     album_tracks = tracks if tracks is not None else [item]
 
+    def fake_download(directory, track):
+        path = Path(directory) / 'track.flac'
+        path.write_bytes(b'audio')
+        return str(path)
+
     monkeypatch.setattr(
         taskqueue, 'current_task_id', lambda: job.id if job is not None else None
     )
     monkeypatch.setattr(analysis, 'save_task_status', lambda *args, **kwargs: None)
     monkeypatch.setattr(task_run, 'save_task_status', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, 'get_tracks_from_album', lambda album_id: album_tracks)
-    monkeypatch.setattr(
-        analysis, 'download_track',
-        download_fn or (lambda temp_dir, track: str(tmp_path / 'gone.flac')),
-    )
+    monkeypatch.setattr(analysis, 'TEMP_DIR', str(tmp_path))
+    monkeypatch.setattr(analysis, 'download_track', download_fn or fake_download)
     monkeypatch.setattr(song, 'load_musicnn_sessions', lambda model_paths: {})
     monkeypatch.setattr(analysis, 'cleanup_musicnn_sessions', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, 'cleanup_optional_models', lambda *args, **kwargs: None)
@@ -352,7 +357,7 @@ def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map
     )
     monkeypatch.setattr(
         analysis, 'decode_audio_once',
-        lambda path: (np.ones(16000, dtype=np.float32), 16000),
+        decode_fn or (lambda path: (np.ones(16000, dtype=np.float32), 16000)),
     )
     monkeypatch.setattr(
         analysis,
@@ -464,6 +469,128 @@ def test_missing_source_file_is_skipped_and_album_still_succeeds(monkeypatch, tm
     assert result['status'] == 'SUCCESS'
     assert result['tracks_analyzed'] == 1
     assert result['tracks_unavailable'] == 1
+
+
+def test_audio_prefetch_overlaps_smart_fade_album_in_order(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album, helper
+    from tasks.mediaserver import context
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'excluded', 'done', 'b', 'c')]
+    downloaded = {name: Event() for name in ('a', 'b', 'c')}
+    downloads, analyzed = [], []
+    monkeypatch.setattr(album.smart_fade_analysis, 'available', lambda: True)
+    monkeypatch.setattr(helper, 'get_missing_smart_fade_ids', lambda ids: set(ids) - {'done'})
+    monkeypatch.setattr(
+        helper, 'load_album_analysis_exclusions',
+        lambda tracks: {'excluded': {'title': 'excluded', 'artist': 'Unknown'}},
+    )
+
+    def download(directory, item):
+        name = item['Id']
+        downloads.append((name, context.active_server_id()))
+        path = Path(directory) / 'same-filename.flac'
+        path.write_text(name, encoding='utf-8')
+        downloaded[name].set()
+        return str(path)
+
+    def decode(path):
+        name = Path(path).read_text(encoding='utf-8')
+        if name == 'a':
+            assert downloaded['b'].wait(5)
+            assert not downloaded['c'].is_set()
+        elif name == 'b':
+            assert downloaded['c'].wait(5)
+        assert Path(path).read_text(encoding='utf-8') == name
+        return np.ones(16000, dtype=np.float32), 16000
+
+    def smart_fade(track_id, *args):
+        analyzed.append(track_id)
+        return True
+
+    monkeypatch.setattr(album, '_stage_smart_fade', smart_fade)
+    with context.use_server({'server_id': 'secondary', 'server_type': 'plex'}):
+        result = _run_album_impl(
+            monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+            tracks=tracks, existing_ids_fn=set, download_fn=download, decode_fn=decode,
+        )
+
+    assert downloads == [('a', 'secondary'), ('b', 'secondary'), ('c', 'secondary')]
+    assert analyzed == ['a', 'b', 'c']
+    assert result['tracks_analyzed'] == 3
+    assert result['tracks_skipped'] == result['tracks_not_analyzable'] == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('failed_prefetch', ['partial', 'exception', 'missing_file'])
+def test_audio_prefetch_failure_retries_in_track_stage(monkeypatch, tmp_path, failed_prefetch):
+    from tasks import simhash
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    downloads = []
+
+    def download(directory, item):
+        in_background = Path(directory) != tmp_path
+        downloads.append((item['Id'], in_background))
+        path = Path(directory) / (item['Id'] + '.flac')
+        if in_background and failed_prefetch == 'missing_file':
+            return str(path)
+        path.write_bytes(b'audio')
+        if in_background:
+            if failed_prefetch == 'exception':
+                raise OSError('download interrupted')
+            return None
+        return str(path)
+
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=download,
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert downloads == [('a', False), ('b', True), ('b', False)]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_audio_prefetch_releases_unused_download_on_album_cancel(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+    from taskqueue import TaskCancelled
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b', 'c')]
+    download_started, cancelling = Event(), Event()
+    downloaded, decoded = [], []
+
+    def cancel(force=False):
+        if download_started.is_set():
+            cancelling.set()
+            raise TaskCancelled('album cancelled')
+
+    def download(directory, item):
+        name = item['Id']
+        downloaded.append(name)
+        path = Path(directory) / (name + '.flac')
+        if name == 'b':
+            download_started.set()
+            assert cancelling.wait(5)
+        path.write_bytes(b'audio')
+        return str(path)
+
+    def decode(path):
+        decoded.append(Path(path).stem)
+        assert download_started.wait(5)
+        return np.ones(16000, dtype=np.float32), 16000
+
+    monkeypatch.setattr(album, 'make_cancel_check', lambda *args, **kwargs: (cancel, lambda: None))
+    with pytest.raises(TaskCancelled, match='album cancelled'):
+        _run_album_impl(
+            monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+            tracks=tracks, download_fn=download, decode_fn=decode,
+        )
+
+    assert downloaded == ['a', 'b']
+    assert decoded == ['a']
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_album_fails_when_every_track_source_is_unavailable(monkeypatch, tmp_path):

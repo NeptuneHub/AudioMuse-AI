@@ -36,6 +36,11 @@ Main Features:
 import logging
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import copy_context
+from functools import partial
+from tempfile import TemporaryDirectory
 
 import taskqueue
 
@@ -119,6 +124,52 @@ def _stage_download(item, track_name_full):
     if not path:
         raise TrackSourceUnavailable(f"source audio unavailable for {track_name_full}")
     return path
+
+
+class _AlbumAudioPrefetch:
+    """Keep one upcoming source file in a private directory until its turn."""
+
+    def __init__(self):
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='album-audio')
+        self._pending = None
+
+    def start(self, index, item):
+        if self._pending is not None:
+            return
+        directory = TemporaryDirectory(prefix='album-audio-', dir=TEMP_DIR, ignore_cleanup_errors=True)
+        try:
+            future = self._pool.submit(copy_context().run, download_track, directory.name, item.copy())
+        except Exception:
+            directory.cleanup()
+            raise
+        self._pending = index, future, directory
+
+    @contextmanager
+    def take(self, index):
+        if self._pending is None or self._pending[0] != index:
+            yield None
+            return
+        _, future, directory = self._pending
+        try:
+            path = future.result()
+        except Exception:
+            logger.debug("Audio prefetch failed; downloading in the track stage", exc_info=True)
+            path = None
+        self._pending = None
+        if not path or not os.path.isfile(path):
+            directory.cleanup()
+            yield None
+            return
+        try:
+            yield path
+        finally:
+            directory.cleanup()
+
+    def close(self):
+        self._pool.shutdown(cancel_futures=True)
+        if self._pending is not None:
+            _, _, directory = self._pending
+            directory.cleanup()
 
 
 def _stage_collect_chromaprint(item, path, track_name_full):
@@ -339,6 +390,7 @@ def _analyze_single_track(
     item, plan, track_name_full, album_id, album_name, parent_task_id, top_n_moods,
     model_paths, session_recycler, onnx_sessions, fingerprint_index,
     clap_label_embeddings, existing_top_moods_by_id, pending_track_maps,
+    *, prefetched_path=None, on_audio_ready=None,
 ):
     track_id_str = _ah.catalog_item_id(item)
     path = None
@@ -352,7 +404,9 @@ def _analyze_single_track(
     audio_undecodable = False
     try:
         if plan.needs_audio:
-            path = _stage_download(item, track_name_full)
+            path = prefetched_path or _stage_download(item, track_name_full)
+            if on_audio_ready is not None:
+                on_audio_ready()
 
         if plan.musicnn:
             _stage_collect_chromaprint(item, path, track_name_full)
@@ -544,6 +598,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
         )
         pending_track_maps = {}
         map_flush_errors = []
+        prefetch = None
         try:
             log_and_update_album_task(f"Fetching tracks for album: {album_name}", 5)
             tracks = get_tracks_from_album(album_id)
@@ -569,6 +624,35 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
 
             _ah.upsert_artist_mappings_for_tracks(tracks, album_name=album_name)
 
+            plan_for_id = partial(
+                _ah.plan_track_stages,
+                existing_ids=existing_track_ids_set,
+                missing_clap_ids=missing_clap_ids_set,
+                missing_lyrics_ids=missing_lyrics_ids_set,
+                missing_base_ids=missing_base_ids_set,
+                lyrics_enabled=LYRICS_ENABLED,
+                missing_neural_ids=missing_neural_ids_set,
+                missing_smart_fade_ids=missing_smart_fade_ids_set,
+            )
+            prefetch = _AlbumAudioPrefetch()
+
+            def prefetch_next(index):
+                try:
+                    for next_index in range(index + 1, total_tracks_in_album + 1):
+                        upcoming = tracks[next_index - 1]
+                        exclusion = analysis_exclusions.get(_ah.provider_item_id(upcoming))
+                        if exclusion and _ah.analysis_exclusion_matches(upcoming, exclusion):
+                            continue
+                        upcoming_plan = plan_for_id(_ah.catalog_item_id(upcoming))
+                        if not upcoming_plan.any_stage:
+                            continue
+                        if upcoming_plan.needs_audio:
+                            prefetch.start(next_index, upcoming)
+                        # A lyrics-only track can download its own audio on demand.
+                        return
+                except Exception:
+                    logger.debug("Could not schedule audio prefetch", exc_info=True)
+
             fingerprint_index = None
             failed_tracks = []
             unavailable_tracks = []
@@ -591,16 +675,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                         "Retrying '%s' because its provider metadata changed "
                         "since the not-analyzable marker was written.", track_name_full
                     )
-                plan = _ah.plan_track_stages(
-                    _ah.catalog_item_id(item),
-                    existing_track_ids_set,
-                    missing_clap_ids_set,
-                    missing_lyrics_ids_set,
-                    missing_base_ids_set,
-                    LYRICS_ENABLED,
-                    missing_neural_ids_set,
-                    missing_smart_fade_ids_set,
-                )
+                plan = plan_for_id(_ah.catalog_item_id(item))
 
                 if not plan.any_stage:
                     tracks_skipped_count += 1
@@ -621,12 +696,15 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                 )
 
                 try:
-                    onnx_sessions, fingerprint_index = _analyze_single_track(
-                        item, plan, track_name_full, album_id, album_name,
-                        parent_task_id, top_n_moods, model_paths, session_recycler,
-                        onnx_sessions, fingerprint_index, clap_label_embeddings,
-                        existing_top_moods_by_id, pending_track_maps,
-                    )
+                    with prefetch.take(idx) as prefetched_path:
+                        onnx_sessions, fingerprint_index = _analyze_single_track(
+                            item, plan, track_name_full, album_id, album_name,
+                            parent_task_id, top_n_moods, model_paths, session_recycler,
+                            onnx_sessions, fingerprint_index, clap_label_embeddings,
+                            existing_top_moods_by_id, pending_track_maps,
+                            prefetched_path=prefetched_path,
+                            on_audio_ready=partial(prefetch_next, idx),
+                        )
                     tracks_analyzed_count += 1
                 except (OperationalError, InterfaceError):
                     raise
@@ -725,6 +803,8 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
             raise
         finally:
             close_cancel()
+            if prefetch is not None:
+                prefetch.close()
             cleanup_musicnn_sessions(onnx_sessions, context="finally")
             onnx_sessions = None
             try:

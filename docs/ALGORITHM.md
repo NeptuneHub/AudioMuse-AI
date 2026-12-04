@@ -288,10 +288,11 @@ A run only fails if it crashed or if not a single song was analyzed (error codes
 
 #### Stage 3: Album level (`analyze_album_task`)
 
-For each track of the album: fetch the metadata, download the file into
-`TEMP_DIR`, run the per-song pipeline, write the results, delete the temporary
-file. A track that holds no analyzable audio (silent hidden track, corrupt file)
-is skipped as error 2007 and never fails the album.
+The worker fetches the album metadata and runs the per-song pipeline in album
+order. While one song is being analyzed, the worker can download one upcoming
+track into a private directory under `TEMP_DIR`. Each source file is removed
+after use. A track that holds no analyzable audio (silent hidden track, corrupt
+file) is skipped as error 2007 and never fails the album.
 
 #### Stage 4: Per-song pipeline (`analyze_track` and friends)
 
