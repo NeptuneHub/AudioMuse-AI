@@ -28,6 +28,7 @@ student_clap/
 native-build/
 AudioMuse-AI.spec
 scripts/standalone/
+scripts/tmp/
 build/
 dist/
 
@@ -41,7 +42,7 @@ venv
 .venv-windows
 .venv-*
 env
-.env*
+**/.env*
 
 # SAE sparse autoencoder workspace: training code, the 4 GB venv, the embedding
 # corpus, checkpoints and every exported model. Nothing here runs in production.

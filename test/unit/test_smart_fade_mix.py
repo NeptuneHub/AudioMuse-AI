@@ -701,9 +701,10 @@ def test_threaded_medians_match_scipy_for_any_kernel():
 
     magnitude = np.random.default_rng(7).random((70, 90)).astype(np.float32)
     for kernel in (13, mix.HPSS_KERNEL):
-        harmonic, percussive = mix._medians(magnitude, kernel)
-        assert np.array_equal(harmonic, median_filter(magnitude, size=(1, kernel), mode='reflect'))
-        assert np.array_equal(percussive, median_filter(magnitude, size=(kernel, 1), mode='reflect'))
+        for threads in (None, 1, 10):
+            harmonic, percussive = mix._medians(magnitude, kernel, threads)
+            assert np.array_equal(harmonic, median_filter(magnitude, size=(1, kernel), mode='reflect'))
+            assert np.array_equal(percussive, median_filter(magnitude, size=(kernel, 1), mode='reflect'))
 
 
 def _key_choice(monkeypatch, keys_out, analysis=({'tones': []}, {'tones': []})):

@@ -103,6 +103,26 @@ def test_a_clean_file_decodes_in_the_child_exactly_like_in_process(tmp_path, tar
     np.testing.assert_array_equal(audio, expected)
 
 
+def test_prefetched_audio_matches_foreground_decode_and_respects_the_buffer_limit(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    rate = 8000
+    path = tmp_path / 'stereo.wav'
+    stereo = np.random.default_rng(42).uniform(-0.9, 0.9, (rate * 2, 2))
+    sf.write(path, stereo, rate)
+    monkeypatch.setattr(song, 'AUDIO_LOAD_TIMEOUT', 1)
+
+    expected, expected_rate = song.decode_audio_once(str(path))
+    actual, actual_rate = song.decode_prefetched_audio(str(path))
+    assert expected_rate == actual_rate == rate
+    assert actual.size == rate
+    np.testing.assert_array_equal(actual, expected)
+
+    monkeypatch.setattr(song, '_PREFETCH_PCM_BYTES', 32)
+    monkeypatch.setattr(song, '_load_audio', lambda *args: pytest.fail('oversized audio was decoded'))
+    assert song.decode_prefetched_audio(str(path)) is None
+
+
 def test_bytes_that_are_not_audio_are_reported_unreadable(tmp_path, monkeypatch):
     path = tmp_path / 'garbage.m4a'
     path.write_bytes(b'this is not audio at all' * 200)

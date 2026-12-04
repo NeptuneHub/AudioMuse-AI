@@ -30,7 +30,8 @@ Main Features:
   chain as MusiCNN and CLAP (CUDA where the image has it, the CPU otherwise);
   fingerprint_audio chains both one batch of segments at a time, so a
   one-hour recording costs the same transient memory as a three-minute song,
-  and is what the analysis stage and the search share
+  and is what analysis and search share; the worker cuts the next batch
+  while the model runs
 * product quantisation: every 128-vector is stored as 32 bytes, one per slice of
   four numbers, against a codebook of 256 centroids per slice shipped next to
   the model (neural_fingerprint_pq.npz, trained by train_codebook);
@@ -97,7 +98,6 @@ def is_enabled():
 
 
 def model_files_available():
-    """Check required files without loading the encoder or consulting its enable flag."""
     paths = (config.NEURAL_FINGERPRINT_MODEL_PATH, config.NEURAL_FINGERPRINT_CODEBOOK_PATH)
     return all(bool(path) and os.path.isfile(path) for path in paths)
 
@@ -198,8 +198,7 @@ def mel_patches(audio, sr, hop=HOP_SAMPLES):
     return _patches_at(_padded(signal), starts)
 
 
-def embed_patches(patches):
-    session, input_name = _session()
+def _embed_patches(patches, session, input_name):
     out = []
     for start in range(0, patches.shape[0], _BATCH):
         out.append(session.run(None, {input_name: np.ascontiguousarray(patches[start:start + _BATCH])})[0])
@@ -207,15 +206,22 @@ def embed_patches(patches):
     return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
 
 
+def embed_patches(patches):
+    return _embed_patches(patches, *_session())
+
+
 def fingerprint_audio(audio, sr, hop=HOP_SAMPLES):
+    from tasks.onnx_utils import prepared_inputs
+
     signal = _model_signal(audio, sr)
     starts = segment_starts(signal.size, hop)
     if not starts.size:
         return None
     padded = _padded(signal)
-    return np.concatenate([
-        embed_patches(_patches_at(padded, starts[block:block + _BATCH])) for block in range(0, starts.size, _BATCH)
-    ])
+    session, input_name = _session()
+    blocks = range(0, starts.size, _BATCH)
+    with prepared_inputs(blocks, lambda block: _patches_at(padded, starts[block:block + _BATCH])) as inputs:
+        return np.concatenate([_embed_patches(patch, session, input_name) for patch in inputs])
 
 
 def codebook_id(book):
