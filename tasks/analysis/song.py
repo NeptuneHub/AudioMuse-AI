@@ -464,13 +464,17 @@ def _decode_audio_isolated(file_path, target_sr):
     return np.array([], dtype=np.float32), None
 
 
+def _load_audio(source, target_sr):
+    audio, sr = librosa.load(source, sr=target_sr, mono=True, duration=AUDIO_LOAD_TIMEOUT)
+    if audio is None or audio.size == 0:
+        raise ValueError("Librosa returned an empty audio signal.")
+    return audio, sr
+
+
 def robust_load_audio_with_fallback(file_path, target_sr=16000):
     name = os.path.basename(file_path)
     try:
-        audio, sr = librosa.load(file_path, sr=target_sr, mono=True, duration=AUDIO_LOAD_TIMEOUT)
-        if audio is None or audio.size == 0:
-            raise ValueError("Librosa returned an empty audio signal.")
-        return audio, sr
+        return _load_audio(file_path, target_sr)
     except Exception as e:
         logger.warning(f"Direct librosa load failed for {name}: {e}. Attempting PyAV fallback.")
 
@@ -496,6 +500,28 @@ def resample_audio(audio, orig_sr, target_sr):
 
 def decode_audio_once(file_path):
     return robust_load_audio_with_fallback(file_path, target_sr=None)
+
+
+_PREFETCH_PCM_BYTES = 64 * 1024**2
+
+
+def decode_prefetched_audio(file_path):
+    """Use the normal SoundFile decode when the next track fits the buffer."""
+    import soundfile as sf
+
+    with sf.SoundFile(file_path) as source:
+        if not source.seekable():
+            return None
+        frames = source.frames
+        if AUDIO_LOAD_TIMEOUT > 0:
+            frames = min(frames, AUDIO_LOAD_TIMEOUT * source.samplerate)
+        mono_bytes = frames * np.dtype(np.float32).itemsize
+        # Librosa reads the source channels before converting the buffer to mono.
+        if not (0 < mono_bytes <= _PREFETCH_PCM_BYTES):
+            return None
+        if mono_bytes * (source.channels + 1) > 3 * _PREFETCH_PCM_BYTES:
+            return None
+        return _load_audio(source, None)
 
 
 def _patches_for_track(audio, sr, name):

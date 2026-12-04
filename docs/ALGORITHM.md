@@ -289,10 +289,15 @@ A run only fails if it crashed or if not a single song was analyzed (error codes
 #### Stage 3: Album level (`analyze_album_task`)
 
 The worker fetches the album metadata and runs the per-song pipeline in album
-order. While one song is being analyzed, the worker can download one upcoming
-track into a private directory under `TEMP_DIR`. Each source file is removed
-after use. A track that holds no analyzable audio (silent hidden track, corrupt
-file) is skipped as error 2007 and never fails the album.
+order. It can download one upcoming track into a private directory under
+`TEMP_DIR` while the current track runs. After the current track's decode
+finishes, the worker can also decode that upcoming file into a bounded buffer
+for any audio analysis stage. Formats that need a fallback decoder or exceed
+the buffer are decoded in their normal turn. A lyrics-only track keeps its
+audio download on demand and can prefetch the next track while lyrics run.
+Each source file is removed after use. A track that holds no analyzable audio
+(silent hidden track, corrupt file) is skipped as error 2007 and never fails
+the album.
 
 #### Stage 4: Per-song pipeline (`analyze_track` and friends)
 

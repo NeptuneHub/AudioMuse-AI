@@ -29,6 +29,8 @@ Main Features:
 * _analyze_single_track: the linear stage sequence, one `if plan.<stage>:` per
   stage; the fingerprint identity decision maps this server's file onto the
   union catalogue (same audio on N servers = ONE catalogue row).
+* The album prepares one upcoming audio file alongside the current track's
+  stages, keeping a bounded decoded buffer when the format supports it.
 * Per-track map flush and temp-file cleanup in `finally`, so a Stop or a killed
   worker cannot strand a committed track without its mapping.
 """
@@ -39,8 +41,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
+from dataclasses import dataclass
 from functools import partial
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import taskqueue
 
@@ -98,6 +102,7 @@ from .song import (
     cleanup_musicnn_sessions,
     cleanup_optional_models,
     decode_audio_once,
+    decode_prefetched_audio,
     extract_basic_features,
     resample_audio,
     robust_load_audio_with_fallback,
@@ -126,19 +131,39 @@ def _stage_download(item, track_name_full):
     return path
 
 
+@dataclass
+class _PreparedTrack:
+    path: str
+    decoded: tuple | None
+
+
 class _AlbumAudioPrefetch:
-    """Keep one upcoming source file in a private directory until its turn."""
+    """Download and, when practical, decode one upcoming track."""
 
     def __init__(self):
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='album-audio')
         self._pending = None
+        self._closed = Event()
 
-    def start(self, index, item):
+    def _prepare(self, directory, item, decoder_ready):
+        path = download_track(directory, item)
+        if not path or not os.path.isfile(path):
+            return None
+        decoder_ready.wait()
+        decoded = None
+        if not self._closed.is_set():
+            try:
+                decoded = decode_prefetched_audio(path)
+            except Exception:
+                logger.debug("Audio predecode failed for %s; keeping the download", path, exc_info=True)
+        return _PreparedTrack(path, decoded)
+
+    def start(self, index, item, decoder_ready):
         if self._pending is not None:
             return
         directory = TemporaryDirectory(prefix='album-audio-', dir=TEMP_DIR, ignore_cleanup_errors=True)
         try:
-            future = self._pool.submit(copy_context().run, download_track, directory.name, item.copy())
+            future = self._pool.submit(copy_context().run, self._prepare, directory.name, item.copy(), decoder_ready)
         except Exception:
             directory.cleanup()
             raise
@@ -151,24 +176,28 @@ class _AlbumAudioPrefetch:
             return
         _, future, directory = self._pending
         try:
-            path = future.result()
+            prepared = future.result()
         except Exception:
             logger.debug("Audio prefetch failed; downloading in the track stage", exc_info=True)
-            path = None
+            prepared = None
         self._pending = None
-        if not path or not os.path.isfile(path):
+        if prepared is None or not os.path.isfile(prepared.path):
+            if prepared is not None:
+                prepared.decoded = None
             directory.cleanup()
             yield None
             return
         try:
-            yield path
+            yield prepared
         finally:
             directory.cleanup()
 
     def close(self):
+        self._closed.set()
         self._pool.shutdown(cancel_futures=True)
         if self._pending is not None:
             _, _, directory = self._pending
+            self._pending = None
             directory.cleanup()
 
 
@@ -390,7 +419,7 @@ def _analyze_single_track(
     item, plan, track_name_full, album_id, album_name, parent_task_id, top_n_moods,
     model_paths, session_recycler, onnx_sessions, fingerprint_index,
     clap_label_embeddings, existing_top_moods_by_id, pending_track_maps,
-    *, prefetched_path=None, on_audio_ready=None,
+    *, prefetched=None, start_prefetch=None,
 ):
     track_id_str = _ah.catalog_item_id(item)
     path = None
@@ -402,17 +431,25 @@ def _analyze_single_track(
     top_moods = None
     produced = False
     audio_undecodable = False
+    decoder_ready = Event()
     try:
         if plan.needs_audio:
-            path = prefetched_path or _stage_download(item, track_name_full)
-            if on_audio_ready is not None:
-                on_audio_ready()
+            path = prefetched.path if prefetched is not None else _stage_download(item, track_name_full)
+            if prefetched is not None and prefetched.decoded is not None:
+                native_audio, native_sr = prefetched.decoded
+                prefetched.decoded = None
+                decoder_ready.set()
+
+        if start_prefetch is not None:
+            start_prefetch(decoder_ready)
 
         if plan.musicnn:
             _stage_collect_chromaprint(item, path, track_name_full)
 
-        if path and plan.needs_audio:
-            native_audio, native_sr = decode_audio_once(path)
+        if plan.needs_audio:
+            if native_audio is None:
+                native_audio, native_sr = decode_audio_once(path)
+                decoder_ready.set()
             audio_undecodable = native_audio is None
             if audio_undecodable:
                 logger.warning(
@@ -494,6 +531,7 @@ def _analyze_single_track(
                 item, path, track_audio, track_sr, track_name_full, top_moods,
                 ensure_download,
             ) or produced
+            decoder_ready.set()
 
         if not produced:
             raise TrackNotAnalyzable(
@@ -507,6 +545,7 @@ def _analyze_single_track(
         )
         return onnx_sessions, fingerprint_index
     finally:
+        decoder_ready.set()
         if path and os.path.exists(path):
             try:
                 os.remove(path)
@@ -636,7 +675,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
             )
             prefetch = _AlbumAudioPrefetch()
 
-            def prefetch_next(index):
+            def prefetch_next(index, decoder_ready):
                 try:
                     for next_index in range(index + 1, total_tracks_in_album + 1):
                         upcoming = tracks[next_index - 1]
@@ -647,8 +686,8 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                         if not upcoming_plan.any_stage:
                             continue
                         if upcoming_plan.needs_audio:
-                            prefetch.start(next_index, upcoming)
-                        # A lyrics-only track can download its own audio on demand.
+                            prefetch.start(next_index, upcoming, decoder_ready)
+                        # Lyrics-only tracks fetch audio only if transcription needs it.
                         return
                 except Exception:
                     logger.debug("Could not schedule audio prefetch", exc_info=True)
@@ -696,14 +735,14 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                 )
 
                 try:
-                    with prefetch.take(idx) as prefetched_path:
+                    with prefetch.take(idx) as prefetched:
                         onnx_sessions, fingerprint_index = _analyze_single_track(
                             item, plan, track_name_full, album_id, album_name,
                             parent_task_id, top_n_moods, model_paths, session_recycler,
                             onnx_sessions, fingerprint_index, clap_label_embeddings,
                             existing_top_moods_by_id, pending_track_maps,
-                            prefetched_path=prefetched_path,
-                            on_audio_ready=partial(prefetch_next, idx),
+                            prefetched=prefetched,
+                            start_prefetch=partial(prefetch_next, idx),
                         )
                     tracks_analyzed_count += 1
                 except (OperationalError, InterfaceError):
