@@ -29,8 +29,12 @@ Main Features:
 * _analyze_single_track: the linear stage sequence, one `if plan.<stage>:` per
   stage; the fingerprint identity decision maps this server's file onto the
   union catalogue (same audio on N servers = ONE catalogue row).
-* The album prepares one upcoming audio file alongside the current track's
-  stages, keeping a bounded decoded buffer when the format supports it.
+* The album keeps the next DOWNLOADS_AHEAD tracks downloading, from before its
+  first track, and decodes the next one as soon as the current track holds its
+  audio, so at most one decoded buffer waits ahead (when the format supports
+  it). A lyrics-only track takes a slot but downloads only if it needs audio.
+* The job runs BLAS on one thread: the stages bring their own threads, and a
+  multi-threaded BLAS beside them only added contention.
 * Per-track map flush and temp-file cleanup in `finally`, so a Stop or a killed
   worker cannot strand a committed track without its mapping.
 """
@@ -38,13 +42,15 @@ Main Features:
 import logging
 import os
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from tempfile import TemporaryDirectory
 from threading import Event
+
+from threadpoolctl import threadpool_limits
 
 import taskqueue
 
@@ -131,23 +137,37 @@ def _stage_download(item, track_name_full):
     return path
 
 
+DOWNLOADS_AHEAD = 2
+
+
 @dataclass
 class _PreparedTrack:
     path: str
     decoded: tuple | None
 
 
-class _AlbumAudioPrefetch:
-    """Download and, when practical, decode one upcoming track."""
+@dataclass
+class _PendingTrack:
+    download: Future
+    directory: TemporaryDirectory
+    decode: Future | None = None
 
+
+class _AlbumAudioPrefetch:
     def __init__(self):
-        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='album-audio')
-        self._pending = None
+        self._downloads = ThreadPoolExecutor(max_workers=DOWNLOADS_AHEAD, thread_name_prefix='album-download')
+        self._decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix='album-decode')
+        self._pending = {}
         self._closed = Event()
 
-    def _prepare(self, directory, item, decoder_ready):
+    @staticmethod
+    def _download(directory, item):
         path = download_track(directory, item)
-        if not path or not os.path.isfile(path):
+        return path if path and os.path.isfile(path) else None
+
+    def _decode(self, download, decoder_ready):
+        path = download.result()
+        if path is None:
             return None
         decoder_ready.wait()
         decoded = None
@@ -158,47 +178,56 @@ class _AlbumAudioPrefetch:
                 logger.debug("Audio predecode failed for %s; keeping the download", path, exc_info=True)
         return _PreparedTrack(path, decoded)
 
-    def start(self, index, item, decoder_ready):
-        if self._pending is not None:
+    def fetch(self, index, item):
+        if index in self._pending:
             return
         directory = TemporaryDirectory(prefix='album-audio-', dir=TEMP_DIR, ignore_cleanup_errors=True)
         try:
-            future = self._pool.submit(copy_context().run, self._prepare, directory.name, item.copy(), decoder_ready)
+            download = self._downloads.submit(copy_context().run, self._download, directory.name, item.copy())
         except Exception:
             directory.cleanup()
             raise
-        self._pending = index, future, directory
+        self._pending[index] = _PendingTrack(download, directory)
+
+    def decode(self, index, decoder_ready):
+        pending = self._pending.get(index)
+        if pending is not None and pending.decode is None:
+            pending.decode = self._decoder.submit(self._decode, pending.download, decoder_ready)
+
+    @staticmethod
+    def _prepared(pending):
+        if pending.decode is not None:
+            return pending.decode.result()
+        path = pending.download.result()
+        return _PreparedTrack(path, None) if path else None
 
     @contextmanager
     def take(self, index):
-        if self._pending is None or self._pending[0] != index:
+        pending = self._pending.pop(index, None)
+        if pending is None:
             yield None
             return
-        _, future, directory = self._pending
         try:
-            prepared = future.result()
+            prepared = self._prepared(pending)
         except Exception:
-            logger.debug("Audio prefetch failed; downloading in the track stage", exc_info=True)
+            logger.warning("Audio prefetch failed; downloading in the track stage", exc_info=True)
             prepared = None
-        self._pending = None
         if prepared is None or not os.path.isfile(prepared.path):
-            if prepared is not None:
-                prepared.decoded = None
-            directory.cleanup()
+            pending.directory.cleanup()
             yield None
             return
         try:
             yield prepared
         finally:
-            directory.cleanup()
+            pending.directory.cleanup()
 
     def close(self):
         self._closed.set()
-        self._pool.shutdown(cancel_futures=True)
-        if self._pending is not None:
-            _, _, directory = self._pending
-            self._pending = None
-            directory.cleanup()
+        self._downloads.shutdown(cancel_futures=True)
+        self._decoder.shutdown(cancel_futures=True)
+        for pending in self._pending.values():
+            pending.directory.cleanup()
+        self._pending.clear()
 
 
 def _stage_collect_chromaprint(item, path, track_name_full):
@@ -560,7 +589,7 @@ def analyze_album_task(album_id, album_name, top_n_moods, parent_task_id, server
     from tasks.mediaserver import context as server_context
 
     try:
-        with server_context.use_server(_bind_server_context(server_id)):
+        with server_context.use_server(_bind_server_context(server_id)), threadpool_limits(limits=1, user_api='blas'):
             return _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id)
     except (OperationalError, InterfaceError, TaskCancelled):
         raise
@@ -677,6 +706,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
 
             def prefetch_next(index, decoder_ready):
                 try:
+                    upcoming_count = 0
                     for next_index in range(index + 1, total_tracks_in_album + 1):
                         upcoming = tracks[next_index - 1]
                         exclusion = analysis_exclusions.get(_ah.provider_item_id(upcoming))
@@ -686,11 +716,18 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                         if not upcoming_plan.any_stage:
                             continue
                         if upcoming_plan.needs_audio:
-                            prefetch.start(next_index, upcoming, decoder_ready)
-                        # Lyrics-only tracks fetch audio only if transcription needs it.
-                        return
+                            prefetch.fetch(next_index, upcoming)
+                            if not upcoming_count:
+                                prefetch.decode(next_index, decoder_ready)
+                        upcoming_count += 1
+                        if upcoming_count == DOWNLOADS_AHEAD:
+                            return
                 except Exception:
-                    logger.debug("Could not schedule audio prefetch", exc_info=True)
+                    logger.warning("Could not schedule audio prefetch", exc_info=True)
+
+            album_start = Event()
+            album_start.set()
+            prefetch_next(0, album_start)
 
             fingerprint_index = None
             failed_tracks = []

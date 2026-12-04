@@ -20,7 +20,7 @@ Main Features:
 * analyze_track / robust_load_audio_with_fallback: decode a file and produce the
   MusiCNN moods + embedding; a track that yields no audio at all returns None,
   while one whose packets are only partly corrupt returns however much decoded
-  cleanly.
+  cleanly. Tempo, energy and key run beside the models.
 * The PyAV fallback (tasks.pyav_decode) runs in a short-lived process, so a native
   FFmpeg crash ends that process, never the worker or Flask. A PyAV error, or a crash
   or hang repeated in a fresh process, comes back empty and the album marks the file
@@ -53,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import librosa
@@ -261,10 +262,12 @@ def _estimate_key_scale(audio, sr):
 
 
 def extract_basic_features(audio, sr):
-    tempo = _estimate_tempo(audio, sr)
-    energy = _estimate_energy(audio)
-    musical_key, scale = _estimate_key_scale(audio, sr)
-    return tempo, energy, musical_key, scale
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='basic-features') as pool:
+        tempo = pool.submit(_estimate_tempo, audio, sr)
+        key = pool.submit(_estimate_key_scale, audio, sr)
+        energy = _estimate_energy(audio)
+        musical_key, scale = key.result()
+        return tempo.result(), energy, musical_key, scale
 
 
 def prepare_spectrogram_patches(audio, sr):
@@ -506,7 +509,6 @@ _PREFETCH_PCM_BYTES = 64 * 1024**2
 
 
 def decode_prefetched_audio(file_path):
-    """Use the normal SoundFile decode when the next track fits the buffer."""
     import soundfile as sf
 
     with sf.SoundFile(file_path) as source:
@@ -516,7 +518,6 @@ def decode_prefetched_audio(file_path):
         if AUDIO_LOAD_TIMEOUT > 0:
             frames = min(frames, AUDIO_LOAD_TIMEOUT * source.samplerate)
         mono_bytes = frames * np.dtype(np.float32).itemsize
-        # Librosa reads the source channels before converting the buffer to mono.
         if not (0 < mono_bytes <= _PREFETCH_PCM_BYTES):
             return None
         if mono_bytes * (source.channels + 1) > 3 * _PREFETCH_PCM_BYTES:
@@ -644,15 +645,15 @@ def _analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
             raise AudioNotDecodableError(f"no decodable audio for {name}")
         return nothing
 
-    tempo, average_energy, musical_key, scale = extract_basic_features(audio, sr)
-
-    final_patches = _patches_for_track(audio, sr, name)
-    if final_patches is None:
-        return nothing
-
-    embedding, moods = _run_musicnn_models(
-        final_patches, mood_labels_list, model_paths, onnx_sessions, name
-    )
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='musicnn-features') as pool:
+        features = pool.submit(extract_basic_features, audio, sr)
+        final_patches = _patches_for_track(audio, sr, name)
+        embedding, moods = None, None
+        if final_patches is not None:
+            embedding, moods = _run_musicnn_models(
+                final_patches, mood_labels_list, model_paths, onnx_sessions, name
+            )
+        tempo, average_energy, musical_key, scale = features.result()
     if embedding is None:
         return nothing
 

@@ -34,7 +34,10 @@ Main Features:
   of four periods; otherwise it is None.
 * The transition planner shares one CPU session capped at THREADS. Album
   workers can run whole-track inference one CUDA window at a time, alongside
-  CPU key detection. CPU inference runs TRACK_WINDOWS windows concurrently.
+  CPU key detection, building the next window's log-mel while the GPU runs
+  the current one. CPU inference runs TRACK_WINDOWS windows concurrently.
+  legacy_events is the one-window peak picker used before catalogue beat
+  analysis.
 """
 
 import logging
@@ -45,7 +48,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import config
-from service_roles import ROLE_ENV, WORKER_ENV_VALUE
 from tasks import smart_fade_beat_decoder
 
 logger = logging.getLogger(__name__)
@@ -114,6 +116,7 @@ def _model():
 
 def _worker_cuda_model():
     global _worker_cuda_session, _worker_cuda_failed
+    from service_roles import ROLE_ENV, WORKER_ENV_VALUE
 
     if os.environ.get(ROLE_ENV) != WORKER_ENV_VALUE:
         return None
@@ -160,7 +163,6 @@ def _worker_cuda_model():
 
 
 def release_worker_cuda_model():
-    """Release the worker's beat model at the end of the album job."""
     global _worker_cuda_session, _worker_cuda_failed
     with _lock:
         _worker_cuda_session = None
@@ -187,7 +189,7 @@ def log_mel(audio):
     return np.log1p(LOG_MULTIPLIER * (bank @ spectrum)).T.astype(np.float32)
 
 
-def logits(audio, rate, *, session=None):
+def _window_input(audio, rate):
     import soxr
 
     signal = np.asarray(audio, dtype=np.float32)
@@ -196,6 +198,15 @@ def logits(audio, rate, *, session=None):
     spect = log_mel(signal)[:USABLE_FRAMES]
     window = np.zeros((1, FRAMES, MELS), dtype=np.float32)
     window[0, BORDER:BORDER + spect.shape[0]] = spect
+    return window, spect.shape[0]
+
+
+def logits(audio, rate, *, session=None):
+    return _window_logits(_window_input(audio, rate), session)
+
+
+def _window_logits(prepared, session=None):
+    window, frames = prepared
     try:
         model = session if session is not None else _model()
         beat, downbeat = model.run(None, {'spect': window})
@@ -207,7 +218,7 @@ def logits(audio, rate, *, session=None):
         logger.exception('Smart fade beat model failed on a window; a transition plays the default crossfade, '
                          'an analysis leaves the song for the next run')
         raise BeatModelError('The beat model failed.') from exc
-    return beat[0, BORDER:BORDER + spect.shape[0]], downbeat[0, BORDER:BORDER + spect.shape[0]]
+    return beat[0, BORDER:BORDER + frames], downbeat[0, BORDER:BORDER + frames]
 
 
 def events(audio, rate):
@@ -215,7 +226,6 @@ def events(audio, rate):
 
 
 def legacy_events(audio, rate):
-    """The one-window peak picker used before catalogue beat analysis."""
     beat, downbeat = logits(audio, rate)
 
     def peaks(values):
@@ -246,8 +256,11 @@ def _track_logits(windows, rate):
 
     session = _worker_cuda_model()
     if session is not None:
+        from .onnx_utils import prepared_inputs
+
         try:
-            return [logits(audio, rate, session=session) for audio, _ in windows]
+            with prepared_inputs(windows, lambda window: _window_input(window[0], rate)) as inputs:
+                return [_window_logits(prepared, session) for prepared in inputs]
         except Exception:
             logger.warning('Smart Fade CUDA inference failed; retrying the track on CPU', exc_info=True)
             with _lock:
