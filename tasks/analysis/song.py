@@ -468,7 +468,9 @@ def _decode_audio_isolated(file_path, target_sr):
 
 
 def _load_audio(source, target_sr):
-    audio, sr = librosa.load(source, sr=target_sr, mono=True, duration=AUDIO_LOAD_TIMEOUT)
+    audio, sr = librosa.load(
+        source, sr=target_sr, mono=True, duration=AUDIO_LOAD_TIMEOUT if AUDIO_LOAD_TIMEOUT > 0 else None,
+    )
     if audio is None or audio.size == 0:
         raise ValueError("Librosa returned an empty audio signal.")
     return audio, sr
@@ -505,7 +507,7 @@ def decode_audio_once(file_path):
     return robust_load_audio_with_fallback(file_path, target_sr=None)
 
 
-_PREFETCH_PCM_BYTES = 64 * 1024**2
+_PREFETCH_PCM_BYTES = 128 * 1024**2
 
 
 def decode_prefetched_audio(file_path):

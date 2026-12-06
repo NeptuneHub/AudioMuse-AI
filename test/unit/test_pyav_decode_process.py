@@ -31,6 +31,8 @@ Main Features:
   a database connection
 * The album stage lets AudioDecodeInterrupted through instead of turning it into
   a not-analyzable mark
+* The prefetch buffer takes ten minutes of 48 kHz stereo and refuses 96 kHz; an
+  AUDIO_LOAD_TIMEOUT of 0 decodes the whole file in process
 """
 
 import logging
@@ -121,6 +123,48 @@ def test_prefetched_audio_matches_foreground_decode_and_respects_the_buffer_limi
     monkeypatch.setattr(song, '_PREFETCH_PCM_BYTES', 32)
     monkeypatch.setattr(song, '_load_audio', lambda *args: pytest.fail('oversized audio was decoded'))
     assert song.decode_prefetched_audio(str(path)) is None
+
+
+@pytest.mark.parametrize('rate, channels, accepted', [(44100, 2, True), (48000, 2, True), (96000, 2, False)])
+def test_the_prefetch_buffer_holds_a_ten_minute_track_up_to_48k(monkeypatch, rate, channels, accepted):
+    import soundfile
+
+    class TenMinutes:
+        samplerate = rate
+        frames = 600 * rate
+
+        def __init__(self, path):
+            self.channels = channels
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def seekable(self):
+            return True
+
+    monkeypatch.setattr(soundfile, 'SoundFile', TenMinutes)
+    monkeypatch.setattr(song, 'AUDIO_LOAD_TIMEOUT', 600)
+    monkeypatch.setattr(song, '_load_audio', lambda source, target_sr: ('decoded', source.samplerate))
+    assert song.decode_prefetched_audio('ten-minutes.flac') == (('decoded', rate) if accepted else None)
+
+
+def test_a_load_timeout_of_zero_decodes_the_whole_file_without_the_pyav_process(tmp_path, monkeypatch):
+    import soundfile as sf
+
+    rate = 8000
+    path = tmp_path / 'three-seconds.wav'
+    sf.write(path, np.random.default_rng(7).uniform(-0.5, 0.5, rate * 3), rate)
+    monkeypatch.setattr(song, 'AUDIO_LOAD_TIMEOUT', 0)
+    monkeypatch.setattr(song, '_decode_audio_isolated', lambda *args: pytest.fail('librosa refused a limit of 0'))
+
+    audio, sr = song.decode_audio_once(str(path))
+    assert sr == rate and audio.size == rate * 3
+    prefetched, prefetched_rate = song.decode_prefetched_audio(str(path))
+    assert prefetched_rate == rate
+    np.testing.assert_array_equal(prefetched, audio)
 
 
 def test_bytes_that_are_not_audio_are_reported_unreadable(tmp_path, monkeypatch):

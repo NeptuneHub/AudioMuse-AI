@@ -115,6 +115,7 @@ MODEL_LABELS = frozenset({
     'whisper_decoder',
     'gte',
     'silero_vad',
+    'smart_fade_beats',
 })
 
 

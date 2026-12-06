@@ -19,12 +19,16 @@ Main Features:
   under its provider id and records the empty-string retry-stop sentinel.
 * run_analysis_task scope handling: empty enabled-server list skips instead of
   falling back to the config default server.
+* Album prefetch: downloads two ahead, fpcalc beside the download, the next
+  decode (fallback decoder included) off the main thread and never repeated; a
+  background download with no file is unavailable without a second request; a
+  stop does not wait for a download in flight.
 """
 
 import logging
 import sys
 from pathlib import Path
-from threading import Event
+from threading import Event, current_thread
 
 import librosa
 import numpy as np
@@ -141,8 +145,8 @@ def test_the_album_job_runs_blas_on_one_thread(monkeypatch):
     calls = []
 
     @contextmanager
-    def limits(**kwargs):
-        calls.append(('limit', kwargs))
+    def single_thread_blas():
+        calls.append(('limit',))
         yield
         calls.append(('restore',))
 
@@ -150,11 +154,11 @@ def test_the_album_job_runs_blas_on_one_thread(monkeypatch):
         calls.append(('analysis',))
         return {'status': 'SUCCESS'}
 
-    monkeypatch.setattr(album, 'threadpool_limits', limits)
+    monkeypatch.setattr(album, 'single_thread_blas', single_thread_blas)
     monkeypatch.setattr(album, '_bind_server_context', lambda server_id: None)
     monkeypatch.setattr(album, '_analyze_album_task_impl', impl)
     assert album.analyze_album_task('album1', 'Album One', 5, 'parent1') == {'status': 'SUCCESS'}
-    assert calls == [('limit', {'limits': 1, 'user_api': 'blas'}), ('analysis',), ('restore',)]
+    assert calls == [('limit',), ('analysis',), ('restore',)]
 
 
 def test_union_analysis_runs_each_server_once_with_no_sweeps(monkeypatch):
@@ -431,7 +435,7 @@ _FAKE_EMBEDDING = np.sin(np.arange(1, 201, dtype=np.float32))
 def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map_upserts,
                     analyzed_embedding=None, existing_ids_fn=None, persist_calls=None,
                     tracks=None, job=None, clap_broken=False, lyrics_enabled=False,
-                    download_fn=None, decode_fn=None):
+                    download_fn=None, decode_fn=None, chromaprint_wanted=False):
     import importlib
     import tasks.analysis.album as analysis
     import tasks.analysis.helper as helper
@@ -455,6 +459,7 @@ def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map
     monkeypatch.setattr(analysis, 'get_tracks_from_album', lambda album_id: album_tracks)
     monkeypatch.setattr(analysis, 'TEMP_DIR', str(tmp_path))
     monkeypatch.setattr(analysis, 'download_track', download_fn or fake_download)
+    monkeypatch.setattr(analysis, '_chromaprint_wanted', lambda: chromaprint_wanted)
     monkeypatch.setattr(song, 'load_musicnn_sessions', lambda model_paths: {})
     monkeypatch.setattr(analysis, 'cleanup_musicnn_sessions', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, 'cleanup_optional_models', lambda *args, **kwargs: None)
@@ -568,7 +573,11 @@ def test_missing_source_file_is_skipped_and_album_still_succeeds(monkeypatch, tm
     gone = {'Id': 'prov_gone', 'Name': 'Deleted', 'AlbumArtist': 'Artist'}
 
     def _download(temp_dir, track):
-        return None if track['Id'] == 'prov_gone' else str(tmp_path / 'present.flac')
+        if track['Id'] == 'prov_gone':
+            return None
+        path = Path(temp_dir) / 'present.flac'
+        path.write_bytes(b'audio')
+        return str(path)
 
     persisted_ids, map_upserts = [], []
     result = _run_album_impl(
@@ -634,8 +643,9 @@ def test_audio_prefetch_decodes_next_track_during_mixed_analysis(monkeypatch, tm
 
     original_musicnn = album._stage_musicnn
 
-    def chromaprint(item, path, _name):
+    def chromaprint(item, path, _name, computed):
         assert item['Id'] == 'a'
+        assert computed is album._NOT_FINGERPRINTED
         assert Path(path).read_text(encoding='utf-8') == 'a'
         assert downloaded['b'].wait(5)
         analyzed.append('chromaprint')
@@ -692,8 +702,21 @@ def test_audio_prefetch_decodes_next_track_during_mixed_analysis(monkeypatch, tm
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize('failed_prefetch', ['partial', 'exception', 'missing_file'])
-def test_audio_prefetch_failure_retries_in_track_stage(monkeypatch, tmp_path, failed_prefetch):
+def _write_download(directory, item):
+    path = Path(directory) / (item['Id'] + '.flac')
+    path.write_bytes(b'audio')
+    return str(path)
+
+
+def _decoded_in(threads):
+    def decode(path):
+        threads.append((Path(path).stem, current_thread().name))
+        return np.ones(16000, dtype=np.float32), 16000
+
+    return decode
+
+
+def test_a_background_download_that_raises_is_retried_in_the_track_stage(monkeypatch, tmp_path):
     from tasks import simhash
 
     tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
@@ -702,15 +725,9 @@ def test_audio_prefetch_failure_retries_in_track_stage(monkeypatch, tmp_path, fa
     def download(directory, item):
         in_background = Path(directory) != tmp_path
         downloads.append((item['Id'], in_background))
-        path = Path(directory) / (item['Id'] + '.flac')
-        if in_background and failed_prefetch == 'missing_file':
-            return str(path)
-        path.write_bytes(b'audio')
         if in_background:
-            if failed_prefetch == 'exception':
-                raise OSError('download interrupted')
-            return None
-        return str(path)
+            raise OSError('download interrupted')
+        return _write_download(directory, item)
 
     result = _run_album_impl(
         monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
@@ -722,82 +739,212 @@ def test_audio_prefetch_failure_retries_in_track_stage(monkeypatch, tmp_path, fa
     assert list(tmp_path.iterdir()) == []
 
 
-def test_audio_predecode_failure_keeps_the_download_for_foreground_decode(monkeypatch, tmp_path):
+@pytest.mark.parametrize('failed_prefetch', ['partial', 'missing_file'])
+def test_a_background_download_without_a_file_is_unavailable_and_the_next_track_still_decodes_ahead(
+        monkeypatch, tmp_path, failed_prefetch):
     from tasks import simhash
     from tasks.analysis import album
 
     tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
-    downloads, decoded = [], []
+    downloads = []
 
     def download(directory, item):
-        downloads.append(item['Id'])
-        path = Path(directory) / (item['Id'] + '.flac')
-        path.write_bytes(b'audio')
-        return str(path)
+        downloads.append((item['Id'], Path(directory) != tmp_path))
+        if item['Id'] == 'b':
+            return _write_download(directory, item)
+        path = Path(directory) / 'a.flac'
+        if failed_prefetch == 'missing_file':
+            return str(path)
+        path.write_bytes(b'partial')
+        return None
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', lambda path: (np.ones(16000, dtype=np.float32), 16000))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=download,
+        decode_fn=lambda path: pytest.fail(f'{path} was decoded in its turn instead of ahead'),
+    )
+
+    assert result['tracks_analyzed'] == 1
+    assert result['tracks_unavailable'] == 1
+    assert sorted(downloads) == [('a', True), ('b', True)]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_format_the_fast_reader_refuses_is_decoded_ahead_by_the_full_decoder(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    decoded = []
 
     def predecode(path):
         assert Path(path).parent != tmp_path
-        raise RuntimeError('unsupported file for speculative decode')
-
-    def decode(path):
-        decoded.append(path)
-        return np.ones(16000, dtype=np.float32), 16000
+        raise RuntimeError('Format not recognised')
 
     monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
     result = _run_album_impl(
         monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
-        tracks=tracks, download_fn=download, decode_fn=decode,
+        tracks=tracks, download_fn=_write_download, decode_fn=_decoded_in(decoded),
     )
 
     assert result['tracks_analyzed'] == 2
-    assert sorted(downloads) == ['a', 'b']
-    assert [Path(path).stem for path in decoded] == ['a', 'b']
-    assert all(Path(path).parent != tmp_path for path in decoded)
+    assert [name for name, _thread in decoded] == ['a', 'b']
+    assert all(thread.startswith('album-decode') for _name, thread in decoded)
     assert list(tmp_path.iterdir()) == []
 
 
-def test_audio_prefetch_releases_unused_download_on_album_cancel(monkeypatch, tmp_path):
+@pytest.mark.parametrize('load_timeout, predecoded', [(600, None), (0, RuntimeError('Format not recognised'))])
+def test_audio_kept_out_of_the_buffer_is_decoded_in_the_track_turn(monkeypatch, tmp_path, load_timeout, predecoded):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    decoded = []
+
+    def predecode(path):
+        if isinstance(predecoded, Exception):
+            raise predecoded
+        return predecoded
+
+    monkeypatch.setattr(album, 'AUDIO_LOAD_TIMEOUT', load_timeout)
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, decode_fn=_decoded_in(decoded),
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert decoded == [('a', 'MainThread'), ('b', 'MainThread')]
+
+
+def test_audio_the_full_decoder_gave_up_on_ahead_is_not_decoded_again(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('broken', 'good')]
+    decoded, excluded = [], []
+
+    def decode(path):
+        decoded.append(Path(path).stem)
+        if Path(path).stem == 'broken':
+            return None, None
+        return np.ones(16000, dtype=np.float32), 16000
+
+    def predecode(path):
+        raise RuntimeError('Format not recognised')
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    monkeypatch.setattr(album, 'record_analysis_exclusion', lambda server_id, provider_id, **kwargs: excluded.append(provider_id))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, decode_fn=decode,
+    )
+
+    assert decoded == ['broken', 'good']
+    assert excluded == ['broken']
+    assert result['tracks_analyzed'] == 1
+    assert result['tracks_not_analyzable'] == 1
+
+
+def test_a_stop_does_not_wait_for_a_download_in_flight(monkeypatch, tmp_path):
+    import time
+
     from tasks import simhash
     from tasks.analysis import album
     from taskqueue import TaskCancelled
 
     tracks = [{'Id': name, 'Name': name} for name in ('a', 'b', 'c')]
-    download_started, third_started, cancelling = Event(), Event(), Event()
-    downloaded, decoded = [], []
+    b_started, release, b_finished = Event(), Event(), Event()
+    downloaded, checks = [], []
 
     def cancel(force=False):
-        if download_started.is_set():
-            cancelling.set()
+        checks.append(force)
+        if len(checks) == 3:
+            assert b_started.wait(5)
             raise TaskCancelled('album cancelled')
 
     def download(directory, item):
-        name = item['Id']
-        downloaded.append(name)
-        path = Path(directory) / (name + '.flac')
-        if name == 'b':
-            download_started.set()
-            assert cancelling.wait(5)
-        if name == 'c':
-            third_started.set()
-        path.write_bytes(b'audio')
-        return str(path)
-
-    def decode(path):
-        decoded.append(Path(path).stem)
-        assert download_started.wait(5)
-        assert third_started.wait(5)
-        return np.ones(16000, dtype=np.float32), 16000
+        downloaded.append(item['Id'])
+        if item['Id'] == 'b':
+            b_started.set()
+            assert release.wait(5)
+        path = _write_download(directory, item)
+        if item['Id'] == 'b':
+            b_finished.set()
+        return path
 
     monkeypatch.setattr(album, 'make_cancel_check', lambda *args, **kwargs: (cancel, lambda: None))
-    with pytest.raises(TaskCancelled, match='album cancelled'):
-        _run_album_impl(
-            monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
-            tracks=tracks, download_fn=download, decode_fn=decode,
-        )
+    monkeypatch.setattr(album, 'decode_prefetched_audio', lambda path: (np.ones(16000, dtype=np.float32), 16000))
+    try:
+        with pytest.raises(TaskCancelled, match='album cancelled'):
+            _run_album_impl(
+                monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+                tracks=tracks, download_fn=download,
+                decode_fn=lambda path: pytest.fail(f'{path} was decoded in its turn instead of ahead'),
+            )
+        assert not b_finished.is_set()
+    finally:
+        release.set()
 
-    assert sorted(downloaded) == ['a', 'b', 'c']
-    assert decoded == ['a']
+    assert b_finished.wait(5)
+    deadline = time.monotonic() + 5
+    while list(tmp_path.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert list(tmp_path.iterdir()) == []
+    assert sorted(downloaded) == ['a', 'b', 'c']
+
+
+def test_chromaprint_runs_beside_the_download_and_the_track_stores_it(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    computed, stored = [], []
+
+    def compute(path):
+        computed.append((Path(path).stem, current_thread().name))
+        return f'print-{Path(path).stem}'.encode()
+
+    monkeypatch.setattr(album.chromaprint, 'compute', compute)
+    monkeypatch.setattr(album, 'get_chromaprint', lambda server_id, provider_id: None)
+    monkeypatch.setattr(album, 'persist_chromaprint', lambda server_id, provider_id, blob: stored.append((provider_id, blob)))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, chromaprint_wanted=True,
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert sorted(name for name, _thread in computed) == ['a', 'b']
+    assert all(thread.startswith('album-download') for _name, thread in computed)
+    assert stored == [('a', b'print-a'), ('b', b'print-b')]
+    assert [track['_chromaprint'] for track in tracks] == [b'print-a', b'print-b']
+
+
+@pytest.mark.parametrize('computed, expected_compute', [(b'ahead', []), (None, []), ('unset', ['now'])])
+def test_the_chromaprint_stage_prefers_the_stored_row_then_the_one_made_ahead(monkeypatch, computed, expected_compute):
+    from tasks.analysis import album
+
+    calls, stored = [], []
+    if computed == 'unset':
+        computed = album._NOT_FINGERPRINTED
+    monkeypatch.setattr(album, '_chromaprint_wanted', lambda: True)
+    monkeypatch.setattr(album.chromaprint, 'compute', lambda path: calls.append('now') or b'now')
+    monkeypatch.setattr(album.registry, 'get_default_server_id', lambda conn=None: 'srv')
+    monkeypatch.setattr(album, 'persist_chromaprint', lambda server_id, provider_id, blob: stored.append(blob))
+
+    monkeypatch.setattr(album, 'get_chromaprint', lambda server_id, provider_id: b'stored')
+    item = {'Id': 'p1'}
+    album._stage_collect_chromaprint(item, 'song.flac', 'Song', computed)
+    assert item['_chromaprint'] == b'stored' and calls == [] and stored == []
+
+    monkeypatch.setattr(album, 'get_chromaprint', lambda server_id, provider_id: None)
+    item = {'Id': 'p1'}
+    album._stage_collect_chromaprint(item, 'song.flac', 'Song', computed)
+    expected = b'now' if expected_compute else computed
+    assert item['_chromaprint'] == expected
+    assert calls == expected_compute
+    assert stored == [expected]
 
 
 def test_album_downloads_two_tracks_ahead_and_decodes_only_the_next(monkeypatch, tmp_path):

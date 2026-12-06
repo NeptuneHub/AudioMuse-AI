@@ -21,6 +21,8 @@ Main Features:
 * A real but below-minimum reading is raised to the minimum, never discarded
 * The module imports no numeric library, which the worker entrypoints rely on
 * The worker, lyrics and secondary-pool call sites size from the same probe
+* An album's one-thread BLAS scope gives the old count back on exit, unless a
+  process-wide pin was made inside it; a failing pin is logged once per process
 """
 
 import importlib
@@ -28,6 +30,7 @@ import logging
 import os
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -459,3 +462,51 @@ def test_importing_cpu_budget_pulls_in_no_numeric_library():
         [sys.executable, '-c', code], capture_output=True, text=True, cwd=root, check=True
     )
     assert result.stdout.strip() == ''
+
+
+@pytest.fixture
+def blas_limits(monkeypatch):
+    calls = []
+
+    class Limiter:
+        def __init__(self, limits=None, user_api=None):
+            calls.append(('limit', limits, user_api))
+
+        def restore_original_limits(self):
+            calls.append(('restore',))
+
+    fake = types.ModuleType('threadpoolctl')
+    fake.threadpool_limits = Limiter
+    monkeypatch.setitem(sys.modules, 'threadpoolctl', fake)
+    monkeypatch.setattr(cpu_budget, '_blas_pinned', False)
+    return calls
+
+
+def test_an_album_scope_runs_blas_on_one_thread_and_gives_the_count_back_even_on_error(blas_limits):
+    with pytest.raises(RuntimeError):
+        with cpu_budget.single_thread_blas():
+            blas_limits.append(('album',))
+            raise RuntimeError('track failed')
+    assert blas_limits == [('limit', 1, 'blas'), ('album',), ('restore',)]
+
+
+def test_a_process_pin_made_inside_an_album_scope_outlives_the_album(blas_limits):
+    with cpu_budget.single_thread_blas():
+        cpu_budget.pin_blas_single_thread()
+    cpu_budget.pin_blas_single_thread()
+    with cpu_budget.single_thread_blas():
+        pass
+    assert blas_limits == [('limit', 1, 'blas')] * 3
+
+
+def test_a_failing_process_pin_is_logged_and_not_retried(blas_limits, caplog):
+    def broken(limits=None, user_api=None):
+        blas_limits.append('tried')
+        raise OSError('no BLAS library found')
+
+    sys.modules['threadpoolctl'].threadpool_limits = broken
+    with caplog.at_level(logging.WARNING, logger='cpu_budget'):
+        cpu_budget.pin_blas_single_thread()
+        cpu_budget.pin_blas_single_thread()
+    assert blas_limits == ['tried']
+    assert 'Could not pin BLAS to one thread' in caplog.text

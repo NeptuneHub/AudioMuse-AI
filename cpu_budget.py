@@ -35,12 +35,21 @@ Main Features:
   restriction was found below the host count; with no restriction it returns
   None and the caller leaves onnxruntime's own default untouched, so an
   unconstrained host keeps exactly the thread count it has today.
+* pin_blas_single_thread keeps BLAS on one thread for the rest of the process;
+  single_thread_blas does it for one album job and restores the old count on
+  exit, unless a process-wide pin happened meanwhile. Both import threadpoolctl
+  only when called.
 """
 
 import logging
 import os
+import threading
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
+
+_blas_lock = threading.Lock()
+_blas_pinned = False
 
 _CGROUP_V2_CPU_MAX = '/sys/fs/cgroup/cpu.max'
 _CGROUP_V1_QUOTA = '/sys/fs/cgroup/cpu/cpu.cfs_quota_us'
@@ -162,3 +171,30 @@ def detect_cpu_count(fallback, minimum, label=''):
         fallback,
     )
     return detected, 'detected'
+
+
+def pin_blas_single_thread():
+    global _blas_pinned
+    with _blas_lock:
+        if _blas_pinned:
+            return
+        _blas_pinned = True
+        try:
+            from threadpoolctl import threadpool_limits
+
+            threadpool_limits(limits=1, user_api='blas')
+        except Exception:
+            logger.warning("Could not pin BLAS to one thread for this process", exc_info=True)
+
+
+@contextmanager
+def single_thread_blas():
+    from threadpoolctl import threadpool_limits
+
+    limiter = threadpool_limits(limits=1, user_api='blas')
+    try:
+        yield
+    finally:
+        with _blas_lock:
+            if not _blas_pinned:
+                limiter.restore_original_limits()

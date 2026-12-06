@@ -26,8 +26,8 @@ Main Features:
   (n_fft 1024, hop 256, 160 to 4000 Hz, Slaney mel, magnitude, dB relative to
   the segment's own maximum, floored at -80 dB and scaled to [-1, 1]) that
   matches the reference essentia front end to 2e-4 on all 33 frames
-* embed_patches runs the ONNX model in batches through the same provider
-  chain as MusiCNN and CLAP (CUDA where the image has it, the CPU otherwise);
+* the ONNX model runs in batches through the same provider chain as MusiCNN
+  and CLAP (CUDA where the image has it, the CPU otherwise);
   fingerprint_audio chains both one batch of segments at a time, so a
   one-hour recording costs the same transient memory as a three-minute song,
   and is what analysis and search share; the worker cuts the next batch
@@ -204,10 +204,6 @@ def _embed_patches(patches, session, input_name):
         out.append(session.run(None, {input_name: np.ascontiguousarray(patches[start:start + _BATCH])})[0])
     vectors = np.concatenate(out, axis=0).astype(np.float32)
     return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
-
-
-def embed_patches(patches):
-    return _embed_patches(patches, *_session())
 
 
 def fingerprint_audio(audio, sr, hop=HOP_SAMPLES):
