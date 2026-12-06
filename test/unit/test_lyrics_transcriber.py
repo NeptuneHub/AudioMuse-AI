@@ -21,12 +21,16 @@ Main Features:
 * _asr_confidence reads avg_logprob as unknown (None) when a backend omits it or
   reports it non-numerically, and _asr_should_drop then skips the confidence
   gates instead of dropping every transcript
+* _fetch_from_configured_api builds a working URL from the documented
+  LYRICS_API_1_URL_TEMPLATE example and from a template with no placeholders
 """
 
 from __future__ import annotations
 
 import importlib
-from unittest.mock import patch
+import os
+import re
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -353,3 +357,29 @@ class TestSoftmax:
         v = np.array([], dtype=np.float32)
         out = lt._softmax(v, temperature=0.1)
         assert out.size == 0
+
+
+class TestConfiguredApiUrl:
+    def _fetch(self, lt, monkeypatch, template):
+        monkeypatch.setattr(importlib.import_module('config'), 'LYRICS_API_1_URL_TEMPLATE', template)
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"plainLyrics": "la la"}'
+        response.info.return_value.get_content_charset.return_value = 'utf-8'
+        with patch('urllib.request.urlopen', return_value=response) as urlopen:
+            text = lt._fetch_from_configured_api(1, 'AC/DC', 'Back In Black', 5.0)
+        return text, urlopen.call_args[0][0].full_url
+
+    def test_documented_example_fills_artist_and_title(self, lt, monkeypatch):
+        path = os.path.join(os.path.dirname(__file__), '..', '..', 'docs', 'PARAMETERS.md')
+        with open(path, encoding='utf-8') as handle:
+            row = re.search(r'^\| `LYRICS_API_1_URL_TEMPLATE` .*?e\.g\. `([^`]+)`', handle.read(), re.MULTILINE)
+        assert row, 'LYRICS_API_1_URL_TEMPLATE has no example in PARAMETERS.md'
+        text, url = self._fetch(lt, monkeypatch, row.group(1))
+        assert text == 'la la'
+        assert url == 'https://example.com/api/get?artist_name=AC%2FDC&track_name=Back%20In%20Black'
+
+    def test_template_without_placeholders_gets_the_param_names(self, lt, monkeypatch):
+        text, url = self._fetch(lt, monkeypatch, 'https://example.com/api/get')
+        assert text == 'la la'
+        assert url == 'https://example.com/api/get?artist_name=AC%2FDC&track_name=Back+In+Black'
