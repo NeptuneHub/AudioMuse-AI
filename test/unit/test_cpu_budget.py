@@ -499,12 +499,12 @@ def test_a_process_pin_made_inside_an_album_scope_outlives_the_album(blas_limits
     assert blas_limits == [('limit', 1, 'blas')] * 3
 
 
-def test_a_failing_process_pin_is_logged_and_not_retried(blas_limits, caplog):
+def test_a_failing_process_pin_is_logged_and_not_retried(blas_limits, caplog, monkeypatch):
     def broken(limits=None, user_api=None):
         blas_limits.append('tried')
         raise OSError('no BLAS library found')
 
-    sys.modules['threadpoolctl'].threadpool_limits = broken
+    monkeypatch.setattr(sys.modules['threadpoolctl'], 'threadpool_limits', broken)
     with caplog.at_level(logging.WARNING, logger='cpu_budget'):
         cpu_budget.pin_blas_single_thread()
         cpu_budget.pin_blas_single_thread()
