@@ -15,10 +15,20 @@ plans. It receives timings and musical measurements, never audio or lyrics.
 Main Features:
 * choose_transition renders the original plan and up to two shorter ones (one
   bar shorter on a beat grid), skipping a repeat timing, a lost beat grid, a
-  new vocal cut or overlap, and a key clash in the saved profiles.
+  new vocal cut or overlap, and a key clash in the saved profiles. An unlocked
+  fade can also try a later cue before a detected crowd tail.
 * An alternative stays only if it is no worse than the original on vocal cuts,
   overlap, clipping, beat rejection, level error and level dip (_safe); the
   best is ranked by phrase cuts, then a level and overlap cost.
+* If an unlocked fade ends well before its requested cue and still has a deep
+  level dip, a later cue can win by improving that dip without hurting vocals.
+* Every candidate's voice check reuses the transition's voice.reader, so each
+  song is decoded and heard once.
+* A mix still dipping RETRY_DIP_DB renders up to RETRY_RENDERS of the voice
+  step's runner-up ends (none at its own end); one that cuts the dip by
+  RETRY_MIN_GAIN_DB (about the smallest audible level step) with no new cut,
+  overlap, lost grid or a level error over RETRY_LEVEL_TOLERANCE_DB worse
+  wins (of the smoothest within RETRY_CLOSE_DB, the voice step's favourite).
 * With an AI provider, mixes within 0.4 of the best cost may go to the model,
   which has AI_WAIT_SECONDS to answer; busy, timeout or an unknown id keep the
   best. info.planner records what was compared and the AI outcome.
@@ -29,7 +39,6 @@ import logging
 from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextvars import copy_context
-from functools import lru_cache
 from threading import BoundedSemaphore
 
 import config
@@ -41,6 +50,16 @@ from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
 AI_WAIT_SECONDS = 0.35
+LATE_MIN_TRIM_SECONDS = 18.0
+LATE_SEARCH_SECONDS = 2.0
+LATE_MIN_DIP_DB = 7.0
+LATE_MIN_GAIN_DB = 3.0
+LATE_LEVEL_TOLERANCE_DB = 1.5
+RETRY_DIP_DB = 4.5
+RETRY_MIN_GAIN_DB = 1.0
+RETRY_LEVEL_TOLERANCE_DB = 1.0
+RETRY_CLOSE_DB = 0.5
+RETRY_RENDERS = 2
 _ai_slots = BoundedSemaphore(2)
 _ai_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-ai')
 
@@ -62,6 +81,12 @@ def _alternatives(plan):
                        resume_at=entry + shorter * ratio, swap_at=start + shorter / 2.0,
                        alternatives=[])
         variants.append(variant)
+    if not beat and (crowd_at := plan.get('crowd_tail_at')) is not None:
+        finish = min(crowd_at, plan.get('requested_end', crowd_at))
+        if finish - start - shorter >= 1.0:
+            later = finish - shorter
+            variants.append(dict(variants[0], mix_at=later, swap_at=later + shorter / 2.0,
+                                 earliest_mix_start=later - 1.0))
     return variants
 
 
@@ -74,13 +99,13 @@ def _safe_voice(candidate, baseline):
             and round(candidate['vocal_overlap'], 4) <= round(baseline['vocal_overlap'], 4) + 0.025)
 
 
-def _safe(result, baseline):
+def _safe(result, baseline, level_tolerance=0.35):
     info, old_info = result['info'], baseline['info']
     quality, old = info['mix_quality'], old_info['mix_quality']
     return (_safe_voice(quality, old)
             and quality['peak'] <= max(1.0, old['peak'])
             and (not info.get('beat_rejection') or bool(old_info.get('beat_rejection')))
-            and quality['level_error_db'] <= old['level_error_db'] + 0.35
+            and quality['level_error_db'] <= old['level_error_db'] + level_tolerance
             and quality['level_dip_db'] <= old['level_dip_db'] + 1.0)
 
 
@@ -88,6 +113,70 @@ def _rank(answer):
     quality = answer['info']['mix_quality']
     cost = quality['level_error_db'] + 0.18 * quality['level_dip_db'] + 5.0 * quality['vocal_overlap']
     return quality['phrase_cuts'], round(cost, 3)
+
+
+def _late_variant(plan, answer):
+    requested = plan.get('requested_end')
+    if (requested is None or plan['style'] != 'fade' or plan.get('crowd_tail_at') is not None
+            or answer['info']['mix_quality']['level_dip_db'] < LATE_MIN_DIP_DB):
+        return None
+    finish = min(requested, plan.get('ending_at', requested))
+    if finish - plan['mix_at'] - plan['mix_seconds'] < LATE_MIN_TRIM_SECONDS:
+        return None
+    start = finish - plan['mix_seconds']
+    return dict(plan, mix_at=start, swap_at=start + plan['mix_seconds'] / 2.0,
+                earliest_mix_start=start - LATE_SEARCH_SECONDS, latest_mix_end=finish,
+                selection_reason='later_cue', alternatives=[])
+
+
+def _runner_variants(plan):
+    seconds = plan['mix_seconds']
+    finish = plan['mix_at'] + seconds
+    return [dict(plan, mix_at=end - seconds, swap_at=end - seconds / 2.0, earliest_mix_start=end - seconds - 0.01,
+                 latest_mix_end=end + 0.01, selection_reason='smoother_cue', alternatives=[], runner_ups=[])
+            for end in plan.get('runner_ups') or () if abs(end - finish) >= voice.RUNNER_UP_SPACING_SECONDS]
+
+
+def _key_clash(analysis, candidate):
+    return bool(all(analysis) and clashes(
+        region_key(analysis[0], candidate['mix_at'], candidate['mix_at'] + candidate['mix_seconds']),
+        region_key(analysis[1], candidate['in_at'], candidate['resume_at']),
+    ))
+
+
+def _smoother(paths, plan, answer, prepared, analysis, hear, seen):
+    quality = answer['info']['mix_quality']
+    candidates = []
+    for variant in _runner_variants(plan):
+        try:
+            candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear)
+        except ValueError:
+            continue
+        timing = _timing(candidate)
+        if timing in seen or not _safe_voice(candidate, quality) or _key_clash(analysis, candidate):
+            continue
+        seen.add(timing)
+        candidates.append(candidate)
+        if len(candidates) == RETRY_RENDERS:
+            break
+    if not candidates:
+        return None
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
+        futures = [pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
+                   for candidate in candidates]
+    kept = []
+    for candidate, future in zip(candidates, futures):
+        try:
+            result = future.result()
+        except ValueError:
+            continue
+        if (_safe(result, answer, RETRY_LEVEL_TOLERANCE_DB)
+                and result['info']['mix_quality']['level_dip_db'] <= quality['level_dip_db'] - RETRY_MIN_GAIN_DB):
+            kept.append((candidate, result))
+    if not kept:
+        return None
+    lowest = min(result['info']['mix_quality']['level_dip_db'] for _candidate, result in kept)
+    return next(row for row in kept if row[1]['info']['mix_quality']['level_dip_db'] <= lowest + RETRY_CLOSE_DB)
 
 
 def _on_downbeat(profile, at):
@@ -189,11 +278,11 @@ def _choose(rendered, use_ai, *, plans=None, analysis=(None, None)):
     return (choice, 'selected') if choice in comparable else (winner, 'unavailable')
 
 
-def choose_transition(paths, plan, prepared, analysis):
+def choose_transition(paths, plan, prepared, analysis, hear=None):
     seen = {_timing(plan)}
     plans = {0: plan}
     pending = {}
-    hear = lru_cache(maxsize=4)(voice._heard)
+    hear = hear or voice.reader()
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
         original = pool.submit(copy_context().run, transition, *paths, plan, prepared=prepared, assess=True)
         for number, variant in enumerate(_alternatives(plan), 1):
@@ -209,10 +298,7 @@ def choose_transition(paths, plan, prepared, analysis):
                     continue
                 if not _safe_voice(candidate, plan) or (candidate.get('beat_rejection') and not plan.get('beat_rejection')):
                     continue
-                if all(analysis) and clashes(
-                    region_key(analysis[0], candidate['mix_at'], candidate['mix_at'] + candidate['mix_seconds']),
-                    region_key(analysis[1], candidate['in_at'], candidate['resume_at']),
-                ):
+                if _key_clash(analysis, candidate):
                     continue
                 pending[number] = pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
                 plans[number] = candidate
@@ -230,6 +316,31 @@ def choose_transition(paths, plan, prepared, analysis):
     winner, ai_status = _choose(rendered, config.AI_MODEL_PROVIDER not in ('', 'NONE'),
                                 plans=plans, analysis=analysis)
     answer = rendered[winner]
+    late = _late_variant(plans[winner], answer)
+    if late is not None:
+        try:
+            candidate = voice.clear_voice(*paths, late, assess=True, hear=hear)
+            timing = _timing(candidate)
+            later = candidate['mix_at'] + candidate['mix_seconds']
+            earlier = plans[winner]['mix_at'] + plans[winner]['mix_seconds']
+            if timing not in seen and later - earlier >= LATE_MIN_TRIM_SECONDS - LATE_SEARCH_SECONDS:
+                seen.add(timing)
+                result = transition(*paths, candidate, prepared=prepared, assess=True)
+                if (_safe(result, answer, LATE_LEVEL_TOLERANCE_DB)
+                        and _safe_voice(result['info']['mix_quality'], baseline['info']['mix_quality'])
+                        and result['info']['mix_quality']['level_dip_db']
+                        <= answer['info']['mix_quality']['level_dip_db'] - LATE_MIN_GAIN_DB):
+                    winner = max(plans) + 1
+                    plans[winner], rendered[winner] = candidate, result
+                    answer = result
+        except ValueError:
+            pass
+    if answer['info']['mix_quality']['level_dip_db'] >= RETRY_DIP_DB:
+        smoother = _smoother(paths, plans[winner], answer, prepared, analysis, hear, seen)
+        if smoother is not None:
+            winner = max(plans) + 1
+            plans[winner], rendered[winner] = smoother
+            answer = smoother[1]
     answer['info'].pop('advice', None)
     answer['info']['planner'] = {
         'compared': len(seen), 'viable': len(rendered), 'alternative': winner != 0, 'ai': ai_status,

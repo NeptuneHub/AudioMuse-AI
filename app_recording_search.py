@@ -840,7 +840,7 @@ def recording_search_transition_api():
     from tasks.smart_fade_analysis import available, backfill, stored
     from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
     from tasks.smart_fade_mix import plan_transition, release, switched_on
-    from tasks.smart_fade_voice import clear_voice
+    from tasks.smart_fade_voice import clear_voice, reader
 
     if disabled := _disabled_response():
         return disabled
@@ -903,9 +903,11 @@ def recording_search_transition_api():
                 planned = perf_counter()
                 timings['plan'] = (planned - fetched) * 1000.0
                 locked = plan.get('style', 'fade') != 'fade'
-                plan = clear_voice(paths[0], paths[1], plan, **assess)
+                hear = reader()
+                plan = clear_voice(paths[0], paths[1], plan, hear=hear, **assess)
                 if locked and plan.get('style') == 'fade':
-                    plan = _planned_without_lock(paths, out_seconds, in_seconds, plan, assess=bool(assess), **options)
+                    plan = _planned_without_lock(paths, out_seconds, in_seconds, plan, assess=bool(assess),
+                                                 hear=hear, **options)
                 voiced = perf_counter()
                 timings['voice'] = (voiced - planned) * 1000.0
                 prepared = [future.result() for future in measured]
@@ -914,7 +916,7 @@ def recording_search_transition_api():
                 if assess:
                     from tasks.smart_fade_planner import choose_transition
 
-                    answer = choose_transition(paths, plan, prepared, analysis)
+                    answer = choose_transition(paths, plan, prepared, analysis, hear=hear)
                 else:
                     answer = transition(paths[0], paths[1], plan, prepared=prepared)
                 timings['mix'] = (perf_counter() - measured_at) * 1000.0
@@ -945,7 +947,7 @@ def _without_internal_info(answer):
     return answer
 
 
-def _planned_without_lock(paths, out_seconds, in_seconds, lost, *, assess=False, **options):
+def _planned_without_lock(paths, out_seconds, in_seconds, lost, *, assess=False, hear=None, **options):
     from tasks.smart_fade_mix import plan_transition
     from tasks.smart_fade_voice import clear_voice
 
@@ -954,7 +956,7 @@ def _planned_without_lock(paths, out_seconds, in_seconds, lost, *, assess=False,
         plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, lock=False, **options)
         plan['requested_end'] = out_seconds
         voice_options = {'assess': True} if assess else {}
-        return dict(clear_voice(paths[0], paths[1], plan, **voice_options),
+        return dict(clear_voice(paths[0], paths[1], plan, hear=hear, **voice_options),
                     beat_rejection=lost.get('beat_rejection', 'audible_cue'))
     except ValueError:
         logger.warning('Smart fade: the pair has no plan without a lock, keeping the crossfade at the beat cues')

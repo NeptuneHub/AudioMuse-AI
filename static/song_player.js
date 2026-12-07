@@ -400,7 +400,8 @@
             const songs = [...list.querySelectorAll('.result-item')]
                 .map((item, row) => ({ item_id: item.dataset.itemId, title: item.dataset.title || 'Unknown', row }))
                 .filter(song => song.item_id);
-            if (choice && choice.seed) songs.unshift({ item_id: choice.seed.item_id, title: choice.seed.title, row: -1 });
+            const seed = choice?.seed;
+            if (seed && !songs.some(song => song.item_id === seed.item_id)) songs.unshift({ ...seed, row: -1 });
             return songs;
         }
 
@@ -911,6 +912,7 @@
             const token = playToken;
             const song = playQueue[index];
             const hasNext = index + 1 < playQueue.length;
+            skipBtn.disabled = !playMode.beatMatch || !hasNext;
             const fadeEnd = fadeEndOf(index);
             swapView = null;
             const state = {
@@ -1148,7 +1150,6 @@
                 nowPlaying.textContent = demoMode ? 'No demo for this song.' : 'Nothing to play.';
                 return;
             }
-            skipBtn.disabled = false;
             stopBtn.disabled = false;
             playBtn.textContent = 'Pause';
             playTicker = setInterval(tick, 250);
@@ -1208,7 +1209,8 @@
             choice = nextChoice;
             if (!nextChoice.smart || !rows.length) return rows;
             try {
-                const body = { item_ids: [...(seed ? [seed.item_id] : []), ...rows.map(row => String(row.item_id))] };
+                const ids = rows.map(row => String(row.item_id));
+                const body = { item_ids: seed ? [seed.item_id, ...ids.filter(id => id !== seed.item_id)] : ids };
                 if (options.keepOrder) body.keep_order = true;
                 const response = await fetch(URLS.smartFade, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
                 const data = await readJsonBody(response);
@@ -1222,7 +1224,6 @@
                     if (!waiting.has(key)) waiting.set(key, []);
                     waiting.get(key).push(row);
                 });
-                if (seed && waiting.has(seed.item_id)) answer.shift();
                 const ordered = [];
                 answer.forEach(row => {
                     const bucket = waiting.get(row.item_id);

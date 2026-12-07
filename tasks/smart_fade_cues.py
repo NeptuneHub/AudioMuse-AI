@@ -35,6 +35,12 @@ Main Features:
   COLD_SECONDS), 'reverb_tail' (a drop then a steady decay), 'quiet' (QUIET_LU
   under the song and flat), 'silence' (under SILENT_DBFS) or 'steady'. A
   fade gives the second it starts, where the planner ends the mix.
+* crowd_tail and crowd_head: half-second medians of a CROWD_FRAME_SECONDS
+  spectrum (bass, treble and tonal shares, flatness). Music is a bass or tonal
+  block held two of three; a gap of noise-like blocks with CROWD_CONFIRM_BLOCKS
+  applause-like ones gives where music stops before a closing crowd (music back
+  within CROWD_MUSIC_AFTER_SECONDS of the end is a break) or starts after an
+  opening one.
 """
 
 import numpy as np
@@ -67,6 +73,16 @@ TAIL_DB_PER_SECOND = 3.0
 TAIL_SECONDS = 1.0
 QUIET_LU = -10.0
 SILENT_DBFS = -70.0
+CROWD_LOOK_SECONDS = 28.0
+CROWD_FRAME_SECONDS = 0.048
+CROWD_BLOCK_SECONDS = 0.5
+CROWD_MIN_BLOCKS = 4
+CROWD_CONFIRM_BLOCKS = 2
+CROWD_NOISE_FLATNESS = 0.08
+CROWD_MUSIC_AFTER_SECONDS = 2.0
+CROWD_GUARD_SECONDS = 0.2
+MUSIC_BASS_SHARE = 0.25
+MUSIC_TONAL_SHARE = 0.6
 
 
 def features(audio, rate):
@@ -192,6 +208,62 @@ def _blocks(power, size, step):
     sums = np.concatenate([[0.0], np.cumsum(power)])
     starts = np.arange(0, max(1, power.size - size + 1), step)
     return (sums[np.minimum(starts + size, power.size)] - sums[starts]) / size
+
+
+def _crowd_blocks(audio, rate):
+    from scipy.signal import stft
+
+    size = int(round(CROWD_FRAME_SECONDS * rate))
+    freq, times, spectrum = stft(audio, rate, nperseg=size, noverlap=3 * size // 4)
+    power = np.square(np.abs(spectrum))
+    total = np.maximum(power.sum(axis=0), 1e-14)
+    bass = power[(freq >= 40) & (freq < 300)].sum(axis=0) / total
+    treble = power[(freq >= 1800) & (freq < 7500)].sum(axis=0) / total
+    mid = power[(freq >= 140) & (freq < 2200)]
+    tonal = np.partition(mid, -8, axis=0)[-8:].sum(axis=0) / np.maximum(mid.sum(axis=0), 1e-14)
+    band = power[(freq >= 140) & (freq < 7500)]
+    flat = np.exp(np.log(band + 1e-14).mean(axis=0)) / np.maximum(band.mean(axis=0), 1e-14)
+    frames = max(1, int(round(CROWD_BLOCK_SECONDS / times[1])))
+    count = times.size // frames
+    features = np.stack((bass, treble, tonal, flat, total))[:, :count * frames]
+    bass, treble, tonal, flat, total = np.median(features.reshape(5, count, frames), axis=2)
+    audible = total > max(1e-9, np.max(total, initial=0.0) * 0.001)
+    music = audible & ((bass >= MUSIC_BASS_SHARE) | (tonal >= MUSIC_TONAL_SHARE))
+    steady = music & (np.convolve(music, np.ones(3), 'same') >= 2)
+    crowd = audible & (bass < 0.20) & (treble > 0.25) & (tonal < 0.46) & (flat > 0.11)
+    noise = audible & ~music & (flat > CROWD_NOISE_FLATNESS)
+    return frames * float(times[1]), audible, steady, crowd, noise
+
+
+def _crowd_run(crowd, noise, run):
+    return (run.stop - run.start >= CROWD_MIN_BLOCKS and np.count_nonzero(noise[run]) >= CROWD_MIN_BLOCKS
+            and np.count_nonzero(crowd[run]) >= CROWD_CONFIRM_BLOCKS)
+
+
+def crowd_tail(audio, rate):
+    start = max(0, audio.size - round(CROWD_LOOK_SECONDS * rate))
+    if audio.size - start < 4 * rate:
+        return None
+    block, audible, steady, crowd, noise = _crowd_blocks(audio[start:], rate)
+    if not audible.any() or not steady.any():
+        return None
+    last = int(np.flatnonzero(audible)[-1]) + 1
+    gaps = np.flatnonzero(np.diff(np.concatenate([[0], (~steady[:last]).astype(np.int8), [0]]))).reshape(-1, 2)
+    for begin, end in gaps:
+        if begin and (last - end) * block <= CROWD_MUSIC_AFTER_SECONDS and _crowd_run(crowd, noise, slice(begin, end)):
+            return max(0.0, start / rate + begin * block - CROWD_GUARD_SECONDS)
+    return None
+
+
+def crowd_head(audio, rate):
+    data = audio[:round(CROWD_LOOK_SECONDS * rate)]
+    if data.size < 4 * rate:
+        return None
+    block, audible, steady, crowd, noise = _crowd_blocks(data, rate)
+    if not audible.any() or not steady.any():
+        return None
+    first, music = int(np.flatnonzero(audible)[0]), int(np.flatnonzero(steady)[0])
+    return music * block if _crowd_run(crowd, noise, slice(first, music)) else None
 
 
 def ending(audio, rate, loudness, cut):

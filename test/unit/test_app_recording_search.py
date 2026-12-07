@@ -423,7 +423,7 @@ def test_the_page_reorders_by_track_results_through_the_smart_fade_endpoint():
     assert 'smart_fade: true' not in source and 'request.smart_fade' not in source
     assert "currentResults = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed });" in source
     assert "'smart_fade': url_for('recording_search_bp.recording_search_smart_fade_api')," in app_source
-    assert "const body = { item_ids: [...(seed ? [seed.item_id] : []), ...rows.map(row => String(row.item_id))] };" in player
+    assert "const body = { item_ids: seed ? [seed.item_id, ...ids.filter(id => id !== seed.item_id)] : ids };" in player
     assert 'if (!nextChoice.smart || !rows.length) return rows;' in player
 
 
@@ -780,11 +780,13 @@ def test_transition_reuses_covered_profiles_and_runs_acoustic_checks(client, mon
         seen.append(('plan', kwargs))
         return {'style': 'fade'}
 
-    def clear_voice(*args, **kwargs):
+    def clear_voice(*args, hear, **kwargs):
+        assert callable(hear)
         seen.append(('voice', kwargs))
         return args[-1]
 
-    def choose_transition(paths, plan, prepared, analysis):
+    def choose_transition(paths, plan, prepared, analysis, hear):
+        assert callable(hear)
         assert all(os.path.isfile(path) for path in paths)
         assert prepared == ['measured', 'measured'] and analysis == (left, right)
         return {'mix': 'djustify'}
@@ -896,7 +898,7 @@ def test_transition_with_smart_fade_advanced_off_plans_as_before_without_stored_
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', plan)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: None)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda *args, **kwargs: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda *args: args[-1])
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda *args, hear: args[-1])
     response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=5')
     assert response.status_code == 200
     assert seen == [{}]
@@ -963,7 +965,7 @@ def test_transition_answers_what_to_play_in_order_and_a_pair_without_a_beat_gets
         calls.append(('answer', planned.get('beatless', False)))
         return answer
 
-    def check_voice(path_out, path_in, planned):
+    def check_voice(path_out, path_in, planned, hear):
         assert os.path.isfile(path_out) and os.path.isfile(path_in)
         assert planned['requested_end'] == 200.0
         calls.append(('voice',))
@@ -1024,7 +1026,7 @@ def test_transition_plans_the_pair_again_without_a_lock_when_the_voice_check_dro
             raise ValueError('No room for a crossfade at the fade points.')
         return {'style': 'blend' if lock else 'fade', 'mix_at': 180.0 if lock else 184.0}
 
-    def voice(path_out, path_in, planned):
+    def voice(path_out, path_in, planned, hear):
         calls.append(('voice', planned['style'], planned['requested_end']))
         if planned['style'] == 'blend' and outcome['voice'] == 'drops':
             return dict(planned, style='fade', beat_rejection='audible_cue')
@@ -1072,7 +1074,7 @@ def test_transition_prepares_both_song_levels_while_planning(client, monkeypatch
 
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', prepare, raising=False)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', plan)
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', answer)
     response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=20')
     assert response.status_code == 200 and response.get_json() == {'start': 180.0}
@@ -1099,7 +1101,7 @@ def test_transition_downloads_in_parallel_with_separate_request_contexts(client,
     monkeypatch.setattr(bp_mod, '_fetch_song', fetch)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda a, b, plan, prepared: {'separate': a != b})
     response = client.get('/api/recording_search/transition?from_id=42&to_id=43&out=200&in=20',
                           headers={'X-Media-Server': 'selected-server'})
@@ -1120,7 +1122,7 @@ def test_transition_downloads_an_identical_song_once(client, bp_mod, monkeypatch
     monkeypatch.setattr(bp_mod, '_fetch_song', fetch)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda a, b, plan, prepared: {'same': a == b})
     response = client.get('/api/recording_search/transition?from_id=42&to_id=42&out=200&in=20')
     assert response.status_code == 200 and response.get_json() == {'same': True}
@@ -1146,7 +1148,7 @@ def test_transition_plans_one_request_with_the_switches_it_sends_and_refuses_an_
     monkeypatch.setattr(bp_mod, '_fetch_song', fetch)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', plan)
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda a, b, plan, prepared: {'eq_blend': smart_fade_mix.enabled('eq_blend')})
     url = '/api/recording_search/transition?from_id=42&to_id=42&out=200&in=20'
 
@@ -1168,7 +1170,7 @@ def test_transition_reuses_completed_playback_downloads(client, monkeypatch, tmp
     monkeypatch.setattr(commons, 'fetch_track_metadata_map', lambda ids: {item: {} for item in ids})
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda a, b, plan, prepared: {'ready': True})
     response = client.get('/api/recording_search/play/42')
     assert response.status_code == 200 and response.data == b'ID3audio'
@@ -1196,7 +1198,7 @@ def test_transition_retries_a_download_that_failed_after_writing_partial_audio(c
     monkeypatch.setattr(mediaserver, 'download_track', download)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda a, b, plan, prepared: {'ready': True})
     url = '/api/recording_search/transition?from_id=42&to_id=42&out=200&in=20'
     assert client.get(url).status_code == 502
@@ -1236,7 +1238,7 @@ def test_transition_download_cache_keeps_selected_servers_separate(client, monke
     monkeypatch.setattr(mediaserver, 'download_track', download)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', prepare)
     monkeypatch.setattr(smart_fade_mix, 'plan_transition', lambda *args: {})
-    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan: plan)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: plan)
     monkeypatch.setattr(smart_fade_levels, 'transition', lambda a, b, plan, prepared: {'server': prepared[0]})
     for server in ('first', 'second', 'first'):
         response = client.get('/api/recording_search/transition?from_id=42&to_id=42&out=200&in=20&server=' + server)

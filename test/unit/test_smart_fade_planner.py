@@ -19,12 +19,15 @@ Main Features:
   when its levels are better
 * The AI may pick only among comparable mixes, and its status is reported
 * Candidate checks share one vocal read of the same window
+* A dipping mix keeps a smoother runner-up only when it is safe; it renders
+  at most two, never one at its own end, and a 1 dB smaller dip is enough
 """
 
 from concurrent.futures import Future
 import json
 
 import numpy as np
+import pytest
 
 from tasks import smart_fade_beats as beats, smart_fade_mix as mix, smart_fade_planner as planner
 
@@ -154,3 +157,55 @@ def test_candidate_checks_share_identical_vocal_windows(monkeypatch):
 
     assert requested == [('a', 10.0, 40.0)]
     assert result['info']['planner']['compared'] == 3
+
+
+def test_crowd_tail_adds_a_short_later_option_bounded_by_the_requested_end():
+    plan = dict(mix._handoff('fade', 20.0, 1.0, 7.5), crowd_tail_at=32.0, requested_end=31.0)
+    _, _, later = planner._alternatives(plan)
+    assert later['mix_at'] + later['mix_seconds'] == 31.0
+    assert later['earliest_mix_start'] == later['mix_at'] - 1.0
+    assert later['in_at'] == plan['in_at']
+    assert len(planner._alternatives(dict(plan, crowd_tail_at=28.0))) == 2
+
+
+@pytest.mark.parametrize('late_cuts, expected_start', [(0, 40.0), (1, 12.0)])
+def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a_phrase(
+        monkeypatch, late_cuts, expected_start):
+    def render(path_out, path_in, plan, *, prepared, assess):
+        later = plan['mix_at'] == 40.0
+        answer = _result(error=2.3 if later else 1.0, cuts=late_cuts if later else 0)
+        answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'])
+        answer['info']['mix_quality']['level_dip_db'] = 4.0 if later else 9.0
+        return answer
+
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
+    monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('fade', 12.0, 1.0, 10.0), phrase_cuts=0, vocal_overlap=0.1, requested_end=50.0)
+    answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
+    assert answer['start'] == expected_start
+
+
+@pytest.mark.parametrize('first_dip, expected_start, compared', [(6.0, 10.0, 3), (4.6, 10.0, 3), (4.0, 12.0, 1)])
+def test_a_dipping_mix_tries_the_voice_runner_ups_and_keeps_a_smoother_safe_one(
+        monkeypatch, first_dip, expected_start, compared):
+    quality = {12.0: (first_dip, 1.0, 0), 12.5: (0.5, 1.0, 0), 10.0: (3.4, 1.5, 0), 9.0: (3.0, 1.9, 0),
+               16.0: (0.5, 1.0, 0), 5.0: (0.5, 1.0, 0)}
+
+    def render(path_out, path_in, plan, *, prepared, assess):
+        dip, error, cuts = quality[plan['mix_at']]
+        answer = _result(error=error, cuts=cuts)
+        answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'])
+        answer['info']['mix_quality']['level_dip_db'] = dip
+        return answer
+
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
+    monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('fade', 12.0, 1.0, 10.0), phrase_cuts=0, vocal_overlap=0.1,
+                runner_ups=[22.5, 20.0, 19.0, 26.0, 15.0])
+    answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
+    assert answer['start'] == expected_start
+    assert answer['info']['planner']['compared'] == compared

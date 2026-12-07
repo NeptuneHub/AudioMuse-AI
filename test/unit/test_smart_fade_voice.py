@@ -28,6 +28,9 @@ Main Features:
   recovery; an end on a cue or at a natural fade is not moved later; no entry
   in the middle of a sung phrase.
 * The warm-up also runs the drum share and the onset picking once.
+* A quiet outro under the song level stays out of the lead-in; an applause
+  opening keeps the entry after the music starts; the ranking hands nearby
+  distinct runner-up ends to the planner; one reader slices sub-windows.
 """
 
 from types import SimpleNamespace
@@ -85,6 +88,83 @@ def test_a_terminal_cue_leaves_a_small_audible_tail_without_discarding_ten_secon
     assert moved['mix_at'] + moved['mix_seconds'] == 138.0
     assert moved['voice']['end_margin'] == 2.0
     assert moved['mix_seconds'] == 10.0
+
+
+def test_a_terminal_crowd_tail_caps_the_fade_and_both_recovery_passes(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    heard = voice._heard
+
+    def with_audio(path, start, seconds):
+        return dict(heard(path, start, seconds), samples=np.zeros(1))
+
+    monkeypatch.setattr(voice, '_heard', with_audio)
+    monkeypatch.setattr(voice.smart_fade_cues, 'crowd_tail', lambda audio, rate: 33.0)
+    plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, resume_at=18.0,
+                style='fade', requested_end=140.0)
+    moved = voice.clear_voice('out', 'in', plan, assess=True)
+    assert moved['crowd_tail_at'] == 121.0
+    assert moved['mix_at'] + moved['mix_seconds'] == 121.0
+    assert moved['voice']['end_margin'] == 19.0
+
+
+def test_an_applause_opening_keeps_the_entry_and_its_recovery_after_the_music_starts(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    heard = voice._heard
+
+    def with_audio(path, start, seconds):
+        return dict(heard(path, start, seconds), samples=np.zeros(1))
+
+    monkeypatch.setattr(voice, '_heard', with_audio)
+    monkeypatch.setattr(voice.smart_fade_cues, 'crowd_tail', lambda audio, rate: None)
+    monkeypatch.setattr(voice.smart_fade_cues, 'crowd_head', lambda audio, rate: 9.5)
+    plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, in_at=4.0, resume_at=14.0, style='fade')
+    moved = voice.clear_voice('out', 'in', plan)
+    assert moved['crowd_head_at'] == 9.5
+    assert 9.5 <= moved['in_at'] <= 12.0
+    assert moved['resume_at'] == moved['in_at'] + moved['mix_seconds']
+
+
+def test_a_quiet_outro_under_the_song_level_is_left_out_of_the_lead_in(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    heard = voice._heard
+    grid = np.arange(1400) * voice.mix.STEP_SECONDS + voice.mix.BLOCK_SECONDS / 2
+    song = {'energy': np.where(grid < 118.0, 1.0, 10.0 ** -1.4), 'loudness': float(voice.mix._lufs(1.0))}
+    plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, resume_at=18.0, style='fade')
+    assert voice.clear_voice('out', 'in', plan)['mix_at'] >= 119.0
+    monkeypatch.setattr(voice, '_heard', lambda path, start, seconds: dict(heard(path, start, seconds), song=song))
+    moved = voice.clear_voice('out', 'in', plan)
+    assert moved['mix_at'] <= 114.0
+    assert moved['mix_seconds'] == 10.0
+
+
+def test_the_ranking_hands_the_planner_distinct_nearby_runner_up_ends(monkeypatch):
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, resume_at=18.0, style='fade')
+    ends = voice.clear_voice('out', 'in', plan)['runner_ups']
+    assert len(ends) == voice.RUNNER_UPS and 130.0 not in ends
+    assert all(abs(end - 130.0) <= voice.RUNNER_UP_COST / voice.CUE_DISPLACEMENT_COST for end in ends)
+    assert min(abs(a - b) for a in ends + [130.0] for b in ends + [130.0] if a != b) >= voice.RUNNER_UP_SPACING_SECONDS
+
+
+def test_one_reader_serves_sub_windows_and_widens_a_read_once(monkeypatch):
+    calls = []
+
+    def heard(path, start, seconds):
+        calls.append((path, start, seconds))
+        samples = 0.1 * np.sin(np.arange(int(seconds * voice.VAD_RATE)) / 7.0).astype(np.float32)
+        return dict(voice._measured(samples), spans=[(15.0, 25.0)], at=start, song=None)
+
+    monkeypatch.setattr(voice, '_heard', heard)
+    hear = voice.reader()
+    whole = hear('out', 100.0, 60.0)
+    part = hear('out', 110.0, 40.0)
+    assert (part['at'], part['seconds'], part['spans']) == (110.0, 40.0, [(5.0, 15.0)])
+    assert part['loudness'].size < whole['loudness'].size
+    earlier = hear('out', 95.0, 30.0)
+    assert (earlier['at'], earlier['seconds']) == (95.0, 30.0)
+    hear('out', 100.0, 60.0)
+    assert hear('in', 0.0, 20.0)['at'] == 0.0
+    assert calls == [('out', 100.0, 60.0), ('out', 95.0, 65.0), ('in', 0.0, 20.0)]
 
 
 def test_a_natural_fade_out_is_penalized_before_the_audible_ending(monkeypatch):

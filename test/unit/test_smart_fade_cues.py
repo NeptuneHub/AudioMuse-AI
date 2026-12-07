@@ -18,6 +18,9 @@ Main Features:
   second they start; a cold end, silence padding, a quiet steady passage, a
   reverb tail and a steady song are told apart; anti-phase stereo is not
   silent; the same audio 10 dB quieter gives the same answer
+* crowd_tail and crowd_head: closing applause gives where the music stops and
+  an opening one where it starts; a break, a decaying tail, music alone and a
+  one-second burst give none
 """
 
 import numpy as np
@@ -134,3 +137,24 @@ def test_anti_phase_stereo_is_measured_by_channel_power_not_a_mono_sum():
     left = body * envelope
     assert cues.ending(np.stack([left, -left]), RATE, reference, cut)['kind'] == 'fade'
     assert cues.ending(np.stack([left, -left]).mean(axis=0, keepdims=True), RATE, reference, cut)['kind'] == 'silence'
+
+
+def test_sustained_terminal_applause_is_distinct_from_a_break_and_a_quiet_musical_tail():
+    rate = 16000
+    points = np.arange(20 * rate) / rate
+    music = 0.1 * (np.sin(2 * np.pi * 220 * points) + np.sin(2 * np.pi * 440 * points))
+    applause = 0.04 * np.random.default_rng(42).standard_normal(points.size)
+    ending = np.where(points < 12.0, music, applause)
+    assert 11.6 <= cues.crowd_tail(ending, rate) <= 12.3
+    assert cues.crowd_tail(np.where((points >= 8.0) & (points < 12.0), applause, music), rate) is None
+    assert cues.crowd_tail(music * np.exp(-np.maximum(0.0, points - 12.0)), rate) is None
+
+
+def test_an_applause_opening_gives_the_second_the_music_starts():
+    rate = 16000
+    points = np.arange(20 * rate) / rate
+    music = 0.1 * (np.sin(2 * np.pi * 220 * points) + np.sin(2 * np.pi * 440 * points))
+    applause = 0.04 * np.random.default_rng(7).standard_normal(points.size)
+    assert 4.5 <= cues.crowd_head(np.where(points < 5.0, applause, music), rate) <= 5.5
+    assert cues.crowd_head(music, rate) is None
+    assert cues.crowd_head(np.where(points < 1.0, applause, music), rate) is None
