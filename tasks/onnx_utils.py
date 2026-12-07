@@ -24,6 +24,9 @@ Main Features:
   session reuses it.
 * create_onnx_session: load a model with the resolved chain, falling back to a
   plain CPU session on any load failure.
+* prepared_inputs: in the worker, prepare the next input (a model's, or the
+  next STFT batch of the Smart Fade key) on one helper thread while the caller
+  works on the current one; elsewhere it prepares in turn.
 * run_inference / run_inference_with_oom_fallback: map feed keys and output
   names onto the session's actual input/output tensors, with an OOM path that
   unloads the GPU session and re-runs on CPU. Only an allocation failure the
@@ -34,15 +37,41 @@ Main Features:
 """
 
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import onnxruntime as ort
 
 import config
 from cpu_budget import usable_cpu_count
+from service_roles import ROLE_ENV, WORKER_ENV_VALUE
 
 from .memory_utils import cleanup_onnx_session, comprehensive_memory_cleanup
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_one_ahead(items, prepare, pool):
+    pending = pool.submit(prepare, next(items))
+    for item in items:
+        prepared = pending.result()
+        pending = pool.submit(prepare, item)
+        yield prepared
+    yield pending.result()
+
+
+@contextmanager
+def prepared_inputs(items, prepare):
+    if len(items) <= 1 or os.environ.get(ROLE_ENV) != WORKER_ENV_VALUE:
+        yield map(prepare, items)
+        return
+
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='onnx-input')
+    try:
+        yield _prepare_one_ahead(iter(items), prepare, pool)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _find_onnx_name(candidate, names):
@@ -86,6 +115,7 @@ MODEL_LABELS = frozenset({
     'whisper_decoder',
     'gte',
     'silero_vad',
+    'smart_fade_beats',
 })
 
 

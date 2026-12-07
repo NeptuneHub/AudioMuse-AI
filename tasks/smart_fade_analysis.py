@@ -20,7 +20,11 @@ Main Features:
   sections and one for its first and last EDGE_SECONDS (where the mixes
   happen); the beat model runs beside the key part, same output as in turn
 * Keys of overlapping eight-second windows, the intro, the outro and the song;
-  a song cut at AUDIO_LOAD_TIMEOUT stores no outro key nor outro BPM
+  a song cut at AUDIO_LOAD_TIMEOUT stores no outro key nor outro BPM. In the
+  worker the key's median filters use every usable CPU but RESERVED_THREADS
+  (the beat model's feeder and the next song's decode), never under
+  HPSS_THREADS; elsewhere HPSS_THREADS. The worker computes the next batch's
+  STFT while the filters run. Same numbers either way
 * The analysis plans a song by whether it has a profile (IS NOT NULL), so it
   never reads one back; a new VERSION needs the column cleared
 * backfill() decodes, analyses and saves the transition's songs that lack a
@@ -29,6 +33,7 @@ Main Features:
   circle of fifths, a minor key counted as its relative major
 """
 
+import functools
 import logging
 import os
 import threading
@@ -37,8 +42,10 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import config
+from cpu_budget import usable_cpu_count
+from service_roles import ROLE_ENV, WORKER_ENV_VALUE
 from . import smart_fade_beats
-from .smart_fade_mix import EDGE_SECONDS, _medians
+from .smart_fade_mix import EDGE_SECONDS, HPSS_THREADS, _medians
 
 logger = logging.getLogger(__name__)
 _backfill_lock = threading.Lock()
@@ -51,6 +58,7 @@ CHROMA_FFT = 4096
 CHROMA_HOP = 1024
 CHROMA_MEDIAN = 13
 CHROMA_BATCH_FRAMES = 512
+RESERVED_THREADS = 2
 MIN_KEY_MARGIN = 0.06
 CLASH_STEPS = 4
 NOTES = ('C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B')
@@ -86,24 +94,39 @@ def _tone(chroma):
     return [NOTES[first % 12], 'major' if first < 12 else 'minor', round(margin, 4)]
 
 
+@functools.cache
+def _median_threads():
+    if os.environ.get(ROLE_ENV) != WORKER_ENV_VALUE:
+        return HPSS_THREADS
+    return max(HPSS_THREADS, (usable_cpu_count() or os.cpu_count() or 1) - RESERVED_THREADS)
+
+
 def _chroma_frames(audio):
     import librosa
 
+    from .onnx_utils import prepared_inputs
+
+    threads = _median_threads()
     count = max(0, 1 + (audio.size - CHROMA_FFT) // CHROMA_HOP)
     chroma = np.empty((12, count), dtype=np.float32)
     margin = CHROMA_MEDIAN // 2
-    for start in range(0, count, CHROMA_BATCH_FRAMES):
-        stop = min(count, start + CHROMA_BATCH_FRAMES)
+    spans = [(start, min(count, start + CHROMA_BATCH_FRAMES)) for start in range(0, count, CHROMA_BATCH_FRAMES)]
+
+    def magnitude(span):
+        start, stop = span
         left, right = max(0, start - margin), min(count, stop + margin)
         samples = audio[left * CHROMA_HOP:(right - 1) * CHROMA_HOP + CHROMA_FFT]
-        frames = np.abs(librosa.stft(samples, n_fft=CHROMA_FFT, hop_length=CHROMA_HOP, center=False))
-        harmonic, transient = _medians(frames, CHROMA_MEDIAN)
-        harmonic **= 2
-        frames *= harmonic / np.maximum(harmonic + transient ** 2, 1e-12)
-        frames = frames[:, start - left:stop - left]
-        chroma[:, start:stop] = librosa.feature.chroma_stft(
-            S=frames ** 2, sr=RATE, n_fft=CHROMA_FFT, tuning=0.0, norm=None,
-        )
+        return start - left, np.abs(librosa.stft(samples, n_fft=CHROMA_FFT, hop_length=CHROMA_HOP, center=False))
+
+    with prepared_inputs(spans, magnitude) as batches:
+        for (start, stop), (offset, frames) in zip(spans, batches):
+            harmonic, transient = _medians(frames, CHROMA_MEDIAN, threads)
+            harmonic **= 2
+            frames *= harmonic / np.maximum(harmonic + transient ** 2, 1e-12)
+            frames = frames[:, offset:offset + stop - start]
+            chroma[:, start:stop] = librosa.feature.chroma_stft(
+                S=frames ** 2, sr=RATE, n_fft=CHROMA_FFT, tuning=0.0, norm=None,
+            )
     return chroma
 
 

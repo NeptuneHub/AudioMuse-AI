@@ -504,12 +504,10 @@ def test_adaptive_patches_skip_only_proven_covered_windows(score):
 
 
 def test_warmup_initializes_detectors_and_the_beat_tracker_without_library_audio(monkeypatch):
-    from tasks import paged_ivf
-
     calls = []
     monkeypatch.setattr(voice, 'voiced_spans', lambda audio: calls.append(('voice', len(audio))))
     monkeypatch.setattr(voice.mix, '_events', lambda audio: calls.append(('beats', len(audio))))
-    monkeypatch.setattr(paged_ivf, '_pin_blas_single_thread', lambda: calls.append(('blas', 1)))
+    monkeypatch.setattr(voice, 'pin_blas_single_thread', lambda: calls.append(('blas', 1)))
     monkeypatch.setattr(voice.mix, '_phrase_entry', lambda audio, grid, at: calls.append(('phrase', at)))
     monkeypatch.setattr(voice.mix, 'drum_share', lambda audio, start, seconds: calls.append(('drums', seconds)))
     monkeypatch.setattr(voice.mix, '_felt', lambda audio, tempo: calls.append(('felt', len(audio))))

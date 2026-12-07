@@ -16,6 +16,9 @@ Main Features:
 * The bar position comes from the downbeats inside the span only: four beats
   a bar at the voted phase, None for three beats a bar or scattered downbeats
 * A missing model raises BeatModelError, a ValueError, every time
+* The album worker's GPU session comes from the shared provider chain (CUDA or
+  CoreML), a CUDA track's last window shrinks the arena, a GPU that registers
+  only the CPU is logged per album, and only a failed run moves a track to CPU
 * backfill analyses and saves only songs still without a profile, cut songs
   as incomplete, and logs and skips a song it cannot decode, analyse or save
 * The real beat_this_small.onnx finds the tempo and the bar of synthetic drum
@@ -29,6 +32,7 @@ import numpy as np
 import pytest
 
 import config
+from service_roles import ROLE_ENV, WORKER_ENV_VALUE
 from tasks import smart_fade_beats as beats
 
 
@@ -45,10 +49,212 @@ def test_full_track_inference_stitches_overlaps_without_missing_or_repeating_bea
         return np.where(frames % 25 == 0, 2, -2), np.where(frames % 100 == 0, 2, -2)
 
     monkeypatch.setattr(beats, 'logits', logits)
+    monkeypatch.setattr(beats, '_worker_gpu_model', lambda: None)
     events = beats.track_events(audio, beats.RATE)
     np.testing.assert_array_equal(events['beats'], np.arange(0, 65.5, 0.5))
     np.testing.assert_array_equal(events['downbeats'], np.arange(0, 65.5, 2))
     assert len(starts) == 3
+
+
+@pytest.fixture
+def gpu_providers(monkeypatch):
+    from unittest.mock import Mock
+
+    import onnxruntime as ort
+
+    from tasks import onnx_utils
+
+    def install(available, registered=None):
+        session = Mock()
+        session.get_providers.return_value = registered or available
+        load = Mock(return_value=session)
+        monkeypatch.setattr(ort, 'get_available_providers', lambda: available)
+        monkeypatch.setattr(ort, 'InferenceSession', load)
+        monkeypatch.setattr(onnx_utils, '_plugin_onnx_providers', lambda: [])
+        return session, load
+
+    monkeypatch.setattr(beats, '_worker_gpu', None)
+    monkeypatch.setattr(beats, '_worker_gpu_failed', False)
+    monkeypatch.setenv(ROLE_ENV, WORKER_ENV_VALUE)
+    return install
+
+
+def test_beat_cuda_session_is_reused_hands_its_arena_back_and_is_released_by_the_album_worker(
+        monkeypatch, gpu_providers):
+    session, load = gpu_providers(['CUDAExecutionProvider', 'CPUExecutionProvider'])
+
+    monkeypatch.setenv(ROLE_ENV, 'flask')
+    assert beats._worker_gpu_model() is None
+    load.assert_not_called()
+
+    monkeypatch.setenv(ROLE_ENV, WORKER_ENV_VALUE)
+    gpu = beats._worker_gpu_model()
+    assert beats._worker_gpu_model() is gpu
+    assert gpu[0] is session
+    assert gpu[1].get_run_config_entry('memory.enable_memory_arena_shrinkage') == 'gpu:0'
+    load.assert_called_once()
+    session.disable_fallback.assert_called_once()
+    assert load.call_args.kwargs['providers'] == ['CUDAExecutionProvider', 'CPUExecutionProvider']
+    assert load.call_args.kwargs['provider_options'][0]['gpu_mem_limit'] == str(beats.CUDA_ARENA_BYTES)
+
+    beats.release_worker_gpu_model()
+    assert beats._worker_gpu is None
+    assert beats._worker_gpu_model() is not None
+    assert load.call_count == 2
+
+
+def test_beat_model_runs_on_coreml_through_the_shared_provider_chain(gpu_providers):
+    from tasks import onnx_utils
+
+    session, load = gpu_providers(['CoreMLExecutionProvider', 'CPUExecutionProvider'])
+
+    assert beats._worker_gpu_model() == (session, None)
+    assert load.call_args.kwargs['providers'] == ['CoreMLExecutionProvider', 'CPUExecutionProvider']
+    assert beats.MODEL_LABEL in onnx_utils.MODEL_LABELS
+
+
+def test_a_cpu_only_worker_builds_no_beat_gpu_session_and_logs_nothing(gpu_providers, caplog):
+    _session, load = gpu_providers(['CPUExecutionProvider'])
+
+    with caplog.at_level('WARNING', logger=beats.logger.name):
+        assert beats._worker_gpu_model() is None
+        assert beats._worker_gpu_model() is None
+    load.assert_not_called()
+    assert caplog.text == ''
+
+
+def test_a_gpu_that_registers_only_the_cpu_is_logged_for_every_album(gpu_providers, caplog):
+    session, load = gpu_providers(['CUDAExecutionProvider', 'CPUExecutionProvider'], ['CPUExecutionProvider'])
+
+    with caplog.at_level('WARNING', logger=beats.logger.name):
+        assert beats._worker_gpu_model() is None
+        assert beats._worker_gpu_model() is None
+        beats.release_worker_gpu_model()
+        assert beats._worker_gpu_model() is None
+    assert load.call_count == 2
+    session.disable_fallback.assert_not_called()
+    assert caplog.text.count('registered only') == 2
+    assert "['CPUExecutionProvider']" in caplog.text
+
+
+@pytest.mark.parametrize('failing_window', [None, 2])
+def test_beat_worker_runs_gpu_windows_in_order_and_retries_the_whole_track(monkeypatch, failing_window):
+    from threading import Event
+
+    cuda, release = object(), object()
+    monkeypatch.setenv(ROLE_ENV, WORKER_ENV_VALUE)
+    monkeypatch.setattr(beats, '_worker_gpu', (cuda, release))
+    monkeypatch.setattr(beats, '_worker_gpu_failed', False)
+    monkeypatch.setattr(beats, '_worker_gpu_model', lambda: (cuda, release))
+    gpu_windows, cpu_windows, run_options = [], [], []
+    prepared = {number: Event() for number in (1, 2, 3)}
+
+    def window_input(audio, rate):
+        number = int(audio[0])
+        prepared[number].set()
+        return number
+
+    def window_logits(number, session=None, options=None):
+        assert session is cuda
+        if number == 1:
+            assert prepared[2].wait(5)
+            assert not prepared[3].is_set()
+        gpu_windows.append(number)
+        run_options.append(options)
+        if number == failing_window:
+            raise RuntimeError('CUDA allocation failed')
+        return number, 'CUDA'
+
+    def logits(audio, rate, *, session=None):
+        assert session is None
+        cpu_windows.append(int(audio[0]))
+        return int(audio[0]), 'CPU'
+
+    monkeypatch.setattr(beats, '_window_input', window_input)
+    monkeypatch.setattr(beats, '_window_logits', window_logits)
+    monkeypatch.setattr(beats, 'logits', logits)
+    windows = [(np.array([number]), slice(None)) for number in (1, 2, 3)]
+    result = beats._track_logits(windows, beats.RATE)
+    if failing_window is None:
+        assert gpu_windows == [1, 2, 3]
+        assert run_options == [None, None, release]
+        assert cpu_windows == []
+        assert result == [(1, 'CUDA'), (2, 'CUDA'), (3, 'CUDA')]
+    else:
+        assert gpu_windows == [1, 2]
+        assert sorted(cpu_windows) == [1, 2, 3]
+        assert result == [(1, 'CPU'), (2, 'CPU'), (3, 'CPU')]
+        assert beats._worker_gpu is None
+        assert beats._worker_gpu_failed
+
+
+def test_a_window_input_error_is_not_blamed_on_the_gpu(monkeypatch):
+    cuda = object()
+    monkeypatch.setenv(ROLE_ENV, WORKER_ENV_VALUE)
+    monkeypatch.setattr(beats, '_worker_gpu', (cuda, None))
+    monkeypatch.setattr(beats, '_worker_gpu_failed', False)
+
+    def window_input(audio, rate):
+        if int(audio[0]) == 2:
+            raise ValueError('resampler refused the window')
+        return int(audio[0])
+
+    monkeypatch.setattr(beats, '_window_input', window_input)
+    monkeypatch.setattr(beats, '_window_logits', lambda number, session=None, options=None: (number, 'CUDA'))
+    monkeypatch.setattr(beats, 'logits', lambda audio, rate, *, session=None: pytest.fail('the track went to CPU'))
+    windows = [(np.array([number]), slice(None)) for number in (1, 2, 3)]
+    with pytest.raises(ValueError, match='resampler refused the window'):
+        beats._track_logits(windows, beats.RATE)
+    assert beats._worker_gpu == (cuda, None)
+    assert not beats._worker_gpu_failed
+
+
+def test_one_window_logits_are_the_prepared_window_run_through_the_model(monkeypatch):
+    class Model:
+        def run(self, outputs, feed, run_options=None):
+            window = feed['spect']
+            assert window.shape == (1, beats.FRAMES, beats.MELS)
+            return window.sum(axis=2), -window.sum(axis=2)
+
+    audio = (0.1 * np.random.default_rng(5).standard_normal(beats.RATE * 3)).astype(np.float32)
+    window, frames = beats._window_input(audio, beats.RATE)
+    expected = window.sum(axis=2)[0, beats.BORDER:beats.BORDER + frames]
+    beat, downbeat = beats.logits(audio, beats.RATE, session=Model())
+    np.testing.assert_array_equal(beat, expected)
+    np.testing.assert_array_equal(downbeat, -expected)
+    assert frames == beats.log_mel(audio).shape[0]
+
+
+@pytest.mark.parametrize(('role', 'usable', 'expected'), [
+    ('flask', 12, 4), ('worker', 12, 10), ('worker', None, 14), ('worker', 4, 4),
+])
+def test_key_medians_use_the_worker_cpus_but_two(monkeypatch, role, usable, expected):
+    from tasks import smart_fade_analysis as analysis
+
+    monkeypatch.setenv(analysis.ROLE_ENV, role)
+    monkeypatch.setattr(analysis, 'usable_cpu_count', lambda: usable)
+    monkeypatch.setattr(analysis.os, 'cpu_count', lambda: 16)
+    monkeypatch.setattr(analysis, 'HPSS_THREADS', 4)
+    analysis._median_threads.cache_clear()
+    try:
+        assert analysis._median_threads() == expected
+    finally:
+        analysis._median_threads.cache_clear()
+
+
+def test_key_detection_gives_the_same_tones_in_turn_or_with_the_next_batch_prepared(monkeypatch):
+    from tasks import smart_fade_analysis as analysis
+
+    rate = analysis.RATE
+    time = np.arange(20 * rate) / rate
+    audio = sum(np.sin(2 * np.pi * hz * time) for hz in (220.0, 277.18, 329.63)).astype(np.float32) / 3
+    found = []
+    for role, threads in (('flask', 4), (WORKER_ENV_VALUE, 1), (WORKER_ENV_VALUE, 4), (WORKER_ENV_VALUE, 10)):
+        monkeypatch.setenv(ROLE_ENV, role)
+        monkeypatch.setattr(analysis, '_median_threads', lambda threads=threads: threads)
+        found.append(analysis._track_tones(audio))
+    assert all(tones == found[0] for tones in found)
+    assert found[0][0]['key'][:2] == ['A', 'major']
 
 
 def test_tonal_windows_overlap_by_five_seconds_and_the_beat_model_runs_once(monkeypatch):

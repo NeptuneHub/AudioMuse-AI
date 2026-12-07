@@ -51,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 import config
+from cpu_budget import pin_blas_single_thread
 from tasks import smart_fade_cues
 from tasks import smart_fade_mix as mix
 
@@ -206,15 +207,13 @@ def sung_spans(audio):
 def warmup():
     """Initialize numerical runtimes before the web worker accepts transitions."""
     try:
-        from tasks.paged_ivf import _pin_blas_single_thread
-
         voiced_spans(np.zeros((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE, dtype=np.float32))
         audio = np.zeros(12 * mix.RATE, dtype=np.float32)
         burst = 0.1 * np.sin(2 * np.pi * 1000 * np.arange(int(0.03 * mix.RATE)) / mix.RATE)
         for at in np.arange(0, audio.size, mix.RATE // 2):
             audio[at:at + burst.size] = burst
         mix._events(audio)
-        _pin_blas_single_thread()
+        pin_blas_single_thread()
         mix._phrase_entry(smart_fade_cues.features(audio, mix.RATE), np.arange(0.0, 12.0, 0.5), 4.0)
         mix.drum_share(audio, 0.0, audio.size / mix.RATE)
         mix._felt(audio, 120.0)

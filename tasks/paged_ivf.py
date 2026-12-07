@@ -51,7 +51,7 @@ from psycopg2.extras import execute_values
 
 import config
 
-from cpu_budget import usable_cpu_count
+from cpu_budget import pin_blas_single_thread, usable_cpu_count
 
 from . import ivf_quant as quant
 from .index_availability import AvailabilityCache, active_availability_scope, build_availability_mask
@@ -512,7 +512,7 @@ def _query_thread_pool():
             if _QUERY_THREAD_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
 
-                _pin_blas_single_thread()
+                pin_blas_single_thread()
                 _QUERY_THREAD_POOL = ThreadPoolExecutor(
                     max_workers=_query_worker_count(),
                     thread_name_prefix=_QUERY_THREAD_PREFIX,
@@ -522,23 +522,6 @@ def _query_thread_pool():
 
 def _in_query_pool_thread() -> bool:
     return threading.current_thread().name.startswith(_QUERY_THREAD_PREFIX)
-
-
-_BLAS_LIMITER = None
-_BLAS_PIN_DONE = False
-
-
-def _pin_blas_single_thread() -> None:
-    global _BLAS_LIMITER, _BLAS_PIN_DONE
-    if _BLAS_PIN_DONE:
-        return
-    _BLAS_PIN_DONE = True
-    try:
-        from threadpoolctl import threadpool_limits
-
-        _BLAS_LIMITER = threadpool_limits(limits=1, user_api="blas")
-    except Exception:
-        _BLAS_LIMITER = None
 
 
 _LIVE_INDEXES: "weakref.WeakSet[PagedIvfIndex]" = weakref.WeakSet()

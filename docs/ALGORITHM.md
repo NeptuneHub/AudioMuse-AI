@@ -288,12 +288,37 @@ A run only fails if it crashed or if not a single song was analyzed (error codes
 
 #### Stage 3: Album level (`analyze_album_task`)
 
-For each track of the album: fetch the metadata, download the file into
-`TEMP_DIR`, run the per-song pipeline, write the results, delete the temporary
-file. A track that holds no analyzable audio (silent hidden track, corrupt file)
-is skipped as error 2007 and never fails the album.
+The worker fetches the album metadata and runs the per-song pipeline in album
+order. From before the first track, the next two tracks that have work download
+into private directories under `TEMP_DIR` while the current track runs; two
+transfers at once move about twice the data of one from the media server. A
+track that needs MusiCNN gets its Chromaprint right after its download, beside
+the decode. As soon as the current track holds its decoded audio, the next
+track is decoded into a buffer of at most 128 MB (ten minutes at 48 kHz), so at
+most one decoded track waits ahead. A format the fast reader refuses (m4a, for
+example) goes through the full decoder, PyAV process included, in that same
+background step; a track over the buffer is decoded in its normal turn, as is
+every fallback when `AUDIO_LOAD_TIMEOUT` is 0 (no limit). A track whose
+background download brings no file counts as unavailable without a second
+request. A lyrics-only track takes a download slot but fetches its audio only on
+demand, and the next track is decoded while its lyrics run. Each source file is
+removed after use; a job that stops early (cancel or failure) does not wait for
+the transfers in flight, whose files are removed as they finish. The job runs
+BLAS on one thread: every stage brings its own threads, and a multi-threaded
+BLAS beside them only slowed them down. A one-thread pin the IVF query pool
+makes for the whole process stays when the job ends. A track that holds no
+analyzable audio (silent hidden track, corrupt file) is skipped as error 2007
+and never fails the album.
 
 #### Stage 4: Per-song pipeline (`analyze_track` and friends)
+
+Every stage keeps its model busy the same way: the CPU work that does not need
+the model's output runs beside it. MusiCNN estimates tempo, energy and key while
+its models run; Smart Fade detects the key while the beat model runs; DCLAP, the
+neural fingerprint and the Smart Fade beat model build the next input (segment
+spectrogram, patch batch, beat window) while the current one is evaluated. Each
+stage still makes one inference call at a time, and the numbers are the same as
+when the parts run in turn.
 
 1. **Decode.** `robust_load_audio_with_fallback` loads the audio with librosa and
    falls back to PyAV. `AUDIO_LOAD_TIMEOUT` prevents a corrupt file from stalling
@@ -364,7 +389,8 @@ read once, at first boot, to seed the registry.
 
 - `NUM_RECENT_ALBUMS`: default number of recent albums; 0 means the whole
   library.
-- `AUDIO_LOAD_TIMEOUT`: seconds allowed to load one audio file.
+- `AUDIO_LOAD_TIMEOUT`: seconds of audio decoded from one file; 0 decodes the
+  whole file.
 - `MAX_QUEUED_ANALYSIS_JOBS`: how many album children may be pending at once.
 - `REBUILD_INDEX_BATCH_SIZE`: albums between two mid-run index rebuilds.
 - `ANALYSIS_MONITOR_DB_INTERVAL`: minimum seconds between database
@@ -3458,6 +3484,19 @@ the end of its file and the next song starts right after.
    live neighbours, 29 of 33 pairs the beat match refused for the tempo had
    whole-song BPMs within 60 cents, 15 had edge tempos within it). A missing
    edge tempo falls back to the whole-song BPM.
+   On a worker with a GPU (CUDA, CoreML on Apple Silicon, or a plugin
+   accelerator that names `smart_fade_beats`), Beat This! runs one window at a
+   time on the GPU, the next window's spectrogram built meanwhile, while the
+   CPU estimates keys with its median filters spread over every usable CPU but
+   two (never under 4; the web process keeps 4) and the next batch's STFT
+   computed while they run. On the test machine (12 CPUs, laptop GPU, CUDA)
+   this nearly halved the Smart Fade analysis time with the same output. On
+   CUDA the last window of each track hands back the memory the runs used, so
+   between tracks the session keeps only its weights; the album releases the
+   session after analysis. Without a GPU the worker analyzes on CPU; a GPU
+   session that falls back to CPU when it loads is logged for every album, and
+   a model run that fails sends that track to CPU and the rest of the album
+   with it.
    It also compares harmonic chroma with major and minor profiles on the
    same scale, saving estimates for eight-second windows starting every
    three seconds, the two edges and the whole decoded track. The windows
