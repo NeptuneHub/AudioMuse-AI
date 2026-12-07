@@ -34,7 +34,9 @@ Main Features:
 * A full-scale 997 Hz tone measures -3.01 LUFS; a fade into a quieter next
   song is 'low' ('medium' steady, 'high' locked); an AAC .m4a plans like a WAV
 * The windows and both energy curves are read at once; _hpss equals
-  librosa.effects.hpss for any thread count
+  librosa.effects.hpss, its joined-line medians equal scipy's 2-D filter
+  (lines shorter than the kernel too);
+  _load reads the numbers librosa.load reads, for any channel count
 * A natural fade ends the mix where it starts; a lock tries the bars around
   its entry, takes a fuller start (FLOOR_GAIN_DB) and pairs pickups on beat 3
   or 4 with the same beat; even clicks carry no cue
@@ -204,11 +206,9 @@ def test_both_energy_curves_are_read_with_the_two_windows(tmp_path, monkeypatch)
     assert plan['style'] == 'fade' and plan['beat_rejection'] == 'tempo_gap'
 
 
-@pytest.mark.parametrize('threads', [1, 3, mix.HPSS_THREADS])
-def test_the_threaded_harmonic_percussive_split_gives_librosas_numbers(monkeypatch, threads):
+def test_the_harmonic_percussive_split_gives_librosas_numbers():
     import librosa
 
-    monkeypatch.setattr(mix, 'HPSS_THREADS', threads)
     size = int(4.3 * mix.RATE)
     tone = 0.1 * np.sin(2 * np.pi * 220.0 * np.arange(size) / mix.RATE)
     audio = (_click_audio(123, 4.3) + tone + 0.01 * np.random.default_rng(7).standard_normal(size)).astype(np.float32)
@@ -694,6 +694,34 @@ def test_a_lock_takes_a_fuller_start_when_its_mix_dips_much_less(tmp_path, monke
     monkeypatch.setattr(mix, '_mix_floor', lambda ending, a_at, starting, b_at, seconds: 10.0 if b_at > first['in_at'] + 0.5 else 0.0)
     plan = mix.plan_transition(song_out, 30.0, song_in, 5.0)
     assert plan['style'] == 'blend' and plan['in_at'] > first['in_at'] + 0.5
+
+
+def test_line_by_line_medians_match_scipy_for_any_kernel():
+    from scipy.ndimage import median_filter
+
+    magnitude = np.random.default_rng(11).random((70, 90)).astype(np.float32)
+    magnitude[:, 20:30] = 0.0
+    magnitude[40:44] = magnitude[40, :1]
+    for values in (magnitude, magnitude[:, :6]):
+        for kernel in (12, 13, mix.HPSS_KERNEL):
+            rows = mix._line_medians(values, kernel)
+            columns = mix._line_medians(np.ascontiguousarray(values.T), kernel).T
+            assert np.array_equal(rows, median_filter(values, size=(1, kernel), mode='reflect'))
+            assert np.array_equal(columns, median_filter(values, size=(kernel, 1), mode='reflect'))
+
+
+@pytest.mark.parametrize('channels', [1, 2, 3])
+def test_a_window_reads_the_numbers_librosa_load_reads(tmp_path, channels):
+    import librosa
+
+    audio = (0.3 * np.random.default_rng(channels).standard_normal((int(6.0 * 48000), channels))).astype(np.float32)
+    audio[:200] = -0.0
+    path = str(tmp_path / 'song.flac')
+    soundfile.write(path, audio, 48000)
+    for rate, start, seconds in ((48000, 0.0, None), (mix.RATE, 2.5, 3.0), (16000, -1.0, 4.0), (mix.LEVEL_RATE, 1.0, None)):
+        wanted, _rate = librosa.load(path, sr=rate, mono=True, offset=max(0.0, start), duration=seconds)
+        read = mix._load(path, rate, start, seconds)
+        assert read.dtype == np.float32 and np.array_equal(read, wanted)
 
 
 def test_threaded_medians_match_scipy_for_any_kernel():

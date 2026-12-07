@@ -27,7 +27,10 @@ Main Features:
 * song_level: a quiet song is raised only up to PEAK_CEILING, a loud one
   lowered to TARGET_LUFS, a silent one left at 1; an AAC read as mono
   measures like the same audio as a stereo WAV; a file that breaks while it
-  is read is measured again from the fallback decode
+  is read is measured again from the fallback decode; reading joined blocks
+  ahead and filtering a channel per row gives the whole-signal numbers for 1
+  to 8 channels and any join size, a stopped measure waits for the read in
+  flight, a read error reaches the measure
 * transition on real files: the answer's keys in order (type ... info), one
   value per point in every list, volumes from 1 and 0 to 0 and 1, speeds that
   integrate to the plan's seconds, filters only for a beat mix; a louder next
@@ -49,6 +52,7 @@ import pytest
 import soundfile
 from concurrent.futures import ThreadPoolExecutor
 import threading
+import time
 
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_mix as mix
@@ -330,6 +334,55 @@ def test_a_file_that_breaks_while_it_is_measured_is_measured_from_the_fallback_d
     source, level = levels.prepare_song(path)
     assert calls == [True, False] and source['mono'] is not None and source['mono'].size == noise.size
     assert level['loudness'] == pytest.approx(whole({'path': path, 'mono': None})['loudness'], abs=0.05)
+
+
+def _whole_signal_level(audio, rate):
+    from scipy.signal import lfilter
+
+    filtered = audio
+    for b, a in mix.k_filters(rate):
+        filtered, _state = lfilter(b, a, filtered, axis=0, zi=np.zeros((2, audio.shape[1])))
+    energy = np.square(filtered, dtype=np.float64).sum(axis=1)
+    hop = int(round(mix.STEP_SECONDS * rate))
+    power = energy[:energy.size // hop * hop].reshape(-1, hop).sum(axis=1) / hop
+    return mix._integrated((power[:-3] + power[1:-2] + power[2:-1] + power[3:]) / 4.0), float(np.abs(audio).max())
+
+
+@pytest.mark.parametrize('channels, ahead', [(1, 16), (2, 16), (2, 3), (3, 16), (8, 16)])
+def test_reading_ahead_with_a_channel_per_row_gives_the_whole_signal_numbers(tmp_path, monkeypatch, channels, ahead):
+    monkeypatch.setattr(levels, 'AHEAD_BLOCKS', ahead)
+    audio = (0.2 * np.random.default_rng(channels).standard_normal((int(5.3 * mix.RATE), channels))).astype(np.float32)
+    audio[:500] = -0.0
+    path = str(tmp_path / 'song.wav')
+    soundfile.write(path, audio, mix.RATE, subtype='FLOAT')
+    level = levels.song_level({'path': path, 'mono': None})
+    loudness, peak = _whole_signal_level(audio, mix.RATE)
+    assert level['loudness'] == loudness and level['peak'] == peak and level['seconds'] == audio.shape[0] / mix.RATE
+
+
+def test_a_stopped_measure_waits_for_the_read_in_flight_and_a_read_error_reaches_it(monkeypatch):
+    reads = {'running': 0, 'done': 0}
+
+    def slow():
+        for n in range(10):
+            reads['running'] += 1
+            time.sleep(0.05)
+            reads['running'] -= 1
+            reads['done'] += 1
+            yield np.full((4, 2), n, dtype=np.float32)
+
+    monkeypatch.setattr(levels, 'AHEAD_BLOCKS', 3)
+    ahead = levels._read_ahead(slow())
+    assert next(ahead)[:, 0].tolist() == [0] * 4 + [1] * 4 + [2] * 4
+    ahead.close()
+    assert reads == {'running': 0, 'done': 6}
+
+    def broken():
+        yield np.zeros((4, 2), dtype=np.float32)
+        raise soundfile.LibsndfileError(2, prefix='Error : ')
+
+    with pytest.raises(soundfile.LibsndfileError):
+        list(levels._read_ahead(broken()))
 
 
 def test_each_song_gets_the_gain_that_brings_it_to_the_target_without_passing_the_peak_ceiling(tmp_path):

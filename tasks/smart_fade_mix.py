@@ -43,8 +43,12 @@ Main Features:
   lock=False (the API's replan), is the fade ('switched_off').
 * confidence 'high' locked, 'low' a fade into a DROP_LU quieter start, else
   'medium'; k_filters is the BS.1770 K-weighting shared with the levels.
-* Windows, energy curves (_levels) and the ending are read at once; _hpss is
-  librosa's, medians over HPSS_THREADS threads (same output).
+* Windows, energy curves (_levels) and the ending are read at once. _load
+  reads like librosa.load, the channels laid out in rows before averaging;
+  _hpss is librosa's, its medians one 1-D filter call per direction over the
+  lines joined with their own reflected edges (scipy's fast 1-D path, one GIL
+  release); both give the same numbers. _medians splits the 2-D filter over
+  HPSS_THREADS threads.
 """
 
 import logging
@@ -202,12 +206,36 @@ def _load(path, rate, start=0.0, seconds=None):
     import librosa
     import soundfile
 
+    begin = max(0.0, start)
     try:
-        audio, _sr = librosa.load(path, sr=rate, mono=True, offset=max(0.0, start), duration=seconds)
+        native, mono = _read_mono(path, begin, seconds)
+    except soundfile.SoundFileRuntimeError:
+        return _librosa_load(path, rate, begin, seconds)
+    return np.asarray(librosa.resample(mono, orig_sr=native, target_sr=rate, res_type='soxr_hq'), dtype=np.float32)
+
+
+def _read_mono(path, begin, seconds):
+    import librosa
+    import soundfile
+
+    with soundfile.SoundFile(path) as handle:
+        native = handle.samplerate
+        if begin:
+            handle.seek(int(begin * native))
+        frames = -1 if seconds is None else int(seconds * native)
+        return native, librosa.to_mono(np.ascontiguousarray(handle.read(frames=frames, dtype='float32', always_2d=False).T))
+
+
+def _librosa_load(path, rate, begin, seconds):
+    import librosa
+    import soundfile
+
+    try:
+        audio, _sr = librosa.load(path, sr=rate, mono=True, offset=begin, duration=seconds)
     except soundfile.SoundFileRuntimeError as err:
         audio = _decoded(path, rate, err)
-        begin = int(round(max(0.0, start) * rate))
-        audio = audio[begin:] if seconds is None else audio[begin:begin + int(round(seconds * rate))]
+        first = int(round(begin * rate))
+        audio = audio[first:] if seconds is None else audio[first:first + int(round(seconds * rate))]
     return np.asarray(audio, dtype=np.float32)
 
 
@@ -359,11 +387,21 @@ def _medians(magnitude, kernel=HPSS_KERNEL, threads=None):
     return harmonic, percussive
 
 
+def _line_medians(lines, kernel=HPSS_KERNEL):
+    from scipy.ndimage import median_filter
+
+    half = kernel // 2
+    padded = np.pad(lines, ((0, 0), (half, half)), mode='symmetric')
+    joined = median_filter(padded.ravel(), size=kernel, mode='reflect')
+    return np.ascontiguousarray(joined.reshape(padded.shape)[:, half:half + lines.shape[1]])
+
+
 def _hpss(audio):
     import librosa
 
     magnitude, phase = librosa.magphase(librosa.stft(audio))
-    harmonic, percussive = _medians(magnitude)
+    harmonic = _line_medians(magnitude)
+    percussive = np.ascontiguousarray(_line_medians(np.ascontiguousarray(magnitude.T)).T)
     masks = (librosa.util.softmask(harmonic, percussive, power=2.0, split_zeros=True),
              librosa.util.softmask(percussive, harmonic, power=2.0, split_zeros=True))
     return [librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1]) for mask in masks]

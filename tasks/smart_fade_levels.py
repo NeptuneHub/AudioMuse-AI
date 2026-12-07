@@ -14,7 +14,10 @@ the mix, for any frontend to schedule (fields: app_recording_search).
 
 Main Features:
 * song_level: BS.1770 loudness and sample peak in one streaming pass; the
-  gain brings it to TARGET_LUFS, its peak to PEAK_CEILING at most.
+  gain brings it to TARGET_LUFS, its peak to PEAK_CEILING at most. A thread
+  decodes the next AHEAD_BLOCKS READ_BLOCK blocks, joined, while the last are
+  filtered, a channel per row, summed one by one under PAIRWISE_CHANNELS
+  (numpy's own order there): the same numbers with few GIL hand-backs.
 * prepare_song: whole-song scans that overlap the cue and vocal analysis.
 * time_maps: the second of each song at each point; speed is its slope,
   the playback rate a player sets (the pitch moves with the tempo like a
@@ -47,6 +50,7 @@ Main Features:
   is switched off).
 """
 
+import itertools
 import math
 from concurrent.futures import ThreadPoolExecutor
 
@@ -98,6 +102,8 @@ SILENT_DB = -60.0
 WARM_SECONDS = 0.5
 FILTER_BLOCK = 512
 READ_BLOCK = 65536
+AHEAD_BLOCKS = 16
+PAIRWISE_CHANNELS = 8
 PEAK_FLOOR = 1e-6
 TYPES = {'blend': 'beat_mix', 'rise': 'beat_rise', 'percussion_mix': 'percussion_mix', 'eq_blend': 'eq_blend',
          'filter_rise': 'filter_rise', 'vocal_handoff': 'vocal_handoff', 'fade': 'crossfade'}
@@ -115,6 +121,27 @@ def _source(path):
         return {'path': path, 'mono': mix._load(path, mix.RATE)}
 
 
+def _read_ahead(blocks):
+    def joined():
+        parts = list(itertools.islice(blocks, AHEAD_BLOCKS))
+        return np.concatenate(parts) if parts else None
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='smart-fade-read') as reader:
+        upcoming = reader.submit(joined)
+        while (block := upcoming.result()) is not None:
+            upcoming = reader.submit(joined)
+            yield block
+
+
+def _channel_energy(squares):
+    if len(squares) >= PAIRWISE_CHANNELS:
+        return np.ascontiguousarray(squares.T).sum(axis=1)
+    total = squares[0].copy()
+    for row in squares[1:]:
+        total += row
+    return total
+
+
 def song_level(source):
     import soundfile
     from scipy.signal import lfilter
@@ -125,7 +152,7 @@ def song_level(source):
     else:
         handle = soundfile.SoundFile(source['path'])
         rate, guessed = handle.samplerate, False
-        blocks = handle.blocks(blocksize=READ_BLOCK, dtype='float32', always_2d=True)
+        blocks = _read_ahead(handle.blocks(blocksize=READ_BLOCK, dtype='float32', always_2d=True))
     filters = mix.k_filters(rate)
     hop = int(round(mix.STEP_SECONDS * rate))
     hops, carry, peak, states, frames = [], np.zeros(0), 0.0, None, 0
@@ -133,15 +160,17 @@ def song_level(source):
         for block in blocks:
             frames += block.shape[0]
             peak = max(peak, float(np.abs(block).max(initial=0.0)))
+            lanes = np.ascontiguousarray(block.T)
             if states is None:
-                states = [np.zeros((2, block.shape[1])) for _ in filters]
+                states = [np.zeros((lanes.shape[0], 2)) for _ in filters]
             for n, (b, a) in enumerate(filters):
-                block, states[n] = lfilter(b, a, block, axis=0, zi=states[n])
-            energy = np.concatenate([carry, np.square(block, dtype=np.float64).sum(axis=1)])
+                lanes, states[n] = lfilter(b, a, lanes, axis=1, zi=states[n])
+            energy = np.concatenate([carry, _channel_energy(np.square(lanes, dtype=np.float64))])
             whole = energy.size // hop
             hops.append(energy[:whole * hop].reshape(whole, hop).sum(axis=1) / hop)
             carry = energy[whole * hop:]
     finally:
+        blocks.close()
         if handle is not None:
             handle.close()
     power = np.concatenate(hops) if hops else np.zeros(0)
