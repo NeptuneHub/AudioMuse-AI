@@ -89,6 +89,27 @@ def test_llm_can_choose_only_among_comparable_results(monkeypatch):
     assert planner._choose(options, False) == (0, 'disabled')
 
 
+def test_llm_cannot_restore_more_audible_vocal_competition(monkeypatch):
+    options = {0: _result(error=1.0), 1: _result(error=1.0)}
+    options[0]['info']['mix_quality']['competing_vocals_s'] = 1.0
+    options[1]['info']['mix_quality']['competing_vocals_s'] = 1.3
+    monkeypatch.setattr(planner, '_start_advice', lambda choices: pytest.fail('Only one eligible mix'))
+    assert planner._choose(options, True) == (0, 'no_comparable_mix')
+
+
+def test_llm_ids_follow_prompt_order(monkeypatch):
+    options = {0: _result(error=1.1), 4: _result(error=1.0)}
+
+    def reply(choices):
+        assert [row['id'] for row in choices] == [0, 1]
+        value = Future()
+        value.set_result(1)
+        return value
+
+    monkeypatch.setattr(planner, '_start_advice', reply)
+    assert planner._choose(options, True) == (0, 'selected')
+
+
 def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
     from tasks.ai import api
 
@@ -113,7 +134,8 @@ def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
     monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
     plan = dict(mix._handoff('blend', 12.0, 0.0, 14.0, beat=0.5), phrase_cuts=0, vocal_overlap=0.1,
                 tempo_from=120, tempo_to=120, cues_in=[[0.0, 0.35], [2.0, 0.86]], cues_out=[[26.0, 0.7]],
-                ending='steady')
+                ending='steady', crowd_tail_at=28.0, requested_end=30.0,
+                outgoing_voice_at_cut={'crosses_cue': False, 'continuous_before_s': 0.0, 'continuous_after_s': 0.0})
     profiles = tuple(
         {'seconds': 40.0, 'downbeats': list(range(0, 40, 2)), 'tones': [[note, 'major', 0.5]] * 12}
         for note in ('C', 'G')
@@ -129,6 +151,10 @@ def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
     assert later_entry['key_wheel_distance'] == 1
     assert later_entry['outgoing_end_cue_strength'] == 0.7
     assert later_entry['outgoing_ending_shape'] == 'steady'
+    assert later_entry['seconds_before_crowd_tail'] == 2.0
+    assert later_entry['seconds_before_requested_end'] == 4.0
+    assert later_entry['outgoing_voice_at_cut']['crosses_cue'] is False
+    assert later_entry['incoming_voice_at_entry'] is None
     assert later_entry['deepest_dip_at_s'] == 6.5
     assert later_entry['vocal_overlap_windows_s'] == [[4.5, 5.0]]
     assert shorter['out'] == later_entry['out'] == 14.0 and baseline['out'] == 12.0
@@ -168,6 +194,19 @@ def test_crowd_tail_adds_a_short_later_option_bounded_by_the_requested_end():
     assert len(planner._alternatives(dict(plan, crowd_tail_at=28.0))) == 2
 
 
+def test_voice_retry_tries_to_finish_phrase_and_respects_crowd_boundary():
+    plan = dict(mix._handoff('fade', 20.0, 6.0, 8.0), requested_end=32.0, crowd_tail_at=30.0,
+                outgoing_voice_at_cut={'crosses_cue': True, 'continuous_after_s': 1.2, 'continuous_before_s': 0.6},
+                incoming_voice_at_entry={'crosses_cue': True, 'continuous_before_s': 0.7}, vocal_overlap=0.1)
+
+    finish_phrase, avoid_phrase, restore_entry = planner._voice_variants(plan)
+    assert finish_phrase['mix_at'] == 21.5 and finish_phrase['swap_at'] == 25.5
+    assert avoid_phrase['mix_at'] == 19.0
+    assert restore_entry['latest_entry'] == 5.0
+    bounded = list(planner._voice_variants(dict(plan, crowd_tail_at=29.0)))
+    assert [variant['mix_at'] for variant in bounded] == [19.0, 20.0]
+
+
 @pytest.mark.parametrize('late_cuts, expected_start', [(0, 40.0), (1, 12.0)])
 def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a_phrase(
         monkeypatch, late_cuts, expected_start):
@@ -181,10 +220,12 @@ def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a
     monkeypatch.setattr(planner, 'transition', render)
     monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
     monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
-    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'OLLAMA')
+    monkeypatch.setattr(planner, '_start_advice', lambda _: pytest.fail('A repaired mix should keep its better cue'))
     plan = dict(mix._handoff('fade', 12.0, 1.0, 10.0), phrase_cuts=0, vocal_overlap=0.1, requested_end=50.0)
     answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
     assert answer['start'] == expected_start
+    assert answer['info']['planner']['ai'] == ('repaired' if late_cuts == 0 else 'no_comparable_mix')
 
 
 @pytest.mark.parametrize('first_dip, expected_start, compared', [(6.0, 10.0, 3), (4.6, 10.0, 3), (4.0, 12.0, 1)])

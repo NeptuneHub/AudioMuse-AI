@@ -562,6 +562,27 @@ def prepare_song(path):
         return source, _remembered(path, source)
 
 
+def _vocal_mix(windows, points, reference, outgoing, incoming, zero):
+    if not windows:
+        return 0.0, []
+    # Estimate competition from the two rendered track levels during detected vocals.
+    a, b = [10.0 * np.log10(np.maximum(1e-12, _block_energy(deck, zero, points)))
+            for deck in (outgoing, incoming)]
+    competing = (np.abs(a - b) <= 8.0) & (np.minimum(a, b) >= reference - 12.0)
+    # Each measured level represents the interval half way to its neighbours.
+    edges = np.r_[0.0, (points[:-1] + points[1:]) / 2.0, points[-1]]
+    spans = []
+    for start, end in windows:
+        audible = np.flatnonzero(competing & (edges[:-1] < end) & (edges[1:] > start))
+        for run in np.split(audible, np.flatnonzero(np.diff(audible) > 1) + 1):
+            if run.size:
+                spans.append((max(start, edges[run[0]]), min(end, edges[run[-1] + 1])))
+    longest = sorted(spans, key=lambda span: span[0] - span[1])[:4]
+    return round(float(sum(end - start for start, end in spans)), 3), [
+        _rounded(span, 2) for span in sorted(longest)
+    ]
+
+
 def transition(path_out, path_in, plan, prepared=None, assess=False):
     rate = mix.RATE
     style = plan['style']
@@ -695,12 +716,15 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
             'vocal_overlap': round(plan['vocal_overlap'], 4),
         }
         advice = {'deepest_dip_at_s': round(float(points[deepest]), 2) if dip_db > 0 else None}
-        if 'vocal_overlap_windows' in plan:
+        if plan.get('vocal_overlap_windows') is not None:
             times = beat_times if beat_times is not None else (0.0, seconds)
             progress = np.linspace(0.0, 1.0, len(times))
-            advice['vocal_overlap_windows_s'] = [
-                _rounded(np.interp(span, progress, times), 2) for span in plan['vocal_overlap_windows']
-            ]
+            windows = [np.interp(span, progress, times) for span in plan['vocal_overlap_windows']]
+            overlap, competing = _vocal_mix(windows, points, reference, ap, bp, zero)
+            answer['info']['mix_quality']['competing_vocals_s'] = overlap
+            longest = sorted(windows, key=lambda span: span[0] - span[1])[:4]
+            advice['vocal_overlap_windows_s'] = [_rounded(span, 2) for span in sorted(longest, key=lambda span: span[0])]
+            advice['competing_vocal_windows_s'] = competing
         answer['info']['advice'] = advice
     return answer
 

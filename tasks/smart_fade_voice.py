@@ -90,6 +90,7 @@ CUE_REACH_SECONDS = 0.5
 CUE_KEEP = 0.3
 PHRASE_CUT_COST = 1.2
 PHRASE_GAP_SECONDS = 0.3
+VOICE_CUE_CONTEXT_SECONDS = 4.0
 CUE_DISPLACEMENT_COST = 0.18
 VOCAL_OVERLAP_COST = 3.0
 DENSE_OVERLAP_COST = 8.0
@@ -372,6 +373,21 @@ def _phrase_cut(heard, at, after):
     return float(_activity(heard, points).all())
 
 
+def _voice_at_cue(heard, at, direction):
+    if heard['spans'] is None or not heard['at'] <= at < heard['at'] + heard['seconds']:
+        return None
+    offsets = np.arange(0.0, VOICE_CUE_CONTEXT_SECONDS + 1e-6, FRAME_SECONDS)
+    before = _activity(heard, at - offsets)
+    after = _activity(heard, at + offsets)
+    before_seconds = np.count_nonzero(np.logical_and.accumulate(before)) - 1
+    after_seconds = np.count_nonzero(np.logical_and.accumulate(after)) - 1
+    return {
+        'crosses_cue': bool(_phrase_cut(heard, at, direction * PHRASE_GAP_SECONDS)),
+        'continuous_before_s': round(max(0, before_seconds) * FRAME_SECONDS, 1),
+        'continuous_after_s': round(max(0, after_seconds) * FRAME_SECONDS, 1),
+    }
+
+
 def _with_cues(candidates, points, lower, upper):
     extra = [point for point in points if lower - 1e-6 <= point <= upper + 1e-6]
     return np.unique(np.concatenate([candidates, extra])) if extra else candidates
@@ -542,12 +558,13 @@ def _assessed(plan, ending, starting, *, assess=True):
         return plan
     cuts = int(_phrase_cut(ending, finish, PHRASE_GAP_SECONDS))
     cuts += int(_phrase_cut(starting, plan['in_at'], -PHRASE_GAP_SECONDS))
-    assessed = dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts)
+    assessed = dict(plan, vocal_overlap=vocal_overlap, phrase_cuts=cuts, vocal_overlap_windows=None,
+                    outgoing_voice_at_cut=_voice_at_cue(ending, finish, 1),
+                    incoming_voice_at_entry=_voice_at_cue(starting, plan['in_at'], -1))
     if ending['spans'] is not None and starting['spans'] is not None:
         edges = np.flatnonzero(np.diff(simultaneous, prepend=False, append=False))
         windows = np.clip((edges - 0.5) / (share.size - 1), 0.0, 1.0).reshape(-1, 2)
-        longest = sorted(windows, key=lambda span: span[0] - span[1])[:4]
-        assessed['vocal_overlap_windows'] = sorted(longest, key=lambda span: span[0])
+        assessed['vocal_overlap_windows'] = windows.tolist()
     return assessed
 
 
@@ -619,7 +636,7 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
     out_low = max(out_low, min(out_high, plan.get('earliest_mix_start', out_low)))
     outgoing = _candidates(plan['mix_at'], out_low, out_high, step_out)
     source_seconds = seconds * ratio
-    entry_max = min(max(incoming_limit, music_at), incoming_end - source_seconds,
+    entry_max = min(plan.get('latest_entry', math.inf), max(incoming_limit, music_at), incoming_end - source_seconds,
                     max(plan['in_at'] + 4.0, starting['bounds'][0], music_at))
     entry_min = max(starting['bounds'][0], min(1.0, entry_max), min(music_at, entry_max))
     incoming = _candidates(plan['in_at'], entry_min, entry_max, step_in)

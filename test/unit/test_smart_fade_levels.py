@@ -436,8 +436,8 @@ def test_a_percussion_mix_plays_executable_curves_on_the_original_audio(tmp_path
     plan = dict(mix._handoff('percussion_mix', 3.0, 1.0, 10.0, 120 / 124, 0.5),
                 tempo_from=120, tempo_to=124, confidence='high', beat_rejection='beat_tracking',
                 selection_reason='percussion_mix')
-    plan = voice._assessed(plan, {'at': 0.0, 'spans': [(5.5, 8.0)]},
-                           {'at': 0.0, 'spans': [(0.0, 20.0)]})
+    plan = voice._assessed(plan, {'at': 0.0, 'seconds': 24.0, 'spans': [(5.5, 8.0)]},
+                           {'at': 0.0, 'seconds': 24.0, 'spans': [(0.0, 20.0)]})
 
     answer = levels.transition(outgoing, incoming, plan, assess=True)
 
@@ -453,6 +453,19 @@ def test_a_percussion_mix_plays_executable_curves_on_the_original_audio(tmp_path
     _, _, lead, _, _ = levels.time_maps(plan)
     assert lead(window[0]) == pytest.approx(5.5, abs=0.07)
     assert lead(window[1]) == pytest.approx(8.0, abs=0.07)
+
+
+def test_vocal_competition_uses_rendered_deck_levels(monkeypatch):
+    monkeypatch.setattr(levels, '_block_energy', lambda deck, *_: deck)
+    points = np.arange(5, dtype=float)
+    reference = np.zeros(5)
+    outgoing = np.array([1.0, 1.0, 0.5, 0.003, 0.0])
+    incoming = np.array([0.0, 0.003, 0.5, 1.0, 1.0])
+
+    duration, windows = levels._vocal_mix([(0.0, 4.0)], points, reference, outgoing, incoming, 0)
+
+    assert duration == 1.0
+    assert windows == [[1.5, 2.5]]
 
 
 def test_beatless_crossfade_catches_a_late_energy_dip_without_changing_cues(tmp_path, monkeypatch):

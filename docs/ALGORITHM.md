@@ -4276,9 +4276,13 @@ the end of its file and the next song starts right after.
 - `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
   with up to two shorter mixes, measuring the combined audio after EQ and
   fades. An alternative must pass checks for vocal cuts, overlapping vocals,
-  clipping, key compatibility and loudness. If an AI provider is configured,
-  it has up to 350 ms to choose among acoustically comparable mixes from their
-  measurements. DJustify and AI advice run on the saved-profile path. Audio
+  clipping, key compatibility and loudness. Adjacent cues can help finish a
+  detected vocal phrase or bring in more of its opening. If an AI provider is
+  configured, it has up to 1.5 seconds to choose among comparable mixes. It sees
+  which cue crosses a detected phrase, vocal competition after the faders and
+  EQ, distances to applause-like boundaries, level dips, beats and key. A
+  verified repair takes priority. The local choice is used if advice does not
+  arrive in time. DJustify and AI advice run on the saved-profile path. Audio
   and lyrics stay local.
 - `SMART_FADE_BEAT_MIX_ENABLED`, `SMART_FADE_BEAT_RISE_ENABLED`,
   `SMART_FADE_PERCUSSION_MIX_ENABLED`, `SMART_FADE_EQ_BLEND_ENABLED`,
