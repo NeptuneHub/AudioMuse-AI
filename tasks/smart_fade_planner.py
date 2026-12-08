@@ -281,7 +281,7 @@ def _ai_prompt(choices):
               'Crowd boundaries are estimates of applause-like audio. Negative seconds_before_crowd_tail or '
               'seconds_after_crowd_intro indicates possible crowd audio in the mix. When safe, retain music '
               'before the tail and after the intro. Avoid a loudness dip near the handoff. '
-              'Voice windows, handoff and dip are in seconds into the mix. Cue strength is 0–1. Use downbeats, '
+              'Voice windows, handoff and dip are in seconds into the mix. Cue strength is 0 to 1. Use downbeats, '
               'beat lock and key compatibility to break ties. Null means missing evidence. If the evidence is '
               'effectively tied, choose the first candidate. Reply with only the integer id.\n'
               + json.dumps(choices, separators=(',', ':')))
