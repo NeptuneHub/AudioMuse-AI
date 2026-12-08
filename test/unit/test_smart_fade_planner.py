@@ -200,6 +200,8 @@ def test_voice_retry_tries_to_finish_phrase_and_respects_crowd_boundary():
                 incoming_voice_at_entry={'crosses_cue': True, 'continuous_before_s': 0.7}, vocal_overlap=0.1)
 
     finish_phrase, avoid_phrase, restore_entry = planner._voice_variants(plan)
+    assert all(variant['cue_adjustment'] == 'vocal_cue' and 'selection_reason' not in variant
+               for variant in (finish_phrase, avoid_phrase, restore_entry))
     assert finish_phrase['mix_at'] == 21.5 and finish_phrase['swap_at'] == 25.5
     assert avoid_phrase['mix_at'] == 19.0
     assert restore_entry['latest_entry'] == 5.0
@@ -215,6 +217,8 @@ def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a
         answer = _result(error=2.3 if later else 1.0, cuts=late_cuts if later else 0)
         answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'])
         answer['info']['mix_quality']['level_dip_db'] = 4.0 if later else 9.0
+        if 'selection_reason' in plan:
+            answer['info']['selection_reason'] = plan['selection_reason']
         return answer
 
     monkeypatch.setattr(planner, 'transition', render)
@@ -225,7 +229,9 @@ def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a
     plan = dict(mix._handoff('fade', 12.0, 1.0, 10.0), phrase_cuts=0, vocal_overlap=0.1, requested_end=50.0)
     answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
     assert answer['start'] == expected_start
+    assert 'selection_reason' not in answer['info']
     assert answer['info']['planner']['ai'] == ('repaired' if late_cuts == 0 else 'no_comparable_mix')
+    assert answer['info']['planner'].get('cue_adjustment') == ('later_cue' if late_cuts == 0 else None)
 
 
 @pytest.mark.parametrize('first_dip, expected_start, compared', [(6.0, 10.0, 3), (4.6, 10.0, 3), (4.0, 12.0, 1)])
@@ -250,3 +256,4 @@ def test_a_dipping_mix_tries_the_voice_runner_ups_and_keeps_a_smoother_safe_one(
     answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
     assert answer['start'] == expected_start
     assert answer['info']['planner']['compared'] == compared
+    assert answer['info']['planner'].get('cue_adjustment') == ('smoother_cue' if expected_start == 10.0 else None)

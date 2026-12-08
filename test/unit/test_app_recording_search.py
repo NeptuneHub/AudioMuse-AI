@@ -917,7 +917,7 @@ def test_transition_answer_keeps_the_main_info_keys_and_logs_the_planner_diagnos
     monkeypatch.setattr(commons, 'fetch_track_metadata_map', lambda ids: {item_id: {} for item_id in ids})
     profiles = {'42': {'seconds': 210}, '43': {'seconds': 230}}
     diagnostics = {'beat_source': ['stored_casm', 'stored_casm'], 'mix_quality': {'peak': 0.9},
-                   'planner': {'compared': 2, 'ai': 'disabled'}}
+                   'planner': {'compared': 2, 'ai': 'disabled', 'cue_adjustment': 'vocal_cue'}}
 
     def mixed(*args, **kwargs):
         return {'type': 'beat_mix', 'info': dict(diagnostics, selection_reason='beat_mix', tempo_from=120.0)}
@@ -935,6 +935,7 @@ def test_transition_answer_keeps_the_main_info_keys_and_logs_the_planner_diagnos
     assert response.get_json() == {'type': 'beat_mix', 'info': {'selection_reason': 'beat_mix', 'tempo_from': 120.0}}
     logged = [record.getMessage() for record in caplog.records if 'transition diagnostics' in record.getMessage()]
     assert len(logged) == 1 and all(key in logged[0] for key in diagnostics)
+    assert '"cue_adjustment":"vocal_cue"' in logged[0]
 
 
 def test_transition_answers_what_to_play_in_order_and_a_pair_without_a_beat_gets_the_crossfade(client, monkeypatch, tmp_path):

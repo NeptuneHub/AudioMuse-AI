@@ -120,14 +120,14 @@ def _voice_variants(plan):
                 continue
             yield dict(plan, mix_at=start, swap_at=plan['swap_at'] + direction * shift, earliest_mix_start=start - 0.01,
                        latest_mix_end=finish + 0.01, alternatives=[],
-                       selection_reason='vocal_cue')
+                       cue_adjustment='vocal_cue')
     if entry.get('crosses_cue') or plan['vocal_overlap'] >= VOICE_RETRY_OVERLAP:
         shift = step_in if plan.get('beat_seconds') else 2.0
         if entry.get('crosses_cue'):
             shift = _past_voice(entry['continuous_before_s'], step_in)
         if shift <= config.SMART_FADE_RECOVER_SECONDS and plan['in_at'] - shift >= plan.get('crowd_head_at', 0.0):
             yield dict(plan, in_at=plan['in_at'] - shift, resume_at=plan['resume_at'] - shift,
-                       latest_entry=plan['in_at'] - shift, alternatives=[], selection_reason='vocal_cue')
+                       latest_entry=plan['in_at'] - shift, alternatives=[], cue_adjustment='vocal_cue')
 
 
 def _safe_voice(candidate, baseline):
@@ -169,14 +169,14 @@ def _late_variant(plan, answer):
     start = finish - plan['mix_seconds']
     return dict(plan, mix_at=start, swap_at=start + plan['mix_seconds'] / 2.0,
                 earliest_mix_start=start - LATE_SEARCH_SECONDS, latest_mix_end=finish,
-                selection_reason='later_cue', alternatives=[])
+                cue_adjustment='later_cue', alternatives=[])
 
 
 def _runner_variants(plan):
     seconds = plan['mix_seconds']
     finish = plan['mix_at'] + seconds
     return [dict(plan, mix_at=end - seconds, swap_at=end - seconds / 2.0, earliest_mix_start=end - seconds - 0.01,
-                 latest_mix_end=end + 0.01, selection_reason='smoother_cue', alternatives=[], runner_ups=[])
+                 latest_mix_end=end + 0.01, cue_adjustment='smoother_cue', alternatives=[], runner_ups=[])
             for end in plan.get('runner_ups') or () if abs(end - finish) >= voice.RUNNER_UP_SPACING_SECONDS]
 
 
@@ -356,7 +356,7 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
                     continue
                 seen.add(timing)
                 lost_tail = plan['mix_at'] + plan['mix_seconds'] - candidate['mix_at'] - candidate['mix_seconds']
-                if lost_tail > 0.5 and (variant.get('selection_reason') != 'vocal_cue'
+                if lost_tail > 0.5 and (variant.get('cue_adjustment') != 'vocal_cue'
                                         or lost_tail > config.SMART_FADE_END_RECOVER_SECONDS + 0.01
                                         or candidate['phrase_cuts'] >= plan['phrase_cuts']):
                     continue
@@ -418,4 +418,6 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
         'compared': len(seen), 'viable': len(rendered), 'alternative': winner != 0, 'ai': ai_status,
         'original_quality': baseline['info']['mix_quality'],
     }
+    if cue_adjustment := plans[winner].get('cue_adjustment'):
+        answer['info']['planner']['cue_adjustment'] = cue_adjustment
     return answer
