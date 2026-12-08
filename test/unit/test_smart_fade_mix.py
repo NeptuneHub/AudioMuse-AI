@@ -833,3 +833,9 @@ def test_threads_reading_one_unreadable_song_at_once_share_its_decode_and_a_fail
         assert mix._load(path, 100).size == 100 and decoded == [100, 100]
     finally:
         mix.release([path])
+
+
+def test_stored_beat_times_are_cut_to_the_reach_around_both_cues():
+    assert mix._beat_times({'beats': [1.0, 5.0, 9.0, 12.5]}, 2.0, 12.0).tolist() == [5.0, 9.0]
+    assert mix._beat_times({'beats': None}, 0.0, 10.0).size == 0
+    assert mix._beat_times({}, 0.0, 10.0).size == 0

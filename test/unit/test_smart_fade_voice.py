@@ -146,13 +146,17 @@ def test_the_ranking_hands_the_planner_distinct_nearby_runner_up_ends(monkeypatc
     assert min(abs(a - b) for a in ends + [130.0] for b in ends + [130.0] if a != b) >= voice.RUNNER_UP_SPACING_SECONDS
 
 
-def test_one_reader_serves_sub_windows_and_widens_a_read_once(monkeypatch):
+def test_one_reader_serves_sub_windows_and_hears_only_a_wider_windows_edge(monkeypatch):
     calls = []
+    sung = [(90.0, 102.0), (115.0, 125.0), (158.0, 170.0)]
+    song_end = {'out': 400.0, 'in': 400.0, 'short': 162.0}
 
     def heard(path, start, seconds):
         calls.append((path, start, seconds))
-        samples = 0.1 * np.sin(np.arange(int(seconds * voice.VAD_RATE)) / 7.0).astype(np.float32)
-        return dict(voice._measured(samples), spans=[(15.0, 25.0)], at=start, song=None)
+        stop = min(start + seconds, song_end[path])
+        samples = (0.1 + (start + np.arange(int(round((stop - start) * voice.VAD_RATE))) / voice.VAD_RATE) / 4000.0)
+        spans = voice._clipped([(begin - start, end - start) for begin, end in sung], 0.0, stop - start)
+        return dict(voice._measured(samples.astype(np.float32)), spans=spans, at=start, song=None)
 
     monkeypatch.setattr(voice, '_heard', heard)
     hear = voice.reader()
@@ -161,10 +165,18 @@ def test_one_reader_serves_sub_windows_and_widens_a_read_once(monkeypatch):
     assert (part['at'], part['seconds'], part['spans']) == (110.0, 40.0, [(5.0, 15.0)])
     assert part['loudness'].size < whole['loudness'].size
     earlier = hear('out', 95.0, 30.0)
-    assert (earlier['at'], earlier['seconds']) == (95.0, 30.0)
+    assert (earlier['at'], earlier['seconds'], earlier['spans']) == (95.0, 30.0, [(0.0, 7.0), (20.0, 30.0)])
     hear('out', 100.0, 60.0)
+    later = hear('out', 95.0, 71.0)
+    assert later['spans'] == [(0.0, 7.0), (20.0, 30.0), (63.0, 71.0)]
+    times = 95.0 + np.arange(later['samples'].size) / voice.VAD_RATE
+    assert np.allclose(later['samples'], 0.1 + times / 4000.0, atol=1e-6)
     assert hear('in', 0.0, 20.0)['at'] == 0.0
-    assert calls == [('out', 100.0, 60.0), ('out', 95.0, 65.0), ('in', 0.0, 20.0)]
+    hear('short', 100.0, 70.0)
+    assert hear('short', 100.0, 80.0)['seconds'] == pytest.approx(62.0)
+    assert calls == [('out', 100.0, 60.0), ('out', 95.0, 5.0 + voice.WIDEN_OVERLAP_SECONDS),
+                     ('out', 160.0 - voice.WIDEN_OVERLAP_SECONDS, 6.0 + voice.WIDEN_OVERLAP_SECONDS), ('in', 0.0, 20.0),
+                     ('short', 100.0, 70.0)]
 
 
 def test_a_natural_fade_out_is_penalized_before_the_audible_ending(monkeypatch):
@@ -327,6 +339,35 @@ def test_recovery_keeps_the_fade_and_recovers_four_seconds_on_both_beat_grids(mo
     for key in ('mix_seconds', 'beat_seconds', 'style', 'stretch', 'confidence'):
         assert moved[key] == plan[key]
     assert plan['mix_at'] == 100.0 and plan['in_at'] == 8.0
+
+
+def test_placements_enter_later_only_within_the_recovered_seconds_and_keep_the_length(monkeypatch):
+    monkeypatch.setattr(voice.config, 'SMART_FADE_RECOVER_SECONDS', 4.0, raising=False)
+    monkeypatch.setattr(voice.config, 'SMART_FADE_END_RECOVER_SECONDS', 4.0, raising=False)
+    plan = dict(PLAN, style='fade', beat_seconds=None, voice={'clash': False, 'overlap': 0.0, 'end_margin': 24.0})
+    ending = _inspection(0.0, 140.0, [])
+    starting = _inspection(0.0, 40.0, [])
+    moved = voice._recover(ending, starting, plan)
+    back = moved['voice']['recovered_in']
+    assert back > 0.0
+    options = voice._placements(ending, starting, dict(moved, requested_end=moved['mix_at'] + moved['mix_seconds']))
+    assert options and all(option['mix_seconds'] == moved['mix_seconds'] for option in options)
+    for option in options:
+        later = option['in_at'] - moved['in_at']
+        assert 0.0 < later <= back + 1e-6
+        assert option['resume_at'] - option['in_at'] == pytest.approx(moved['resume_at'] - moved['in_at'])
+        assert option['mix_at'] == moved['mix_at']
+        assert option['voice']['recovered_in'] == pytest.approx(back - later)
+        assert 'phrase_cuts' in option and option['placements'] == [] and option['cue_adjustment'] == 'placement'
+    roomy = voice._placements(ending, starting, dict(moved, requested_end=moved['mix_at'] + moved['mix_seconds'] + 5.0))
+    joint = [option for option in roomy if option['mix_at'] > moved['mix_at']]
+    assert joint and joint[0]['mix_at'] - moved['mix_at'] == joint[0]['in_at'] - moved['in_at']
+    assert voice._placements(ending, starting, dict(moved, voice=dict(moved['voice'], recovered_in=0.0))) == []
+    bounded = dict(moved, requested_end=moved['mix_at'] + moved['mix_seconds'] + 5.0,
+                   voice=dict(moved['voice'], recovered_in=4.0, recovered_seconds=4.0, ending_recovered_seconds=4.0))
+    options = voice._placements(ending, starting, bounded)
+    assert [option['in_at'] - moved['in_at'] for option in options] == [1.0, 2.0, 4.0]
+    assert all(option['mix_at'] == moved['mix_at'] for option in options)
 
 
 def test_recovery_preserves_each_source_grid_at_different_tempos(monkeypatch):
@@ -728,3 +769,53 @@ def test_a_separate_silero_session_takes_its_thread_count_and_no_spinning(tmp_pa
     path, options = seen[0]
     assert path == str(model) and options.intra_op_num_threads == 1
     assert options.get_session_config_entry('session.intra_op.allow_spinning') == '0'
+
+
+def test_a_local_beat_period_needs_a_steady_pulse_in_the_dance_range():
+    assert voice._local_period(np.arange(0.0, 20.0, 0.5), 10.0) == pytest.approx(0.5)
+    assert voice._local_period(np.array([9.0, 9.5, 10.2, 10.5, 11.3, 11.5]), 10.2) is None
+    assert voice._local_period(np.arange(0.0, 40.0, 2.0), 20.0) is None
+    assert voice._local_period(np.array([10.0, 10.5]), 10.0) is None
+
+
+def _aligned_fade(**changes):
+    moved = {'style': 'fade', 'mix_at': 100.0, 'mix_seconds': 10.0, 'in_at': 8.2, 'resume_at': 18.2,
+             'beat_times': (np.arange(80.0, 112.0, 0.5), np.arange(0.0, 40.0, 0.5))}
+    return dict(moved, **changes)
+
+
+def test_an_unlocked_fade_entry_snaps_onto_the_next_song_beat_grid():
+    moved = voice._beat_aligned(_aligned_fade(), _inspection(0.0, 140.0, []), _inspection(0.0, 40.0, []))
+    assert moved['in_at'] == 8.0 and moved['resume_at'] == 18.0
+    assert moved['mix_at'] == 100.0 and moved['mix_seconds'] == 10.0
+
+
+def test_beat_alignment_leaves_locked_mixes_and_unsteady_or_missing_grids_alone():
+    ending, starting = _inspection(0.0, 140.0, []), _inspection(0.0, 40.0, [])
+    for plan in (_aligned_fade(style='blend'), _aligned_fade(beat_times=None),
+                 _aligned_fade(beat_times=(np.array([103.0, 104.1, 104.6, 105.9, 106.2, 107.5]), np.arange(0.0, 40.0, 0.5))),
+                 _aligned_fade(beat_times=(np.arange(80.0, 112.0, 0.5), np.arange(0.0, 40.0, 2.0))),
+                 _aligned_fade(beat_times=(np.arange(80.0, 112.0, 0.5), np.arange(0.0, 40.0, 0.56)))):
+        assert voice._beat_aligned(plan, ending, starting) is plan
+
+
+def test_beat_alignment_never_moves_the_entry_into_a_sung_phrase_or_past_the_song_start():
+    ending = _inspection(0.0, 140.0, [])
+    plan = _aligned_fade()
+    assert voice._beat_aligned(plan, ending, _inspection(0.0, 40.0, [(7.0, 8.1)])) is plan
+    late = _aligned_fade(in_at=0.2, resume_at=10.2)
+    assert voice._beat_aligned(late, ending, dict(_inspection(0.0, 40.0, []), bounds=(0.1, 40.0))) is late
+
+
+def test_a_sung_ending_does_not_pull_the_entry_into_a_quiet_intro_to_dodge_the_singer(monkeypatch):
+    def heard(path, start, seconds):
+        if path == 'out':
+            return _inspection(start, 140.0 - start, [(0.0, 140.0 - start)])
+        grid = np.arange(int(round(seconds / voice.mix.STEP_SECONDS))) * voice.mix.STEP_SECONDS
+        return _inspection(0.0, seconds, [(9.0, seconds)], np.where(grid < 8.0, -12.0, 0.0))
+
+    monkeypatch.setattr(voice, '_heard', heard)
+    plan = dict(FADE_PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, in_at=6.0, resume_at=16.0)
+    assert voice.clear_voice('out', 'in', plan)['in_at'] == 6.0
+    monkeypatch.setattr(voice, 'SUNG_END_SHARE', 1.1)
+    assert voice.clear_voice('out', 'in', plan)['in_at'] < 4.0

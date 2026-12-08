@@ -14,29 +14,32 @@ plans. It receives timings and musical measurements, never audio or lyrics.
 
 Main Features:
 * choose_transition compares the original with shorter mixes, adjacent vocal
-  cues and, for an unlocked fade, a later cue before a detected crowd tail.
-  It skips repeat timings, lost beat grids, new vocal cuts and overlap, and
-  key clashes in the saved profiles.
+  cues, the voice step's same-length placements and, for an unlocked fade, a
+  later cue before a detected crowd tail. It skips repeat timings, lost beat
+  grids, new vocal cuts and overlap, and key clashes in the saved profiles.
 * An alternative stays only if it is no worse than the original on vocal cuts,
   overlap, clipping, beat rejection, level error and level dip (_safe); the
-  best is ranked by phrase cuts, then a level and overlap cost.
+  best is ranked by phrase cuts, then the render's artifact cost plus
+  competing vocals (a level and overlap cost when none is given).
 * If an unlocked fade ends well before its requested cue and still has a deep
   level dip, a later cue can win by improving that dip without hurting vocals.
 * Every candidate's voice check reuses the transition's voice.reader, so each
   song is decoded and heard once.
 * A mix still dipping RETRY_DIP_DB renders up to RETRY_RENDERS of the voice
   step's runner-up ends (none at its own end); one that cuts the dip by
-  RETRY_MIN_GAIN_DB (about the smallest audible level step) with no new cut,
-  overlap, lost grid or a level error over RETRY_LEVEL_TOLERANCE_DB worse
-  wins (of the smoothest within RETRY_CLOSE_DB, the voice step's favourite).
-* With an AI provider, close mixes may go to the model with rendered vocal
-  competition, cue, and crowd evidence. The response has a bounded wait and
-  may only select an eligible candidate.
+  RETRY_MIN_GAIN_DB or clearly lowers the rendered artifact cost without a
+  deeper dip may win, with the same checks on vocals, grid and level error.
+* With an AI provider, close mixes go to the model as a cost-sorted table of
+  named render penalties (hole, jump, both prominent, beat and bass overlap,
+  voice cuts) with cue, tempo gap, key and crowd evidence, and DJ rules in priority
+  order. The response has a bounded wait and may only select an eligible
+  candidate.
 """
 
 import json
 import logging
 import math
+import re
 from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextvars import copy_context
@@ -46,7 +49,7 @@ import config
 from . import smart_fade_mix as mix
 from .smart_fade_analysis import clashes, region_key, wheel_steps
 from .smart_fade_beats import STEADY_SECONDS
-from .smart_fade_levels import transition
+from .smart_fade_levels import sharing_decks, transition
 from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
@@ -54,6 +57,7 @@ AI_WAIT_SECONDS = 1.5
 AI_COST_TOLERANCE = 0.4
 AI_DIP_TOLERANCE_DB = 0.5
 VOCAL_COMPETITION_TOLERANCE_SECONDS = 0.2
+RANK_COMPETING_VOCAL_COST = 1.0
 VOICE_RETRY_OVERLAP = 0.08
 LATE_MIN_TRIM_SECONDS = 18.0
 LATE_SEARCH_SECONDS = 2.0
@@ -62,9 +66,14 @@ LATE_MIN_GAIN_DB = 3.0
 LATE_LEVEL_TOLERANCE_DB = 1.5
 RETRY_DIP_DB = 4.5
 RETRY_MIN_GAIN_DB = 1.0
+RETRY_MIN_ARTIFACT_GAIN = 0.75
 RETRY_LEVEL_TOLERANCE_DB = 1.0
 RETRY_CLOSE_DB = 0.5
 RETRY_RENDERS = 2
+AI_TEMPO_GAP_PERCENT = 6.0
+AI_CONTEXT_KEYS = ('beat_lock', 'key_wheel_distance', 'outgoing_on_downbeat', 'incoming_on_downbeat',
+                   'outgoing_end_cue_strength', 'incoming_cue_strength', 'seconds_before_crowd_tail',
+                   'seconds_after_crowd_intro', 'outgoing_ending_shape')
 _ai_slots = BoundedSemaphore(2)
 _ai_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-ai')
 
@@ -139,6 +148,7 @@ def _safe(result, baseline, level_tolerance=0.35):
     info, old_info = result['info'], baseline['info']
     quality, old = info['mix_quality'], old_info['mix_quality']
     return (_safe_voice(quality, old)
+            and quality.get('rendered_voice_cuts', 0) <= old.get('rendered_voice_cuts', math.inf)
             and _safe_competition(quality, old)
             and quality['peak'] <= max(1.0, old['peak'])
             and (not info.get('beat_rejection') or bool(old_info.get('beat_rejection')))
@@ -153,6 +163,9 @@ def _safe_competition(candidate, reference):
 
 def _rank(answer):
     quality = answer['info']['mix_quality']
+    if 'artifact_cost' in quality:
+        cost = quality['artifact_cost'] + RANK_COMPETING_VOCAL_COST * quality.get('competing_vocals_s', 0.0)
+        return quality['phrase_cuts'], round(cost, 3)
     cost = quality['level_error_db'] + 0.18 * quality['level_dip_db'] + 5.0 * quality['vocal_overlap']
     cost += 0.35 * quality.get('competing_vocals_s', 0.0)
     return quality['phrase_cuts'], round(cost, 3)
@@ -175,9 +188,11 @@ def _late_variant(plan, answer):
 def _runner_variants(plan):
     seconds = plan['mix_seconds']
     finish = plan['mix_at'] + seconds
+    earliest = finish - max(0.0, config.SMART_FADE_END_RECOVER_SECONDS)
     return [dict(plan, mix_at=end - seconds, swap_at=end - seconds / 2.0, earliest_mix_start=end - seconds - 0.01,
                  latest_mix_end=end + 0.01, cue_adjustment='smoother_cue', alternatives=[], runner_ups=[])
-            for end in plan.get('runner_ups') or () if abs(end - finish) >= voice.RUNNER_UP_SPACING_SECONDS]
+            for end in plan.get('runner_ups') or ()
+            if end >= earliest and abs(end - finish) >= voice.RUNNER_UP_SPACING_SECONDS]
 
 
 def _key_clash(analysis, candidate):
@@ -189,6 +204,8 @@ def _key_clash(analysis, candidate):
 
 def _smoother(paths, plan, answer, prepared, analysis, hear, seen):
     quality = answer['info']['mix_quality']
+    seconds = plan['mix_seconds']
+    earliest = plan['mix_at'] + seconds - max(0.0, config.SMART_FADE_END_RECOVER_SECONDS)
     candidates = []
     for variant in _runner_variants(plan):
         try:
@@ -196,7 +213,9 @@ def _smoother(paths, plan, answer, prepared, analysis, hear, seen):
         except ValueError:
             continue
         timing = _timing(candidate)
-        if timing in seen or not _safe_voice(candidate, quality) or _key_clash(analysis, candidate):
+        if (timing in seen or abs(candidate['mix_seconds'] - seconds) > 0.001
+                or candidate['mix_at'] + seconds < earliest - 0.02 or not _safe_voice(candidate, quality)
+                or _key_clash(analysis, candidate)):
             continue
         seen.add(timing)
         candidates.append(candidate)
@@ -213,8 +232,11 @@ def _smoother(paths, plan, answer, prepared, analysis, hear, seen):
             result = future.result()
         except ValueError:
             continue
+        measured = result['info']['mix_quality']
+        dip_gain = quality['level_dip_db'] - measured['level_dip_db']
+        artifact_gain = quality.get('artifact_cost', 0.0) - measured.get('artifact_cost', math.inf)
         if (_safe(result, answer, RETRY_LEVEL_TOLERANCE_DB)
-                and result['info']['mix_quality']['level_dip_db'] <= quality['level_dip_db'] - RETRY_MIN_GAIN_DB):
+                and (dip_gain >= RETRY_MIN_GAIN_DB or (dip_gain >= 0.0 and artifact_gain >= RETRY_MIN_ARTIFACT_GAIN))):
             kept.append((candidate, result))
     if not kept:
         return None
@@ -260,6 +282,31 @@ def _cue_context(answer, plan, analysis):
     }
 
 
+def _tempo_gap(plan):
+    first, second = plan.get('tempo_from'), plan.get('tempo_to')
+    if not first or not second:
+        return None
+    return round(100.0 * min(abs(first * ratio / second - 1.0) for ratio in (0.5, 1.0, 2.0)), 1)
+
+
+def _evidence(number, answer, plan, analysis, original):
+    quality, advice = answer['info']['mix_quality'], answer['info'].get('advice', {})
+    out_end = answer['start'] + answer['duration']
+    payload = {
+        'id': number, 'kind': answer['type'], 'seconds': round(answer['duration'], 2),
+        'out_end_shift_s': round(out_end - original['start'] - original['duration'], 2),
+        'in_start_shift_s': round(answer['to']['start'] - original['to']['start'], 2),
+        'phrase_cuts': quality['phrase_cuts'], 'competing_vocals_s': quality.get('competing_vocals_s'),
+        'voice_cuts': quality.get('rendered_voice_cuts'),
+        'level_dip_db': quality['level_dip_db'], **advice.get('penalties', {}),
+        'competing_vocal_windows_s': advice.get('competing_vocal_windows_s'),
+    }
+    if plan is not None:
+        context = _cue_context(answer, plan, analysis)
+        payload.update({key: context[key] for key in AI_CONTEXT_KEYS}, tempo_gap_percent=_tempo_gap(plan))
+    return payload
+
+
 def _ai_prompt(choices):
     from .ai.api import generate_text
 
@@ -272,24 +319,21 @@ def _ai_prompt(choices):
         'gemini_model': config.GEMINI_MODEL_NAME, 'mistral_key': config.MISTRAL_API_KEY,
         'mistral_model': config.MISTRAL_MODEL_NAME,
     }
-    prompt = ('Pick the most natural DJ handoff from the rendered candidates, in local preference order. '
-              'Preserve vocal phrases at the outgoing cut and incoming entry. A crossing with continuous voice '
-              'on both sides suggests truncation. Voice measurements cover the immediate cue region. '
-              'Prefer less competing_vocals_s and shorter competing windows '
-              'near the handoff. These estimate when both detected voices remain prominent after the faders and EQ. '
-              'Raw vocal overlap can include a voice already faded down. '
-              'Crowd boundaries are estimates of applause-like audio. Negative seconds_before_crowd_tail or '
-              'seconds_after_crowd_intro indicates possible crowd audio in the mix. When safe, retain music '
-              'before the tail and after the intro. Avoid a loudness dip near the handoff. '
-              'Voice windows, handoff and dip are in seconds into the mix. Cue strength is 0 to 1. Use downbeats, '
-              'beat lock and key compatibility to break ties. Null means missing evidence. If the evidence is '
-              'effectively tied, choose the first candidate. Reply with only the integer id.\n'
+    prompt = ('You are a DJ choosing one rendered transition between two songs. Candidates are sorted by '
+              'measured cost, lowest first. Apply these rules in order and stop at the first that clearly separates '
+              'them. 1) Fewer voice_cuts and phrase_cuts, then fewer competing_vocals_s. 2) No loudness hole or '
+              'jump: lower hole_db, jump_db, thin_db, level_dip_db and silent_s. Favor substantial differences. '
+              '3) Without beat_lock, prefer fewer beat_clash_s, which measures competing rhythmic transients. '
+              f'With tempo_gap_percent above {AI_TEMPO_GAP_PERCENT:g}, favor fewer both_prominent_s when beat clash is tied. '
+              '4) With key_wheel_distance 2 or more, prefer fewer both_prominent_s. 5) Fewer bass_overlap_s. '
+              '6) With beat_lock, prefer cuts and entries on downbeats and higher cue strength (0 to 1). '
+              '7) Keep music before a crowd tail and after a crowd intro; negative crowd seconds mean crowd audio in '
+              'the mix. Shifts are seconds against the original cue. Null means unknown. If no rule clearly '
+              'separates them, keep the lowest id. Reply with only the integer id.\n'
               + json.dumps(choices, separators=(',', ':')))
     response = generate_text(prompt, options, skip_delay=True, temperature=0.0, max_tokens=8)
-    try:
-        return int(response.strip())
-    except (AttributeError, ValueError):
-        return None
+    found = re.fullmatch(r'(?:Candidate\s+)?([0-9]+)\.?', response.strip(), re.IGNORECASE) if isinstance(response, str) else None
+    return int(found[1]) if found else None
 
 
 def _start_advice(choices):
@@ -316,14 +360,11 @@ def _choose(rendered, use_ai, *, plans=None, analysis=(None, None)):
         quality = answer['info']['mix_quality']
         answer_cuts, answer_cost = _rank(answer)
         if (answer_cuts == cuts and answer_cost <= cost + AI_COST_TOLERANCE
+                and quality.get('rendered_voice_cuts', 0) <= best_quality.get('rendered_voice_cuts', math.inf)
                 and quality['level_dip_db'] <= best_quality['level_dip_db'] + AI_DIP_TOLERANCE_DB
                 and _safe_voice(quality, best_quality) and _safe_competition(quality, best_quality)):
-            payload = dict(id=len(comparable), style=answer['type'], out=answer['start'],
-                           duration=answer['duration'], incoming=answer['to']['start'],
-                           **quality, **answer['info'].get('advice', {}))
-            if plans is not None:
-                payload.update(_cue_context(answer, plans[number], analysis))
-            comparable.append((number, payload))
+            plan = None if plans is None else plans[number]
+            comparable.append((number, _evidence(len(comparable), answer, plan, analysis, rendered.get(0, answer))))
     if len(comparable) < 2:
         return winner, 'no_comparable_mix'
     advice = _start_advice([payload for _number, payload in comparable])
@@ -340,6 +381,7 @@ def _choose(rendered, use_ai, *, plans=None, analysis=(None, None)):
     return (comparable[choice][0], 'selected') if isinstance(choice, int) and 0 <= choice < len(comparable) else (winner, 'unavailable')
 
 
+@sharing_decks
 def choose_transition(paths, plan, prepared, analysis, hear=None):
     seen = {_timing(plan)}
     plans = {0: plan}
@@ -370,6 +412,14 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
                 plans[number] = candidate
             except ValueError:
                 continue
+        for candidate in plan.get('placements') or ():
+            timing = _timing(candidate)
+            if timing in seen or not _safe_voice(candidate, plan) or _key_clash(analysis, candidate):
+                continue
+            seen.add(timing)
+            number = max([*plans, *pending]) + 1
+            plans[number] = candidate
+            pending[number] = pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
     baseline = original.result()
     rendered = {0: baseline}
     for number, future in pending.items():
@@ -414,6 +464,8 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
     else:
         ai_status = 'repaired' if use_ai else 'disabled'
     answer['info'].pop('advice', None)
+    for result in rendered.values():
+        result['info']['mix_quality'].pop('artifact_cost', None)
     answer['info']['planner'] = {
         'compared': len(seen), 'viable': len(rendered), 'alternative': winner != 0, 'ai': ai_status,
         'original_quality': baseline['info']['mix_quality'],

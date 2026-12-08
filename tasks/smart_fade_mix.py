@@ -93,6 +93,8 @@ PHRASE_LEAD_SECONDS = 4.0
 PHRASE_KERNEL_BEATS = 8
 PHRASE_REACH_BEATS = 8
 SPAN_MARGIN_SECONDS = 2.0
+BEAT_TIMES_REACH_SECONDS = 80.0
+ALIGN_DRUM_SHARE = 0.2
 MATCH_MS = 30.0
 MATCH_SHARE = 0.6
 ONSET_HOP = 256
@@ -708,6 +710,11 @@ def _cue_list(cues, offset):
     return [[round(offset + at, 4), round(strength, 3)] for at, strength in cues]
 
 
+def _beat_times(profile, low, high):
+    beats = np.asarray(profile.get('beats') or (), dtype=np.float64)
+    return beats[(beats >= low) & (beats <= high)]
+
+
 def _entries(times, at, section):
     after = times[times >= at - 1e-6]
     if not after.size:
@@ -840,6 +847,9 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True, analy
     plan['confidence'] = 'high' if locked else _confidence(ending, a_start + mix_at, starting, b_start + first_in, overlap, overlap * rate, locked)
     if alternatives:
         plan['alternatives'] = alternatives
+    if outgoing is not None and incoming is not None and min(drums_out or 0.0, drums_in or 0.0) >= ALIGN_DRUM_SHARE:
+        plan['beat_times'] = (_beat_times(outgoing, out_seconds - BEAT_TIMES_REACH_SECONDS, out_seconds + SPAN_MARGIN_SECONDS),
+                              _beat_times(incoming, 0.0, in_seconds + BEAT_TIMES_REACH_SECONDS))
     if reason:
         plan['beat_rejection'] = reason
     plan['beat_source'] = [rhythm_out['source'], rhythm_in['source']]

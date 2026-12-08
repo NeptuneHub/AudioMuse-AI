@@ -68,6 +68,30 @@ def _result(error=1.0, cuts=0, overlap=0.1, peak=0.85):
     }})
 
 
+def test_placement_options_are_rendered_and_the_lowest_artifact_cost_wins(monkeypatch):
+    costs = {8.0: 2.0, 9.0: 0.5, 10.0: 0.1, 11.0: 0.2}
+
+    def render(path_out, path_in, plan, *, prepared, assess):
+        answer = _result()
+        answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'], to={'start': plan['in_at']})
+        answer['info']['mix_quality']['artifact_cost'] = costs[plan['in_at']]
+        answer['info']['mix_quality']['rendered_voice_cuts'] = int(plan['in_at'] == 11.0)
+        return answer
+
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
+    later = dict(plan, in_at=9.0, resume_at=19.0, cue_adjustment='placement')
+    cutting = dict(plan, in_at=10.0, resume_at=20.0, phrase_cuts=1, cue_adjustment='placement')
+    muted = dict(plan, in_at=11.0, resume_at=21.0, cue_adjustment='placement')
+    answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[later, cutting, muted]), None, (None, None))
+    assert answer['to']['start'] == 9.0
+    assert answer['info']['planner']['compared'] == 3
+    assert answer['info']['planner']['cue_adjustment'] == 'placement'
+    assert 'artifact_cost' not in answer['info']['mix_quality']
+
+
 def test_audio_gate_rejects_vocal_cuts_and_clipping_even_with_better_levels():
     before = _result()
     assert not planner._safe(_result(error=0.2, cuts=1), before)
@@ -115,15 +139,16 @@ def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
 
     def generate(prompt, options, **kwargs):
         instruction, payload = prompt.split('\n', 1)
-        assert 'seconds into the mix' in instruction
+        assert 'beat_clash_s' in instruction and 'lowest id' in instruction
         captured.extend(json.loads(payload))
-        return '2'
+        return 'Candidate 2.'
 
     def render(path_out, path_in, plan, *, prepared, assess):
         answer = _result(error=1.0 if plan['in_at'] == 0.0 else 1.2)
         answer.update(start=plan['mix_at'], duration=plan['mix_seconds'],
                       to={'start': plan['in_at'], 'continue_from': plan['resume_at']})
-        answer['info']['advice'] = {'deepest_dip_at_s': 6.5, 'vocal_overlap_windows_s': [[4.5, 5.0]]}
+        answer['info']['advice'] = {'deepest_dip_at_s': 6.5, 'vocal_overlap_windows_s': [[4.5, 5.0]],
+                                   'penalties': {'hole_db': 0.4, 'both_prominent_s': 1.5, 'beat_clash_s': 0.5}}
         return answer
 
     captured = []
@@ -147,17 +172,17 @@ def test_llm_receives_cue_context_for_each_rendered_candidate(monkeypatch):
     assert [choice['id'] for choice in captured] == [0, 1, 2]
     assert [choice['incoming_cue_strength'] for choice in captured] == [0.35, 0.35, 0.86]
     assert later_entry['beat_lock'] and later_entry['incoming_on_downbeat'] and later_entry['outgoing_on_downbeat']
-    assert later_entry['keys_in_overlap'] == ['C major', 'G major']
     assert later_entry['key_wheel_distance'] == 1
     assert later_entry['outgoing_end_cue_strength'] == 0.7
     assert later_entry['outgoing_ending_shape'] == 'steady'
     assert later_entry['seconds_before_crowd_tail'] == 2.0
-    assert later_entry['seconds_before_requested_end'] == 4.0
-    assert later_entry['outgoing_voice_at_cut']['crosses_cue'] is False
-    assert later_entry['incoming_voice_at_entry'] is None
-    assert later_entry['deepest_dip_at_s'] == 6.5
-    assert later_entry['vocal_overlap_windows_s'] == [[4.5, 5.0]]
-    assert shorter['out'] == later_entry['out'] == 14.0 and baseline['out'] == 12.0
+    assert later_entry['tempo_gap_percent'] == 0.0
+    assert later_entry['hole_db'] == 0.4 and later_entry['both_prominent_s'] == 1.5
+    assert later_entry['beat_clash_s'] == 0.5
+    assert 'deepest_dip_at_s' not in later_entry and 'vocal_overlap_windows_s' not in later_entry
+    assert baseline['out_end_shift_s'] == shorter['out_end_shift_s'] == 0.0
+    assert shorter['seconds'] == baseline['seconds'] - 2.0
+    assert later_entry['in_start_shift_s'] == 2.0 and baseline['in_start_shift_s'] == 0.0
     assert answer['to']['start'] == 2.0
     assert answer['info']['planner']['ai'] == 'selected'
     assert 'advice' not in answer['info']
@@ -234,7 +259,7 @@ def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a
     assert answer['info']['planner'].get('cue_adjustment') == ('later_cue' if late_cuts == 0 else None)
 
 
-@pytest.mark.parametrize('first_dip, expected_start, compared', [(6.0, 10.0, 3), (4.6, 10.0, 3), (4.0, 12.0, 1)])
+@pytest.mark.parametrize('first_dip, expected_start, compared', [(6.0, 10.0, 3), (4.6, 10.0, 3), (4.0, 12.0, 1), (5.0, 10.0, 3)])
 def test_a_dipping_mix_tries_the_voice_runner_ups_and_keeps_a_smoother_safe_one(
         monkeypatch, first_dip, expected_start, compared):
     quality = {12.0: (first_dip, 1.0, 0), 12.5: (0.5, 1.0, 0), 10.0: (3.4, 1.5, 0), 9.0: (3.0, 1.9, 0),
@@ -245,14 +270,18 @@ def test_a_dipping_mix_tries_the_voice_runner_ups_and_keeps_a_smoother_safe_one(
         answer = _result(error=error, cuts=cuts)
         answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'])
         answer['info']['mix_quality']['level_dip_db'] = dip
+        if first_dip == 5.0:
+            answer['info']['mix_quality'].update(level_dip_db=5.0 if plan['mix_at'] == 12.0 else 4.2,
+                                                 artifact_cost=5.0 if plan['mix_at'] == 12.0 else 3.0)
         return answer
 
     monkeypatch.setattr(planner, 'transition', render)
     monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
     monkeypatch.setattr(planner.voice, 'clear_voice', lambda *args, **kwargs: args[2])
     monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    monkeypatch.setattr(planner.config, 'SMART_FADE_END_RECOVER_SECONDS', 4.0)
     plan = dict(mix._handoff('fade', 12.0, 1.0, 10.0), phrase_cuts=0, vocal_overlap=0.1,
-                runner_ups=[22.5, 20.0, 19.0, 26.0, 15.0])
+                runner_ups=[22.5, 15.0, 20.0, 19.0, 26.0])
     answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
     assert answer['start'] == expected_start
     assert answer['info']['planner']['compared'] == compared
