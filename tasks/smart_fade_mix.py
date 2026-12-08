@@ -8,17 +8,10 @@
 
 """Beat-matched transition plan between two songs at the smart fade points.
 
-Turns the smart fade points (tasks.recording_search_manager) into the seconds
-where the page cuts and mixes the two songs (numbers only).
-
 Main Features:
-* One window per song (mono; PyAV when libsndfile fails, one decode a file
-  and rate until release): LOOK_SECONDS before the ending song's point, up to
-  smart_fade_beats.WINDOW_SECONDS from PHRASE_LEAD_SECONDS before the next
-  song's; smart_fade_beats gives beats,
-  downbeats, tempo, grid, bar position and meter (cached per window);
-  smart_fade_cues gives cues and the ending's shape: a natural fade moves the
-  planned end to its start ('ending_at').
+* Analyze one mono window per song near its cue. Beat grids are cached and
+  PyAV decodes each file and rate once when libsndfile fails. A natural fade
+  moves the planned end to its start ('ending_at').
 * The next song takes the first song's tempo (half or double time too) within
   MAX_LOCK_CENTS; tempos_match is shared with the smart fade order.
 * A lock needs four beats a bar ('meter_unknown') and a bar position
@@ -43,12 +36,9 @@ Main Features:
   lock=False (the API's replan), is the fade ('switched_off').
 * confidence 'high' locked, 'low' a fade into a DROP_LU quieter start, else
   'medium'; k_filters is the BS.1770 K-weighting shared with the levels.
-* Windows, energy curves (_levels) and the ending are read at once. _load
-  reads like librosa.load, the channels laid out in rows before averaging;
-  _hpss is librosa's, its medians one 1-D filter call per direction over the
-  lines joined with their own reflected edges (scipy's fast 1-D path, one GIL
-  release); both give the same numbers. _medians splits the 2-D filter over
-  HPSS_THREADS threads.
+* Windows, energy curves and the ending are read in parallel. _hpss uses
+  joined 1-D median filters with reflected edges. _medians divides the 2-D
+  filter across HPSS_THREADS threads.
 """
 
 import logging

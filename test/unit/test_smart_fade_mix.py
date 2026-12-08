@@ -9,11 +9,9 @@
 """Beat-matched smart fade transition planned from two real audio files.
 
 Main Features:
-* Click tracks at 120 and 122 BPM plan a stretch of 120/122, a lock checked
-  over the fewest BEAT_STEP beats reaching LOCK_SECONDS, its last whole bars
-  nearest the mix length ending at the fade point, the next song on its beat;
-  'blend', swap_at mid-mix; a late first beat shortens the span by whole
-  steps down to MIN_BEAT_MIX_SECONDS (else NoRoom)
+* Click tracks at 120 and 122 BPM lock at 120/122. The blend ends at the
+  fade point with a mid-mix swap. A late first beat shortens the overlap
+  by whole steps down to MIN_BEAT_MIX_SECONDS (else NoRoom).
 * Lengths count felt beats (MIX_BEATS, FADE_BEATS), fewer for a dense pair;
   FAST_ONSETS_PER_BEAT doubles a half-speed tempo
 * The next song enters on a section start within PHRASE_REACH_BEATS; RISE_DB

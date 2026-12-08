@@ -15,22 +15,15 @@ Main Features:
 * time_maps: a fade plays both songs as they are; a blend glides from the
   first song's beat to the next song's, lasts the mean of the two parts,
   starts and ends at the plan's seconds and goes on unstretched past them
-* mix_shapes: a fade stays equal power without filters; a beat mix hands the
-  bands over like a DJ's 3-band EQ (next song's highs, its mids, a two-beat
-  equal-power bass swap, then the first song's mids and highs, every move
-  monotonic), the faders only fade the two ends; a rise sweeps a high-pass
-  that is open by the end of the swap
+* mix_shapes keeps a fade equal power and tests the beat mix's monotonic
+  EQ exchange, two-beat bass swap and a filter rise's high-pass sweep
 * swap_point puts the swap on the middle phrase when the next song has bass
   all along, on the first bar where its bass plays when it starts later, on
   the last bar in range when it starts after, the middle on a short mix,
   counted from the first shared downbeat after a pickup
-* song_level: a quiet song is raised only up to PEAK_CEILING, a loud one
-  lowered to TARGET_LUFS, a silent one left at 1; an AAC read as mono
-  measures like the same audio as a stereo WAV; a file that breaks while it
-  is read is measured again from the fallback decode; reading joined blocks
-  ahead and filtering a channel per row gives the whole-signal numbers for 1
-  to 8 channels and any join size, a stopped measure waits for the read in
-  flight, a read error reaches the measure
+* song_level verifies target gain, the peak ceiling and silence. Mono AAC
+  agrees with stereo WAV. The tests cover fallback decoding, parity across
+  channel counts and block sizes, read errors and clean shutdown.
 * transition on real files: the answer's keys in order (type ... info), one
   value per point in every list, volumes from 1 and 0 to 0 and 1, speeds that
   integrate to the plan's seconds, filters only for a beat mix; a louder next
@@ -41,10 +34,9 @@ Main Features:
   crossover, correlated kicks) and a hats exchange one side at a time,
   executable on real files; over clashing voices the ending song's highs stay
   until the next song's are back
-* unlocked pairs: a drumless part gets the EQ blend (both parts' drum share
-  measured at once), a louder next song the filter rise, overlapping voices the vocal handoff, else the crossfade; all
-  at native speed, equal-power faders and one bass swap for the first two;
-  into a much quieter intro the louder ending song still fades
+* Unlocked pairs test EQ blend, filter rise, vocal handoff and plain fade at
+  native speed, including a much quieter intro.
+* Vocal competition uses the rendered deck levels within detected windows.
 """
 
 import numpy as np

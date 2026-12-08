@@ -8,21 +8,16 @@
 
 """What a player executes for a smart fade transition, one value per point.
 
-tasks.smart_fade_mix plans where two songs mix; transition turns that plan
-into the transition endpoint's answer, numbers only, every STEP_SECONDS of
-the mix, for any frontend to schedule (fields: app_recording_search).
+The transition endpoint returns curves that a player schedules at regular
+intervals from a plan produced by tasks.smart_fade_mix.
 
 Main Features:
-* song_level: BS.1770 loudness and sample peak in one streaming pass; the
-  gain brings it to TARGET_LUFS, its peak to PEAK_CEILING at most. A thread
-  decodes the next AHEAD_BLOCKS READ_BLOCK blocks, joined, while the last are
-  filtered, a channel per row, summed one by one under PAIRWISE_CHANNELS
-  (numpy's own order there): the same numbers with few GIL hand-backs.
+* song_level streams BS.1770 loudness and sample peak in one pass, decoding
+  ahead of the filters. Gain targets TARGET_LUFS within PEAK_CEILING.
 * prepare_song: whole-song scans that overlap the cue and vocal analysis.
-* time_maps: the second of each song at each point; speed is its slope,
-  the playback rate a player sets (the pitch moves with the tempo like a
-  DJ deck without key lock). A fade plays both as they are; a beat-matched
-  mix glides the tempo beat by beat over the mean of the two parts.
+* time_maps maps mix time to each song's source time. A fade uses native
+  speed. A beat mix glides the tempo over the mean of the two parts, with
+  pitch following playback rate.
 * mix_shapes, a DJ's 3-band EQ mix of S-curves (ease): the next song's
   highs (HIGH_HZ) come in first, its mids (MID_HZ) next, the bass lines
   swap in one equal-power move over two beats (BASS_HZ), then the first
@@ -44,10 +39,9 @@ Main Features:
   mix; peak trimming lowers both faders, PEAK_CEILING at most.
 * crossfade_plan: the crossfade at the two fade points without a beat mix,
   the planner's length or PLAIN_FADE_SECONDS.
-* vocal_shapes: competing voices keep a sustained equal-power crossfade with
-  a gradual mid exchange, the highs one side at a time (HIGH_HANDOVER), and a
-  late taper of the old singer (not on the crossfade when the vocal handoff
-  is switched off).
+* vocal_shapes uses equal-power fades, a gradual mid exchange and a late
+  taper of the outgoing voice. The assessed render estimates how long
+  detected vocals compete after EQ and gain.
 """
 
 import itertools
@@ -563,13 +557,12 @@ def prepare_song(path):
 
 
 def _vocal_mix(windows, points, reference, outgoing, incoming, zero):
+    """Estimate vocal competition from rendered deck levels within each detected overlap."""
     if not windows:
         return 0.0, []
-    # Estimate competition from the two rendered track levels during detected vocals.
     a, b = [10.0 * np.log10(np.maximum(1e-12, _block_energy(deck, zero, points)))
             for deck in (outgoing, incoming)]
     competing = (np.abs(a - b) <= 8.0) & (np.minimum(a, b) >= reference - 12.0)
-    # Each measured level represents the interval half way to its neighbours.
     edges = np.r_[0.0, (points[:-1] + points[1:]) / 2.0, points[-1]]
     spans = []
     for start, end in windows:
