@@ -931,13 +931,14 @@ def test_the_vectorized_peak_trim_matches_the_attack_and_release_recursion():
     assert np.allclose(levels._peak_trim(peaks[0], step), 10.0 ** (expected[0] / 20.0), rtol=0.0, atol=1e-12)
 
 
-def test_rows_under_the_ceiling_skip_the_fine_peak_trim_with_identical_faders():
+@pytest.mark.parametrize('locked', [False, True])
+def test_rows_under_the_ceiling_skip_the_fine_peak_trim_with_identical_faders(locked):
     points = np.linspace(0.0, 6.0, 61)
     rng = np.random.default_rng(5)
     clock = np.arange(int(6.0 * mix.RATE)) / mix.RATE
     first = (rng.standard_normal((2, clock.size)) * 0.12 * (1.0 + np.sin(2 * np.pi * 0.4 * clock))).astype(np.float32)
     second = (rng.standard_normal((2, clock.size)) * 0.1).astype(np.float32)
-    peaks = levels.fit_peaks(first, second, points, mix.RATE)
+    peaks = levels.fit_peaks(first, second, points, mix.RATE, locked)
     share = points / points[-1]
     gains = np.array([[0.4], [1.0], [1.6], [2.0]])
     falls, rises = np.cos(np.pi / 2 * share)[None, :] * gains, np.sin(np.pi / 2 * share)[None, :] * gains
@@ -945,6 +946,41 @@ def test_rows_under_the_ceiling_skip_the_fine_peak_trim_with_identical_faders():
     forced = levels._fit_trim(falls, rises, dict(peaks, coarse=(np.full_like(peaks['coarse'][0], 9.0),) * 2))
     assert np.array_equal(skipped[0], forced[0]) and np.array_equal(skipped[1], forced[1])
     assert np.array_equal(skipped[0][0], falls[0]) and not np.array_equal(skipped[0][-1], falls[-1])
+
+
+def _segment_peaks(audio, points):
+    edges = np.round(points * mix.RATE).astype(np.int64)
+    return np.array([np.abs(audio[..., a:b]).max() for a, b in zip(edges[:-1], edges[1:])])
+
+
+def test_the_joint_peak_bound_sits_between_the_sample_peak_and_the_separate_peaks():
+    points = np.linspace(0.0, 2.0, 21)
+    rng = np.random.default_rng(11)
+    size = int(round(2.0 * mix.RATE))
+    first = (rng.standard_normal((2, size)) * 0.2).astype(np.float32)
+    second = (rng.standard_normal((2, size)) * 0.2).astype(np.float32)
+    peaks = levels.fit_peaks(first, second, points, mix.RATE, locked=True)
+    angles = np.linspace(0.0, np.pi / 2.0, levels.FIT_PEAK_ANGLES)
+    fall = np.concatenate([np.cos(angles), [0.3, 1.2, 0.0]])
+    rise = np.concatenate([np.sin(angles), [1.7, 0.4, 0.0]])
+    segments = points.size - 1
+    bound = levels._joint_peak(np.repeat(fall[:, None], segments, axis=1), np.repeat(rise[:, None], segments, axis=1), peaks)
+    for row, (f, r) in enumerate(zip(fall, rise)):
+        exact = _segment_peaks(f * np.abs(first) + r * np.abs(second), points)
+        assert np.all(bound[row] >= exact - 1e-5)
+        assert np.all(bound[row] <= f * peaks['coarse'][0] + r * peaks['coarse'][1] + 1e-5)
+    middle = angles.size // 2
+    assert bound[middle].mean() < 0.9 * (fall[middle] * peaks['coarse'][0] + rise[middle] * peaks['coarse'][1]).mean()
+    assert np.all(bound[-1] == 0.0)
+
+
+def test_the_skip_peaks_cover_each_fader_segment():
+    points = np.linspace(0.0, 1.0, 11)
+    audio = np.random.default_rng(13).uniform(-0.5, 0.5, (2, int(round(mix.RATE)))).astype(np.float32)
+    peaks = levels.fit_peaks(audio, audio[0], points, mix.RATE, locked=True)
+    assert np.all(peaks['coarse'][0] >= _segment_peaks(audio, points))
+    assert np.all(peaks['coarse'][1] >= _segment_peaks(audio[0], points))
+    assert np.all(peaks['coarse'][0] <= np.abs(audio).max())
 
 
 def test_fitted_faders_cost_no_more_than_the_original_and_keep_both_songs_heard():
@@ -989,3 +1025,19 @@ def test_the_fit_cost_finds_the_hole_a_quiet_stretch_leaves_and_the_original_alw
     assert boosted < plain
     new_fall, new_rise, _cost = levels.fitted_faders(fall, rise, points, blocks, _flat_peaks(points, 0.9))
     assert np.all((new_fall + new_rise)[1:-1] * 0.9 <= levels.PEAK_CEILING + 1e-9)
+
+
+def test_a_row_scored_beside_another_costs_what_it_costs_alone():
+    blocks, points, fall, rise = _fit_case(dip=(1.5, 4.5))
+    grid = blocks['grid']
+    lift = 1.0 + 0.6 * np.sin(np.pi * points / points[-1])
+    both = {}
+    costs, _ = levels._fit_score(blocks, levels._fit_faders(np.array([fall, fall * lift]), points, grid, 1.0, 0.0),
+                                 levels._fit_faders(np.array([rise, rise * lift]), points, grid, 0.0, 1.0), both)
+    for row, (out, into) in enumerate(((fall, rise), (fall * lift, rise * lift))):
+        alone = {}
+        cost, _ = levels._fit_score(blocks, levels._fit_faders(out[None, :], points, grid, 1.0, 0.0),
+                                    levels._fit_faders(into[None, :], points, grid, 0.0, 1.0), alone)
+        assert cost[0] == costs[row]
+        assert alone.keys() == both.keys()
+        assert all(np.array_equal(alone[name], both[name][row:row + 1]) for name in alone)

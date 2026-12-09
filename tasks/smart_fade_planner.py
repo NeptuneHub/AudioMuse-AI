@@ -18,17 +18,18 @@ Main Features:
   later cue before a detected crowd tail. It skips repeat timings, lost beat
   grids, new vocal cuts and overlap, and key clashes in the saved profiles.
 * An alternative stays only if it is no worse than the original on vocal cuts,
-  overlap, clipping, beat rejection, level error and level dip (_safe); the
-  best is ranked by phrase cuts, then the render's artifact cost plus
-  competing vocals (a level and overlap cost when none is given).
+  overlap, clipping and beat rejection (_safe), and on level error and dip
+  only when a render has no artifact cost; the best is ranked by phrase
+  cuts, then the render's artifact cost plus competing vocals (a level and
+  overlap cost when none is given).
 * If an unlocked fade ends well before its requested cue and still has a deep
-  level dip, a later cue can win by improving that dip without hurting vocals.
+  level dip, a later cue can win by improving that dip without hurting vocals
+  or level error.
 * Every candidate's voice check reuses the transition's voice.reader, so each
   song is decoded and heard once.
 * A mix still dipping RETRY_DIP_DB renders up to RETRY_RENDERS of the voice
-  step's runner-up ends (none at its own end); one that cuts the dip by
-  RETRY_MIN_GAIN_DB or clearly lowers the rendered artifact cost without a
-  deeper dip may win, with the same checks on vocals, grid and level error.
+  step's runner-up ends (none at its own end); the best ranked one that
+  ranks above the mix and passes the same checks wins.
 * With an AI provider, close mixes go to the model as a cost-sorted table of
   named render penalties (hole, jump, both prominent, beat and bass overlap,
   voice cuts) with cue, tempo gap, key and crowd evidence, and DJ rules in priority
@@ -65,10 +66,6 @@ LATE_MIN_DIP_DB = 7.0
 LATE_MIN_GAIN_DB = 3.0
 LATE_LEVEL_TOLERANCE_DB = 1.5
 RETRY_DIP_DB = 4.5
-RETRY_MIN_GAIN_DB = 1.0
-RETRY_MIN_ARTIFACT_GAIN = 0.75
-RETRY_LEVEL_TOLERANCE_DB = 1.0
-RETRY_CLOSE_DB = 0.5
 RETRY_RENDERS = 2
 AI_TEMPO_GAP_PERCENT = 6.0
 AI_CONTEXT_KEYS = ('beat_lock', 'key_wheel_distance', 'outgoing_on_downbeat', 'incoming_on_downbeat',
@@ -144,7 +141,7 @@ def _safe_voice(candidate, baseline):
             and round(candidate['vocal_overlap'], 4) <= round(baseline['vocal_overlap'], 4) + 0.025)
 
 
-def _safe(result, baseline, level_tolerance=0.35):
+def _safe(result, baseline, level_tolerance=0.35, levels=False):
     info, old_info = result['info'], baseline['info']
     quality, old = info['mix_quality'], old_info['mix_quality']
     return (_safe_voice(quality, old)
@@ -152,8 +149,9 @@ def _safe(result, baseline, level_tolerance=0.35):
             and _safe_competition(quality, old)
             and quality['peak'] <= max(1.0, old['peak'])
             and (not info.get('beat_rejection') or bool(old_info.get('beat_rejection')))
-            and quality['level_error_db'] <= old['level_error_db'] + level_tolerance
-            and quality['level_dip_db'] <= old['level_dip_db'] + 1.0)
+            and (not levels and 'artifact_cost' in quality and 'artifact_cost' in old
+                 or quality['level_error_db'] <= old['level_error_db'] + level_tolerance
+                 and quality['level_dip_db'] <= old['level_dip_db'] + 1.0))
 
 
 def _safe_competition(candidate, reference):
@@ -232,16 +230,9 @@ def _smoother(paths, plan, answer, prepared, analysis, hear, seen):
             result = future.result()
         except ValueError:
             continue
-        measured = result['info']['mix_quality']
-        dip_gain = quality['level_dip_db'] - measured['level_dip_db']
-        artifact_gain = quality.get('artifact_cost', 0.0) - measured.get('artifact_cost', math.inf)
-        if (_safe(result, answer, RETRY_LEVEL_TOLERANCE_DB)
-                and (dip_gain >= RETRY_MIN_GAIN_DB or (dip_gain >= 0.0 and artifact_gain >= RETRY_MIN_ARTIFACT_GAIN))):
+        if _safe(result, answer) and _rank(result) < _rank(answer):
             kept.append((candidate, result))
-    if not kept:
-        return None
-    lowest = min(result['info']['mix_quality']['level_dip_db'] for _candidate, result in kept)
-    return next(row for row in kept if row[1]['info']['mix_quality']['level_dip_db'] <= lowest + RETRY_CLOSE_DB)
+    return min(kept, key=lambda row: _rank(row[1]), default=None)
 
 
 def _on_downbeat(profile, at):
@@ -443,7 +434,7 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
             if timing not in seen and later - earlier >= LATE_MIN_TRIM_SECONDS - LATE_SEARCH_SECONDS:
                 seen.add(timing)
                 result = transition(*paths, candidate, prepared=prepared, assess=True)
-                if (_safe(result, answer, LATE_LEVEL_TOLERANCE_DB)
+                if (_safe(result, answer, LATE_LEVEL_TOLERANCE_DB, levels=True)
                         and _safe_voice(result['info']['mix_quality'], baseline['info']['mix_quality'])
                         and result['info']['mix_quality']['level_dip_db']
                         <= answer['info']['mix_quality']['level_dip_db'] - LATE_MIN_GAIN_DB):

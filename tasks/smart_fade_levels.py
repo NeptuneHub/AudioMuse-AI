@@ -40,8 +40,11 @@ Main Features:
   linear in loudness (FIT_RATIOS) and level-following gains, keeping
   FIT_HEARD_KEEP of the audible overlap with no new phrase cut, then
   refines a shared gain. Each candidate is costed after the peak trim on
-  FIT_PEAK_BLOCK peaks. artifact_cost ranks the planner's renders, its
-  parts advise the AI.
+  FIT_PEAK_BLOCK peaks; in a beat-locked mix, on the louder end of each
+  fader segment with both songs' sample peaks together, bounded from
+  FIT_PEAK_ANGLES fader ratios. After the real peak trim the render costs
+  the fitted and the plan's faders again and keeps the cheaper.
+  artifact_cost ranks the planner's renders, its parts advise the AI.
 * crossfade_plan: the crossfade at the fade points without a beat mix,
   the planner's length or PLAIN_FADE_SECONDS.
 * vocal_shapes uses equal-power fades, a gradual mid exchange and a late
@@ -127,6 +130,7 @@ FIT_REFINE_STEPS_DB = (3.0, 1.5, 0.75)
 FIT_REFINE_SWEEPS = 2
 FIT_HEARD_KEEP = 0.97
 FIT_PEAK_BLOCK = 256
+FIT_PEAK_ANGLES = 9
 FIT_MOMENT_SECONDS = 0.4
 FIT_SHORT_SECONDS = 3.0
 FIT_JUMP_SECONDS = 0.5
@@ -943,7 +947,7 @@ def _fit_weights(points, times):
     return index, np.clip((times - points[index]) / (points[index + 1] - points[index]), 0.0, 1.0)
 
 
-def fit_peaks(first, second, points, rate):
+def fit_peaks(first, second, points, rate, locked=False):
     size = min(first.shape[-1], second.shape[-1])
     count = max(1, -(-size // FIT_PEAK_BLOCK))
 
@@ -958,17 +962,84 @@ def fit_peaks(first, second, points, rate):
             level[-1] = np.abs(audio[:, whole:]).max()
         return level
 
+    sides = (blocked(first), blocked(second))
+    step = float(points[1] - points[0])
+    if locked:
+        edges = np.clip(np.round(points[:-1] * rate).astype(np.int64), 0, max(size - 1, 0))
+        last = np.maximum(np.append(edges[1:], size) - 1, edges) // FIT_PEAK_BLOCK
+        return {'locked': True, 'decks': (np.atleast_2d(first), np.atleast_2d(second)), 'size': size, 'edges': edges,
+                'step': step, 'coarse': tuple(np.maximum(np.maximum.reduceat(side, edges // FIT_PEAK_BLOCK), side[last])
+                                              for side in sides)}
     starts = np.arange(count) * FIT_PEAK_BLOCK / rate
     ends = np.minimum(starts + FIT_PEAK_BLOCK / rate, points[-1])
     start, end = _fit_weights(points, starts), _fit_weights(points, ends)
     segments = np.minimum(np.searchsorted(start[0], np.arange(points.size - 1)), count - 1)
-    sides = (blocked(first), blocked(second))
-    return {'sides': sides, 'segments': segments, 'step': float(points[1] - points[0]),
+    return {'sides': sides, 'segments': segments, 'step': step,
             'start': start, 'end': end, 'kink': end[0], 'bent': end[0] > start[0],
             'coarse': tuple(np.maximum.reduceat(side, segments) for side in sides)}
 
 
+def _joint_fill(peaks, angle, segments):
+    size, edges, joint = peaks['size'], peaks['edges'], peaks['joint']
+    if 'magnitude' not in peaks:
+        peaks['magnitude'] = tuple(np.abs(deck[:, :size]) for deck in peaks['decks'])
+    first, second = peaks['magnitude']
+    turn = peaks['angles'][angle]
+    for run in np.split(segments, np.flatnonzero(np.diff(segments) > 1) + 1):
+        low = edges[run[0]]
+        high = max(low + 1, edges[run[-1] + 1] if run[-1] + 1 < edges.size else size)
+        if angle == 0:
+            level = first[:, low:high]
+        elif angle == joint.shape[0] - 1:
+            level = second[:, low:high]
+        else:
+            level = first[:, low:high] + math.tan(turn) * second[:, low:high]
+        peak = np.maximum.reduceat(level, edges[run] - low, axis=1).max(axis=0)
+        joint[angle, run] = peak * math.cos(turn) if 0 < angle < joint.shape[0] - 1 else peak
+    peaks['known'][angle, segments] = True
+
+
+def _joint_peak(fall, rise, peaks):
+    if 'joint' not in peaks:
+        angles = np.linspace(0.0, math.pi / 2.0, FIT_PEAK_ANGLES)
+        shape = (angles.size, peaks['edges'].size)
+        peaks.update(angles=angles, slopes=np.tan(angles[1:-1]), joint=np.zeros(shape), known=np.zeros(shape, dtype=bool))
+    loud = fall * peaks['coarse'][0] + rise * peaks['coarse'][1]
+    rows, columns = np.nonzero(loud > PEAK_CEILING)
+    fall, rise = fall[rows, columns], rise[rows, columns]
+    index = np.zeros(fall.size, dtype=np.intp)
+    for slope in peaks['slopes']:
+        index += rise > fall * slope
+    wanted = np.zeros(peaks['known'].shape, dtype=bool)
+    wanted[index, columns] = True
+    wanted[index + 1, columns] = True
+    missing = wanted & ~peaks['known']
+    for angle in np.flatnonzero(missing.any(axis=1)):
+        _joint_fill(peaks, angle, np.flatnonzero(missing[angle]))
+    angles, joint = peaks['angles'], peaks['joint']
+    low, high = angles[index], angles[index + 1]
+    loud[rows, columns] = ((fall * np.sin(high) - rise * np.cos(high)) * joint[index, columns]
+                           + (rise * np.cos(low) - fall * np.sin(low)) * joint[index + 1, columns]) / math.sin(angles[1])
+    return loud
+
+
+def _segment_trim(falls, rises, peaks):
+    fall_top, rise_top = np.maximum(falls[:, :-1], falls[:, 1:]), np.maximum(rises[:, :-1], rises[:, 1:])
+    over = np.any(fall_top * peaks['coarse'][0] + rise_top * peaks['coarse'][1] > PEAK_CEILING, axis=1)
+    if not over.any():
+        return falls, rises
+    falls, rises = falls.copy(), rises.copy()
+    trim = _peak_trim(_joint_peak(fall_top[over], rise_top[over], peaks), peaks['step'])
+    inner = np.minimum(trim[:, :-1], trim[:, 1:])
+    falls[over, 1:-1] *= inner
+    rises[over, 1:-1] *= inner
+    return falls, rises
+
+
 def _fit_trim(falls, rises, peaks):
+    if peaks.get('locked'):
+        return _segment_trim(falls, rises, peaks)
+
     def at(rows, where):
         index, weight = where
         return rows[:, index] * (1.0 - weight) + rows[:, index + 1] * weight
@@ -1127,15 +1198,33 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
            np.concatenate([_along(b_audio, b_begin, follow(ahead)).mean(axis=0) * gain_b, raw_b.mean(axis=0) * gain_b, tail]))
     blocks = fit_blocks(heard, dry, reach, seconds, tuple(_song_db(song) for song in songs),
                         None if any(v is None for v in voices) else voices, style not in UNLOCKED)
-    fade_from, fade_to, _ = fitted_faders(fall * scale, rise * scale, points, blocks,
-                                         fit_peaks(sa[:, zero:], sb[:, zero:], points, rate))
-    out_peak = np.abs(sa[:, zero:] * np.interp(t[zero:], points, fade_from))
-    in_peak = np.abs(sb[:, zero:] * np.interp(t[zero:], points, fade_to))
-    peaks = _segment_max((out_peak + in_peak).max(axis=0), edges)
-    trim = _peak_trim(peaks, step)
-    inner = np.minimum(trim[:-1], trim[1:])
-    fade_from[1:-1] *= inner
-    fade_to[1:-1] *= inner
+    plain_from, plain_to = fall * scale, rise * scale
+    fade_from, fade_to, _ = fitted_faders(plain_from, plain_to, points, blocks,
+                                          fit_peaks(sa[:, zero:], sb[:, zero:], points, rate, style not in UNLOCKED))
+    magnitude, clock = (np.abs(sa[:, zero:]), np.abs(sb[:, zero:])), t[zero:]
+
+    def limited(fade_from, fade_to):
+        peaks = _segment_max((magnitude[0] * np.interp(clock, points, fade_from)
+                              + magnitude[1] * np.interp(clock, points, fade_to)).max(axis=0), edges)
+        trim = _peak_trim(peaks, step)
+        inner = np.minimum(trim[:-1], trim[1:])
+        fade_from, fade_to = fade_from.copy(), fade_to.copy()
+        fade_from[1:-1] *= inner
+        fade_to[1:-1] *= inner
+        return fade_from, fade_to
+
+    fitted = not (np.array_equal(fade_from, plain_from) and np.array_equal(fade_to, plain_to))
+    fade_from, fade_to = limited(fade_from, fade_to)
+    scored = None
+    if fitted:
+        plain_from, plain_to = limited(plain_from, plain_to)
+        parts = {}
+        costs, _ = _fit_score(blocks, _fit_faders(np.stack([fade_from, plain_from]), points, blocks['grid'], 1.0, 0.0),
+                              _fit_faders(np.stack([fade_to, plain_to]), points, blocks['grid'], 0.0, 1.0), parts)
+        pick = int(costs[1] < costs[0])
+        if pick:
+            fade_from, fade_to = plain_from, plain_to
+        scored = costs[pick:pick + 1], {name: value[pick:pick + 1] for name, value in parts.items()}
     flat = [0.0] * points.size
 
     def curve(key):
@@ -1196,9 +1285,12 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
         error = reference - level
         deepest = int(np.argmax(error))
         dip_db = round(float(max(0.0, error[deepest])), 3)
-        parts = {}
-        cost, _ = _fit_score(blocks, _fit_faders(fade_from[None, :], points, blocks['grid'], 1.0, 0.0),
-                             _fit_faders(fade_to[None, :], points, blocks['grid'], 0.0, 1.0), parts)
+        if scored is None:
+            parts = {}
+            cost, _ = _fit_score(blocks, _fit_faders(fade_from[None, :], points, blocks['grid'], 1.0, 0.0),
+                                 _fit_faders(fade_to[None, :], points, blocks['grid'], 0.0, 1.0), parts)
+        else:
+            cost, parts = scored
         answer['info']['mix_quality'] = {
             'level_error_db': round(float(np.mean(np.abs(error))), 3),
             'level_dip_db': dip_db,

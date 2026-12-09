@@ -16,11 +16,11 @@ Main Features:
   and downbeats
 * Saved beat grids are reused without decoding; an unanalyzed track decodes
 * The audio gate rejects an alternative with a vocal cut or clipping even
-  when its levels are better
+  when its levels are better, and judges levels only without an artifact cost
 * The AI may pick only among comparable mixes, and its status is reported
 * Candidate checks share one vocal read of the same window
-* A dipping mix keeps a smoother runner-up only when it is safe; it renders
-  at most two, never one at its own end, and a 1 dB smaller dip is enough
+* A dipping mix keeps a better ranked runner-up only when it is safe; it
+  renders at most two, never one at its own end
 """
 
 from concurrent.futures import Future
@@ -97,6 +97,11 @@ def test_audio_gate_rejects_vocal_cuts_and_clipping_even_with_better_levels():
     assert not planner._safe(_result(error=0.2, cuts=1), before)
     assert not planner._safe(_result(error=0.2, peak=1.01), before)
     assert planner._safe(_result(error=0.2), before)
+    assert not planner._safe(_result(error=2.0), before)
+    costed, before_costed = _result(error=2.0), _result()
+    costed['info']['mix_quality']['artifact_cost'] = 1.0
+    before_costed['info']['mix_quality']['artifact_cost'] = 2.0
+    assert planner._safe(costed, before_costed)
 
 
 def test_llm_can_choose_only_among_comparable_results(monkeypatch):
@@ -259,20 +264,18 @@ def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a
     assert answer['info']['planner'].get('cue_adjustment') == ('later_cue' if late_cuts == 0 else None)
 
 
-@pytest.mark.parametrize('first_dip, expected_start, compared', [(6.0, 10.0, 3), (4.6, 10.0, 3), (4.0, 12.0, 1), (5.0, 10.0, 3)])
-def test_a_dipping_mix_tries_the_voice_runner_ups_and_keeps_a_smoother_safe_one(
-        monkeypatch, first_dip, expected_start, compared):
-    quality = {12.0: (first_dip, 1.0, 0), 12.5: (0.5, 1.0, 0), 10.0: (3.4, 1.5, 0), 9.0: (3.0, 1.9, 0),
-               16.0: (0.5, 1.0, 0), 5.0: (0.5, 1.0, 0)}
+@pytest.mark.parametrize('first_dip, runner_cost, expected_start, compared',
+                         [(6.0, 3.0, 10.0, 3), (4.6, 3.0, 10.0, 3), (4.0, 3.0, 12.0, 1), (6.0, 6.0, 12.0, 3)])
+def test_a_dipping_mix_tries_the_voice_runner_ups_and_keeps_a_better_ranked_safe_one(
+        monkeypatch, first_dip, runner_cost, expected_start, compared):
+    quality = {12.0: (first_dip, 1.0, 5.0, 0), 12.5: (0.5, 1.0, 1.0, 0), 10.0: (3.4, 2.5, runner_cost, 0),
+               9.0: (3.0, 1.9, runner_cost - 1.0, 1), 16.0: (0.5, 1.0, 1.0, 0), 5.0: (0.5, 1.0, 1.0, 0)}
 
     def render(path_out, path_in, plan, *, prepared, assess):
-        dip, error, cuts = quality[plan['mix_at']]
-        answer = _result(error=error, cuts=cuts)
+        dip, error, cost, voice_cuts = quality[plan['mix_at']]
+        answer = _result(error=error)
         answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'])
-        answer['info']['mix_quality']['level_dip_db'] = dip
-        if first_dip == 5.0:
-            answer['info']['mix_quality'].update(level_dip_db=5.0 if plan['mix_at'] == 12.0 else 4.2,
-                                                 artifact_cost=5.0 if plan['mix_at'] == 12.0 else 3.0)
+        answer['info']['mix_quality'].update(level_dip_db=dip, artifact_cost=cost, rendered_voice_cuts=voice_cuts)
         return answer
 
     monkeypatch.setattr(planner, 'transition', render)
