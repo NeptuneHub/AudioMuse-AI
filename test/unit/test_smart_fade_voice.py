@@ -31,6 +31,8 @@ Main Features:
 * A quiet outro under the song level stays out of the lead-in; an applause
   opening keeps the entry after the music starts; the ranking hands nearby
   distinct runner-up ends to the planner; one reader slices sub-windows.
+* Outside a sung ending, the energy and clash cost's own pick joins the
+  placements as energy_cue when it lands elsewhere.
 """
 
 from types import SimpleNamespace
@@ -135,6 +137,29 @@ def test_a_quiet_outro_under_the_song_level_is_left_out_of_the_lead_in(monkeypat
     moved = voice.clear_voice('out', 'in', plan)
     assert moved['mix_at'] <= 114.0
     assert moved['mix_seconds'] == 10.0
+
+
+def test_outside_a_sung_ending_the_energy_and_clash_pick_joins_the_placements(monkeypatch):
+    grid = np.arange(1400) * voice.mix.STEP_SECONDS + voice.mix.BLOCK_SECONDS / 2
+    song = {'energy': np.where(grid < 118.0, 1.0, 10.0 ** -1.4), 'loudness': float(voice.mix._lufs(1.0))}
+    plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, resume_at=18.0, style='fade')
+
+    def energy_cues(moved):
+        return [option for option in moved['placements'] if option.get('cue_adjustment') == 'energy_cue']
+
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    assert energy_cues(voice.clear_voice('out', 'in', plan, assess=True)) == []
+    heard = voice._heard
+    monkeypatch.setattr(voice, '_heard', lambda path, start, seconds: dict(heard(path, start, seconds), song=song))
+    moved = voice.clear_voice('out', 'in', plan, assess=True)
+    cues = energy_cues(moved)
+    assert moved['mix_at'] <= 114.0
+    assert len(cues) == 1 and cues[0]['mix_at'] + cues[0]['mix_seconds'] >= 129.0
+    assert cues[0]['placements'] == [] and cues[0]['alternatives'] == [] and 'phrase_cuts' in cues[0]
+    _inspect_pair(monkeypatch, in_spans=[])
+    heard = voice._heard
+    monkeypatch.setattr(voice, '_heard', lambda path, start, seconds: dict(heard(path, start, seconds), song=song))
+    assert energy_cues(voice.clear_voice('out', 'in', plan, assess=True)) == []
 
 
 def test_the_ranking_hands_the_planner_distinct_nearby_runner_up_ends(monkeypatch):
