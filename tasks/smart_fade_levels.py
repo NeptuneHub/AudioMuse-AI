@@ -8,48 +8,44 @@
 
 """What a player executes for a smart fade transition, one value per point.
 
-The transition endpoint returns curves that a player schedules at regular
-intervals from a plan produced by tasks.smart_fade_mix.
+Curves come from a tasks.smart_fade_mix plan; the player schedules them at
+regular intervals.
 
 Main Features:
-* song_level streams BS.1770 loudness and sample peak in one pass. Gain
-  targets TARGET_LUFS within PEAK_CEILING.
-* prepare_song: whole-song scans overlapping cue and vocal analysis.
-* time_maps maps mix time to source time. A fade keeps native speed; a
-  beat mix glides the tempo over the parts' mean.
-* mix_shapes, a DJ's 3-band EQ mix of S-curves (ease): the next song's
-  highs (HIGH_HZ) come in first, its mids (MID_HZ) next, the bass lines
-  swap in one equal-power move over two beats (BASS_HZ), then the first
-  song's mids and highs go out; the faders fade the ends over EDGE_BEATS.
-  A rise sweeps a high-pass RISE_FROM_HZ to RISE_TO_HZ for the next bass
-  (unlocked: held at BASS_HZ until the swap). A percussion mix swaps one
-  kick (DRUM_BASS_CUT_DB) and one side's hats (DRUM_HIGH_CUT_DB) at a time. A
-  crossfade keeps equal-power faders.
+* song_level streams BS.1770 loudness and sample peak in one pass; gain
+  targets TARGET_LUFS within PEAK_CEILING. prepare_song: whole-song scans
+  overlapping cue and vocal analysis.
+* time_maps: mix time to source time; a fade keeps native speed, a beat
+  mix glides the tempo over the parts' mean.
+* mix_shapes, a DJ's 3-band EQ mix of S-curves: the next song's highs
+  (HIGH_HZ) and mids (MID_HZ) come in, the bass lines swap in one
+  equal-power move over two beats (BASS_HZ), the first song's mids and
+  highs go out; faders fade the ends over EDGE_BEATS. A rise sweeps a
+  high-pass RISE_FROM_HZ to RISE_TO_HZ (unlocked: held at BASS_HZ until the
+  swap); a percussion mix swaps one kick (DRUM_BASS_CUT_DB) and one side's
+  hats (DRUM_HIGH_CUT_DB) at a time; a crossfade keeps equal-power faders.
 * unlocked_style skips kinds switched off (mix.enabled); a filter rise
   needs tempos within RISE_RELATED_CENTS of a RISE_RATIOS relation.
-* swap_point: the 4-beat bar (from the plan's downbeat_offset) nearest the
-  middle where the next song's bass plays (SWAP_PRESENT) in SWAP_RANGE.
-* transition simulates gain, speed, filters and faders at RATE.
-  band_shifts follows each song's spectral balance (BAND_LIMIT_DB);
-  fader_scale smooths K-weighted energy between the ANCHOR_SECONDS before
-  and after the mix (SHAPE_LIMIT_DB). An unlocked crossfade never sinks
-  CONTINUITY_FLOOR_DB under the louder song while its fader carries the
-  mix; peak trimming lowers both faders, PEAK_CEILING at most.
-* fitted_faders picks by an artifact cost on 0.1 s block sums (level
-  holes, jumps, clashes, cut phrases) among the plan's faders, handovers
-  linear in loudness (FIT_RATIOS) and level-following gains, keeping
-  FIT_HEARD_KEEP of the audible overlap with no new phrase cut, then
-  refines a shared gain. Each candidate is costed after the peak trim on
-  FIT_PEAK_BLOCK peaks; in a beat-locked mix, on the louder end of each
-  fader segment with both songs' sample peaks together, bounded from
-  FIT_PEAK_ANGLES fader ratios. After the real peak trim the render costs
-  the fitted and the plan's faders again and keeps the cheaper.
-  artifact_cost ranks the planner's renders, its parts advise the AI.
-* crossfade_plan: the crossfade at the fade points without a beat mix,
-  the planner's length or PLAIN_FADE_SECONDS.
-* vocal_shapes uses equal-power fades, a gradual mid exchange and a late
-  taper of the outgoing voice; the assessed render estimates how long
-  vocals compete.
+* swap_point: the 4-beat bar (downbeat_offset) nearest the middle where the
+  next song's bass plays (SWAP_PRESENT) in SWAP_RANGE.
+* transition simulates gain, speed, filters and faders at RATE;
+  band_shifts follows each song's spectral balance (BAND_LIMIT_DB),
+  fader_scale smooths K-weighted energy between the ANCHOR_SECONDS around
+  the mix (SHAPE_LIMIT_DB). An unlocked crossfade stays within
+  CONTINUITY_FLOOR_DB of the louder song while its fader carries the mix;
+  peak trimming lowers both faders, PEAK_CEILING at most.
+* fitted_faders picks by an artifact cost on 0.1 s block sums (holes,
+  jumps, clashes, cut phrases) among the plan's faders, loudness-linear
+  handovers (FIT_RATIOS) and level-following gains, keeping FIT_HEARD_KEEP
+  of the audible overlap with no new phrase cut, then refines a shared
+  gain. Each is costed after the peak trim (FIT_PEAK_BLOCK peaks; locked:
+  each fader segment's joint sample peak from FIT_PEAK_ANGLES ratios). The
+  real trim re-costs the fitted and the plan's faders and keeps the cheaper;
+  artifact_cost and its parts go to the planner and the AI.
+* crossfade_plan: the plain crossfade at the fade points (the planner's
+  length or PLAIN_FADE_SECONDS).
+* vocal_shapes: equal-power fades, a gradual mid exchange and a late
+  outgoing voice taper; assessed renders estimate how long vocals compete.
 """
 
 import functools
