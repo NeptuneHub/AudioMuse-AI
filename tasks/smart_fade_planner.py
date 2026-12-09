@@ -323,7 +323,7 @@ def _ai_prompt(choices):
               'separates them, keep the lowest id. Reply with only the integer id.\n'
               + json.dumps(choices, separators=(',', ':')))
     response = generate_text(prompt, options, skip_delay=True, temperature=0.0, max_tokens=8)
-    found = re.fullmatch(r'(?:Candidate\s+)?([0-9]+)\.?', response.strip(), re.IGNORECASE) if isinstance(response, str) else None
+    found = re.fullmatch(r'(?:Candidate\s+)?(?a:(\d+))\.?', response.strip(), re.IGNORECASE) if isinstance(response, str) else None
     return int(found[1]) if found else None
 
 

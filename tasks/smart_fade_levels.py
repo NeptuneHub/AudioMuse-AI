@@ -192,6 +192,7 @@ def _per_deck(name, audio, compute, *params):
             with lock:
                 memo.pop(key, None)
             known.set_exception(exc)
+            raise
     return known.result()
 
 
