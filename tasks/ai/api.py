@@ -160,7 +160,7 @@ def validate_ai_config(ai_config: Dict) -> Tuple[bool, Optional[str]]:
             )
             logger.error("validate_ai_config: OPENAI url looks like Ollama")
             return False, msg
-        if not key or key == "no-key-needed":
+        if not key:
             msg = "Provider=OPENAI but openai_key is missing"
             logger.error("validate_ai_config: OPENAI key missing")
             return False, msg
