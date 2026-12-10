@@ -80,6 +80,7 @@ def test_transition_reuses_song_analysis_after_switching_decks_and_keeps_respons
     lock = Lock()
     scanned = {'energy': [], 'loudness': [], 'singing': [], 'speech': []}
     energy, loudness = mix._measure_levels, levels.song_level
+    remember_voice = cache.remember_voice
 
     def count(kind, function, path, *args):
         with lock:
@@ -89,8 +90,13 @@ def test_transition_reuses_song_analysis_after_switching_decks_and_keeps_respons
     monkeypatch.setattr(recording, '_fetch_song', fetch)
     monkeypatch.setattr(mix, '_measure_levels', lambda path: count('energy', energy, Path(path).stem, path))
     monkeypatch.setattr(levels, 'song_level', lambda source: count('loudness', loudness, Path(source['path']).stem, source))
-    monkeypatch.setattr(voice, 'sung_spans', lambda audio: count('singing', lambda: [(2.25, 4.75)], len(audio)))
-    monkeypatch.setattr(voice, 'spoken_spans', lambda audio: count('speech', list, len(audio)))
+    def remember_counted_voice(window, detector, measure, *, path, revision):
+        return remember_voice(window, detector, lambda: count(revision, measure, (Path(path).stem, window)),
+                              path=path, revision=revision)
+
+    monkeypatch.setattr(cache, 'remember_voice', remember_counted_voice)
+    monkeypatch.setattr(voice, 'sung_spans', lambda audio: [(2.25, 4.75)])
+    monkeypatch.setattr(voice, 'spoken_spans', lambda audio: [])
 
     def transition(a, b):
         cache.clear()
@@ -99,9 +105,18 @@ def test_transition_reuses_song_analysis_after_switching_decks_and_keeps_respons
         assert response.status_code == 200, response.get_json()
         return response.get_json()
 
-    first, second = transition('a', 'b'), transition('b', 'c')
+    first = transition('a', 'b')
+    first_windows = set(scanned['singing'])
+    assert {song for song, _ in first_windows} == {'a', 'b'}
+    assert first_windows == set(scanned['speech'])
+    scanned['singing'].clear()
+    scanned['speech'].clear()
+    second = transition('b', 'c')
     assert sorted(scanned['energy']) == sorted(scanned['loudness']) == ['a', 'b', 'c']
-    assert len(scanned['singing']) == len(scanned['speech']) == 4  # B's intro and outro are different windows.
+    second_windows = set(scanned['singing'])
+    assert {song for song, _ in second_windows} == {'b', 'c'}
+    assert second_windows == set(scanned['speech'])
+    assert first_windows.isdisjoint(second_windows)  # B's intro and outro have different samples.
     for calls in scanned.values():
         calls.clear()
     assert transition('a', 'b') == first
@@ -110,9 +125,17 @@ def test_transition_reuses_song_analysis_after_switching_decks_and_keeps_respons
 
     # Replace B's audio under the same library ID and verify earlier measurements cannot be used.
     soundfile.write(tmp_path / 'b.wav', 0.08 * np.sin(2 * np.pi * 540.0 * t), rate)
-    transition('a', 'b')
+    replaced = transition('a', 'b')
     assert scanned['energy'] == scanned['loudness'] == ['b']
-    assert len(scanned['singing']) == len(scanned['speech']) == 1
+    changed_windows = set(scanned['singing'])
+    assert changed_windows == set(scanned['speech'])
+    assert any(song == 'b' for song, _ in changed_windows)
+    # The new mix may open a different cue window on A, depending on the beat grid.
+    assert first_windows.isdisjoint(changed_windows)
+    for calls in scanned.values():
+        calls.clear()
+    assert transition('a', 'b') == replaced
+    assert all(not calls for calls in scanned.values())
 
 
 def test_concurrent_requests_merge_new_windows_and_keep_whole_song_measurements(app, tmp_path, monkeypatch):

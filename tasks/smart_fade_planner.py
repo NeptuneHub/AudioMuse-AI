@@ -58,6 +58,8 @@ AI_WAIT_SECONDS = 1.5
 AI_COST_TOLERANCE = 0.4
 AI_DIP_TOLERANCE_DB = 0.5
 VOCAL_COMPETITION_TOLERANCE_SECONDS = 0.2
+VOCAL_REPAIR_MAX_COMPETITION_SECONDS = 1.5
+VOCAL_CUE_HOLE_TOLERANCE_DB = 3.0
 RANK_COMPETING_VOCAL_COST = 1.0
 VOICE_RETRY_OVERLAP = 0.08
 LATE_MIN_TRIM_SECONDS = 18.0
@@ -65,6 +67,7 @@ LATE_SEARCH_SECONDS = 2.0
 LATE_MIN_DIP_DB = 7.0
 LATE_MIN_GAIN_DB = 3.0
 LATE_LEVEL_TOLERANCE_DB = 1.5
+LATE_EXISTING_COST_TOLERANCE = 0.02
 RETRY_DIP_DB = 4.5
 RETRY_RENDERS = 2
 AI_TEMPO_GAP_PERCENT = 6.0
@@ -141,12 +144,12 @@ def _safe_voice(candidate, baseline):
             and round(candidate['vocal_overlap'], 4) <= round(baseline['vocal_overlap'], 4) + 0.025)
 
 
-def _safe(result, baseline, level_tolerance=0.35, levels=False):
+def _safe(result, baseline, level_tolerance=0.35, levels=False, *, vocal_repair=False):
     info, old_info = result['info'], baseline['info']
     quality, old = info['mix_quality'], old_info['mix_quality']
     return (_safe_voice(quality, old)
             and quality.get('rendered_voice_cuts', 0) <= old.get('rendered_voice_cuts', math.inf)
-            and _safe_competition(quality, old)
+            and (_safe_competition(quality, old) or vocal_repair and _repairs_two_cuts(result, baseline))
             and quality['peak'] <= max(1.0, old['peak'])
             and (not info.get('beat_rejection') or bool(old_info.get('beat_rejection')))
             and (not levels and 'artifact_cost' in quality and 'artifact_cost' in old
@@ -159,13 +162,24 @@ def _safe_competition(candidate, reference):
     return a is None or b is None or a <= b + VOCAL_COMPETITION_TOLERANCE_SECONDS
 
 
-def _pause_avoids_extra_hole(answer, reference):
+def _repairs_two_cuts(answer, reference):
+    """Allow brief vocal competition when it replaces a cut in a double-cut mix."""
+    candidate, old = (value['info']['mix_quality'] for value in (answer, reference))
+    return (old.get('rendered_voice_cuts', 0) >= 2
+            and candidate.get('rendered_voice_cuts', 2) < old['rendered_voice_cuts']
+            and candidate['phrase_cuts'] < old['phrase_cuts']
+            and candidate['vocal_overlap'] <= old['vocal_overlap'] / 2.0
+            and candidate['competing_vocals_s'] <= VOCAL_REPAIR_MAX_COMPETITION_SECONDS
+            and _rank(answer)[1] < _rank(reference)[1])
+
+
+def _extra_hole_without_saving_a_cut(answer, reference):
     info, old = answer['info'], reference['info']
     if info['mix_quality'].get('rendered_voice_cuts', 0) < old['mix_quality'].get('rendered_voice_cuts', 0):
-        return True
+        return 0.0
     hole = info.get('advice', {}).get('penalties', {}).get('hole_db')
     old_hole = old.get('advice', {}).get('penalties', {}).get('hole_db')
-    return hole is not None and old_hole is not None and hole <= old_hole
+    return None if hole is None or old_hole is None else round(hole - old_hole, 2)
 
 
 def _rank(answer):
@@ -190,6 +204,21 @@ def _late_variant(plan, answer):
     return dict(plan, mix_at=start, swap_at=start + plan['mix_seconds'] / 2.0,
                 earliest_mix_start=start - LATE_SEARCH_SECONDS, latest_mix_end=finish,
                 cue_adjustment='later_cue', alternatives=[])
+
+
+def _rendered_dip_repair(rendered, winner):
+    """Reuse a comparable render with a shallower dip before searching later cues."""
+    reference = rendered[winner]
+    cuts, cost = _rank(reference)
+    target_dip = reference['info']['mix_quality']['level_dip_db'] - LATE_MIN_GAIN_DB
+    available = []
+    for number, answer in rendered.items():
+        if number == winner or answer['info']['mix_quality']['level_dip_db'] > target_dip:
+            continue
+        answer_cuts, answer_cost = _rank(answer)
+        if answer_cuts == cuts and answer_cost <= cost + LATE_EXISTING_COST_TOLERANCE and _safe(answer, reference):
+            available.append(number)
+    return min(available, key=lambda number: _rank(rendered[number]), default=None)
 
 
 def _runner_variants(plan):
@@ -427,19 +456,25 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
             result = future.result()
         except ValueError:
             continue
-        if _safe(result, baseline):
+        vocal_cue = plans[number].get('cue_adjustment') == 'vocal_cue'
+        extra_hole = _extra_hole_without_saving_a_cut(result, baseline) if vocal_cue else None
+        if (extra_hole is None or extra_hole < VOCAL_CUE_HOLE_TOLERANCE_DB) and _safe(
+                result, baseline, vocal_repair=vocal_cue):
             rendered[number] = result
     pauses = [number for number in rendered if plans[number].get('cue_adjustment') == 'vocal_pause']
     if pauses:
         reference = min((value for number, value in rendered.items() if number not in pauses), key=_rank)
         for number in pauses:
-            if not _pause_avoids_extra_hole(rendered[number], reference):
+            extra_hole = _extra_hole_without_saving_a_cut(rendered[number], reference)
+            if extra_hole is None or extra_hole > 0.0:
                 del rendered[number]
     use_ai = config.AI_MODEL_PROVIDER not in ('', 'NONE')
     winner = min(rendered, key=lambda number: _rank(rendered[number]))
     first_winner = winner
     answer = rendered[winner]
     late = _late_variant(plans[winner], answer)
+    if late is not None and (repair := _rendered_dip_repair(rendered, winner)) is not None:
+        winner, answer, late = repair, rendered[repair], None
     if late is not None:
         try:
             candidate = voice.clear_voice(*paths, late, assess=True, hear=hear)
@@ -451,6 +486,7 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
                 result = transition(*paths, candidate, prepared=prepared, assess=True)
                 if (_safe(result, answer, LATE_LEVEL_TOLERANCE_DB, levels=True)
                         and _safe_voice(result['info']['mix_quality'], baseline['info']['mix_quality'])
+                        and ('artifact_cost' not in result['info']['mix_quality'] or _rank(result) <= _rank(answer))
                         and result['info']['mix_quality']['level_dip_db']
                         <= answer['info']['mix_quality']['level_dip_db'] - LATE_MIN_GAIN_DB):
                     winner = max(plans) + 1

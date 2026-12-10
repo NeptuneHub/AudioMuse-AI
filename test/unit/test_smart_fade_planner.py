@@ -105,23 +105,57 @@ def test_audio_gate_rejects_vocal_cuts_and_clipping_even_with_better_levels():
 
 
 @pytest.mark.parametrize('previous_cuts, expected_entry', [(0, 8.0), (1, 9.0)])
-def test_vocal_pause_cannot_deepen_a_level_hole_without_saving_a_cut(monkeypatch, previous_cuts, expected_entry):
+@pytest.mark.parametrize('cue, hole', [('vocal_pause', 0.8), ('vocal_cue', 4.0)])
+def test_vocal_repair_cannot_deepen_a_level_hole_without_saving_a_cut(monkeypatch, previous_cuts, expected_entry, cue, hole):
     def render(path_out, path_in, plan, *, prepared, assess):
         pause = plan['in_at'] == 9.0
         answer = _result()
         answer['to']['start'] = plan['in_at']
         answer['info']['mix_quality'].update(artifact_cost=1.0 if pause else 2.0,
                                              rendered_voice_cuts=0 if pause else previous_cuts)
-        answer['info']['advice'] = {'penalties': {'hole_db': 0.8 if pause else 0.2}}
+        answer['info']['advice'] = {'penalties': {'hole_db': hole if pause else 0.2}}
         return answer
 
     monkeypatch.setattr(planner, 'transition', render)
     monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
     monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
     plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
-    pause = dict(plan, in_at=9.0, resume_at=19.0, cue_adjustment='vocal_pause')
+    pause = dict(plan, in_at=9.0, resume_at=19.0, cue_adjustment=cue)
     answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[pause]), None, (None, None))
     assert answer['to']['start'] == expected_entry
+
+
+def test_double_cut_repair_allows_brief_competition_when_both_vocal_measures_improve():
+    before = _result(cuts=2, overlap=0.26)
+    repaired = _result(cuts=1, overlap=0.04)
+    before['info']['mix_quality'].update(artifact_cost=9.0, rendered_voice_cuts=2, competing_vocals_s=0.0)
+    repaired['info']['mix_quality'].update(artifact_cost=4.0, rendered_voice_cuts=1, competing_vocals_s=1.3)
+    assert not planner._safe(repaired, before)
+    assert planner._safe(repaired, before, vocal_repair=True)
+    repaired['info']['mix_quality']['competing_vocals_s'] = 1.6
+    assert not planner._safe(repaired, before, vocal_repair=True)
+
+
+def test_deep_dip_uses_an_already_rendered_similar_mix(monkeypatch):
+    seen = []
+
+    def render(path_out, path_in, plan, *, prepared, assess):
+        seen.append(plan['in_at'])
+        alternative = plan['in_at'] == 9.0
+        answer = _result()
+        answer['to']['start'] = plan['in_at']
+        answer['info']['mix_quality'].update(artifact_cost=3.005 if alternative else 3.0,
+                                             level_dip_db=4.0 if alternative else 8.0)
+        return answer
+
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0, requested_end=50.0)
+    placement = dict(plan, in_at=9.0, resume_at=19.0, cue_adjustment='placement')
+    answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[placement]), None, (None, None))
+    assert answer['to']['start'] == 9.0
+    assert sorted(seen) == [8.0, 9.0]
 
 
 def test_llm_can_choose_only_among_comparable_results(monkeypatch):
@@ -259,14 +293,16 @@ def test_voice_retry_tries_to_finish_phrase_and_respects_crowd_boundary():
     assert [variant['mix_at'] for variant in bounded] == [19.0, 20.0]
 
 
-@pytest.mark.parametrize('late_cuts, expected_start', [(0, 40.0), (1, 12.0)])
+@pytest.mark.parametrize('late_cuts, late_cost, expected_start',
+                         [(0, 2.0, 40.0), (1, 2.0, 12.0), (0, 8.0, 12.0)])
 def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a_phrase(
-        monkeypatch, late_cuts, expected_start):
+        monkeypatch, late_cuts, late_cost, expected_start):
     def render(path_out, path_in, plan, *, prepared, assess):
         later = plan['mix_at'] == 40.0
         answer = _result(error=2.3 if later else 1.0, cuts=late_cuts if later else 0)
         answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'])
-        answer['info']['mix_quality']['level_dip_db'] = 4.0 if later else 9.0
+        answer['info']['mix_quality'].update(level_dip_db=4.0 if later else 9.0,
+                                             artifact_cost=late_cost if later else 3.0)
         if 'selection_reason' in plan:
             answer['info']['selection_reason'] = plan['selection_reason']
         return answer
@@ -280,8 +316,9 @@ def test_later_cue_keeps_more_music_when_it_reduces_a_deep_dip_without_cutting_a
     answer = planner.choose_transition(('a', 'b'), plan, None, (None, None))
     assert answer['start'] == expected_start
     assert 'selection_reason' not in answer['info']
-    assert answer['info']['planner']['ai'] == ('repaired' if late_cuts == 0 else 'no_comparable_mix')
-    assert answer['info']['planner'].get('cue_adjustment') == ('later_cue' if late_cuts == 0 else None)
+    repaired = expected_start == 40.0
+    assert answer['info']['planner']['ai'] == ('repaired' if repaired else 'no_comparable_mix')
+    assert answer['info']['planner'].get('cue_adjustment') == ('later_cue' if repaired else None)
 
 
 @pytest.mark.parametrize('first_dip, runner_cost, expected_start, compared',
