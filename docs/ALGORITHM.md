@@ -4274,9 +4274,9 @@ the end of its file and the next song starts right after.
 - `SMART_FADE_ADVANCED` (`false`): the last switch of the setup wizard's
   Machine Learning Models, locked while the neural fingerprint is off. On,
   the analysis saves each song's beats, BPM and keys (section 19.1), about
-  6 s for a 4-minute song, and the next run visits every song once more. Off,
-  nothing is read back: the song-wide tempo and key and the online beat
-  tracker work as before.
+  6 s for a 4-minute song, and the next run visits every song once more.
+  With the switch off, Smart Fade uses the song-wide tempo and key and the
+  online beat tracker.
 - `BEAT_THIS_MODEL_PATH` (`/app/model/beat_this_small.onnx`, downloaded from
   the model release like the other models; MIT, see LICENSE):
   the beat and downbeat tracker used by library analysis and the online
@@ -4288,8 +4288,11 @@ the end of its file and the next song starts right after.
   read it too. With profiles covering both requested cues, the Transition
   API reuses their beat grids and keys. If either profile is unavailable
   for those cues, it runs the original planner with short-window beat
-  tracking. Both paths download and inspect audio for vocals, loudness
-  and EQ.
+  tracking. Both paths save the Transition API's whole-song loudness and
+  energy, along with exact window measurements such as vocals, cue features
+  and percussion, in PostgreSQL. Each song's whole-song measurements apply
+  on either deck. A new intro or outro window is measured on its first use.
+  The player still gets a freshly planned EQ and mix for the pair.
 - `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
   with up to two shorter mixes, measuring the combined audio after EQ and
   fades. An alternative must pass checks for vocal cuts, overlapping vocals,

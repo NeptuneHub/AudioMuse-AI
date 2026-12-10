@@ -159,6 +159,15 @@ def _safe_competition(candidate, reference):
     return a is None or b is None or a <= b + VOCAL_COMPETITION_TOLERANCE_SECONDS
 
 
+def _pause_avoids_extra_hole(answer, reference):
+    info, old = answer['info'], reference['info']
+    if info['mix_quality'].get('rendered_voice_cuts', 0) < old['mix_quality'].get('rendered_voice_cuts', 0):
+        return True
+    hole = info.get('advice', {}).get('penalties', {}).get('hole_db')
+    old_hole = old.get('advice', {}).get('penalties', {}).get('hole_db')
+    return hole is not None and old_hole is not None and hole <= old_hole
+
+
 def _rank(answer):
     quality = answer['info']['mix_quality']
     if 'artifact_cost' in quality:
@@ -420,6 +429,12 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
             continue
         if _safe(result, baseline):
             rendered[number] = result
+    pauses = [number for number in rendered if plans[number].get('cue_adjustment') == 'vocal_pause']
+    if pauses:
+        reference = min((value for number, value in rendered.items() if number not in pauses), key=_rank)
+        for number in pauses:
+            if not _pause_avoids_extra_hole(rendered[number], reference):
+                del rendered[number]
     use_ai = config.AI_MODEL_PROVIDER not in ('', 'NONE')
     winner = min(rendered, key=lambda number: _rank(rendered[number]))
     first_winner = winner
@@ -454,13 +469,23 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
         answer = rendered[winner]
     else:
         ai_status = 'repaired' if use_ai else 'disabled'
-    answer['info'].pop('advice', None)
+    penalties = answer['info'].pop('advice', {}).get('penalties', {})
     for result in rendered.values():
         result['info']['mix_quality'].pop('artifact_cost', None)
     answer['info']['planner'] = {
         'compared': len(seen), 'viable': len(rendered), 'alternative': winner != 0, 'ai': ai_status,
         'original_quality': baseline['info']['mix_quality'],
     }
-    if cue_adjustment := plans[winner].get('cue_adjustment'):
+    answer['info']['planner'].update({key: penalties[key] for key in ('beat_clash_s', 'hole_db') if key in penalties})
+    selected = plans[winner]
+    if spans := selected.get('voice_spans'):
+        ranges = ((selected['mix_at'], selected['mix_at'] + selected['mix_seconds']),
+                  (selected['in_at'], selected['resume_at']))
+        answer['info']['planner']['voice_spans'] = {
+            deck: None if found is None else [(round(begin, 4), round(end, 4)) for begin, end in found
+                                               if end >= low - 1.0 and begin <= high + 1.0]
+            for deck, found, (low, high) in zip(('from', 'to'), spans, ranges)
+        }
+    if cue_adjustment := selected.get('cue_adjustment'):
         answer['info']['planner']['cue_adjustment'] = cue_adjustment
     return answer

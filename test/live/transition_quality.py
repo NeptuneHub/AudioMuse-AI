@@ -229,6 +229,7 @@ def render(answer, piece_from, piece_to):
     return {'pre': PRE_SECONDS, 'duration': duration, 'dry': (dry_from, dry_to), 'wet': (wet_from, wet_to),
             'mix': wet_from + wet_to, 'speeds': (side_from['speed'], side_to['speed']),
             'volumes': (side_from['volume'], side_to['volume']),
+            'positions': (position_from, position_to),
             'songs': tuple(_song_level(answer['info'].get(key), side['gain'])
                            for key, side in (('loudness_from', side_from), ('loudness_to', side_to)))}
 
@@ -378,23 +379,23 @@ def _abrupt(moment, dry_moment, audible, inside):
     return max(0.0, float(excess.max(initial=0.0)))
 
 
-def _vocal_cuts(voices, audible, grid, inside):
+def _vocal_cut_indices(voices, audible, inside):
     shift = int(round(VOICE_CONTINUES / HOP))
-    cuts = 0
+    cuts = [None, None]
     ending = np.flatnonzero(inside & audible[0])
     if ending.size:
         last = int(ending[-1])
         if voices[0][last] and voices[0][last:last + shift + 1].mean() >= VOICE_SHARE:
-            cuts += 1
+            cuts[0] = last
     entry = np.flatnonzero(inside & audible[1])
     if entry.size:
         first = int(entry[0])
         if voices[1][first] and voices[1][max(0, first - shift):first + 1].mean() >= VOICE_SHARE:
-            cuts += 1
+            cuts[1] = first
     return cuts
 
 
-def measure(played, vad_session=None):
+def measure(played, vad_session=None, *, diagnostics=None):
     pre, duration = played['pre'], played['duration']
     grid = np.round(np.arange(-pre + HOP, duration + POST_SECONDS - HOP / 2, HOP), 6)
     inside = (grid >= 0.0) & (grid <= duration)
@@ -424,7 +425,14 @@ def measure(played, vad_session=None):
         voices = [_voiced(voice_probability(deck, vad_session), grid, pre) for deck in dry]
         vocal_clash = float(np.count_nonzero(inside & both & voices[0] & voices[1]
                                              & (np.abs(vocal[0] - vocal[1]) <= PROMINENT_DB))) * HOP
-        cuts = _vocal_cuts(voices, audible, grid, inside)
+        indices = _vocal_cut_indices(voices, audible, inside)
+        cuts = sum(index is not None for index in indices)
+        if diagnostics is not None:
+            diagnostics['vocal_cuts'] = {
+                deck: {'playback_seconds': round(float(grid[index]), 3),
+                       'source_seconds': round(float(positions[min(len(positions) - 1, round((grid[index] + pre) * RATE))]), 3)}
+                for deck, positions, index in zip(('from', 'to'), played['positions'], indices) if index is not None
+            }
     else:
         vocal_clash, cuts = 0.0, 0
     bass = [_levels(_band(deck, BASS_BAND), MOMENTARY, grid, pre, weighted=False) for deck in wet]

@@ -46,8 +46,11 @@ Main Features:
   and cuts no phrase; the later ending stops at a natural fade (ending_at).
 """
 
+import functools
+import json
 import logging
 import math
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -55,7 +58,7 @@ import numpy as np
 
 import config
 from cpu_budget import pin_blas_single_thread
-from tasks import smart_fade_cues
+from tasks import smart_fade_cache, smart_fade_cues, smart_fade_store
 from tasks import smart_fade_mix as mix
 
 logger = logging.getLogger(__name__)
@@ -69,7 +72,10 @@ FFT_SIZE = 512
 PATCH_FRAMES = 187
 PATCH_HOP_FRAMES = 31
 PATCH_SECONDS = ((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE) / VAD_RATE
-PREDICT_PATCHES = 2
+# Larger batches help Apple CPUs, while two patches performed better on Linux.
+PREDICT_PATCHES = 8 if sys.platform == 'darwin' else 2
+SHARED_SPECTRAL_MIN_PATCHES = 12
+VOCAL_SCORE_RECHECK = 0.0001
 VAD_THREADS = 1
 SILERO_THRESHOLD = 0.5
 SILERO_NEG_THRESHOLD = 0.35
@@ -156,19 +162,54 @@ def _musicnn():
         return _sessions
 
 
-def _patches(audio):
+def _log_mel(audio):
     import librosa
 
-    if not audio.size:
-        return np.zeros(0), np.zeros((0, PATCH_FRAMES, 96), dtype=np.float32)
     samples = (PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE
-    audio = np.pad(audio, (0, max(0, samples - audio.size)))
+    if audio.size < samples:
+        audio = np.pad(audio, (0, samples - audio.size))
     mel = librosa.feature.melspectrogram(y=audio, sr=VAD_RATE, n_fft=FFT_SIZE, hop_length=MEL_HOP, n_mels=96, window='hann',
                                          center=False, power=2.0, norm='slaney', htk=False)
-    log_mel = np.log10(1 + 10000 * np.maximum(mel, 0.0))
-    last = log_mel.shape[1] - PATCH_FRAMES
+    return np.ascontiguousarray(np.log10(1 + 10000 * np.maximum(mel, 0.0)).T, dtype=np.float32)
+
+
+def _patch_windows(mel):
+    last = len(mel) - PATCH_FRAMES
     starts = np.unique(np.append(np.arange(0, last + 1, PATCH_HOP_FRAMES), last))
-    return starts * MEL_HOP / VAD_RATE, np.array([log_mel[:, k:k + PATCH_FRAMES] for k in starts]).transpose(0, 2, 1).astype(np.float32)
+    return starts, np.lib.stride_tricks.sliding_window_view(mel, PATCH_FRAMES, axis=0).transpose(0, 2, 1)
+
+
+def _patches(audio):
+    if not audio.size:
+        return np.zeros(0), np.zeros((0, PATCH_FRAMES, 96), dtype=np.float32)
+    starts, windows = _patch_windows(_log_mel(audio))
+    return starts * MEL_HOP / VAD_RATE, windows[starts]
+
+
+@functools.cache
+def _shared_spectral():
+    if sys.platform != 'linux':
+        return None
+
+    from .onnx_utils import _default_sess_options
+    from .smart_fade_musicnn import EMBEDDING_SHA256, SharedSpectralEmbedding
+
+    try:
+        if smart_fade_cache._digest(config.EMBEDDING_MODEL_PATH).hex() != EMBEDDING_SHA256:
+            return None
+        embedding, _, _ = _musicnn()
+        if embedding.get_providers() != ['CPUExecutionProvider']:
+            return None
+        options = _default_sess_options()
+        options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+        return SharedSpectralEmbedding(config.EMBEDDING_MODEL_PATH, options)
+    except Exception:
+        logger.warning('Smart Fade could not initialize shared MusiCNN features', exc_info=True)
+        return None
+
+
+def _vocal_logits(prediction, features, tags):
+    return prediction.run([PREDICTION_OUTPUT], {PREDICTION_INPUT: features})[0][:, tags]
 
 
 def _predict(patches):
@@ -178,8 +219,23 @@ def _predict(patches):
     logits = []
     for k in range(0, len(patches), PREDICT_PATCHES):
         features = embedding.run([EMBEDDING_OUTPUT], {EMBEDDING_INPUT: patches[k:k + PREDICT_PATCHES]})[0]
-        logits.append(prediction.run([PREDICTION_OUTPUT], {PREDICTION_INPUT: features})[0])
-    return (1.0 / (1.0 + np.exp(-np.concatenate(logits)[:, tags]))).max(axis=1)
+        logits.append(_vocal_logits(prediction, features, tags))
+    return (1.0 / (1.0 + np.exp(-np.concatenate(logits)))).max(axis=1)
+
+
+def _predict_shared(shared, spectrum, starts, windows, indices):
+    _, prediction, tags = _musicnn()
+    scores = []
+    for first in range(0, len(indices), PREDICT_PATCHES):
+        frames = starts[indices[first:first + PREDICT_PATCHES]]
+        patches = windows[frames]
+        logits = _vocal_logits(prediction, shared.embed(spectrum, frames, patches), tags)
+        sung = (1.0 / (1.0 + np.exp(-logits))).max(axis=1)
+        near = np.abs(sung - VOCAL_SCORE) <= VOCAL_SCORE_RECHECK
+        if near.any():
+            sung[near] = _predict(patches[near])
+        scores.append(sung)
+    return np.concatenate(scores)
 
 
 def vocal_scores(audio):
@@ -228,14 +284,28 @@ def _sung_patches(starts, predict):
 
 
 def sung_spans(audio):
-    starts, patches = _patches(audio)
-    return _sung_patches(starts, lambda indices: _predict(patches[indices]))
+    if not audio.size:
+        return []
+    mel = _log_mel(audio)
+    frames, windows = _patch_windows(mel)
+    starts = frames * MEL_HOP / VAD_RATE
+    if len(frames) >= SHARED_SPECTRAL_MIN_PATCHES and (shared := _shared_spectral()) is not None:
+        try:
+            spectrum = shared.spectrum(mel)
+            return _sung_patches(starts, lambda indices: _predict_shared(shared, spectrum, frames, windows, indices))
+        except Exception:
+            logger.warning('Smart Fade could not reuse MusiCNN features for this window', exc_info=True)
+    return _sung_patches(starts, lambda indices: _predict(windows[frames[indices]]))
 
 
 def warmup():
     """Initialize numerical runtimes before the web worker accepts transitions."""
     try:
+        from .smart_fade_dsp import biquad_blocks
+
+        biquad_blocks(np.zeros((1, 16)), np.array([[1.0, 0.0, 0.0]]), np.array([[1.0, 0.0, 0.0]]), 16)
         voiced_spans(np.zeros((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE, dtype=np.float32))
+        _shared_spectral()
         audio = np.zeros(12 * mix.RATE, dtype=np.float32)
         burst = 0.1 * np.sin(2 * np.pi * 1000 * np.arange(int(0.03 * mix.RATE)) / mix.RATE)
         for at in np.arange(0, audio.size, mix.RATE // 2):
@@ -259,12 +329,41 @@ def spoken_spans(audio):
     return [(t['start'] / VAD_RATE, t['end'] / VAD_RATE) for t in result.get('segments') or []]
 
 
-def voiced_spans(audio):
+@functools.cache
+def _detector_revision(kind):
+    import onnxruntime
+
+    from lyrics.silero_onnx import _model_path
+    from tasks.onnx_utils import resolve_providers
+
+    paths = (config.EMBEDDING_MODEL_PATH, config.PREDICTION_MODEL_PATH) if kind == 'singing' else (_model_path(),)
+    label = 'smart_fade_voice' if kind == 'singing' else 'silero_vad'
+    try:
+        models = tuple(smart_fade_cache._digest(path).hex() for path in paths)
+    except OSError:
+        return None
+    providers = resolve_providers(label=label, cpu_only_default=True)
+    return (kind, models, onnxruntime.__version__, sys.platform, PREDICT_PATCHES,
+            json.dumps(providers, sort_keys=True, default=str))
+
+
+def voiced_spans(audio, path=None):
     """Every voice in audio, as (start, end) seconds: what MusiCNN or Silero hears."""
     audio = np.ascontiguousarray(audio, dtype=np.float32)
+    window = smart_fade_cache.audio_key(audio) if config.SMART_FADE_LEVEL_CACHE_SIZE > 0 else None
+
+    def detect(kind, detector):
+        if window is None:
+            return detector(audio)
+        revision = _detector_revision(kind) if path is not None and smart_fade_store.for_path(path) else None
+        measured = smart_fade_cache.remember_voice(window, detector, lambda: {'spans': tuple(detector(audio))},
+                                                  path=path, revision=revision)
+        return [tuple(span) for span in measured['spans']]
+
     spans, failures = [], []
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-voices') as pool:
-        running = [(detector, pool.submit(detector, audio)) for detector in (sung_spans, spoken_spans)]
+        running = [(detector, pool.submit(detect, kind, detector))
+                   for kind, detector in (('singing', sung_spans), ('speech', spoken_spans))]
     for detector, future in running:
         try:
             spans += future.result()
@@ -382,12 +481,18 @@ def _clipped(spans, shift, duration):
 def _heard(path, start, seconds):
     audio = mix._load(path, VAD_RATE, start, seconds)
     try:
-        spans = voiced_spans(audio)
+        spans = voiced_spans(audio, path=path)
     except Exception:
         logger.warning("No voice detector available; retaining the normal crossfade", exc_info=True)
         spans = None
-    measured = _measured(audio)
-    return dict(measured, spans=_clipped(spans, 0.0, measured['seconds']), at=start, song=mix._levels(path))
+
+    def measure():
+        measured = _measured(audio)
+        del measured['samples']
+        return measured
+
+    measured = smart_fade_cache.remember(path, ('voice_energy', start, seconds), measure)
+    return dict(measured, samples=audio, spans=_clipped(spans, 0.0, measured['seconds']), at=start, song=mix._levels(path))
 
 
 def _part(heard, start, seconds):
@@ -687,6 +792,42 @@ def _placements(ending, starting, plan):
     return options
 
 
+def _entry_at_pause(ending, starting, plan):
+    """Try the first audible pause after a vocal at the incoming cue."""
+    entry, resume = plan['in_at'], plan['resume_at']
+    if not starting['spans'] or not _activity(starting, np.array([entry, entry + PHRASE_GAP_SECONDS])).any():
+        return None
+    locked = plan['style'] != 'fade' and bool(plan.get('beat_seconds'))
+    step = _steps(plan)[1] if locked else None
+    room = min(config.SMART_FADE_RECOVER_SECONDS, starting['at'] + starting['bounds'][1] - resume,
+               plan.get('latest_entry', math.inf) - entry)
+    if room < FREE_STEP_SECONDS:
+        return None
+    for _, end in starting['spans']:
+        begin = starting['at'] + end + FRAME_SECONDS
+        if begin - entry < FRAME_SECONDS:
+            continue
+        if locked:
+            begin = entry + math.ceil((begin - entry) / step) * step
+        shift = begin - entry
+        if shift > room:
+            break
+        if _activity(starting, begin + np.arange(0.0, 0.8, FRAME_SECONDS)).any():
+            continue
+        retained = plan['voice'].get('recovered_in', 0.0)
+        undone = min(shift, retained)
+        voiced = dict(plan['voice'], recovered_in=round(retained - undone, 4),
+                      recovered_seconds=round(plan['voice'].get('recovered_seconds', 0.0) - undone, 4))
+        option = dict(plan, in_at=round(begin, 4), resume_at=round(resume + shift, 4), voice=voiced,
+                      placements=[], runner_ups=[], alternatives=[], cue_adjustment='vocal_pause')
+        if locked and not mix._in_step(ending['samples'], plan['mix_at'] - ending['at'],
+                                       starting['samples'], begin - starting['at'], plan['mix_seconds'],
+                                       (resume - entry) / plan['mix_seconds'], plan['beat_seconds'], VAD_RATE):
+            continue
+        return _assessed(option, ending, starting)
+    return None
+
+
 def _assessed(plan, ending, starting, *, assess=True):
     share = np.linspace(0.0, 1.0, 81)
     finish = plan['mix_at'] + plan['mix_seconds']
@@ -879,6 +1020,8 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
     moved = settled(at, entry, _runner_ups(choices, seconds, step_out))
     if assess:
         moved['placements'] = _placements(ending, starting, moved)
+        if pause := _entry_at_pause(ending, starting, moved):
+            moved['placements'].append(pause)
         if not steady:
             _, energy_at, energy_entry = min((best_entry(*row, energy=True) for row in rows), key=lambda row: row[0])
             if abs(energy_at - at) > 0.001 or abs(energy_entry - entry) > 0.001:

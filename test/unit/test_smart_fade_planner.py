@@ -104,6 +104,26 @@ def test_audio_gate_rejects_vocal_cuts_and_clipping_even_with_better_levels():
     assert planner._safe(costed, before_costed)
 
 
+@pytest.mark.parametrize('previous_cuts, expected_entry', [(0, 8.0), (1, 9.0)])
+def test_vocal_pause_cannot_deepen_a_level_hole_without_saving_a_cut(monkeypatch, previous_cuts, expected_entry):
+    def render(path_out, path_in, plan, *, prepared, assess):
+        pause = plan['in_at'] == 9.0
+        answer = _result()
+        answer['to']['start'] = plan['in_at']
+        answer['info']['mix_quality'].update(artifact_cost=1.0 if pause else 2.0,
+                                             rendered_voice_cuts=0 if pause else previous_cuts)
+        answer['info']['advice'] = {'penalties': {'hole_db': 0.8 if pause else 0.2}}
+        return answer
+
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
+    plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
+    pause = dict(plan, in_at=9.0, resume_at=19.0, cue_adjustment='vocal_pause')
+    answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[pause]), None, (None, None))
+    assert answer['to']['start'] == expected_entry
+
+
 def test_llm_can_choose_only_among_comparable_results(monkeypatch):
     def reply(index):
         value = Future()

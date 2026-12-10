@@ -476,14 +476,20 @@ def _high_pass(rate, hz):
 
 
 def _filtered(signal, t, filters):
+    from numba import config as jit_config
     from scipy.signal import lfilter
+
+    from .smart_fade_dsp import biquad_blocks
 
     starts = np.arange(0, signal.shape[1], FILTER_BLOCK)
     ends = np.append(starts[1:], signal.shape[1])
-    out = signal
+    out = np.asarray(signal, dtype=np.float64)
     for b, a in filters(t[starts]):
         coefficients = np.concatenate([b, a], axis=1)
         firsts = np.flatnonzero(np.r_[True, np.any(coefficients[1:] != coefficients[:-1], axis=1)])
+        if firsts.size > 1 and not jit_config.DISABLE_JIT:
+            out = biquad_blocks(out, b, a, FILTER_BLOCK)
+            continue
         lasts = np.append(firsts[1:], starts.size) - 1
         done = np.empty(signal.shape)
         state = np.zeros((signal.shape[0], 2))

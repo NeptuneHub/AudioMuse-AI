@@ -10,24 +10,31 @@
 
 Main Features:
 * Reuse measurements across temporary downloads, invalidating changed content.
-  A file's digest is read once per path, size and modification time
+  A file's digest is read once per file identity, size and modification time
   (DIGEST_MEMORY of them), so the several measurements of one transition
   hash each download once; threads asking at the same time share that read.
 * Separate measurement profiles and keep at most SMART_FADE_LEVEL_CACHE_SIZE
-  completed entries; zero disables reuse. Never store audio or open files.
+  completed entries per in-memory cache; zero disables reuse. During a
+  transition request, reuse matching measurements from PostgreSQL too.
+* Keep an equally bounded, separate cache for exact vocal detector inputs, so
+  cue analysis and loudness reads cannot evict the recently measured voices.
 * Share an in-flight calculation between threads, release waiters on failures,
   and let later calls retry. No lock is held during measurement or waiting.
 """
 
 import hashlib
+import logging
 import os
 import threading
 from collections import OrderedDict
 from concurrent.futures import Future
 
 import config
+from . import smart_fade_store
 
+logger = logging.getLogger(__name__)
 _cache = OrderedDict()
+_voice_cache = OrderedDict()
 _digests = OrderedDict()
 _hashing = {}
 _lock = threading.Lock()
@@ -37,6 +44,7 @@ DIGEST_MEMORY = 32
 def clear():
     with _lock:
         _cache.clear()
+        _voice_cache.clear()
         _digests.clear()
 
 
@@ -58,7 +66,7 @@ def _known(identity):
 
 def _digest(path):
     status = os.stat(path)
-    identity = (os.path.abspath(path), status.st_size, status.st_mtime_ns)
+    identity = (status.st_dev, status.st_ino or os.path.abspath(path), status.st_size, status.st_mtime_ns)
     known = _known(identity)
     if known is not None:
         return known
@@ -91,32 +99,81 @@ def _key(path, profile):
     return _digest(path), profile
 
 
+def transition_measurements(items):
+    signatures = {}
+    if config.SMART_FADE_LEVEL_CACHE_SIZE > 0:
+        for item_id, path in items:
+            if path in signatures:
+                continue
+            try:
+                signatures[path] = (item_id, _digest(path))
+            except OSError:
+                logger.warning('Could not identify Smart Fade audio for %s', item_id, exc_info=True)
+    return smart_fade_store.collect(signatures)
+
+
 def remember(path, profile, measure):
     limit = max(0, config.SMART_FADE_LEVEL_CACHE_SIZE)
     if not limit:
         return measure()
-    key = _key(path, profile)
+    song = smart_fade_store.for_path(path)
+    if song is None:
+        return _remember(_cache, _key(path, profile), measure, limit)
+    return _persisted(_cache, (song.digest, profile), song, profile, measure, limit)
+
+
+def audio_key(audio):
+    """Identify the exact decoded samples, including the edges seen by the detector."""
+    return (audio.dtype.str, audio.shape, hashlib.blake2b(audio.data, digest_size=16).digest())
+
+
+def remember_voice(window, detector, measure, *, path=None, revision=None):
+    limit = max(0, config.SMART_FADE_LEVEL_CACHE_SIZE)
+    if not limit:
+        return measure()
+    key = (window, detector, revision)
+    song = smart_fade_store.for_path(path) if path is not None and revision is not None else None
+    if song is None:
+        return _remember(_voice_cache, key, measure, limit)
+    dtype, shape, digest = window
+    profile = (f'voice_{detector.__name__}', dtype, shape, digest.hex(), revision)
+    return _persisted(_voice_cache, key, song, profile, measure, limit)
+
+
+def _persisted(cache, key, song, profile, measure, limit):
+    profile = smart_fade_store.profile_key(profile)
+
+    def read_or_measure():
+        found = song.read(profile)
+        return measure() if found is None else found
+
+    value = _remember(cache, key, read_or_measure, limit)
+    song.record(profile, value)
+    return value
+
+
+def _remember(cache, key, measure, limit):
     with _lock:
-        future = _cache.get(key)
+        future = cache.get(key)
         owner = future is None
         if owner:
             future = Future()
-            _cache[key] = future
+            cache[key] = future
         else:
-            _cache.move_to_end(key)
+            cache.move_to_end(key)
     if owner:
         try:
             future.set_result(measure())
         except BaseException as exc:
             future.set_exception(exc)
             with _lock:
-                if _cache.get(key) is future:
-                    del _cache[key]
+                if cache.get(key) is future:
+                    del cache[key]
             raise
         with _lock:
-            for previous in list(_cache):
-                if len(_cache) <= limit:
+            for previous in list(cache):
+                if len(cache) <= limit:
                     break
-                if _cache[previous].done():
-                    del _cache[previous]
+                if cache[previous].done():
+                    del cache[previous]
     return dict(future.result())

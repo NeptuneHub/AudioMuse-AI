@@ -45,6 +45,19 @@ def test_profiles_are_independent_and_handles_close_for_unicode_paths(tmp_path):
     renamed.unlink()
 
 
+def test_other_song_measurements_do_not_evict_recent_voice_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache.config, 'SMART_FADE_LEVEL_CACHE_SIZE', 1)
+    path = tmp_path / 'song.wav'
+    path.write_bytes(b'audio')
+    window = cache.audio_key(np.zeros(16, dtype=np.float32))
+    voice = {'spans': ((0.0, 0.1),)}
+
+    assert cache.remember_voice(window, 'singing', lambda: voice) == voice
+    cache.remember(path, 'levels', lambda: {'gain': 1.0})
+    cache.remember(path, 'cues', lambda: {'at': 0.1})
+    assert cache.remember_voice(window, 'singing', lambda: pytest.fail('voice was evicted')) == voice
+
+
 def test_zero_disables_reuse(tmp_path, monkeypatch):
     monkeypatch.setattr(cache.config, 'SMART_FADE_LEVEL_CACHE_SIZE', 0)
     path = tmp_path / 'song.audio'

@@ -343,7 +343,7 @@ def _rhythm(path, audio, start, seconds, span=None, analysis=None):
             downbeats[(downbeats >= start) & (downbeats < end)] - start,
             span,
         ), source='stored_casm')
-    profile = ('legacy_rhythm', round(float(start), 3), round(float(seconds), 3))
+    profile = ('legacy_rhythm', float(start), float(seconds))
     found = smart_fade_cache.remember(path, profile, lambda: _events(audio))
     return dict(smart_fade_beats.rhythm(found['beats'], found['downbeats'], span), source='legacy_peaks')
 
@@ -380,23 +380,43 @@ def _medians(magnitude, kernel=HPSS_KERNEL, threads=None):
 
 
 def _line_medians(lines, kernel=HPSS_KERNEL):
-    from scipy.ndimage import median_filter
+    from numba import config as jit_config
 
+    from .smart_fade_dsp import sliding_medians
+
+    if jit_config.DISABLE_JIT:
+        from scipy.ndimage import median_filter
+
+        return np.ascontiguousarray(median_filter(lines, size=(1, kernel), mode='reflect'))
     half = kernel // 2
-    padded = np.pad(lines, ((0, 0), (half, half)), mode='symmetric')
-    joined = median_filter(padded.ravel(), size=kernel, mode='reflect')
-    return np.ascontiguousarray(joined.reshape(padded.shape)[:, half:half + lines.shape[1]])
+    padded = np.pad(lines, ((0, 0), (half, kernel - half - 1)), mode='symmetric')
+    return sliding_medians(np.ascontiguousarray(padded), kernel)
 
 
 def _hpss(audio):
     import librosa
 
     magnitude, phase = librosa.magphase(librosa.stft(audio))
-    harmonic = _line_medians(magnitude)
-    percussive = np.ascontiguousarray(_line_medians(np.ascontiguousarray(magnitude.T)).T)
-    masks = (librosa.util.softmask(harmonic, percussive, power=2.0, split_zeros=True),
-             librosa.util.softmask(percussive, harmonic, power=2.0, split_zeros=True))
-    return [librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1]) for mask in masks]
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='smart-fade-median') as pool:
+        across_time = pool.submit(_line_medians, magnitude)
+        percussive = np.ascontiguousarray(_line_medians(np.ascontiguousarray(magnitude.T)).T)
+        harmonic = across_time.result()
+
+    # Both soft masks use the same scale and squared denominator.
+    scale = np.maximum(harmonic, percussive)
+    silent = scale < np.finfo(scale.dtype).tiny
+    scale[silent] = 1.0
+    np.divide(harmonic, scale, out=harmonic)
+    np.divide(percussive, scale, out=percussive)
+    np.square(harmonic, out=harmonic)
+    np.square(percussive, out=percussive)
+    denom = harmonic + percussive
+    audible = ~silent
+    for mask in (harmonic, percussive):
+        np.divide(mask, denom, out=mask, where=audible)
+        mask[silent] = 0.5
+    return [librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1])
+            for mask in (harmonic, percussive)]
 
 
 def drum_share(audio, start, seconds, sample_rate=RATE):
@@ -585,11 +605,17 @@ def _locked_style(song_out, mix_at, song_in, first_in, overlap, rate):
 def _track_region(path, start, seconds, target, focus, span, analysis=None):
     audio = _region(path, start, seconds)
     part = _part(audio, *focus)
+
+    def drum_measurement():
+        return smart_fade_cache.remember(path, ('drums', start, seconds, focus),
+                                         lambda: {'share': drum_share(part, 0.0, part.size / RATE)})['share']
+
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-side') as side:
-        drums = side.submit(drum_share, part, 0.0, part.size / RATE) if part.size >= RATE else None
-        features = side.submit(smart_fade_cues.features, audio, RATE)
+        drums = side.submit(drum_measurement) if part.size >= RATE else None
+        features = side.submit(smart_fade_cache.remember, path, ('cues', start, seconds),
+                               lambda: {'features': smart_fade_cues.features(audio, RATE)})
         found = _rhythm(path, audio, start, seconds, span, analysis=analysis)
-        heard = features.result()
+        heard = features.result()['features']
         section = _phrase_entry(heard, found['grid'], target) if target is not None else None
         return audio, found, section, _feel(audio, found['tempo'], *focus, drums=drums), heard
 
@@ -609,8 +635,11 @@ def _ending_shape(path, start, seconds, cut):
     from tasks.smart_fade_levels import prepare_song
 
     try:
-        audio, rate = _stereo(path, start, seconds)
-        return smart_fade_cues.ending(audio, rate, prepare_song(path)[1]['loudness'], cut)
+        def measure():
+            audio, rate = _stereo(path, start, seconds)
+            return smart_fade_cues.ending(audio, rate, prepare_song(path)[1]['loudness'], cut)
+
+        return smart_fade_cache.remember(path, ('ending', start, seconds, cut), measure)
     except Exception:
         logger.warning('Smart fade could not read how %s ends; its fade point stays', os.path.basename(path), exc_info=True)
         return {'kind': 'unknown', 'fade_start': None}

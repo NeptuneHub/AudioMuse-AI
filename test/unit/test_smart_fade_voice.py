@@ -83,6 +83,55 @@ def test_continuous_vocals_keep_a_multisecond_overlap_and_a_moderate_incoming_cu
     assert PLAN['mix_seconds'] == 16.0
 
 
+def test_vocal_pause_keeps_the_outgoing_cue_and_waits_for_a_clear_incoming_gap():
+    ending = _inspection(90.0, 40.0, [])
+    starting = _inspection(0.0, 35.0, [(5.0, 8.6), (9.0, 9.7)])
+    plan = dict(PLAN, style='fade', voice={'recovered_in': 1.0, 'recovered_seconds': 2.0})
+    pause = voice._entry_at_pause(ending, starting, plan)
+    assert pause['cue_adjustment'] == 'vocal_pause'
+    assert pause['in_at'] == 9.8 and pause['resume_at'] == 25.8
+    assert pause['mix_at'] == plan['mix_at'] and pause['mix_seconds'] == plan['mix_seconds']
+    assert pause['phrase_cuts'] == 0 and pause['voice']['recovered_seconds'] == 1.0
+    assert voice._entry_at_pause(ending, starting, dict(plan, latest_entry=9.0)) is None
+    assert voice._entry_at_pause(ending, dict(starting, spans=[]), plan) is None
+
+
+def test_vocal_pause_for_a_locked_mix_checks_onsets_at_the_next_whole_bar(monkeypatch):
+    ending = dict(_inspection(90.0, 40.0, []), samples=np.zeros(1))
+    starting = dict(_inspection(0.0, 35.0, [(7.0, 8.6)]), samples=np.zeros(1))
+    plan = dict(PLAN, voice={})
+    monkeypatch.setattr(voice.mix, '_in_step', lambda *args: False)
+    assert voice._entry_at_pause(ending, starting, plan) is None
+    monkeypatch.setattr(voice.mix, '_in_step', lambda *args: True)
+    pause = voice._entry_at_pause(ending, starting, plan)
+    assert pause['in_at'] == 10.0 and pause['resume_at'] == 26.0
+    assert voice._whole_bars(plan, pause)
+
+
+def test_voice_analysis_reuses_only_identical_windows_and_retries_a_failed_detector(monkeypatch):
+    monkeypatch.setattr(voice.config, 'SMART_FADE_LEVEL_CACHE_SIZE', 128)
+    calls = {'sung': 0, 'spoken': 0}
+
+    def sung(audio):
+        calls['sung'] += 1
+        return [(0.0, 0.5)]
+
+    def spoken(audio):
+        calls['spoken'] += 1
+        if calls['spoken'] == 1:
+            raise RuntimeError('detector failure')
+        return [(0.6, 0.8)]
+
+    monkeypatch.setattr(voice, 'sung_spans', sung)
+    monkeypatch.setattr(voice, 'spoken_spans', spoken)
+    audio = np.zeros(16000, dtype=np.float32)
+    assert voice.voiced_spans(audio) == [(0.0, 0.5)]
+    assert voice.voiced_spans(audio.copy()) == [(0.0, 0.5), (0.6, 0.8)]
+    assert calls == {'sung': 1, 'spoken': 2}
+    voice.voiced_spans(audio[1:])
+    assert calls == {'sung': 2, 'spoken': 3}
+
+
 def test_a_terminal_cue_leaves_a_small_audible_tail_without_discarding_ten_seconds(monkeypatch):
     _inspect_pair(monkeypatch)
     late = dict(PLAN, mix_at=130.0, mix_seconds=10.0, swap_at=135.0)
@@ -704,7 +753,7 @@ def test_real_audio_inspection_measures_energy_and_clips_detector_padding(tmp_pa
     path = str(tmp_path / 'tone.wav')
     t = np.arange(3 * voice.VAD_RATE) / voice.VAD_RATE
     soundfile.write(path, 0.2 * np.sin(2 * np.pi * 440.0 * t), voice.VAD_RATE)
-    monkeypatch.setattr(voice, 'voiced_spans', lambda audio: [(-0.2, 5.0)])
+    monkeypatch.setattr(voice, 'voiced_spans', lambda audio, path=None: [(-0.2, 5.0)])
     heard = voice._heard(path, 1.0, None)
     assert heard['spans'] == [(0.0, 2.0)] and heard['at'] == 1.0
     assert np.isfinite(heard['loudness']).all() and len(heard['loudness']) > 10

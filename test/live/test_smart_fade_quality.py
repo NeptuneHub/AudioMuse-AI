@@ -24,6 +24,7 @@ Main Features:
   JSON), _RECORD, _REPORT, _SEEDS (6), _SIMILAR (5), _GENRES (a comma list to
   record only those), _SEED_SALT (repeatable seed ordering), _REQUIRED_TYPES
   (a comma list of transition types that must be measured on both versions),
+  _MAX_SEEDS (optional total cap across genres), _DIAGNOSTICS (candidate server log),
   _VAD_MODEL (Silero ONNX, default model/silero_vad.onnx)
 * the candidate keeps the baseline's answer keys, no internal key leaks, every
   answer passes contract_problems, and no link the baseline mixed fails
@@ -58,6 +59,8 @@ BASELINE = os.environ.get('AUDIOMUSE_LIVE_BASELINE', '')
 RECORD = os.environ.get('AUDIOMUSE_LIVE_RECORD', '') == '1'
 REPORT = os.environ.get('AUDIOMUSE_LIVE_REPORT', '')
 SEEDS = int(os.environ.get('AUDIOMUSE_LIVE_SEEDS', '6'))
+MAX_SEEDS = int(os.environ.get('AUDIOMUSE_LIVE_MAX_SEEDS', '0'))
+DIAGNOSTICS = os.environ.get('AUDIOMUSE_LIVE_DIAGNOSTICS', '')
 SIMILAR = int(os.environ.get('AUDIOMUSE_LIVE_SIMILAR', '5'))
 SEED_SALT = os.environ.get('AUDIOMUSE_LIVE_SEED_SALT', '')
 ONLY_GENRES = {name.strip() for name in os.environ.get('AUDIOMUSE_LIVE_GENRES', '').split(',') if name.strip()}
@@ -201,28 +204,34 @@ def _record(session):
         seeds = _seeds(conn)
         chains = []
         used = set()
-        for genre in sorted(seeds, key=str.lower):
-            if ONLY_GENRES and genre not in ONLY_GENRES:
-                continue
-            kept = 0
-            artists = set()
-            for seed, artist in seeds[genre]:
-                if seed in used or (artist and artist in artists):
-                    continue
-                chain = _chain(session, conn, seed, used)
-                if chain is None:
-                    continue
-                for link in chain['links']:
-                    link['baseline'] = _transition(session, link)
-                if not any(link['baseline']['status'] == 200 for link in chain['links']):
-                    continue
-                chains.append(dict(genre=genre, seed=seed, **chain))
-                used.update(str(song['item_id']) for song in chain['songs'])
-                artists.add(artist)
-                kept += 1
-                _say(f'recorded {genre} {kept}/{SEEDS}: {len(chain["links"])} links')
-                if kept == SEEDS:
+        pending = {genre: iter(seeds[genre]) for genre in sorted(seeds, key=str.lower)
+                   if not ONLY_GENRES or genre in ONLY_GENRES}
+        kept = dict.fromkeys(pending, 0)
+        artists = {genre: set() for genre in pending}
+        while pending and (not MAX_SEEDS or len(chains) < MAX_SEEDS):
+            for genre, choices in list(pending.items()):
+                if MAX_SEEDS and len(chains) == MAX_SEEDS:
                     break
+                for seed, artist in choices:
+                    if seed in used or (artist and artist in artists[genre]):
+                        continue
+                    chain = _chain(session, conn, seed, used)
+                    if chain is None:
+                        continue
+                    for link in chain['links']:
+                        link['baseline'] = _transition(session, link)
+                    if not any(link['baseline']['status'] == 200 for link in chain['links']):
+                        continue
+                    chains.append(dict(genre=genre, seed=seed, **chain))
+                    used.update(str(song['item_id']) for song in chain['songs'])
+                    artists[genre].add(artist)
+                    kept[genre] += 1
+                    _say(f'recorded {genre} {kept[genre]}/{SEEDS}: {len(chain["links"])} links')
+                    if kept[genre] == SEEDS:
+                        del pending[genre]
+                    break
+                else:
+                    del pending[genre]
     finally:
         conn.close()
     return {'recorded_at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'seeds': SEEDS, 'seed_salt': SEED_SALT,
@@ -297,6 +306,7 @@ def _measured(session, chain, vad):
         link['candidate'] = _transition(session, link)
     for number, link in enumerate(chain['links']):
         row = {'genre': chain['genre'], 'chain': chain['seed'], 'link': number, 'from_id': link['from_id'],
+               'out': link['out'], 'in': link['in'],
                'to_id': link['to_id'], 'status': {side: link[side]['status'] for side in ('baseline', 'candidate')},
                'compute_ms': {side: _compute_ms(link[side]) for side in ('baseline', 'candidate')},
                'problems': [], 'shape': []}
@@ -311,9 +321,11 @@ def _measured(session, chain, vad):
                 for side, answer in (('baseline', baseline), ('candidate', candidate)):
                     if answer is None or quality.contract_problems(answer):
                         continue
-                    measures = quality.measure(quality.render(answer, *pieces), vad)
+                    diagnostics = {}
+                    measures = quality.measure(quality.render(answer, *pieces), vad, diagnostics=diagnostics)
                     row[side] = {'type': answer['type'], 'duration': answer['duration'], 'measures': measures,
-                                 'badness': quality.badness(measures)}
+                                 'badness': quality.badness(measures), 'entry_seconds': answer['to']['start'],
+                                 **diagnostics}
         rows.append(row)
     return rows
 
@@ -384,8 +396,44 @@ def _report(rows):
         'baseline_types': _grouped(pairs, lambda row: row['baseline']['type']),
         'type_changes': _type_changes(pairs),
         'speed': _speed(rows),
+        'regressions': [_regression(row) for row in pairs if row['candidate']['badness'] > row['baseline']['badness']],
         'rows': rows,
     }
+
+
+def _regression(row):
+    before, after = row['baseline'], row['candidate']
+    regression = {key: row.get(key) for key in ('genre', 'from_id', 'to_id', 'out', 'in')}
+    regression['change'] = round(after['badness'] - before['badness'], 4)
+    for side, result in (('baseline', before), ('candidate', after)):
+        regression[side] = {key: result[key] for key in ('entry_seconds', 'vocal_cuts') if key in result}
+    if 'detector' in row:
+        regression['detector'] = row['detector']
+    return regression
+
+
+def _add_detector_evidence(rows, path):
+    found = {}
+    with open(path, encoding='utf-8') as handle:
+        for line in handle:
+            _, marker, payload = line.partition('Smart fade transition diagnostics: ')
+            if not marker:
+                continue
+            data = json.loads(payload)
+            if 'link' in data:
+                found[tuple(data['link'])] = data.get('planner', {})
+    for row in rows:
+        cuts = row.get('candidate', {}).get('vocal_cuts', {})
+        details = found.get(tuple(row[key] for key in ('from_id', 'to_id', 'out', 'in')), {})
+        spans = details.get('voice_spans', {})
+        if cuts:
+            row['detector'] = {
+                deck: None if spans.get(deck) is None else any(
+                    begin <= cut['source_seconds'] < end for begin, end in spans[deck])
+                for deck, cut in cuts.items()
+            }
+        if 'beat_clash_s' in details:
+            row['estimated_beat_clash_s'] = details['beat_clash_s']
 
 
 def _type_changes(pairs):
@@ -431,6 +479,8 @@ def test_smart_fade_transitions_beat_the_baseline():
     for number, chain in enumerate(baseline['chains'], 1):
         rows += _measured(session, chain, vad)
         _say(f'measured chain {number}/{len(baseline["chains"])} ({chain["genre"]})')
+    if DIAGNOSTICS:
+        _add_detector_evidence(rows, DIAGNOSTICS)
     report = _report(rows)
     report['baseline_digest'] = hashlib.sha256(json.dumps(baseline['chains'], sort_keys=True).encode()).hexdigest()[:16]
     if REPORT:

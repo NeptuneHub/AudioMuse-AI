@@ -915,7 +915,7 @@ def test_transition_answer_keeps_the_main_info_keys_and_logs_the_planner_diagnos
     monkeypatch.setattr(config, 'SMART_FADE_DJUSTIFY', djustify)
     monkeypatch.setattr(app_server_context, 'resolve_input_item_ids', lambda ids: {})
     monkeypatch.setattr(commons, 'fetch_track_metadata_map', lambda ids: {item_id: {} for item_id in ids})
-    profiles = {'42': {'seconds': 210}, '43': {'seconds': 230}}
+    profiles = {'fp_42': {'seconds': 210}, 'fp_43': {'seconds': 230}}
     diagnostics = {'beat_source': ['stored_casm', 'stored_casm'], 'mix_quality': {'peak': 0.9},
                    'planner': {'compared': 2, 'ai': 'disabled', 'cue_adjustment': 'vocal_cue'}}
 
@@ -1097,7 +1097,7 @@ def test_transition_downloads_in_parallel_with_separate_request_contexts(client,
         with open(path, 'wb') as handle:
             handle.write(b'audio')
         seen.append((item_id, path))
-        return path, None
+        return path, item_id, None
 
     monkeypatch.setattr(bp_mod, '_fetch_song', fetch)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
@@ -1118,7 +1118,7 @@ def test_transition_downloads_an_identical_song_once(client, bp_mod, monkeypatch
 
     def fetch(item_id, folder):
         seen.append(item_id)
-        return os.path.join(folder, item_id), None
+        return os.path.join(folder, item_id), item_id, None
 
     monkeypatch.setattr(bp_mod, '_fetch_song', fetch)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
@@ -1144,7 +1144,7 @@ def test_transition_plans_one_request_with_the_switches_it_sends_and_refuses_an_
 
     def fetch(item_id, folder):
         seen.append(item_id)
-        return os.path.join(folder, item_id), None
+        return os.path.join(folder, item_id), item_id, None
 
     monkeypatch.setattr(bp_mod, '_fetch_song', fetch)
     monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
