@@ -16,12 +16,35 @@ Main Features:
 * A large ending margin yields a few seconds when the requested ending remains energetic.
 """
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import soundfile
 
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_voice as voice
+
+
+def test_shared_musicnn_spectrum_preserves_patch_boundaries():
+    import onnxruntime as ort
+
+    from tasks.smart_fade_cache import _digest
+    from tasks.smart_fade_musicnn import EMBEDDING_SHA256, SharedSpectralEmbedding
+
+    path = Path(__file__).parents[2] / 'model' / 'musicnn_embedding.onnx'
+    if not path.is_file() or _digest(path).hex() != EMBEDDING_SHA256:
+        pytest.skip('Packaged MusiCNN embedding is unavailable')
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    original = ort.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
+    shared = SharedSpectralEmbedding(str(path), options)
+    mel = np.random.default_rng(42).uniform(0, 3, size=(790, 96)).astype(np.float32)
+    starts = np.array([0, 31, 347, 511, len(mel) - voice.PATCH_FRAMES])
+    patches = np.stack([mel[at:at + voice.PATCH_FRAMES] for at in starts])
+    direct = original.run([voice.EMBEDDING_OUTPUT], {voice.EMBEDDING_INPUT: patches})[0]
+    np.testing.assert_allclose(shared.embed(shared.spectrum(mel), starts, patches), direct, rtol=2e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize('silent_intro', [0.0, 3.0])
@@ -35,7 +58,7 @@ def test_real_audio_keeps_a_gradual_overlap_and_avoids_silent_and_fading_edges(t
     incoming[t < silent_intro] = 0.0
     for path, audio in zip(paths, (out, incoming)):
         soundfile.write(path, audio, rate)
-    monkeypatch.setattr(voice, 'voiced_spans', lambda audio: [(0.0, len(audio) / rate)])
+    monkeypatch.setattr(voice, 'voiced_spans', lambda audio, path=None: [(0.0, len(audio) / rate)])
     plan = {'mix_at': 28.0, 'mix_seconds': 10.0, 'in_at': 6.0, 'resume_at': 16.0,
             'style': 'fade', 'swap_at': 33.0, 'beat_seconds': None, 'stretch': 1.0,
             'tempo_from': None, 'tempo_to': None, 'confidence': 'medium'}
@@ -75,7 +98,7 @@ def test_ending_recovery_uses_strong_audio_without_shortening_the_fade_or_releas
     paths = [str(tmp_path / name) for name in ('out.wav', 'in.wav')]
     for path, audio in zip(paths, (ending, incoming)):
         soundfile.write(path, audio, rate)
-    monkeypatch.setattr(voice, 'voiced_spans', lambda audio: [(0.0, len(audio) / rate)])
+    monkeypatch.setattr(voice, 'voiced_spans', lambda audio, path=None: [(0.0, len(audio) / rate)])
     monkeypatch.setattr(voice.config, 'SMART_FADE_END_MARGIN_SECONDS', 10.0)
     plan = {'mix_at': 110.0, 'mix_seconds': 10.0, 'in_at': 8.0, 'resume_at': 18.0,
             'style': 'fade', 'swap_at': 115.0, 'beat_seconds': None, 'stretch': 1.0,

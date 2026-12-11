@@ -15,40 +15,40 @@ Main Features:
 * time_maps: a fade plays both songs as they are; a blend glides from the
   first song's beat to the next song's, lasts the mean of the two parts,
   starts and ends at the plan's seconds and goes on unstretched past them
-* mix_shapes: a fade stays equal power without filters; a beat mix hands the
-  bands over like a DJ's 3-band EQ (next song's highs, its mids, a two-beat
-  equal-power bass swap, then the first song's mids and highs, every move
-  monotonic), the faders only fade the two ends; a rise sweeps a high-pass
-  that is open by the end of the swap
+* mix_shapes keeps a fade equal power and tests the beat mix's monotonic
+  EQ exchange, two-beat bass swap and a filter rise's high-pass sweep
 * swap_point puts the swap on the middle phrase when the next song has bass
   all along, on the first bar where its bass plays when it starts later, on
   the last bar in range when it starts after, the middle on a short mix,
   counted from the first shared downbeat after a pickup
-* song_level: a quiet song is raised only up to PEAK_CEILING, a loud one
-  lowered to TARGET_LUFS, a silent one left at 1; an AAC read as mono
-  measures like the same audio as a stereo WAV; a file that breaks while it
-  is read is measured again from the fallback decode
+* song_level verifies target gain, the peak ceiling and silence. Mono AAC
+  agrees with stereo WAV. The tests cover fallback decoding, parity across
+  channel counts and block sizes, read errors and clean shutdown.
 * transition on real files: the answer's keys in order (type ... info), one
   value per point in every list, volumes from 1 and 0 to 0 and 1, speeds that
   integrate to the plan's seconds, filters only for a beat mix; a louder next
   bass raises the first song's before the swap; a boost over quiet clicks is
   lowered where the sum would peak above the louder song; crossfade_plan is
-  the default crossfade at the fade points, its tempos null
+  the default crossfade at the fade points, its tempos null; a fitted render
+  hands back the fader pair it did not keep (other_volume, for the judge)
 * percussion_mix: equal-power faders, one kick at a time (amplitude
   crossover, correlated kicks) and a hats exchange one side at a time,
   executable on real files; over clashing voices the ending song's highs stay
   until the next song's are back
-* unlocked pairs: a drumless part gets the EQ blend (both parts' drum share
-  measured at once), a louder next song the filter rise, overlapping voices the vocal handoff, else the crossfade; all
-  at native speed, equal-power faders and one bass swap for the first two;
-  into a much quieter intro the louder ending song still fades
+* Unlocked pairs test EQ blend, filter rise, vocal handoff and plain fade at
+  native speed, including a much quieter intro.
+* Vocal competition uses the rendered deck levels within detected windows.
+* The EQ filters runs of equal coefficients at once, as the block-by-block
+  cascade does; one request's renders share each deck's analysis.
 """
 
 import numpy as np
 import pytest
 import soundfile
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import threading
+import time
 
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_mix as mix
@@ -298,6 +298,63 @@ def test_each_shelf_cuts_its_own_band_and_leaves_the_other_end_alone():
     assert response_db(levels._high_shelf(mix.RATE, 0.0), 8000.0) == pytest.approx(0.0, abs=1e-6)
 
 
+def test_the_eq_filters_runs_of_equal_coefficients_like_the_block_by_block_cascade(monkeypatch):
+    from scipy import signal
+
+    rate = mix.RATE
+    t = np.arange(-int(0.5 * rate), int(6.0 * rate)) / rate
+    points = np.linspace(0.0, 6.0, 61)
+    rng = np.random.default_rng(5)
+    sa, sb = (0.2 * rng.standard_normal((2, t.size)).astype(np.float32) for _ in range(2))
+    for style in ('blend', 'rise', 'eq_blend', 'filter_rise', 'percussion_mix'):
+        eq = levels.mix_shapes(style, 6.0, 3.0, 0.5, points)['eq']
+        outgoing = [(eq['from_bass_db'], levels._low_shelf), (eq['from_mid_db'], levels._mid_peak), (eq['from_high_db'], levels._high_shelf)]
+        low = (eq['to_highpass_hz'], levels._high_pass) if eq['to_highpass_hz'] is not None else (eq['to_bass_db'], levels._low_shelf)
+        incoming = [low, (eq['to_mid_db'], levels._mid_peak), (eq['to_high_db'], levels._high_shelf)]
+        for audio, sections, got in zip((sa, sb), (outgoing, incoming), levels._through(eq, sa, sb, t, points)):
+            expected = np.empty_like(audio)
+            states = [np.zeros((2, 2)) for _ in sections]
+            for start in range(0, t.size, levels.FILTER_BLOCK):
+                chunk = audio[:, start:start + levels.FILTER_BLOCK]
+                for n, (curve, design) in enumerate(sections):
+                    value = 0.0 if curve is None else float(np.interp(t[start], points, curve))
+                    chunk, states[n] = signal.lfilter(*design(rate, value), chunk, axis=1, zi=states[n])
+                expected[:, start:start + levels.FILTER_BLOCK] = chunk
+            assert got.dtype == audio.dtype and np.allclose(got, expected, rtol=0.0, atol=1e-6)
+    calls = []
+    lfilter = signal.lfilter
+    monkeypatch.setattr(signal, 'lfilter', lambda *args, **kwargs: calls.append(1) or lfilter(*args, **kwargs))
+    flat = {key: None for key in ('from_bass_db', 'from_mid_db', 'from_high_db', 'to_bass_db', 'to_mid_db', 'to_high_db', 'to_highpass_hz')}
+    levels._through(flat, sa, sb, t, points)
+    assert len(calls) == 6
+
+
+def test_the_renders_of_one_request_share_each_decks_analysis():
+    calls = []
+
+    def measure(audio):
+        calls.append(float(audio[0]))
+        return np.full(3, float(audio[0]))
+
+    deck, other = np.ones(64, dtype=np.float32), np.zeros(64, dtype=np.float32)
+
+    @levels.sharing_decks
+    def request():
+        first = levels._per_deck('level', deck, measure)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            again = [pool.submit(copy_context().run, levels._per_deck, 'level', deck.copy(), measure) for _ in range(2)]
+        levels._per_deck('level', other, measure)
+        levels._per_deck('other', deck, measure)
+        levels._per_deck('level', deck, measure, 'setting')
+        return first, [future.result() for future in again]
+
+    first, again = request()
+    assert all(value is first for value in again) and not first.flags.writeable
+    assert calls == [1.0, 0.0, 1.0, 1.0]
+    levels._per_deck('level', deck, measure)
+    assert calls == [1.0, 0.0, 1.0, 1.0, 1.0]
+
+
 def test_the_bass_swap_lands_on_the_bar_nearest_the_middle_where_the_next_song_has_bass():
     beats = np.arange(33) * 0.5
     points = np.linspace(0.0, 16.0, 161)
@@ -332,6 +389,55 @@ def test_a_file_that_breaks_while_it_is_measured_is_measured_from_the_fallback_d
     assert level['loudness'] == pytest.approx(whole({'path': path, 'mono': None})['loudness'], abs=0.05)
 
 
+def _whole_signal_level(audio, rate):
+    from scipy.signal import lfilter
+
+    filtered = audio
+    for b, a in mix.k_filters(rate):
+        filtered, _state = lfilter(b, a, filtered, axis=0, zi=np.zeros((2, audio.shape[1])))
+    energy = np.square(filtered, dtype=np.float64).sum(axis=1)
+    hop = int(round(mix.STEP_SECONDS * rate))
+    power = energy[:energy.size // hop * hop].reshape(-1, hop).sum(axis=1) / hop
+    return mix._integrated((power[:-3] + power[1:-2] + power[2:-1] + power[3:]) / 4.0), float(np.abs(audio).max())
+
+
+@pytest.mark.parametrize('channels, ahead', [(1, 16), (2, 16), (2, 3), (3, 16), (8, 16)])
+def test_reading_ahead_with_a_channel_per_row_gives_the_whole_signal_numbers(tmp_path, monkeypatch, channels, ahead):
+    monkeypatch.setattr(levels, 'AHEAD_BLOCKS', ahead)
+    audio = (0.2 * np.random.default_rng(channels).standard_normal((int(5.3 * mix.RATE), channels))).astype(np.float32)
+    audio[:500] = -0.0
+    path = str(tmp_path / 'song.wav')
+    soundfile.write(path, audio, mix.RATE, subtype='FLOAT')
+    level = levels.song_level({'path': path, 'mono': None})
+    loudness, peak = _whole_signal_level(audio, mix.RATE)
+    assert level['loudness'] == loudness and level['peak'] == peak and level['seconds'] == audio.shape[0] / mix.RATE
+
+
+def test_a_stopped_measure_waits_for_the_read_in_flight_and_a_read_error_reaches_it(monkeypatch):
+    reads = {'running': 0, 'done': 0}
+
+    def slow():
+        for n in range(10):
+            reads['running'] += 1
+            time.sleep(0.05)
+            reads['running'] -= 1
+            reads['done'] += 1
+            yield np.full((4, 2), n, dtype=np.float32)
+
+    monkeypatch.setattr(levels, 'AHEAD_BLOCKS', 3)
+    ahead = levels._read_ahead(slow())
+    assert next(ahead)[:, 0].tolist() == [0] * 4 + [1] * 4 + [2] * 4
+    ahead.close()
+    assert reads == {'running': 0, 'done': 6}
+
+    def broken():
+        yield np.zeros((4, 2), dtype=np.float32)
+        raise soundfile.LibsndfileError(2, prefix='Error : ')
+
+    with pytest.raises(soundfile.LibsndfileError):
+        list(levels._read_ahead(broken()))
+
+
 def test_each_song_gets_the_gain_that_brings_it_to_the_target_without_passing_the_peak_ceiling(tmp_path):
     t = np.arange(int(20.0 * mix.RATE)) / mix.RATE
     noise = np.clip(0.15 * np.random.default_rng(5).standard_normal(t.size), -0.95, 0.95).astype(np.float32)
@@ -354,8 +460,9 @@ def _assert_executable(plan, answer):
     assert list(answer) == ['type', 'start', 'duration', 'middle', 'step', 'filters', 'from', 'to', 'info']
     assert list(answer['from']) == ['gain', 'speed', 'volume', 'high_db', 'mid_db', 'bass_db']
     assert list(answer['to']) == ['gain', 'start', 'speed', 'volume', 'high_db', 'mid_db', 'bass_db', 'highpass_hz', 'continue_from']
-    assert list(answer['info']) == ['tempo_from', 'tempo_to', 'confidence', 'loudness_from', 'loudness_to',
-                                   *[key for key in ('beat_rejection', 'selection_reason', 'beat_source') if key in plan]]
+    assert [key for key in answer['info'] if key != 'other_volume'] == [
+        'tempo_from', 'tempo_to', 'confidence', 'loudness_from', 'loudness_to',
+        *[key for key in ('beat_rejection', 'selection_reason', 'beat_source') if key in plan]]
     assert answer['info'].get('beat_source') == plan.get('beat_source')
     assert list(answer['filters'].items()) == [('high_hz', levels.HIGH_HZ), ('mid_hz', levels.MID_HZ), ('mid_q', levels.MID_Q), ('bass_hz', levels.BASS_HZ)]
     current, upcoming = answer['from'], answer['to']
@@ -377,14 +484,26 @@ def _assert_executable(plan, answer):
     assert answer['info']['tempo_from'] == plan['tempo_from'] and answer['info']['confidence'] == plan['confidence']
 
 
-def test_a_percussion_mix_plays_executable_curves_on_the_original_audio(tmp_path):
+def test_a_percussion_mix_plays_executable_curves_on_the_original_audio(tmp_path, monkeypatch):
     outgoing = _write(tmp_path / 'out.wav', _click_audio(120, 24.0))
     incoming = _write(tmp_path / 'in.wav', _click_audio(124, 24.0))
     plan = dict(mix._handoff('percussion_mix', 3.0, 1.0, 10.0, 120 / 124, 0.5),
                 tempo_from=120, tempo_to=124, confidence='high', beat_rejection='beat_tracking',
                 selection_reason='percussion_mix')
-    plan = voice._assessed(plan, {'at': 0.0, 'spans': [(5.5, 8.0)]},
-                           {'at': 0.0, 'spans': [(0.0, 20.0)]})
+    heard = ({'at': 0.0, 'seconds': 24.0, 'spans': [(5.5, 8.0)]},
+             {'at': 0.0, 'seconds': 24.0, 'spans': [(0.0, 20.0)]})
+    plan = voice._assessed(dict(plan, voice_spans=voice._song_spans(*heard)), *heard)
+    fit_blocks = levels.fit_blocks
+
+    def inspect(played, dry, start, seconds, *args):
+        finish = start + round(seconds * mix.RATE)
+        assert not played[1][:start - round(levels.WARM_SECONDS * mix.RATE)].any()
+        assert not played[0][finish:].any()
+        assert dry[1][:start - round(levels.WARM_SECONDS * mix.RATE)].any()
+        assert dry[0][finish:].any()
+        return fit_blocks(played, dry, start, seconds, *args)
+
+    monkeypatch.setattr(levels, 'fit_blocks', inspect)
 
     answer = levels.transition(outgoing, incoming, plan, assess=True)
 
@@ -396,14 +515,31 @@ def test_a_percussion_mix_plays_executable_curves_on_the_original_audio(tmp_path
     _assert_executable(plan, answer)
     assert quality['level_dip_db'] > 0
     assert 0.0 <= advice['deepest_dip_at_s'] <= answer['duration']
+    assert set(advice['penalties']) == {'hole_db', 'jump_db', 'thin_db', 'silent_s', 'bass_overlap_s',
+                                        'beat_clash_s', 'both_prominent_s', 'voice_cuts'}
+    assert all(value >= 0.0 for value in advice['penalties'].values())
     window, = advice['vocal_overlap_windows_s']
     _, _, lead, _, _ = levels.time_maps(plan)
     assert lead(window[0]) == pytest.approx(5.5, abs=0.07)
     assert lead(window[1]) == pytest.approx(8.0, abs=0.07)
 
 
+def test_vocal_competition_uses_rendered_deck_levels(monkeypatch):
+    monkeypatch.setattr(levels, '_block_energy', lambda deck, *_: deck)
+    points = np.arange(5, dtype=float)
+    reference = np.zeros(5)
+    outgoing = np.array([1.0, 1.0, 0.5, 0.003, 0.0])
+    incoming = np.array([0.0, 0.003, 0.5, 1.0, 1.0])
+
+    duration, windows = levels._vocal_mix([(0.0, 4.0)], points, reference, outgoing, incoming, 0)
+
+    assert duration == 1.0
+    assert windows == [[1.5, 2.5]]
+
+
 def test_beatless_crossfade_catches_a_late_energy_dip_without_changing_cues(tmp_path, monkeypatch):
     monkeypatch.setattr(levels, 'unlocked_style', lambda *args: 'fade')
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (fall, rise, 0.0))
     clock = np.arange(20 * mix.RATE) / mix.RATE
     out = 0.29 * np.sin(2 * np.pi * 220 * clock) * np.where((clock > 7) & (clock < 10), 1.0, 0.10)
     inc = 0.27 * np.sin(2 * np.pi * 330 * clock) * np.where((clock > 8) & (clock < 12), 1.0, 0.10)
@@ -416,6 +552,28 @@ def test_beatless_crossfade_catches_a_late_energy_dip_without_changing_cues(tmp_
     assert tuned['from']['volume'][50] > old['from']['volume'][50]
     assert tuned['to']['volume'][50] > old['to']['volume'][50]
     assert tuned['from']['bass_db'] == old['from']['bass_db'] == [0.0] * 101
+
+
+def test_a_fitted_render_hands_back_the_fader_pair_it_did_not_keep(tmp_path, monkeypatch):
+    t = np.arange(int(40.0 * mix.RATE)) / mix.RATE
+    song_out = _write(tmp_path / 'a.wav', _click_audio(120, 40.0) + (0.2 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32))
+    song_in = _write(tmp_path / 'b.wav', _click_audio(150, 40.0) + (0.2 * np.sin(2 * np.pi * 330.0 * t)).astype(np.float32))
+    monkeypatch.setattr(levels, 'unlocked_style', lambda *args: 'fade')
+    plan = dict(levels.crossfade_plan(song_out, 30.0, song_in, 5.0), beat_rejection='tempo_gap')
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (fall, rise, 0.0))
+    plain = levels.transition(song_out, song_in, plan)
+    assert 'other_volume' not in plain['info']
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (np.sqrt(fall), np.sqrt(rise), 0.0))
+    kept = {}
+    for costs in ((0.0, 1.0), (1.0, 0.0)):
+        monkeypatch.setattr(levels, '_fit_score', lambda *args, costs=costs: (np.array(costs), None))
+        kept[costs] = levels.transition(song_out, song_in, plan)
+    fitted, chosen_plain = kept[(0.0, 1.0)], kept[(1.0, 0.0)]
+    _assert_executable(plan, fitted)
+    assert fitted['from']['volume'] != plain['from']['volume']
+    assert fitted['info']['other_volume'] == {'from': plain['from']['volume'], 'to': plain['to']['volume']}
+    assert chosen_plain['from']['volume'] == plain['from']['volume'] and chosen_plain['to']['volume'] == plain['to']['volume']
+    assert chosen_plain['info']['other_volume'] == {'from': fitted['from']['volume'], 'to': fitted['to']['volume']}
 
 
 def test_unlocked_pairs_get_the_transition_their_parts_allow():
@@ -448,6 +606,24 @@ def test_both_parts_drum_shares_are_measured_at_once(monkeypatch):
     monkeypatch.setattr(mix, 'drum_share', share)
     with mix.switched_on({'eq_blend'}):
         assert levels.unlocked_style({}, np.full(10, 0.9), np.full(10, 0.05), 1.0, 1.0) == 'eq_blend'
+
+
+def test_a_request_measures_each_parts_drum_share_once(monkeypatch):
+    measured = []
+
+    def share(part, start, seconds, sample_rate=mix.RATE):
+        measured.append(float(part[0]))
+        return float(part[0])
+
+    monkeypatch.setattr(mix, 'drum_share', share)
+
+    @levels.sharing_decks
+    def request():
+        with mix.switched_on({'eq_blend'}):
+            return [levels.unlocked_style({}, np.full(10, 0.9), np.full(10, 0.05), 1.0, 1.0) for _ in range(2)]
+
+    assert request() == ['eq_blend', 'eq_blend']
+    assert sorted(measured) == [0.05, 0.9]
 
 
 def test_the_eq_blend_and_the_filter_rise_cross_equal_power_and_swap_the_bass_once():
@@ -504,6 +680,7 @@ def test_an_unlocked_crossfade_into_a_much_quieter_intro_hands_over_instead_of_h
     quiet = np.where(t < 25.0, 10.0 ** (-18.0 / 20.0), 1.0).astype(np.float32)
     song_in = _write(tmp_path / 'b.wav', (_click_audio(150, 40.0) + (0.2 * np.sin(2 * np.pi * 330.0 * t)).astype(np.float32)) * quiet)
     monkeypatch.setattr(levels, 'unlocked_style', lambda *args: 'fade')
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (fall, rise, 0.0))
     plan = dict(levels.crossfade_plan(song_out, 30.0, song_in, 5.0), beat_rejection='tempo_gap')
     answer = levels.transition(song_out, song_in, plan)
     _assert_executable(plan, answer)
@@ -573,7 +750,8 @@ def test_each_band_is_fitted_to_the_two_songs_so_a_louder_next_bass_does_not_jum
     assert answer['from']['bass_db'][0] == 0.0 and answer['to']['bass_db'][-1] == 0.0
 
 
-def test_a_boost_is_lowered_wherever_the_sum_would_peak_above_the_louder_song(tmp_path):
+def test_a_boost_is_lowered_wherever_the_sum_would_peak_above_the_louder_song(tmp_path, monkeypatch):
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (fall, rise, 0.0))
     rate = mix.RATE
     audio = np.zeros(int(40.0 * rate), dtype=np.float32)
     burst = (0.9 * np.sin(2 * np.pi * 1000 * np.arange(int(0.006 * rate)) / rate)).astype(np.float32)
@@ -641,7 +819,8 @@ def test_short_audio_can_still_use_executable_positive_crossfades(tmp_path, seco
 
 
 @pytest.mark.parametrize('style', ['fade', 'blend', 'rise'])
-def test_competing_vocals_keep_a_sustained_crossfade_and_gradual_midrange_exchange(tmp_path, style):
+def test_competing_vocals_keep_a_sustained_crossfade_and_gradual_midrange_exchange(tmp_path, monkeypatch, style):
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (fall, rise, 0.0))
     out_path = _write(tmp_path / 'out.wav', _click_audio(120, 20.0))
     in_path = _write(tmp_path / 'in.wav', _click_audio(122, 20.0))
     plan = {'mix_at': 0.0, 'mix_seconds': 10.0, 'in_at': 2.0, 'resume_at': 12.0,
@@ -655,7 +834,8 @@ def test_competing_vocals_keep_a_sustained_crossfade_and_gradual_midrange_exchan
     points = np.linspace(0.0, answer['duration'], len(answer['to']['volume']))
     old, new = np.array(answer['from']['volume']), np.array(answer['to']['volume'])
     assert np.interp(2.0, points, new / np.maximum(old, 1e-9)) < 0.4
-    assert np.sum((old > 0.25) & (new > 0.25)) * answer['step'] >= 6.0
+    total = np.hypot(old, new)
+    assert np.sum((old > 0.25 * total) & (new > 0.25 * total)) * answer['step'] >= 6.0
     phase = np.arctan2(new, old)
     original = np.pi / 2 * points / answer['duration']
     assert np.allclose(phase[points <= 0.4 * answer['duration']], original[points <= 0.4 * answer['duration']], atol=0.001)
@@ -742,3 +922,164 @@ def test_the_bass_swap_rejects_offsets_outside_the_first_bar(first):
     beats = np.arange(17) * 0.5
     with pytest.raises(ValueError, match='Invalid downbeat offset'):
         levels.swap_point(beats, beats, np.ones(beats.size), first=first)
+
+
+def _fit_case(seconds=6.0, dip=None):
+    rate = mix.RATE
+    reach = int(round((levels.ANCHOR_SECONDS + levels.WARM_SECONDS) * rate))
+    clock = (np.arange(reach + int(round((seconds + levels.ANCHOR_SECONDS + levels.WARM_SECONDS) * rate))) - reach) / rate
+    noise = np.random.default_rng(7).standard_normal((2, clock.size)).astype(np.float32) * 0.05
+    out_level = np.where(clock < seconds, 1.0, 0.0)
+    if dip is not None:
+        out_level = np.where((clock > dip[0]) & (clock < dip[1]), 10.0 ** (-20.0 / 20.0), out_level)
+    heard = (noise[0] * out_level, noise[1] * np.where(clock >= 0.0, 1.0, 0.0))
+    blocks = levels.fit_blocks(heard, heard, reach, seconds, (-30.0, -30.0))
+    points = np.linspace(0.0, seconds, int(round(seconds / 0.1)) + 1)
+    share = points / seconds
+    return blocks, points, np.cos(np.pi / 2 * share), np.sin(np.pi / 2 * share)
+
+
+def _flat_peaks(points, level):
+    audio = np.full(int(round(points[-1] * mix.RATE)), level, dtype=np.float32)
+    return levels.fit_peaks(audio, audio, points, mix.RATE)
+
+
+def test_beat_conflicts_require_two_rhythmic_parts_with_offset_transients(monkeypatch):
+    seconds = 6.0
+    step = mix.ONSET_HOP / mix.RATE
+    steady = np.zeros(round(seconds / step))
+    steady[round(0.1 / step)::round(0.5 / step)] = 1.0
+    shifted = np.roll(steady, round(0.12 / step))
+    quiet = np.zeros_like(steady)
+    centers = np.array([2.0, 3.0, 4.0])
+    outgoing, incoming = (np.zeros(round(seconds * mix.RATE)) for _ in range(2))
+    monkeypatch.setattr(mix, '_onsets', lambda audio: next(envelopes))
+
+    for next_deck, expected in ((steady, False), (shifted, True), (quiet, False)):
+        envelopes = iter((steady, next_deck))
+        assert np.all(levels._beat_conflicts((outgoing, incoming), 0, seconds, centers, mix.RATE) == expected)
+
+
+def test_the_vectorized_peak_trim_matches_the_attack_and_release_recursion():
+    peaks = np.random.default_rng(3).uniform(0.2, 1.6, (4, 60))
+    step = 0.1
+    expected = np.minimum(0.0, 20.0 * np.log10(levels.PEAK_CEILING / peaks))
+    for row in expected:
+        for i in range(row.size - 2, -1, -1):
+            row[i] = min(row[i], row[i + 1] + levels.PEAK_ATTACK_DB_PER_SECOND * step)
+        for i in range(1, row.size):
+            row[i] = min(row[i], row[i - 1] + levels.PEAK_RELEASE_DB_PER_SECOND * step)
+    assert np.allclose(levels._peak_trim(peaks, step), 10.0 ** (expected / 20.0), rtol=0.0, atol=1e-12)
+    assert np.allclose(levels._peak_trim(peaks[0], step), 10.0 ** (expected[0] / 20.0), rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize('locked', [False, True])
+def test_rows_under_the_ceiling_skip_the_fine_peak_trim_with_identical_faders(locked):
+    points = np.linspace(0.0, 6.0, 61)
+    rng = np.random.default_rng(5)
+    clock = np.arange(int(6.0 * mix.RATE)) / mix.RATE
+    first = (rng.standard_normal((2, clock.size)) * 0.12 * (1.0 + np.sin(2 * np.pi * 0.4 * clock))).astype(np.float32)
+    second = (rng.standard_normal((2, clock.size)) * 0.1).astype(np.float32)
+    peaks = levels.fit_peaks(first, second, points, mix.RATE, locked)
+    share = points / points[-1]
+    gains = np.array([[0.4], [1.0], [1.6], [2.0]])
+    falls, rises = np.cos(np.pi / 2 * share)[None, :] * gains, np.sin(np.pi / 2 * share)[None, :] * gains
+    skipped = levels._fit_trim(falls, rises, peaks)
+    forced = levels._fit_trim(falls, rises, dict(peaks, coarse=(np.full_like(peaks['coarse'][0], 9.0),) * 2))
+    assert np.array_equal(skipped[0], forced[0]) and np.array_equal(skipped[1], forced[1])
+    assert np.array_equal(skipped[0][0], falls[0]) and not np.array_equal(skipped[0][-1], falls[-1])
+
+
+def _segment_peaks(audio, points):
+    edges = np.round(points * mix.RATE).astype(np.int64)
+    return np.array([np.abs(audio[..., a:b]).max() for a, b in zip(edges[:-1], edges[1:])])
+
+
+def test_the_joint_peak_bound_sits_between_the_sample_peak_and_the_separate_peaks():
+    points = np.linspace(0.0, 2.0, 21)
+    rng = np.random.default_rng(11)
+    size = int(round(2.0 * mix.RATE))
+    first = (rng.standard_normal((2, size)) * 0.2).astype(np.float32)
+    second = (rng.standard_normal((2, size)) * 0.2).astype(np.float32)
+    peaks = levels.fit_peaks(first, second, points, mix.RATE, locked=True)
+    angles = np.linspace(0.0, np.pi / 2.0, levels.FIT_PEAK_ANGLES)
+    fall = np.concatenate([np.cos(angles), [0.3, 1.2, 0.0]])
+    rise = np.concatenate([np.sin(angles), [1.7, 0.4, 0.0]])
+    segments = points.size - 1
+    bound = levels._joint_peak(np.repeat(fall[:, None], segments, axis=1), np.repeat(rise[:, None], segments, axis=1), peaks)
+    for row, (f, r) in enumerate(zip(fall, rise)):
+        exact = _segment_peaks(f * np.abs(first) + r * np.abs(second), points)
+        assert np.all(bound[row] >= exact - 1e-5)
+        assert np.all(bound[row] <= f * peaks['coarse'][0] + r * peaks['coarse'][1] + 1e-5)
+    middle = angles.size // 2
+    assert bound[middle].mean() < 0.9 * (fall[middle] * peaks['coarse'][0] + rise[middle] * peaks['coarse'][1]).mean()
+    assert np.all(bound[-1] == 0.0)
+
+
+def test_the_skip_peaks_cover_each_fader_segment():
+    points = np.linspace(0.0, 1.0, 11)
+    audio = np.random.default_rng(13).uniform(-0.5, 0.5, (2, int(round(mix.RATE)))).astype(np.float32)
+    peaks = levels.fit_peaks(audio, audio[0], points, mix.RATE, locked=True)
+    assert np.all(peaks['coarse'][0] >= _segment_peaks(audio, points))
+    assert np.all(peaks['coarse'][1] >= _segment_peaks(audio[0], points))
+    assert np.all(peaks['coarse'][0] <= np.abs(audio).max())
+
+
+def test_fitted_faders_cost_no_more_than_the_original_and_keep_both_songs_heard():
+    blocks, points, fall, rise = _fit_case(dip=(0.5, 3.5))
+    new_fall, new_rise, cost = levels.fitted_faders(fall, rise, points, blocks, _flat_peaks(points, 0.2))
+    grid = blocks['grid']
+
+    def scored(a, b):
+        return levels._fit_score(blocks, levels._fit_faders(a[None, :], points, grid, 1.0, 0.0),
+                                 levels._fit_faders(b[None, :], points, grid, 0.0, 1.0))
+
+    old_cost, old_heard = (float(value[0]) for value in scored(fall, rise))
+    new_cost, new_heard = (float(value[0]) for value in scored(new_fall, new_rise))
+    assert 0.0 <= cost <= old_cost and abs(new_cost - cost) < 1e-6
+    assert new_heard >= levels.FIT_HEARD_KEEP * old_heard
+    assert new_fall[0] >= 1.0 and new_rise[-1] >= 1.0
+    assert max(new_fall.max(), new_rise.max()) <= levels.FADER_MAX + 1e-9
+    assert new_fall[-1] < 0.05 and new_rise[0] < 0.05
+
+
+def test_fit_paths_hand_over_with_unit_power_and_the_louder_song_leaves_sooner():
+    blocks, points, fall, rise = _fit_case()
+    share = points / points[-1]
+    falls, rises = levels.fit_paths(fall, rise, share, blocks)
+    assert falls.shape == rises.shape == (1 + len(levels.FIT_RATIOS) + len(levels.FIT_MEASURED_POWERS), points.size)
+    assert np.array_equal(falls[0], fall) and np.array_equal(rises[0], rise)
+    assert np.allclose(falls[1:] ** 2 + rises[1:] ** 2, 1.0)
+    assert np.all(np.diff(falls[1:], axis=1) <= 1e-12) and np.all(np.diff(rises[1:], axis=1) >= -1e-12)
+    assert np.allclose(falls[1:, 0], 1.0) and np.allclose(rises[1:, -1], 1.0)
+    middle = points.size // 2
+    louder, quieter = (np.cos(levels._fit_path(ratio, share))[middle] for ratio in (10.0, 0.1))
+    assert louder < np.cos(np.pi / 4) < quieter
+
+
+def test_the_fit_cost_finds_the_hole_a_quiet_stretch_leaves_and_the_original_always_competes():
+    blocks, points, fall, rise = _fit_case(dip=(1.5, 4.5))
+    grid = blocks['grid']
+    lift = 1.0 + 0.6 * np.sin(np.pi * points / points[-1])
+    rows = levels._fit_faders(np.array([fall, fall * lift]), points, grid, 1.0, 0.0), levels._fit_faders(
+        np.array([rise, rise * lift]), points, grid, 0.0, 1.0)
+    plain, boosted = levels.fit_costs(blocks, *rows)
+    assert boosted < plain
+    new_fall, new_rise, _cost = levels.fitted_faders(fall, rise, points, blocks, _flat_peaks(points, 0.9))
+    assert np.all((new_fall + new_rise)[1:-1] * 0.9 <= levels.PEAK_CEILING + 1e-9)
+
+
+def test_a_row_scored_beside_another_costs_what_it_costs_alone():
+    blocks, points, fall, rise = _fit_case(dip=(1.5, 4.5))
+    grid = blocks['grid']
+    lift = 1.0 + 0.6 * np.sin(np.pi * points / points[-1])
+    both = {}
+    costs, _ = levels._fit_score(blocks, levels._fit_faders(np.array([fall, fall * lift]), points, grid, 1.0, 0.0),
+                                 levels._fit_faders(np.array([rise, rise * lift]), points, grid, 0.0, 1.0), both)
+    for row, (out, into) in enumerate(((fall, rise), (fall * lift, rise * lift))):
+        alone = {}
+        cost, _ = levels._fit_score(blocks, levels._fit_faders(out[None, :], points, grid, 1.0, 0.0),
+                                    levels._fit_faders(into[None, :], points, grid, 0.0, 1.0), alone)
+        assert cost[0] == costs[row]
+        assert alone.keys() == both.keys()
+        assert all(np.array_equal(alone[name], both[name][row:row + 1]) for name in alone)

@@ -23,7 +23,9 @@ Main Features:
   Online features query it from Flask, which preloads it at startup.
 * find_nearest_neighbors_by_id / _by_vector, search_tracks_unified, radius walk:
   neighbor queries with f32 re-rank overfetch, artist capping, content
-  de-duplication and optional mood-similarity filtering.
+  de-duplication and optional mood-similarity filtering. A by-id search that
+  de-duplication empties (alternate releases filling the pool) retries once
+  on a wider pool with the same filters.
 * TTL-bounded result caches and a shared thread pool for parallel cell fetches.
 """
 
@@ -1063,39 +1065,32 @@ def _find_nearest_neighbors_by_id_impl(
 
     num_to_query = _compute_num_to_query(n, radius_similarity, eliminate_duplicates, mood_similarity)
 
-    initial_results = _query_and_rerank_neighbors(
-        query_vector, anchor_f32, num_to_query, n, target_item_id, db_conn
-    )
-    if initial_results is None:
-        return []
-
-    if radius_similarity:
-        logger.info(f"Starting Radius Similarity walk for {n} songs...")
-
-        candidate_data = _radius_walk_get_candidates(
-            target_item_id=target_item_id,
-            anchor_vector=query_vector,
-            initial_results=initial_results,
-            db_conn=db_conn,
-            original_song_details=target_song_details,
-            eliminate_duplicates=eliminate_duplicates,
-            mood_similarity=mood_similarity,
+    retry_pool = min(len(ivf_index), max(100, num_to_query + min(3 * num_to_query, 256)))
+    pools = (num_to_query, retry_pool) if retry_pool > num_to_query else (num_to_query,)
+    for pool in pools:
+        initial_results = _query_and_rerank_neighbors(
+            query_vector, anchor_f32, pool, n, target_item_id, db_conn
         )
-
-        final_results = _execute_radius_walk(
-            n=n, candidate_data=candidate_data, eliminate_duplicates=eliminate_duplicates
-        )
-    else:
-        final_results = _finalize_nonradius_neighbors(
-            initial_results,
-            target_item_id,
-            db_conn,
-            target_song_details,
-            mood_similarity,
-            eliminate_duplicates,
-            get_score_data_by_ids,
-        )
-        final_results = final_results[:n]
+        if initial_results is None:
+            return []
+        if radius_similarity:
+            candidate_data = _radius_walk_get_candidates(
+                target_item_id=target_item_id,
+                anchor_vector=query_vector,
+                initial_results=initial_results,
+                db_conn=db_conn,
+                original_song_details=target_song_details,
+                eliminate_duplicates=eliminate_duplicates,
+                mood_similarity=mood_similarity,
+            )
+            final_results = _execute_radius_walk(n=n, candidate_data=candidate_data, eliminate_duplicates=eliminate_duplicates)
+        else:
+            final_results = _finalize_nonradius_neighbors(
+                initial_results, target_item_id, db_conn, target_song_details,
+                mood_similarity, eliminate_duplicates, get_score_data_by_ids,
+            )[:n]
+        if final_results:
+            break
 
     _neighbor_result_cache.put(_result_key, final_results)
     return [dict(r) for r in final_results]

@@ -16,7 +16,8 @@ Main Features:
 * One-character and longer queries pass through to search_tracks_unified verbatim
 * Legacy title/artist params are combined into a single "artist title" query
 * /get_embedding decodes both stored vectors, so the row serializes to JSON
-* /get_score never returns the internal Smart Fade profile column
+* /get_score never returns the internal Smart Fade columns (profile and
+  saved transition measurements)
 """
 
 import sys
@@ -126,7 +127,8 @@ class TestGetEmbeddingDecodesBothVectors:
 class TestGetScoreKeepsItsPublishedColumns:
     def test_the_smart_fade_profile_never_reaches_the_answer(self, ext, client):
         row = {'item_id': 'fp_2abc', 'title': 'Song 1', 'tempo': 120.0,
-               'smart_fade_analysis': {'version': 'v', 'beats': [0.5, 1.0]}}
+               'smart_fade_analysis': {'version': 'v', 'beats': [0.5, 1.0]},
+               'smart_fade_runtime': {'ab': {'version': 1, 'measurements': {}}}}
         cursor = MagicMock()
         cursor.fetchone.return_value = row
         db = MagicMock()

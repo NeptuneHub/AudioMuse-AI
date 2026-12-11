@@ -8,17 +8,10 @@
 
 """Beat-matched transition plan between two songs at the smart fade points.
 
-Turns the smart fade points (tasks.recording_search_manager) into the seconds
-where the page cuts and mixes the two songs (numbers only).
-
 Main Features:
-* One window per song (mono; PyAV when libsndfile fails, one decode a file
-  and rate until release): LOOK_SECONDS before the ending song's point, up to
-  smart_fade_beats.WINDOW_SECONDS from PHRASE_LEAD_SECONDS before the next
-  song's; smart_fade_beats gives beats,
-  downbeats, tempo, grid, bar position and meter (cached per window);
-  smart_fade_cues gives cues and the ending's shape: a natural fade moves the
-  planned end to its start ('ending_at').
+* Analyze one mono window per song near its cue. Beat grids are cached and
+  PyAV decodes each file and rate once when libsndfile fails. A natural fade
+  moves the planned end to its start ('ending_at').
 * The next song takes the first song's tempo (half or double time too) within
   MAX_LOCK_CENTS; tempos_match is shared with the smart fade order.
 * A lock needs four beats a bar ('meter_unknown') and a bar position
@@ -43,10 +36,15 @@ Main Features:
   lock=False (the API's replan), is the fade ('switched_off').
 * confidence 'high' locked, 'low' a fade into a DROP_LU quieter start, else
   'medium'; k_filters is the BS.1770 K-weighting shared with the levels.
-* Windows, energy curves (_levels) and the ending are read at once; _hpss is
-  librosa's, medians over HPSS_THREADS threads (same output).
+* Windows, energy curves and the ending are read in parallel. _hpss takes
+  sliding medians over symmetric padding (scipy's median filter with the JIT
+  off), both directions at once, and its two soft masks share one scale and
+  squared denominator. _medians divides the 2-D filter across HPSS_THREADS.
+* _mono averages the decoded channels in the installed librosa.to_mono's
+  float32 steps without its transposed copy.
 """
 
+import functools
 import logging
 import math
 import os
@@ -99,6 +97,8 @@ PHRASE_LEAD_SECONDS = 4.0
 PHRASE_KERNEL_BEATS = 8
 PHRASE_REACH_BEATS = 8
 SPAN_MARGIN_SECONDS = 2.0
+BEAT_TIMES_REACH_SECONDS = 80.0
+ALIGN_DRUM_SHARE = 0.2
 MATCH_MS = 30.0
 MATCH_SHARE = 0.6
 ONSET_HOP = 256
@@ -202,12 +202,55 @@ def _load(path, rate, start=0.0, seconds=None):
     import librosa
     import soundfile
 
+    begin = max(0.0, start)
     try:
-        audio, _sr = librosa.load(path, sr=rate, mono=True, offset=max(0.0, start), duration=seconds)
+        native, mono = _read_mono(path, begin, seconds)
+    except soundfile.SoundFileRuntimeError:
+        return _librosa_load(path, rate, begin, seconds)
+    return np.asarray(librosa.resample(mono, orig_sr=native, target_sr=rate, res_type='soxr_hq'), dtype=np.float32)
+
+
+def _read_mono(path, begin, seconds):
+    import soundfile
+
+    with soundfile.SoundFile(path) as handle:
+        native = handle.samplerate
+        if begin:
+            handle.seek(int(begin * native))
+        frames = -1 if seconds is None else int(seconds * native)
+        return native, _mono(handle.read(frames=frames, dtype='float32', always_2d=False))
+
+
+def _mono(frames):
+    import librosa
+
+    if frames.ndim != 2 or frames.shape[1] < 2:
+        return librosa.to_mono(np.ascontiguousarray(frames.T))
+    librosa.util.valid_audio(frames)
+    total = frames[:, 0] + frames[:, 1]
+    for channel in range(2, frames.shape[1]):
+        total += frames[:, channel]
+    np.true_divide(total, np.intp(frames.shape[1]), out=total, casting='unsafe')
+    return np.add(total, np.float32(0.0), out=total) if _mono_adds_zero() else total
+
+
+@functools.cache
+def _mono_adds_zero():
+    import librosa
+
+    return not np.signbit(librosa.to_mono(np.full((2, 1), -0.0, dtype=np.float32))[0])
+
+
+def _librosa_load(path, rate, begin, seconds):
+    import librosa
+    import soundfile
+
+    try:
+        audio, _sr = librosa.load(path, sr=rate, mono=True, offset=begin, duration=seconds)
     except soundfile.SoundFileRuntimeError as err:
         audio = _decoded(path, rate, err)
-        begin = int(round(max(0.0, start) * rate))
-        audio = audio[begin:] if seconds is None else audio[begin:begin + int(round(seconds * rate))]
+        first = int(round(begin * rate))
+        audio = audio[first:] if seconds is None else audio[first:first + int(round(seconds * rate))]
     return np.asarray(audio, dtype=np.float32)
 
 
@@ -230,11 +273,9 @@ def k_filters(rate):
 
 
 def _k_weighted(audio, rate):
-    from scipy.signal import lfilter
+    from .smart_fade_dsp import k_weighted
 
-    (shelf_b, shelf_a), (pass_b, pass_a) = k_filters(rate)
-    shelved = lfilter(shelf_b, shelf_a, audio.astype(np.float32))
-    return lfilter(pass_b, pass_a, shelved)
+    return k_weighted(audio.astype(np.float32), k_filters(rate))
 
 
 def _lufs(energy):
@@ -323,7 +364,7 @@ def _rhythm(path, audio, start, seconds, span=None, analysis=None):
             downbeats[(downbeats >= start) & (downbeats < end)] - start,
             span,
         ), source='stored_casm')
-    profile = ('legacy_rhythm', round(float(start), 3), round(float(seconds), 3))
+    profile = ('legacy_rhythm', float(start), float(seconds))
     found = smart_fade_cache.remember(path, profile, lambda: _events(audio))
     return dict(smart_fade_beats.rhythm(found['beats'], found['downbeats'], span), source='legacy_peaks')
 
@@ -359,23 +400,55 @@ def _medians(magnitude, kernel=HPSS_KERNEL, threads=None):
     return harmonic, percussive
 
 
+def _line_medians(lines, kernel=HPSS_KERNEL):
+    from numba import config as jit_config
+
+    from .smart_fade_dsp import sliding_medians
+
+    if jit_config.DISABLE_JIT:
+        from scipy.ndimage import median_filter
+
+        return np.ascontiguousarray(median_filter(lines, size=(1, kernel), mode='reflect'))
+    half = kernel // 2
+    padded = np.pad(lines, ((0, 0), (half, kernel - half - 1)), mode='symmetric')
+    return sliding_medians(np.ascontiguousarray(padded), kernel)
+
+
 def _hpss(audio):
     import librosa
 
     magnitude, phase = librosa.magphase(librosa.stft(audio))
-    harmonic, percussive = _medians(magnitude)
-    masks = (librosa.util.softmask(harmonic, percussive, power=2.0, split_zeros=True),
-             librosa.util.softmask(percussive, harmonic, power=2.0, split_zeros=True))
-    return [librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1]) for mask in masks]
+    with ThreadPoolExecutor(max_workers=HPSS_THREADS, thread_name_prefix='smart-fade-median') as pool:
+        jobs = [[pool.submit(_line_medians, rows) for rows in np.array_split(lines, max(1, HPSS_THREADS // 2))]
+                for lines in (magnitude, np.ascontiguousarray(magnitude.T))]
+        harmonic = np.concatenate([job.result() for job in jobs[0]])
+        percussive = np.ascontiguousarray(np.concatenate([job.result() for job in jobs[1]]).T)
+
+        scale = np.maximum(harmonic, percussive)
+        silent = scale < np.finfo(scale.dtype).tiny
+        scale[silent] = 1.0
+        np.divide(harmonic, scale, out=harmonic)
+        np.divide(percussive, scale, out=percussive)
+        np.square(harmonic, out=harmonic)
+        np.square(percussive, out=percussive)
+        denom = harmonic + percussive
+        audible = ~silent
+        for mask in (harmonic, percussive):
+            np.divide(mask, denom, out=mask, where=audible)
+            mask[silent] = 0.5
+        return list(pool.map(lambda mask: librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1]),
+                             (harmonic, percussive)))
 
 
 def drum_share(audio, start, seconds, sample_rate=RATE):
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import sosfilt
+
+    from .smart_fade_dsp import butter_sections
 
     part = audio[max(0, round(start * sample_rate)):round((start + seconds) * sample_rate)]
     if part.size < sample_rate // 2:
         return None
-    above = butter(4, PERCUSSION_BAND_HZ, btype='highpass', fs=sample_rate, output='sos')
+    above = butter_sections(4, PERCUSSION_BAND_HZ, 'highpass', sample_rate)
     harmonic, percussive = (sosfilt(above, layer) for layer in _hpss(part))
     return float(np.dot(percussive, percussive) / max(float(np.dot(harmonic, harmonic)), 1e-12))
 
@@ -555,11 +628,17 @@ def _locked_style(song_out, mix_at, song_in, first_in, overlap, rate):
 def _track_region(path, start, seconds, target, focus, span, analysis=None):
     audio = _region(path, start, seconds)
     part = _part(audio, *focus)
+
+    def drum_measurement():
+        return smart_fade_cache.remember(path, ('drums', start, seconds, focus),
+                                         lambda: {'share': drum_share(part, 0.0, part.size / RATE)})['share']
+
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-side') as side:
-        drums = side.submit(drum_share, part, 0.0, part.size / RATE) if part.size >= RATE else None
-        features = side.submit(smart_fade_cues.features, audio, RATE)
+        drums = side.submit(drum_measurement) if part.size >= RATE else None
+        features = side.submit(smart_fade_cache.remember, path, ('cues', start, seconds),
+                               lambda: {'features': smart_fade_cues.features(audio, RATE)})
         found = _rhythm(path, audio, start, seconds, span, analysis=analysis)
-        heard = features.result()
+        heard = features.result()['features']
         section = _phrase_entry(heard, found['grid'], target) if target is not None else None
         return audio, found, section, _feel(audio, found['tempo'], *focus, drums=drums), heard
 
@@ -579,8 +658,11 @@ def _ending_shape(path, start, seconds, cut):
     from tasks.smart_fade_levels import prepare_song
 
     try:
-        audio, rate = _stereo(path, start, seconds)
-        return smart_fade_cues.ending(audio, rate, prepare_song(path)[1]['loudness'], cut)
+        def measure():
+            audio, rate = _stereo(path, start, seconds)
+            return smart_fade_cues.ending(audio, rate, prepare_song(path)[1]['loudness'], cut)
+
+        return smart_fade_cache.remember(path, ('ending', start, seconds, cut), measure)
     except Exception:
         logger.warning('Smart fade could not read how %s ends; its fade point stays', os.path.basename(path), exc_info=True)
         return {'kind': 'unknown', 'fade_start': None}
@@ -678,6 +760,11 @@ def _locked_choice(combos, song_out, song_in, rate, beat, levels, mix_length, a_
 
 def _cue_list(cues, offset):
     return [[round(offset + at, 4), round(strength, 3)] for at, strength in cues]
+
+
+def _beat_times(profile, low, high):
+    beats = np.asarray(profile.get('beats') or (), dtype=np.float64)
+    return beats[(beats >= low) & (beats <= high)]
 
 
 def _entries(times, at, section):
@@ -812,6 +899,9 @@ def plan_transition(path_out, out_seconds, path_in, in_seconds, lock=True, analy
     plan['confidence'] = 'high' if locked else _confidence(ending, a_start + mix_at, starting, b_start + first_in, overlap, overlap * rate, locked)
     if alternatives:
         plan['alternatives'] = alternatives
+    if outgoing is not None and incoming is not None and min(drums_out or 0.0, drums_in or 0.0) >= ALIGN_DRUM_SHARE:
+        plan['beat_times'] = (_beat_times(outgoing, out_seconds - BEAT_TIMES_REACH_SECONDS, out_seconds + SPAN_MARGIN_SECONDS),
+                              _beat_times(incoming, 0.0, in_seconds + BEAT_TIMES_REACH_SECONDS))
     if reason:
         plan['beat_rejection'] = reason
     plan['beat_source'] = [rhythm_out['source'], rhythm_in['source']]

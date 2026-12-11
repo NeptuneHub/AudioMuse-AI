@@ -4015,8 +4015,12 @@ the end of its file and the next song starts right after.
      to nothing over the first and last tenth of the mix, so each song still
      starts and ends exactly as it played alone. A song with a silent
      neighbour (under -60 dB) keeps the plain curves. The clipping check runs
-     after it, on the shaped curves, so a boost never makes a peak. With all
-     of this an answer takes 2 to 3.4 seconds on the live test server (the
+     on the shaped curves. The starting curves also compete with alternative
+     fader shapes at the same cues. The fit measures gaps, jumps, overlapping
+     bass and possible vocal cuts after peak limiting. It rejects candidate
+     curves with less than 97% of the starting curve's estimated audible
+     overlap. As a reference, before
+     this fit an answer took 2 to 3.4 seconds on the live test server (the
      plan alone 0.7 to 2.6), asked while the song before plays. Measured on the
      same 30 real transitions of three similar-song lists, recorded through
      the page (executing these lists) before and after: the mixes that fell
@@ -4090,7 +4094,20 @@ the end of its file and the next song starts right after.
      (1.9 and 0.5 s more on that call when the numba cache folder is new, as
      in a new container), and it runs again when the fingerprint index first
      loads after start-up. The first transitions in the half minute after a
-     restart share the CPU with the map's start-up build.
+     restart share the CPU with the map's start-up build. The planner's
+     candidates hear one read a song: a candidate whose window reaches past
+     it hears only the missing edge, with 6 s of overlap joined in its middle
+     (before, the whole union, about 1 s, was heard again in most
+     transitions); the renders of one request share each deck's drum share,
+     onsets, band levels and plain loudness, found by the audio's content;
+     the EQ filters each run of equal coefficients in one call (the same
+     numbers to the last bit, about 2.5 times faster). Over 30 transitions
+     on the test server (best of 2), the median answer takes 4.26 s against
+     4.61 s for v3.8.0 (mean 4.60 against 4.71 s, p90 6.92 against 7.05 s);
+     the transitions that stay slower are those where the planner renders 3
+     to 6 candidates instead of 1 or 2. Over 398 transitions, 389 answers
+     are the same to the last digit as before these changes, and the mean
+     badness is the same (-0.1%).
 7. **Measured and not kept.**
    - **Fewer MusiCNN threads, or one model session per request**, for the
      transition API: two transitions at once took 4.16 and 4.33 s with 14
@@ -4257,9 +4274,9 @@ the end of its file and the next song starts right after.
 - `SMART_FADE_ADVANCED` (`false`): the last switch of the setup wizard's
   Machine Learning Models, locked while the neural fingerprint is off. On,
   the analysis saves each song's beats, BPM and keys (section 19.1), about
-  6 s for a 4-minute song, and the next run visits every song once more. Off,
-  nothing is read back: the song-wide tempo and key and the online beat
-  tracker work as before.
+  6 s for a 4-minute song, and the next run visits every song once more.
+  With the switch off, Smart Fade uses the song-wide tempo and key and the
+  online beat tracker.
 - `BEAT_THIS_MODEL_PATH` (`/app/model/beat_this_small.onnx`, downloaded from
   the model release like the other models; MIT, see LICENSE):
   the beat and downbeat tracker used by library analysis and the online
@@ -4271,14 +4288,23 @@ the end of its file and the next song starts right after.
   read it too. With profiles covering both requested cues, the Transition
   API reuses their beat grids and keys. If either profile is unavailable
   for those cues, it runs the original planner with short-window beat
-  tracking. Both paths download and inspect audio for vocals, loudness
-  and EQ.
+  tracking. Both paths save the Transition API's whole-song loudness and
+  energy, along with exact window measurements such as vocals, cue features
+  and percussion, in PostgreSQL. Each song's whole-song measurements apply
+  on either deck. A new intro or outro window is measured on its first use.
+  The player still gets a freshly planned EQ and mix for the pair.
 - `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
   with up to two shorter mixes, measuring the combined audio after EQ and
   fades. An alternative must pass checks for vocal cuts, overlapping vocals,
-  clipping, key compatibility and loudness. If an AI provider is configured,
-  it has up to 350 ms to choose among acoustically comparable mixes from their
-  measurements. DJustify and AI advice run on the saved-profile path. Audio
+  clipping, key compatibility and loudness. Adjacent cues can help finish a
+  detected vocal phrase or bring in more of its opening. If an AI provider is
+  configured, it has up to 1.5 seconds to choose among comparable mixes. It sees
+  which cue crosses a detected phrase, vocal competition after the faders and
+  EQ, distances to applause-like boundaries, level dips, key and clashes
+  between prominent rhythmic parts. The fader fit keeps the audible overlap
+  and rejects shapes that increase detected phrase cuts. A
+  verified repair takes priority. The local choice is used if advice does not
+  arrive in time. DJustify and AI advice run on the saved-profile path. Audio
   and lyrics stay local.
 - `SMART_FADE_BEAT_MIX_ENABLED`, `SMART_FADE_BEAT_RISE_ENABLED`,
   `SMART_FADE_PERCUSSION_MIX_ENABLED`, `SMART_FADE_EQ_BLEND_ENABLED`,

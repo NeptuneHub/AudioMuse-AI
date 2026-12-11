@@ -23,7 +23,7 @@ Main Features:
 
 import pytest
 import numpy as np
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 class TestDirectEuclideanDistance:
@@ -422,6 +422,40 @@ class TestEnsureIvfIndexLoaded:
 
 
 class TestFindNearestNeighborsById:
+    @pytest.mark.parametrize('radius', [False, True])
+    def test_empty_deduplicated_pool_retries_once_with_same_filters(self, monkeypatch, radius):
+        import database
+        import tasks.ivf_manager as im
+
+        vector = np.array([0.6, 0.8], dtype=np.float32)
+        monkeypatch.setattr(im, 'ivf_index', MagicMock(__len__=lambda self: 200))
+        monkeypatch.setattr(im, 'id_map', {0: 'seed'})
+        monkeypatch.setattr(im, 'reverse_id_map', {'seed': 0})
+        monkeypatch.setattr(im, '_neighbor_result_cache', im._ResultCache(0, 1))
+        monkeypatch.setattr(database, 'get_db', Mock())
+        monkeypatch.setattr(im, '_load_target_for_neighbor_search', Mock(return_value=({}, 0)))
+        monkeypatch.setattr(im, '_resolve_neighbor_query_vector', Mock(return_value=(vector, vector)))
+        first, second = [{'item_id': 'duplicate'}], [{'item_id': 'neighbor'}]
+        query = Mock(side_effect=[first, second])
+        monkeypatch.setattr(im, '_query_and_rerank_neighbors', query)
+        filter_pool = Mock(side_effect=[[], second])
+        if radius:
+            monkeypatch.setattr(im, '_radius_walk_get_candidates', filter_pool)
+            monkeypatch.setattr(im, '_execute_radius_walk', lambda **kwargs: kwargs['candidate_data'])
+        else:
+            monkeypatch.setattr(im, '_finalize_nonradius_neighbors', filter_pool)
+
+        assert im.find_nearest_neighbors_by_id('seed', 5, True, False, radius) == second
+        pools = [call.args[2] for call in query.call_args_list]
+        assert len(pools) == 2 and pools[0] < pools[1] <= 200
+        if radius:
+            assert [call.kwargs['initial_results'] for call in filter_pool.call_args_list] == [first, second]
+            assert all(call.kwargs['eliminate_duplicates'] and not call.kwargs['mood_similarity']
+                       for call in filter_pool.call_args_list)
+        else:
+            assert [call.args[0] for call in filter_pool.call_args_list] == [first, second]
+            assert all(call.args[4:6] == (False, True) for call in filter_pool.call_args_list)
+
     @patch('tasks.ivf_manager.ivf_index', None)
     def test_raises_when_index_not_loaded(self):
         from tasks.ivf_manager import find_nearest_neighbors_by_id

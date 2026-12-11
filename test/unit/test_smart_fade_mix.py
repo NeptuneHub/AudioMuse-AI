@@ -9,11 +9,9 @@
 """Beat-matched smart fade transition planned from two real audio files.
 
 Main Features:
-* Click tracks at 120 and 122 BPM plan a stretch of 120/122, a lock checked
-  over the fewest BEAT_STEP beats reaching LOCK_SECONDS, its last whole bars
-  nearest the mix length ending at the fade point, the next song on its beat;
-  'blend', swap_at mid-mix; a late first beat shortens the span by whole
-  steps down to MIN_BEAT_MIX_SECONDS (else NoRoom)
+* Click tracks at 120 and 122 BPM lock at 120/122. The blend ends at the
+  fade point with a mid-mix swap. A late first beat shortens the overlap
+  by whole steps down to MIN_BEAT_MIX_SECONDS (else NoRoom).
 * Lengths count felt beats (MIX_BEATS, FADE_BEATS), fewer for a dense pair;
   FAST_ONSETS_PER_BEAT doubles a half-speed tempo
 * The next song enters on a section start within PHRASE_REACH_BEATS; RISE_DB
@@ -33,8 +31,12 @@ Main Features:
   FLOOR_GAIN_DB less, within the last EDGE_SECONDS
 * A full-scale 997 Hz tone measures -3.01 LUFS; a fade into a quieter next
   song is 'low' ('medium' steady, 'high' locked); an AAC .m4a plans like a WAV
+* Bit for bit: one-pass K-weighting is two lfilter calls (both dtypes, any
+  rows, empty, numba off), carried blocks lfilter with zi; _mono is
+  librosa.to_mono
 * The windows and both energy curves are read at once; _hpss equals
-  librosa.effects.hpss for any thread count
+  librosa.effects.hpss, its joined-line medians scipy's 2-D filter (short
+  lines too); _load reads librosa.load's numbers, any channel count
 * A natural fade ends the mix where it starts; a lock tries the bars around
   its entry, takes a fuller start (FLOOR_GAIN_DB) and pairs pickups on beat 3
   or 4 with the same beat; even clicks carry no cue
@@ -42,7 +44,7 @@ Main Features:
   alternative of up to PERCUSSION_SECONDS; a tone gets none, clicks over a
   sub-bass do; a locked drum-led pair is a 'percussion_mix' too
 * A song libsndfile cannot open is decoded once a file and rate (read-only,
-  shared by threads asking at once) until release; a failure is retried
+  shared by threads at once) until release; a failure is retried
 """
 
 import threading
@@ -204,11 +206,9 @@ def test_both_energy_curves_are_read_with_the_two_windows(tmp_path, monkeypatch)
     assert plan['style'] == 'fade' and plan['beat_rejection'] == 'tempo_gap'
 
 
-@pytest.mark.parametrize('threads', [1, 3, mix.HPSS_THREADS])
-def test_the_threaded_harmonic_percussive_split_gives_librosas_numbers(monkeypatch, threads):
+def test_the_harmonic_percussive_split_gives_librosas_numbers():
     import librosa
 
-    monkeypatch.setattr(mix, 'HPSS_THREADS', threads)
     size = int(4.3 * mix.RATE)
     tone = 0.1 * np.sin(2 * np.pi * 220.0 * np.arange(size) / mix.RATE)
     audio = (_click_audio(123, 4.3) + tone + 0.01 * np.random.default_rng(7).standard_normal(size)).astype(np.float32)
@@ -554,6 +554,55 @@ def test_parts_that_are_not_drum_led_get_no_percussion_mix(tmp_path, monkeypatch
     assert 'alternatives' not in mix.plan_transition(outgoing, 30, incoming, 5)
 
 
+def test_one_pass_k_weighting_gives_the_numbers_of_two_lfilter_calls(monkeypatch):
+    from scipy.signal import lfilter
+
+    from tasks import smart_fade_dsp
+
+    rng = np.random.default_rng(3)
+    for rate in (48000, 44100, 22050, 16000):
+        (shelf_b, shelf_a), (pass_b, pass_a) = mix.k_filters(rate)
+        for shape in ((2, 30001), (7001,), (3, 5), (1, 0)):
+            audio = (0.3 * rng.standard_normal(shape)).astype(np.float32)
+            single = lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, audio))
+            weighted = mix._k_weighted(audio, rate)
+            assert weighted.dtype == single.dtype == np.float32 and np.array_equal(weighted, single)
+            wide = audio.astype(np.float64)
+            double = smart_fade_dsp.k_weighted(wide, mix.k_filters(rate))
+            assert double.dtype == np.float64
+            assert np.array_equal(double, lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, wide)))
+    listed = ([1.0002, -1.9, 0.91], [1.0, -1.89, 0.9]), ([1.0, -2.0, 1.0], [1.0, -1.99, 0.99])
+    signal = (0.3 * rng.standard_normal(9001)).astype(np.float32)
+    expected = lfilter(*listed[1], lfilter(*listed[0], signal))
+    assert np.array_equal(smart_fade_dsp.k_weighted(signal, listed), expected)
+    monkeypatch.setattr(smart_fade_dsp.jit_config, 'DISABLE_JIT', 1)
+    assert np.array_equal(smart_fade_dsp.k_weighted(signal, listed), expected)
+
+
+@pytest.mark.parametrize('jit_off', [False, True])
+def test_carried_k_weighting_gives_the_numbers_of_lfilter_with_zi_block_after_block(monkeypatch, jit_off):
+    from scipy.signal import lfilter
+
+    from tasks import smart_fade_dsp
+
+    if jit_off:
+        monkeypatch.setattr(smart_fade_dsp.jit_config, 'DISABLE_JIT', 1)
+    rng = np.random.default_rng(5)
+    for rate, channels in ((44100, 2), (48000, 1), (22050, 6)):
+        filters = mix.k_filters(rate)
+        wanted_state = [np.zeros((channels, 2)) for _ in filters]
+        state = np.zeros((2, channels, 2))
+        for size in (4096, 1, 3, 777, 4096):
+            lanes = (0.4 * rng.standard_normal((channels, size))).astype(np.float32)
+            lanes[:, :2] = -0.0
+            wanted = lanes
+            for n, (b, a) in enumerate(filters):
+                wanted, wanted_state[n] = lfilter(b, a, wanted, axis=1, zi=wanted_state[n])
+            got = smart_fade_dsp.k_weighted_carried(lanes, filters, state)
+            assert got.dtype == np.float64 and np.array_equal(got.view(np.uint64), wanted.view(np.uint64))
+            assert all(np.array_equal(kept, carried) for kept, carried in zip(wanted_state, state))
+
+
 def test_a_full_scale_997_hz_tone_measures_minus_3_lufs(tmp_path):
     rate = 48000
     tone = np.sin(2 * np.pi * 997 * np.arange(20 * rate) / rate)
@@ -696,6 +745,73 @@ def test_a_lock_takes_a_fuller_start_when_its_mix_dips_much_less(tmp_path, monke
     assert plan['style'] == 'blend' and plan['in_at'] > first['in_at'] + 0.5
 
 
+def test_line_by_line_medians_match_scipy_for_any_kernel():
+    from scipy.ndimage import median_filter
+
+    magnitude = np.random.default_rng(11).random((70, 90)).astype(np.float32)
+    magnitude[:, 20:30] = 0.0
+    magnitude[40:44] = magnitude[40, :1]
+    for values in (magnitude, magnitude[:, :6]):
+        for kernel in (12, 13, mix.HPSS_KERNEL):
+            rows = mix._line_medians(values, kernel)
+            columns = mix._line_medians(np.ascontiguousarray(values.T), kernel).T
+            assert np.array_equal(rows, median_filter(values, size=(1, kernel), mode='reflect'))
+            assert np.array_equal(columns, median_filter(values, size=(kernel, 1), mode='reflect'))
+
+
+@pytest.mark.parametrize('channels', [1, 2, 3])
+def test_a_window_reads_the_numbers_librosa_load_reads(tmp_path, channels):
+    import librosa
+
+    audio = (0.3 * np.random.default_rng(channels).standard_normal((int(6.0 * 48000), channels))).astype(np.float32)
+    audio[:200] = -0.0
+    path = str(tmp_path / 'song.flac')
+    soundfile.write(path, audio, 48000)
+    for rate, start, seconds in ((48000, 0.0, None), (mix.RATE, 2.5, 3.0), (16000, -1.0, 4.0), (mix.LEVEL_RATE, 1.0, None)):
+        wanted, _rate = librosa.load(path, sr=rate, mono=True, offset=max(0.0, start), duration=seconds)
+        read = mix._load(path, rate, start, seconds)
+        assert read.dtype == np.float32 and np.array_equal(read, wanted)
+
+
+@pytest.mark.parametrize('channels', [1, 2, 3, 6])
+def test_mono_is_librosa_to_mono_bit_for_bit(channels):
+    import librosa
+
+    frames = (0.5 * np.random.default_rng(channels).standard_normal((4096, channels))).astype(np.float32)
+    frames[:64] = -0.0
+    frames[64:128] = np.float32(1e-45)
+    frames = frames[:, 0].copy() if channels == 1 else frames
+    wanted = librosa.to_mono(np.ascontiguousarray(frames.T))
+    assert np.array_equal(mix._mono(frames).view(np.uint32), wanted.view(np.uint32))
+    broken = frames.copy()
+    broken.flat[5] = np.nan
+    with pytest.raises(librosa.util.exceptions.ParameterError):
+        mix._mono(broken)
+
+
+def test_mono_follows_a_to_mono_that_keeps_negative_zero(monkeypatch):
+    import librosa
+
+    def older(y):
+        librosa.util.valid_audio(y)
+        if y.ndim == 1:
+            return y
+        total = y[0].copy()
+        for row in y[1:]:
+            total += row
+        return np.true_divide(total, np.intp(y.shape[0]), out=total, casting='unsafe')
+
+    frames = (0.5 * np.random.default_rng(9).standard_normal((4096, 2))).astype(np.float32)
+    frames[:64] = -0.0
+    monkeypatch.setattr(librosa, 'to_mono', older)
+    mix._mono_adds_zero.cache_clear()
+    try:
+        assert np.array_equal(mix._mono(frames).view(np.uint32), older(np.ascontiguousarray(frames.T)).view(np.uint32))
+        assert np.signbit(mix._mono(frames)[:64]).all()
+    finally:
+        mix._mono_adds_zero.cache_clear()
+
+
 def test_threaded_medians_match_scipy_for_any_kernel():
     from scipy.ndimage import median_filter
 
@@ -807,3 +923,9 @@ def test_threads_reading_one_unreadable_song_at_once_share_its_decode_and_a_fail
         assert mix._load(path, 100).size == 100 and decoded == [100, 100]
     finally:
         mix.release([path])
+
+
+def test_stored_beat_times_are_cut_to_the_reach_around_both_cues():
+    assert mix._beat_times({'beats': [1.0, 5.0, 9.0, 12.5]}, 2.0, 12.0).tolist() == [5.0, 9.0]
+    assert mix._beat_times({'beats': None}, 0.0, 10.0).size == 0
+    assert mix._beat_times({}, 0.0, 10.0).size == 0
