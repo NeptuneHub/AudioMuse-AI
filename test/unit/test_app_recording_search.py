@@ -75,8 +75,10 @@ def _load_bp_module():
 
 @pytest.fixture
 def bp_mod(monkeypatch):
+    import config
+
     module = _load_bp_module()
-    monkeypatch.setattr(module.config, 'SMART_FADE_DJUSTIFY', False)
+    monkeypatch.setattr(config, 'SMART_FADE_DJUSTIFY', False)
     return module
 
 
@@ -129,6 +131,13 @@ def judge_heard(monkeypatch):
     monkeypatch.setattr(smart_fade_judge, 'Hearing', _Hearing)
     monkeypatch.setattr(smart_fade_judge, 'best', lambda paths, answers: (heard.append((paths, answers)), (answers[0], None))[1])
     return heard
+
+
+@pytest.fixture(autouse=True)
+def transitions_in_process(monkeypatch):
+    from tasks import smart_fade_process
+
+    monkeypatch.setattr(smart_fade_process, 'transition', smart_fade_process.compute)
 
 
 @pytest.fixture(autouse=True)

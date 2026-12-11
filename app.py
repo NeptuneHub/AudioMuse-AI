@@ -1158,10 +1158,6 @@ def listen_for_index_reloads():
 
                     logger.info("Reloading the neural fingerprint index...")
                     neural_success = reload_from_db()
-                    if neural_success:
-                        from tasks.smart_fade_voice import warmup as warmup_smart_fade
-
-                        warmup_smart_fade()
                 except Exception:
                     logger.exception("Neural fingerprint index reload failed")
                     neural_success = False
@@ -1384,9 +1380,6 @@ if not _is_worker:
             neural_tracks = load_neural_fingerprint_index()
             if neural_tracks:
                 logger.info("Neural fingerprint index loaded at startup (%d tracks).", neural_tracks)
-                from tasks.smart_fade_voice import warmup as warmup_smart_fade
-
-                warmup_smart_fade()
             elif not config.NEURAL_FINGERPRINT_ENABLED:
                 logger.info("Neural fingerprint disabled (NEURAL_FINGERPRINT_ENABLED=false); Search by Recording is off.")
             else:

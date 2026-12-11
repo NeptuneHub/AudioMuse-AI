@@ -26,10 +26,9 @@ Main Features:
   piece, cut on the sample; each song downloaded once into app_play_cache;
   it answers with the neural
   fingerprint off too), `/api/recording_search/transition` (JSON:
-  everything a player executes to mix the current song into the next, moved
-  by tasks.smart_fade_voice toward audible cues with bounded trimming and softer vocal overlap;
-  a beat lock the voice check drops is planned again without one; optional
-  transitions switches kinds for one call) and
+  everything a player executes to mix the current song into the next, made
+  by tasks.smart_fade_process in its helper process, which ends when idle so
+  Flask gets the memory back; optional transitions switches kinds for one call) and
   `/api/recording_search/warmup`.
 * The upload is handed to the manager as a stream, never read into memory
   here; a Content-Length past RECORDING_SEARCH_MAX_UPLOAD_MB answers 413 before
@@ -59,7 +58,6 @@ from time import perf_counter
 
 import app_play_cache
 import app_server_context
-import config
 from error.error_dictionary import (
     ERR_CACHE_REFRESH_FAILED,
     ERR_INDEX_EMPTY,
@@ -73,7 +71,7 @@ from error.error_dictionary import (
     ERR_TRACK_NOT_ANALYZABLE,
 )
 from error.responses import json_error, json_exception
-from tasks import flac_stream
+from tasks import flac_stream, smart_fade_process
 
 logger = logging.getLogger(__name__)
 
@@ -841,12 +839,7 @@ def recording_search_transition_api():
         description: The media server did not deliver a song.
     """
     started = perf_counter()
-    from tasks.smart_fade_analysis import available, backfill, stored
-    from tasks.smart_fade_cache import transition_measurements
-    from tasks.smart_fade_judge import best
-    from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
-    from tasks.smart_fade_mix import plan_transition, release, switched_on
-    from tasks.smart_fade_voice import clear_voice, reader
+    from tasks.smart_fade_levels import TYPES
 
     if disabled := _disabled_response():
         return disabled
@@ -859,13 +852,13 @@ def recording_search_transition_api():
         out_seconds = in_seconds = float('nan')
     if not (from_id and to_id and math.isfinite(out_seconds) and math.isfinite(in_seconds)) or min(out_seconds, in_seconds) < 0:
         return json_error(ERR_INVALID_REQUEST, 'Give from_id, to_id, out and in (seconds).')
-    switches = contextlib.nullcontext()
+    switches = None
     if (chosen := request.args.get('transitions')) is not None:
         styles = {name: style for style, name in TYPES.items()}
         names = {name.strip() for name in chosen.split(',') if name.strip()}
         if not names <= styles.keys():
             return json_error(ERR_INVALID_REQUEST, f'transitions is a comma list of: {", ".join(styles)}.')
-        switches = switched_on({styles[name] for name in names})
+        switches = sorted(styles[name] for name in names)
     folder = tempfile.mkdtemp(prefix='audiomuse_mix_')
     marked = perf_counter()
     timings = {'setup': (marked - started) * 1000.0}
@@ -883,57 +876,17 @@ def recording_search_transition_api():
                 return failure
             paths.append(path)
             ids.append(item_id)
-        fetched = perf_counter()
-        timings['fetch'] = (fetched - marked) * 1000.0
+        timings['fetch'] = (perf_counter() - marked) * 1000.0
         try:
-            profiles = stored(ids)
-            missing = {item_id: path for item_id, path in zip(ids, paths) if item_id not in profiles}
-            if missing and available():
-                profiles.update(backfill(missing))
-                timings['backfill'] = (perf_counter() - fetched) * 1000.0
-                fetched = perf_counter()
-            analysis = tuple(profiles.get(item_id) for item_id in ids)
-            covered = (all(analysis) and out_seconds <= analysis[0]['seconds'] + 0.1
-                       and in_seconds < analysis[1]['seconds'])
-            options = {'analysis': analysis} if covered else {}
-            assess = {'assess': True} if covered and config.SMART_FADE_DJUSTIFY else {}
-            with transition_measurements(zip(ids, paths)), switches, ThreadPoolExecutor(
-                max_workers=2, thread_name_prefix='smart-fade-levels'
-            ) as pool:
-                measured = [pool.submit(prepare_song, path) for path in paths]
-                try:
-                    plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, **options)
-                except ValueError as err:
-                    plan = crossfade_plan(paths[0], out_seconds, paths[1], in_seconds, getattr(err, 'fade_seconds', None))
-                    plan['beat_rejection'] = 'no_beat_grid'
-                plan['requested_end'] = out_seconds
-                planned = perf_counter()
-                timings['plan'] = (planned - fetched) * 1000.0
-                locked = plan.get('style', 'fade') != 'fade'
-                hear = reader()
-                plan = clear_voice(paths[0], paths[1], plan, hear=hear, **assess)
-                if locked and plan.get('style') == 'fade':
-                    plan = _planned_without_lock(paths, out_seconds, in_seconds, plan, assess=bool(assess),
-                                                 hear=hear, **options)
-                voiced = perf_counter()
-                timings['voice'] = (voiced - planned) * 1000.0
-                prepared = [future.result() for future in measured]
-                measured_at = perf_counter()
-                timings['level_wait'] = (measured_at - voiced) * 1000.0
-                if assess:
-                    from tasks.smart_fade_planner import choose_transition
-
-                    answer = choose_transition(paths, plan, prepared, analysis, hear=hear)
-                else:
-                    answer, _heard = best(paths, [transition(paths[0], paths[1], plan, prepared=prepared)])
-                timings['mix'] = (perf_counter() - measured_at) * 1000.0
+            answer, measured = smart_fade_process.transition(
+                {'paths': paths, 'ids': ids, 'out': out_seconds, 'in': in_seconds, 'styles': switches})
         except ValueError:
             return json_error(ERR_INVALID_REQUEST, 'These two songs have no audible room for a crossfade at these points.')
         except Exception as exc:
             logger.exception('Smart fade transition failed')
             return json_exception(exc, ERR_SEARCH_FAILED, 'The transition could not be made. Check the container logs.')
+        timings.update(measured)
     finally:
-        release(paths)
         shutil.rmtree(folder, ignore_errors=True)
     response = Response(json.dumps(_without_internal_info(answer, (from_id, to_id, out_seconds, in_seconds))),
                         mimetype='application/json')
@@ -952,22 +905,6 @@ def _without_internal_info(answer, link):
         if internal:
             logger.info('Smart fade transition diagnostics: %s', json.dumps(dict(internal, link=link), separators=(',', ':')))
     return answer
-
-
-def _planned_without_lock(paths, out_seconds, in_seconds, lost, *, assess=False, hear=None, **options):
-    from tasks.smart_fade_mix import plan_transition
-    from tasks.smart_fade_voice import clear_voice
-
-    logger.info('Smart fade: the voice check dropped the beat lock, planning the pair again without one')
-    try:
-        plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, lock=False, **options)
-        plan['requested_end'] = out_seconds
-        voice_options = {'assess': True} if assess else {}
-        return dict(clear_voice(paths[0], paths[1], plan, hear=hear, **voice_options),
-                    beat_rejection=lost.get('beat_rejection', 'audible_cue'))
-    except ValueError:
-        logger.warning('Smart fade: the pair has no plan without a lock, keeping the crossfade at the beat cues')
-        return lost
 
 
 def _send_then_release(chunks, entry):

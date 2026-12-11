@@ -31,10 +31,12 @@ from flask import Flask
 from psycopg2 import sql
 
 import app_recording_search as recording
+import config
 import database
 from tasks import smart_fade_cache as cache
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_mix as mix
+from tasks import smart_fade_process
 from tasks import smart_fade_store as store
 from tasks import smart_fade_voice as voice
 
@@ -54,6 +56,7 @@ def app(shared_pg_dsn, monkeypatch):
         cur.execute("INSERT INTO score VALUES ('a'), ('b'), ('c')")
     conn.close()
     monkeypatch.setattr(database, 'connect_raw', connect)
+    monkeypatch.setattr(smart_fade_process, 'transition', smart_fade_process.compute)
     instance = Flask(__name__)
     instance.register_blueprint(recording.recording_search_bp)
     instance.teardown_appcontext(database.close_db)
@@ -70,7 +73,7 @@ def app(shared_pg_dsn, monkeypatch):
 def test_transition_reuses_song_analysis_after_switching_decks_and_keeps_response_identical(app, tmp_path, monkeypatch):
     for flag, enabled in {'NEURAL_FINGERPRINT_ENABLED': True, 'SMART_FADE_ADVANCED': False,
                           'SMART_FADE_LEVEL_CACHE_SIZE': 128}.items():
-        monkeypatch.setattr(recording.config, flag, enabled)
+        monkeypatch.setattr(config, flag, enabled)
     monkeypatch.setattr(voice, '_detector_revision', lambda kind: kind)
 
     rate = voice.VAD_RATE

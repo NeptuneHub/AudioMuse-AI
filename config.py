@@ -1382,6 +1382,7 @@ SMART_FADE_RECOVER_SECONDS = float(os.environ.get("SMART_FADE_RECOVER_SECONDS", 
 SMART_FADE_END_RECOVER_SECONDS = float(os.environ.get("SMART_FADE_END_RECOVER_SECONDS", "4"))
 # Keep small loudness/peak and energy records, keyed by audio content; 0 disables.
 SMART_FADE_LEVEL_CACHE_SIZE = int(os.environ.get("SMART_FADE_LEVEL_CACHE_SIZE", "128"))
+SMART_FADE_IDLE_SECONDS = int(os.environ.get("SMART_FADE_IDLE_SECONDS", "300"))
 # Bound cuts into the audible opening and long vocal overlaps, retaining a sustained blend.
 SMART_FADE_ENTRY_LIMIT_SECONDS = float(os.environ.get("SMART_FADE_ENTRY_LIMIT_SECONDS", "12"))
 SMART_FADE_VOCAL_MIX_SECONDS = float(os.environ.get("SMART_FADE_VOCAL_MIX_SECONDS", "14"))
