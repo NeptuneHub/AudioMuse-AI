@@ -16,7 +16,8 @@ Main Features:
 * A merge keeps the saved windows and adds the new ones, whole-song energy
   and loudness first, then the newest; at most MEASUREMENTS_PER_SONG
 * Entries of an old version are dropped; at most FILES_PER_SONG files a song
-* A write locks the rows in item order, then updates the score column once
+* A write locks the rows in item order (no key lock, a short lock timeout),
+  then updates the score column once
 """
 
 import json
@@ -119,8 +120,9 @@ def test_a_write_locks_the_rows_in_item_order_and_updates_the_score_column(monke
     now = datetime.datetime(2026, 12, 11, 8, 0, 0)
     with _database(monkeypatch, [('a', None, now), ('b', {}, now)]) as cursor:
         store._write(songs)
-    (statement, parameters), = cursor.statements
-    assert 'FOR UPDATE' in statement and 'ORDER BY item_id' in statement and parameters == (['a', 'b'],)
+    (timeout, limit), (statement, parameters) = cursor.statements
+    assert 'SET LOCAL lock_timeout' in timeout and limit == (store.LOCK_TIMEOUT_MS,)
+    assert 'FOR NO KEY UPDATE' in statement and 'ORDER BY item_id' in statement and parameters == (['a', 'b'],)
     (update, rows), = updates
     assert 'UPDATE score' in update and 'smart_fade_runtime' in update
     assert [item_id for item_id, _ in rows] == ['a', 'b']

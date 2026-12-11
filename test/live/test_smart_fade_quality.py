@@ -35,7 +35,8 @@ Main Features:
 * speed: the server's compute time (total minus fetch and backfill), paired
   per link, median ratio at most SPEED_RATIO
 * the report (per genre, per type, per measure, every link) goes to
-  AUDIOMUSE_LIVE_REPORT and to stdout
+  AUDIOMUSE_LIVE_REPORT and to stdout; its grader line says the measures are
+  the planner's own judge, so a candidate's gain is partly by construction
 """
 
 import hashlib
@@ -83,6 +84,8 @@ SPEED_RATIO = 1.10
 BOOTSTRAP = 2000
 TOP_KEYS = {'type', 'start', 'duration', 'middle', 'step', 'filters', 'from', 'to', 'info'}
 INTERNAL_KEYS = {'beat_source', 'mix_quality', 'planner'}
+GRADER = ('tasks.smart_fade_judge, the audible judge the candidate planner minimises: a candidate gain is partly '
+          'by construction, a shared measure bug skews both sides alike')
 INFO_KEYS = {'tempo_from', 'tempo_to', 'confidence', 'loudness_from', 'loudness_to', 'vocal_overlap',
              'end_margin_seconds', 'recovered_seconds', 'ending_recovered_seconds', 'beat_rejection',
              'selection_reason'}
@@ -387,7 +390,7 @@ def _speed(rows):
 def _report(rows):
     pairs = [row for row in rows if 'baseline' in row and 'candidate' in row]
     return {
-        'links': len(rows), 'measured': len(pairs),
+        'links': len(rows), 'measured': len(pairs), 'grader': GRADER,
         'overall': _summary(pairs, lambda side: side['badness']),
         'measures': {name: _summary(pairs, lambda side, name=name: side['measures'][name]) for name in quality.MEASURES},
         'genres': _grouped(pairs, lambda row: row['genre']),
@@ -452,6 +455,7 @@ def _print(report):
                 f'p_worse={summary["p_worse"]}')
 
     _say(f'measured {report["measured"]} of {report["links"]} links')
+    _say(f'-- grader {report["grader"]}')
     _say(line('BADNESS overall', report['overall']))
     for title in ('measures', 'genres', 'candidate_types', 'baseline_types'):
         _say(f'-- {title}')

@@ -23,7 +23,8 @@ Main Features:
   planner gets the next RUNNER_UPS distinct ends within RUNNER_UP_COST
   (runner_ups) and placements: entry later within the recovered seconds,
   both later, (no sung ending) the energy and clash cost's own pick, and
-  that pick with no quiet-tail cost or beat alignment (classic_cue).
+  that pick with no quiet-tail cost or beat alignment (classic_cue; a
+  classic plan is settled so), only when asked.
 * A percussion mix alternative wins when no voice overlaps another there;
   a locked one with clashing voices plays the beat mix, or (beat mix off,
   mix.enabled) the crossfade ending on that second.
@@ -37,9 +38,8 @@ Main Features:
   one read a song, slices later windows, hears only a wider one's edge.
 * Skip singing patches inside a proven vocal union; refine the rest and
   neighbours at full resolution.
-* MusiCNN (PREDICT_PATCHES a call: 8 on macOS, where larger batches run
-  faster, 2 elsewhere) and Silero (VAD_THREADS) hear a read at once,
-  no spinning.
+* MusiCNN (PREDICT_PATCHES a call) and Silero (VAD_THREADS) hear a read at
+  once, no spinning.
 * The plan's cues add CUE_WEIGHT times their strength within CUE_REACH_SECONDS
   (unlocked, they join the candidates); a sung phrase cut at the end or the
   entry costs PHRASE_CUT_COST; the recovery keeps a point on a cue (CUE_KEEP)
@@ -854,7 +854,7 @@ def _assessed(plan, ending, starting, *, assess=True):
     return assessed
 
 
-def _moved(path_out, path_in, plan, assess=False, hear=None):
+def _moved(path_out, path_in, plan, assess=False, hear=None, placements=True):
     step_out, step_in = _steps(plan)
     look = max(0.0, plan['mix_at'] - config.SMART_FADE_SEARCH_SECONDS)
     incoming_limit = max(0.0, config.SMART_FADE_ENTRY_LIMIT_SECONDS)
@@ -1018,8 +1018,10 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
     rows = list(zip(outgoing, outgoing_points, outgoing_levels, outgoing_quiet))
     choices = sorted((best_entry(*row) for row in rows), key=lambda row: row[0])
     _, at, entry = choices[0]
-    moved = settled(at, entry, _runner_ups(choices, seconds, step_out))
-    if assess:
+    moved = settled(at, entry, _runner_ups(choices, seconds, step_out), classic=bool(plan.get('classic')))
+    if assess and not placements:
+        moved['placements'] = []
+    elif assess:
         moved['placements'] = _placements(ending, starting, moved)
         if pause := _entry_at_pause(ending, starting, moved):
             moved['placements'].append(pause)
@@ -1075,8 +1077,8 @@ def _clear_handoff(ending, starting, option):
     return not (outgoing & incoming).any()
 
 
-def clear_voice(path_out, path_in, plan, assess=False, hear=None):
+def clear_voice(path_out, path_in, plan, assess=False, hear=None, placements=True):
     try:
-        return _moved(path_out, path_in, plan, assess=assess, hear=hear)
+        return _moved(path_out, path_in, plan, assess=assess, hear=hear, placements=placements)
     except Exception as exc:
         raise ValueError('The songs could not be checked for an audible crossfade.') from exc

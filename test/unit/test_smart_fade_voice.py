@@ -34,7 +34,8 @@ Main Features:
 * Outside a sung ending, the energy and clash cost's own pick joins the
   placements as energy_cue when it lands elsewhere; settled without the
   quiet-tail cost it is always there as classic_cue.
-* A shorter alternative (energy_placement) is placed like a sung ending.
+* A shorter alternative (energy_placement) is placed like a sung ending; one
+  marked classic is settled like classic_cue; placements=False builds none.
 """
 
 from types import SimpleNamespace
@@ -217,6 +218,21 @@ def test_outside_a_sung_ending_the_energy_and_clash_pick_joins_the_placements(mo
     heard = voice._heard
     monkeypatch.setattr(voice, '_heard', lambda path, start, seconds: dict(heard(path, start, seconds), song=song))
     assert energy_cues(voice.clear_voice('out', 'in', plan, assess=True)) == []
+
+
+def test_a_classic_plan_is_settled_like_the_classic_cue_and_builds_no_placements(monkeypatch):
+    beats = (np.arange(0.0, 200.0, 0.5), np.arange(0.25, 60.0, 0.5))
+    plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, resume_at=18.0, style='fade', beat_times=beats)
+    _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
+    classic, = [option for option in voice.clear_voice('out', 'in', plan, assess=True)['placements']
+                if option['cue_adjustment'] == 'classic_cue']
+    marked = voice.clear_voice('out', 'in', dict(plan, classic=True, energy_placement=True), assess=True,
+                               placements=False)
+    plain = voice.clear_voice('out', 'in', dict(plan, energy_placement=True), assess=True, placements=False)
+    assert marked['placements'] == plain['placements'] == []
+    assert ((marked['mix_at'], marked['in_at'], marked['mix_seconds'])
+            == (classic['mix_at'], classic['in_at'], classic['mix_seconds']))
+    assert plain['in_at'] != marked['in_at']
 
 
 def test_the_ranking_hands_the_planner_distinct_nearby_runner_up_ends(monkeypatch):

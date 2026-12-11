@@ -32,12 +32,15 @@ Main Features:
 * Hearing: one request's judge; the planner hands it each render as soon as
   it is done (with the other fader pair the render did not keep, info
   other_volume), so THREADS threads hear the candidates while the rest
-  render. Answers of one window share the decoded audio, the dry decks, their
-  Silero voice and dry measures and the EQ chain (each computed once, by the
-  first thread to ask); the numbers are those of judging each alone, to the
-  last digit
+  render, and waits for them when the request ends. Each song is decoded in
+  pieces on a PIECE_GRID seconds grid, shared by the answers inside one;
+  answers of one window share the dry decks, their Silero voice and dry
+  measures and the EQ chain (each computed once, by the first thread to
+  ask); the numbers are those of judging each alone, to the last digit.
+  Without the Silero model it hears no voice measures
 * best: the lowest badness of every answer and fader pair wins, a tie the
-  earlier answer; judged gives every answer's badness and measures
+  earlier answer; one it cannot hear is left out (none heard keeps the
+  first); judged gives every answer's badness and measures
 * contract_problems: lists of one length, open faders and flat filters at the
   edges, continue_from where the speed list lands
 """
@@ -60,6 +63,7 @@ VAD_RATE = 16000
 BLOCK = 256
 PRE_SECONDS = 6.0
 POST_SECONDS = 6.0
+PIECE_GRID = 10.0
 HOP = 0.1
 MOMENTARY = 0.4
 SHORT_TERM = 3.0
@@ -563,8 +567,8 @@ def badness(measures):
 
 
 def _piece_of(path, cue, end):
-    at = max(0.0, math.floor(cue - PRE_SECONDS - 1.0))
-    return path, at, end + POST_SECONDS + 1.0 - at
+    at = max(0.0, math.floor((cue - PRE_SECONDS - 1.0) / PIECE_GRID) * PIECE_GRID)
+    return path, at, math.ceil((end + POST_SECONDS + 1.0) / PIECE_GRID) * PIECE_GRID - at
 
 
 def _decoded(path, at, seconds):
@@ -577,11 +581,20 @@ def _pieces_of(paths, answer):
     return tuple(_piece_of(path, cue, end) for path, cue, end in zip(paths, starts, ends))
 
 
+def _opened_vad():
+    try:
+        return voice._vad_session()
+    except Exception:
+        logger.warning('Smart fade judge could not open the Silero voice model, hearing the candidates without voice',
+                       exc_info=True)
+        return None
+
+
 def _heard(paths, answer, vad_session, memo):
     pieces = [_kept(memo, ('piece', spec), lambda spec=spec: _decoded(*spec)) for spec in _pieces_of(paths, answer)]
     key = _dry_key(answer, *pieces)
     dry = _kept(memo, ('dry', key), lambda: _dry(answer, *pieces))
-    session = voice._vad_session() if vad_session is None else vad_session
+    session = _kept(memo, 'vad', _opened_vad) if vad_session is None else vad_session
     if session is not None:
         _kept(memo, (('probability', id(session)), key), lambda: voice_probabilities(list(dry[0]), session))
     measures = measure(render(answer, *pieces, memo=memo), session)
@@ -613,7 +626,7 @@ class Hearing:
         return self
 
     def __exit__(self, *exc):
-        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.pool.shutdown(wait=True, cancel_futures=True)
 
     def _entry(self, key, answer, origin):
         if key not in self.found:
@@ -656,16 +669,22 @@ def best(paths, answers, vad_session=None, hearing=None):
 
 
 def _picked(hearing, answers, variants):
-    try:
-        futures = []
-        for number, (answer, variant) in enumerate(zip(answers, variants)):
-            futures.append((hearing.heard(answer), number, False, answer))
-            if variant is not None:
-                futures.append((hearing.heard(variant, origin=answer), number, True, variant))
-        heard = [(future.result()[0], number, other, answer) for future, number, other, answer in futures]
-    except Exception:
-        logger.warning('Smart fade could not hear its candidate transitions, keeping the planned one', exc_info=True)
+    futures = []
+    for number, (answer, variant) in enumerate(zip(answers, variants)):
+        futures.append((hearing.heard(answer), number, False, answer))
+        if variant is not None:
+            futures.append((hearing.heard(variant, origin=answer), number, True, variant))
+    heard = []
+    for future, number, other, answer in futures:
+        try:
+            heard.append((future.result()[0], number, other, answer))
+        except Exception:
+            logger.warning('Smart fade could not hear candidate transition %d%s, judging the others', number,
+                           ' with its other faders' if other else '', exc_info=True)
+    if not heard:
+        logger.warning('Smart fade could not hear any candidate transition, keeping the planned one')
         return answers[0], None
     lowest, number, other, answer = min(heard, key=lambda entry: entry[:3])
+    planned = next((entry[0] for entry in heard if entry[1:3] == (0, False)), None)
     return answer, {'judged': len(heard), 'pick': number, 'other_volume': other, 'badness': lowest,
-                    'planned_badness': heard[0][0]}
+                    'planned_badness': planned}

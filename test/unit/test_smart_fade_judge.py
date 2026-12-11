@@ -19,14 +19,19 @@ Main Features:
   heard again
 * another fader pair that breaks the answer contract is not heard; a single
   answer is not judged at all
-* when hearing fails the planned answer stays and the failure is logged
+* when hearing fails the planned answer stays and the failure is logged; a
+  candidate that cannot be heard is left out and the others are judged
+* without the voice model every candidate is heard without voice measures
 * answers of one window share its decks: judged together or in calls that
   share a memo, every answer measures as it does alone and as the live test's
-  render and measure
+  render and measure; nearby answers share each song's decoded piece
+* a request that ends waits for the judge work still running
 """
 
 import logging
 import math
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -123,6 +128,38 @@ def test_when_hearing_fails_the_planned_answer_stays_and_the_failure_is_logged(m
     assert any('could not hear' in record.getMessage() and record.exc_info for record in caplog.records)
 
 
+def test_a_candidate_that_cannot_be_heard_is_left_out_and_the_others_are_judged(monkeypatch, caplog):
+    def heard(paths, answer, vad_session, memo):
+        if answer['start'] == 10.0:
+            raise RuntimeError('undecodable window')
+        return answer['start'], {}
+
+    monkeypatch.setattr(judge, '_heard', heard)
+    with caplog.at_level(logging.WARNING, logger=judge.__name__):
+        answer, found = judge.best(('a', 'b'), [_answer(10.0), _answer(14.0), _answer(12.0)])
+    assert answer['start'] == 12.0
+    assert found == {'judged': 2, 'pick': 2, 'other_volume': False, 'badness': 12.0, 'planned_badness': None}
+    assert any('candidate transition 0' in record.getMessage() and record.exc_info for record in caplog.records)
+
+
+def test_the_judge_waits_for_its_running_work_when_the_request_ends(monkeypatch):
+    started, finished = threading.Event(), []
+
+    def heard(paths, answer, vad_session, memo):
+        started.set()
+        time.sleep(0.2)
+        finished.append(answer['start'])
+        return 0.0, {}
+
+    monkeypatch.setattr(judge, '_heard', heard)
+    with pytest.raises(ValueError):
+        with judge.Hearing(('a', 'b')) as hearing:
+            hearing.hear(_answer(10.0))
+            assert started.wait(5)
+            raise ValueError('no room for the mix')
+    assert finished == [10.0]
+
+
 def _song(path, seed, hz):
     clock = np.arange(30 * judge.RATE) / judge.RATE
     noise = np.random.default_rng(seed).normal(0.0, 0.05, clock.size)
@@ -151,3 +188,35 @@ def test_answers_of_one_window_measure_together_as_they_do_alone_and_as_the_live
         assert judge.measure(judge.render(answer, *pieces)) == measures
         assert judge.badness(measures) == badness
     assert together[0][0] != together[1][0]
+
+
+def test_nearby_answers_share_each_songs_decoded_piece(tmp_path, monkeypatch):
+    monkeypatch.setattr(judge.voice, '_vad_session', lambda: None)
+    paths = (_song(tmp_path / 'a.wav', 1, 220.0), _song(tmp_path / 'b.wav', 2, 330.0))
+    loads, load = [], judge.mix._load
+
+    def counted(path, rate, start, seconds):
+        loads.append((path, start, seconds))
+        return load(path, rate, start=start, seconds=seconds)
+
+    monkeypatch.setattr(judge.mix, '_load', counted)
+    judge.judged(paths, [_answer(12.0), _answer(12.5, entry=2.5), _answer(13.0, entry=3.0)])
+    assert sorted(loads) == [(paths[0], 0.0, 30.0), (paths[1], 0.0, 20.0)]
+
+
+def test_without_the_voice_model_the_candidates_are_heard_without_voice(tmp_path, monkeypatch, caplog):
+    opened = []
+
+    def missing():
+        opened.append(True)
+        raise RuntimeError('no Silero model')
+
+    paths = (_song(tmp_path / 'a.wav', 1, 220.0), _song(tmp_path / 'b.wav', 2, 330.0))
+    answers = [_answer(12.0), _answer(14.5, entry=3.0)]
+    monkeypatch.setattr(judge.voice, '_vad_session', missing)
+    with caplog.at_level(logging.WARNING, logger=judge.__name__):
+        heard = judge.judged(paths, answers)
+    assert opened == [True]
+    assert sum('Silero' in record.getMessage() and bool(record.exc_info) for record in caplog.records) == 1
+    monkeypatch.setattr(judge.voice, '_vad_session', lambda: None)
+    assert heard == judge.judged(paths, answers)

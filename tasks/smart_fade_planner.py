@@ -26,25 +26,25 @@ Main Features:
 * If an unlocked fade ends well before its requested cue and still has a deep
   level dip, a later cue can win by improving that dip without hurting vocals
   or level error.
-* Every candidate's voice check reuses the transition's voice.reader, so each
-  song is decoded and heard once.
+* Every voice check reuses the transition's voice.reader (one read a song);
+  only the plan's own check builds placements.
 * The voice step's classic placement (classic_cue, the earlier rules) is
-  rendered too, with its two shorter mixes checked against it (also at a
-  timing the plan's own shorter mix was refused at), and the pick and the
-  classic one also as a plain crossfade when an unlocked mix chose another
-  kind. The audible judge (smart_fade_judge.Hearing) hears each
-  render as soon as it is done, while the rest render, each also with the
-  fader pair its render did not keep; then it ranks them all, the pick
-  first, then the safe ones by rank and the unsafe ones; the lowest badness
-  is the answer, a tie keeps the pick.
+  rendered too, with its two shorter mixes placed by the same rules and
+  checked against it (also at a timing refused for the plan), and the pick
+  and the classic one also as a crossfade (vocal EQ kept) when an unlocked
+  mix chose eq_blend or filter_rise. The audible judge
+  (smart_fade_judge.Hearing) hears each render when done, while the rest
+  render, also with the fader pair it did not keep; it ranks them all (the
+  pick, the safe ones by rank, the unsafe ones): the lowest badness wins, a
+  tie keeps the pick.
 * A mix still dipping RETRY_DIP_DB renders up to RETRY_RENDERS of the voice
   step's runner-up ends (none at its own end); the best ranked one that
   ranks above the mix and passes the same checks wins.
-* With an AI provider, close mixes go to the model as a cost-sorted table of
-  named render penalties (hole, jump, both prominent, beat and bass overlap,
-  voice cuts) with cue, tempo gap, key and crowd evidence, and DJ rules in priority
-  order. The response has a bounded wait and may only select an eligible
-  candidate.
+* Only when the judge hears none, with an AI provider close mixes go to the
+  model as a cost-sorted table of named render penalties (hole, jump, both
+  prominent, beat and bass overlap, voice cuts) with cue, tempo gap, key and
+  crowd evidence, and DJ rules in priority order; a bounded wait, and only an
+  eligible candidate may be picked.
 """
 
 import json
@@ -250,9 +250,10 @@ def _classic(paths, plan, analysis, hear):
     end = placed['mix_at'] + placed['mix_seconds']
     for variant in _alternatives(placed):
         try:
-            candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear)
+            candidate = voice.clear_voice(*paths, dict(variant, classic=True), assess=True, hear=hear, placements=False)
         except ValueError:
             continue
+        candidate.pop('classic', None)
         if (candidate['mix_at'] + candidate['mix_seconds'] < end - 0.5
                 or (placed.get('beat_seconds') and not candidate.get('beat_seconds'))
                 or not _safe_voice(candidate, placed)
@@ -277,7 +278,7 @@ def _smoother(paths, plan, answer, prepared, analysis, hear, seen):
     candidates = []
     for variant in _runner_variants(plan):
         try:
-            candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear)
+            candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear, placements=False)
         except ValueError:
             continue
         timing = _timing(candidate)
@@ -443,14 +444,15 @@ def _choose(rendered, use_ai, *, plans=None, analysis=(None, None)):
 
 
 def _crossfaded(paths, plan, prepared):
-    with mix.switched_on(()):
+    with mix.switched_on(('vocal_handoff',) if mix.enabled('vocal_handoff') else ()):
         return transition(*paths, plan, prepared=prepared, assess=True)
 
 
 def _crossfades(paths, plans, rendered, order, prepared, hearing):
     kinds = [number for number in dict.fromkeys([order[0], *(number for number in order
                                                              if plans[number].get('cue_adjustment') == 'classic_cue')])
-             if plans[number].get('style') == 'fade' and rendered[number]['type'] != TYPES['fade']]
+             if plans[number].get('style') == 'fade'
+             and rendered[number]['type'] not in (TYPES['fade'], TYPES['vocal_handoff'])]
     if not kinds:
         return []
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
@@ -504,7 +506,7 @@ def _planned(paths, plan, prepared, analysis, hear, hearing):
         variants = [*_alternatives(plan), *_voice_variants(plan)]
         for number, variant in enumerate(variants, 1):
             try:
-                candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear)
+                candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear, placements=False)
                 timing = _timing(candidate)
                 if timing in seen:
                     continue
@@ -521,7 +523,7 @@ def _planned(paths, plan, prepared, analysis, hear, hearing):
                   if candidate.get('cue_adjustment') != 'classic_cue']
         for candidate, checked in [*placed, *((candidate, False) for candidate in _classic(paths, plan, analysis, hear))]:
             timing = _timing(candidate)
-            if ((timing in seen and timing not in refused)
+            if ((timing in seen and (checked or timing not in refused))
                     or (checked and (not _safe_voice(candidate, plan) or _key_clash(analysis, candidate)))):
                 continue
             seen.add(timing)
@@ -560,7 +562,7 @@ def _planned(paths, plan, prepared, analysis, hear, hearing):
         winner, answer, late = repair, rendered[repair], None
     if late is not None:
         try:
-            candidate = voice.clear_voice(*paths, late, assess=True, hear=hear)
+            candidate = voice.clear_voice(*paths, late, assess=True, hear=hear, placements=False)
             timing = _timing(candidate)
             later = candidate['mix_at'] + candidate['mix_seconds']
             earlier = plans[winner]['mix_at'] + plans[winner]['mix_seconds']
@@ -583,11 +585,7 @@ def _planned(paths, plan, prepared, analysis, hear, hearing):
             winner = max(plans) + 1
             plans[winner], rendered[winner] = smoother
             answer = smoother[1]
-    if winner == first_winner and use_ai:
-        winner, ai_status = _choose(rendered, use_ai, plans=plans, analysis=analysis)
-        answer = rendered[winner]
-    else:
-        ai_status = 'repaired' if use_ai else 'disabled'
+    repaired = winner != first_winner
     order = [winner, *sorted((number for number in rendered if number != winner), key=lambda number: _rank(rendered[number])),
              *sorted(unsafe, key=lambda number: _rank(unsafe[number]))]
     heard_from = {**rendered, **unsafe}
@@ -598,6 +596,12 @@ def _planned(paths, plan, prepared, analysis, hear, hearing):
     answer, heard = hearing.best([heard_from[number] for number in order])
     if heard is not None:
         winner = order[heard['pick']]
+        ai_status = 'judged' if use_ai else 'disabled'
+    elif use_ai and not repaired:
+        winner, ai_status = _choose(rendered, use_ai, plans=plans, analysis=analysis)
+        answer = rendered[winner]
+    else:
+        ai_status = 'repaired' if use_ai else 'disabled'
     penalties = answer['info'].pop('advice', {}).get('penalties', {})
     for result in heard_from.values():
         result['info'].pop('advice', None)

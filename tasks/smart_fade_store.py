@@ -23,8 +23,11 @@ Main Features:
   digests of the current version, the most recently saved
 * Arrays keep their frame layout (C or Fortran order): NumPy reductions can
   round differently along contiguous and strided axes with equal values
-* The write locks the songs' rows (in item order) and merges with what is
-  saved, so two workers adding different windows keep both; at most
+* The write locks the songs' rows (in item order, FOR NO KEY UPDATE, so
+  foreign-key checks of inserts do not wait; it gives up after
+  LOCK_TIMEOUT_MS, below the deadlock check, so a batch transaction never
+  loses to it) and merges with what is saved, so two workers adding
+  different windows keep both; at most
   MEASUREMENTS_PER_SONG a file, the whole-song energy and loudness kept
   first, the oldest exact windows dropped
 """
@@ -43,6 +46,7 @@ logger = logging.getLogger(__name__)
 VERSION = 1
 MEASUREMENTS_PER_SONG = 48
 FILES_PER_SONG = 4
+LOCK_TIMEOUT_MS = 500
 WHOLE_SONG = ('energy', 'loudness')
 _active = {}
 _lock = threading.Lock()
@@ -153,8 +157,9 @@ def _write(songs):
     if not pending:
         return
     with get_db() as conn, conn.cursor() as cur:
+        cur.execute("SET LOCAL lock_timeout = %s", (LOCK_TIMEOUT_MS,))
         cur.execute("SELECT item_id, smart_fade_runtime, statement_timestamp() AT TIME ZONE 'UTC' FROM score "
-                    "WHERE item_id = ANY(%s) ORDER BY item_id FOR UPDATE", (sorted(pending),))
+                    "WHERE item_id = ANY(%s) ORDER BY item_id FOR NO KEY UPDATE", (sorted(pending),))
         rows = [(item_id, Json(_merged(saved, pending[item_id], now.isoformat(timespec='microseconds'))))
                 for item_id, saved, now in cur.fetchall()]
         if rows:

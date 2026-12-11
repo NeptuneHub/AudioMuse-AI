@@ -17,15 +17,19 @@ Main Features:
 * Saved beat grids are reused without decoding; an unanalyzed track decodes
 * The audio gate rejects an alternative with a vocal cut or clipping even
   when its levels are better, and judges levels only without an artifact cost
-* The AI may pick only among comparable mixes, and its status is reported
-* Candidate checks share one vocal read of the same window
+* The AI may pick only among comparable mixes, and its status is reported;
+  it is not asked when the judge ranks the mixes
+* Candidate checks share one vocal read of the same window and build no
+  placements of their own
 * A dipping mix keeps a better ranked runner-up only when it is safe; it
   renders at most two, never one at its own end
 * Every shorter alternative asks the voice step for the energy placement
-* A shorter mix the plan refused is still rendered as the classic alternative
+* A shorter mix the plan refused is still rendered as the classic alternative,
+  never as a checked placement
 * The voice step's classic placement is rendered even where the plan's checks
-  would refuse it, its shorter mixes checked against it; an unlocked pick
-  that chose another kind is also heard as a plain crossfade
+  would refuse it, its shorter mixes placed by the classic rules and checked
+  against it; an unlocked pick that chose eq_blend is also heard as a
+  crossfade that keeps the vocal EQ, a vocal handoff is not heard twice
 * The audible judge hears every render, the planner's pick first, the safe
   ones by rank, then the unsafe (a clipping one); its pick is the answer (the
   planner's own picks are tested with a judge that keeps the first)
@@ -165,8 +169,10 @@ def test_the_classic_placement_is_rendered_where_the_plan_would_refuse_it_its_sh
 
     plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
     classic = dict(plan, mix_at=30.0, phrase_cuts=1, cue_adjustment='classic_cue', placements=[])
+    asked = []
 
-    def placed(path_out, path_in, variant, *, assess, hear):
+    def placed(path_out, path_in, variant, *, assess, hear, placements):
+        asked.append((variant.get('classic'), placements))
         return dict(variant, phrase_cuts=1 if variant['in_at'] == plan['in_at'] else 2, vocal_overlap=0.0)
 
     monkeypatch.setattr(planner, 'transition', render)
@@ -175,6 +181,7 @@ def test_the_classic_placement_is_rendered_where_the_plan_would_refuse_it_its_sh
     found = planner._classic(('a', 'b'), dict(plan, placements=[classic]), (None, None), None)
     assert [option['cue_adjustment'] for option in found] == ['classic_cue', 'classic_alternative']
     assert (found[1]['mix_at'], found[1]['mix_seconds'], found[1]['in_at']) == (31.5, 8.5, 8.0)
+    assert set(asked) == {(True, False)} and 'classic' not in found[1]
     planner.choose_transition(('a', 'b'), dict(plan, placements=[classic]), None, (None, None))
     assert sorted(rendered) == [(12.0, 8.0, None), (30.0, 8.0, 'classic_cue'), (31.5, 8.0, 'classic_alternative')]
     assert planner._classic(('a', 'b'), plan, (None, None), None) == []
@@ -191,19 +198,26 @@ def test_a_shorter_mix_refused_against_the_plan_is_still_rendered_as_the_classic
 
     plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
     classic = dict(plan, mix_at=11.5, cue_adjustment='classic_cue', placements=[])
+    same = dict(plan, mix_at=13.0, mix_seconds=8.0, resume_at=16.0, cue_adjustment='placement')
     monkeypatch.setattr(planner, 'transition', render)
     monkeypatch.setattr(planner, '_alternatives', lambda base: [dict(base, mix_at=13.0, mix_seconds=8.0, resume_at=16.0)])
-    monkeypatch.setattr(planner.voice, 'clear_voice', lambda path_out, path_in, variant, *, assess, hear: dict(variant))
+    monkeypatch.setattr(planner.voice, 'clear_voice',
+                        lambda path_out, path_in, variant, *, assess, hear, placements: dict(variant))
     monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
-    answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[classic]), None, (None, None))
+    answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[same, classic]), None, (None, None))
     assert sorted(rendered) == [(11.5, 10.0, 'classic_cue'), (12.0, 10.0, None), (13.0, 8.0, 'classic_alternative')]
     assert answer['info']['planner']['compared'] == 3
 
 
-def test_an_unlocked_pick_that_chose_another_kind_is_also_heard_as_a_plain_crossfade(monkeypatch, judge_heard):
+def test_an_unlocked_pick_that_chose_another_kind_is_also_heard_as_a_crossfade_with_its_vocal_eq(
+        monkeypatch, judge_heard):
+    handoff = []
+
     def render(path_out, path_in, plan, *, prepared, assess):
         answer = _result()
-        kind = 'eq_blend' if mix.enabled('eq_blend') else 'crossfade'
+        handoff.append(mix.enabled('vocal_handoff'))
+        kind = ('eq_blend' if mix.enabled('eq_blend') else
+                'vocal_handoff' if mix.enabled('vocal_handoff') and plan['vocal_overlap'] else 'crossfade')
         answer.update(type=kind, start=plan['mix_at'], duration=plan['mix_seconds'], to={'start': plan['in_at']})
         return answer
 
@@ -211,14 +225,36 @@ def test_an_unlocked_pick_that_chose_another_kind_is_also_heard_as_a_plain_cross
     monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
     monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'NONE')
     monkeypatch.setattr(planner.config, 'SMART_FADE_EQ_BLEND_ENABLED', True)
+    monkeypatch.setattr(planner.config, 'SMART_FADE_VOCAL_HANDOFF_ENABLED', True)
     plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
     planner.choose_transition(('a', 'b'), plan, None, (None, None))
     answers, = judge_heard
     assert [result['type'] for result in answers] == ['eq_blend', 'crossfade']
-    assert answers[1]['start'] == answers[0]['start'] == 12.0
+    assert answers[1]['start'] == answers[0]['start'] == 12.0 and handoff == [True, True]
     judge_heard.clear()
     planner.choose_transition(('a', 'b'), dict(plan, style='blend', beat_seconds=0.5), None, (None, None))
     assert [result['type'] for result in judge_heard[0]] == ['eq_blend']
+    judge_heard.clear()
+    monkeypatch.setattr(planner.config, 'SMART_FADE_EQ_BLEND_ENABLED', False)
+    planner.choose_transition(('a', 'b'), dict(plan, vocal_overlap=0.6), None, (None, None))
+    assert [result['type'] for result in judge_heard[0]] == ['vocal_handoff']
+
+
+def test_when_the_judge_ranks_the_ai_is_not_asked(monkeypatch, judge_heard):
+    def render(path_out, path_in, plan, *, prepared, assess):
+        answer = _result()
+        answer.update(type='crossfade', start=plan['mix_at'], duration=plan['mix_seconds'], to={'start': plan['in_at']})
+        return answer
+
+    monkeypatch.setattr(planner, 'transition', render)
+    monkeypatch.setattr(planner, '_alternatives', lambda plan: [])
+    monkeypatch.setattr(planner.judge, 'best', lambda paths, answers: (answers[1], {'judged': len(answers), 'pick': 1}))
+    monkeypatch.setattr(planner.config, 'AI_MODEL_PROVIDER', 'OLLAMA')
+    monkeypatch.setattr(planner, '_start_advice', lambda choices: pytest.fail('the judge already ranked the mixes'))
+    plan = dict(mix._handoff('fade', 12.0, 8.0, 10.0), phrase_cuts=0, vocal_overlap=0.0)
+    later = dict(plan, in_at=9.0, resume_at=19.0, cue_adjustment='placement')
+    answer = planner.choose_transition(('a', 'b'), dict(plan, placements=[later]), None, (None, None))
+    assert answer['to']['start'] == 9.0 and answer['info']['planner']['ai'] == 'judged'
 
 
 def test_audio_gate_rejects_vocal_cuts_and_clipping_even_with_better_levels():
@@ -382,7 +418,8 @@ def test_candidate_checks_share_identical_vocal_windows(monkeypatch):
     def heard(path, start, duration):
         requested.append((path, start, duration))
 
-    def clear_voice(path_out, path_in, plan, *, assess, hear):
+    def clear_voice(path_out, path_in, plan, *, assess, hear, placements):
+        assert placements is False
         hear(path_out, 10.0, 40.0)
         return plan
 
