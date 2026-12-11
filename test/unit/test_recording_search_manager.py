@@ -9,12 +9,12 @@
 """Recording search manager: clip decoding, level normalisation and the neural search.
 
 Main Features:
-* normalize_level brings the RMS to the target and rejects silence, and the
+* normalize_level brings the RMS to the target and rejects silence; the
   level before the gain travels with the results
 * decode_clip decodes a real WAV through the analysis loader from bytes or a
   stream, trims it to RECORDING_SEARCH_MAX_CLIP_SECONDS, rejects bytes that are
   not audio, and refuses a stream past RECORDING_SEARCH_MAX_UPLOAD_MB while
-  copying it
+  copying
 * run_recording_search returns the neural rows with titles attached and the
   clip's length and level, and re-raises when the index is unavailable
 * the neural rows keep score, votes, offset, identified and lead, warmup
@@ -30,8 +30,8 @@ Main Features:
   near tie goes to the window that starts on a change of fingerprint;
   smart_fade_order keeps the first song first, chains each song into the one
   whose start matches its end, never starts later than 30 s nor ends earlier
-  than 30 s before the end, never fades through silent rows (consecutive rows
-  that are nearly identical), lets the last song play to its end and puts songs
+  than 30 s before the end, never fades through silent (near identical) rows,
+  lets the last song play to its end and puts songs
   without a fingerprint last; a close fingerprint match goes to the song whose
   stored tempo can be stretched (half or double time too) or whose key fits,
   whose intensity is nearer or whose MusiCNN sound is closer; tempo and key
@@ -42,6 +42,7 @@ Main Features:
 * with keep_order (a path, an album) the order is kept and only each pair is
   timed: a song without a fingerprint keeps its place, its neighbours play to
   their end or start at 0, and no tempo is read
+* with classic the same order gives every song whole
 """
 
 import io
@@ -561,6 +562,23 @@ def test_smart_fade_playlist_in_a_fixed_order_reads_no_tempo(monkeypatch):
     ordered = rsm.smart_fade_playlist(['b', 'a'], keep_order=True)
     assert [index for index, _fade in ordered] == [0, 1]
     assert all(fade is not None for _index, fade in ordered)
+
+
+def test_smart_fade_playlist_with_the_classic_crossfade_gives_every_song_whole_in_the_same_order(monkeypatch):
+    rng = np.random.default_rng(9)
+    joint = _motif(rng)
+    stored = {'song': _song(rng, 200, outro=joint), 'other': _song(rng, 160, intro=joint)}
+    monkeypatch.setattr(rsm, '_stored_edges', lambda ids: {i: rsm.fade_edges(stored[i]) for i in ids if i in stored})
+    monkeypatch.setattr(rsm, '_stored_tempos', lambda ids: {})
+    monkeypatch.setattr(rsm, '_stored_traits', lambda ids: {})
+    for keep_order in (False, True):
+        smart = rsm.smart_fade_playlist(['song', 'ghost', 'other'], keep_order=keep_order)
+        whole = rsm.smart_fade_playlist(['song', 'ghost', 'other'], keep_order=keep_order, classic=True)
+        assert [index for index, _fade in whole] == [index for index, _fade in smart]
+        for (_index, fade), (_same, kept) in zip(whole, smart):
+            assert fade == (None if kept is None else dict(kept, fade_in_seconds=0.0, fade_out_seconds=kept['duration_seconds']))
+        assert dict(whole)[0] == {'fade_in_seconds': 0.0, 'fade_out_seconds': _duration(200), 'duration_seconds': _duration(200)}
+        assert dict(whole)[2]['fade_in_seconds'] == 0.0 and dict(whole)[2]['fade_out_seconds'] == _duration(160)
 
 
 def test_smart_fade_playlist_reads_the_stored_edges_and_orders_from_the_first_song(monkeypatch):

@@ -16,14 +16,13 @@ had were dropped after measurement; the neural fingerprint is the one that
 identifies a phone recording from any part of a song.
 
 Main Features:
-* decode_clip streams the upload (bytes or a file-like object) to a temporary
+* decode_clip streams the upload (bytes or a stream) to a temporary
   file, refusing it past RECORDING_SEARCH_MAX_UPLOAD_MB while copying (never
   all in RAM), decodes any container PyAV reads (webm/opus, mp3, flac, m4a, a
   video's sound) through the analysis loader at the native rate, cuts it to
   RECORDING_SEARCH_MAX_CLIP_SECONDS; the loader stops at AUDIO_LOAD_TIMEOUT s.
 * normalize_level brings the clip to RECORDING_SEARCH_TARGET_LEVEL_DB RMS,
-  refusing a silent clip, and the level before the gain is reported with the
-  results.
+  refusing a silent clip; the level before the gain is reported.
 * search_neural aligns the clip's fingerprint sequence on the stored sequences
   and returns rows with score, votes, offset_seconds, identified and lead plus
   the track's title, author and album.
@@ -36,11 +35,12 @@ Main Features:
   best score per song is kept. Like similar song it then drops repeats of the
   song or a kept result (same title and author, or a fingerprint twin: mean
   cosine plus a 20 s alignment) and caps MAX_SONGS_PER_ARTIST, with an index
-  margin so the count holds. No audio is decoded and no model runs.
+  margin. No audio is decoded and no model runs.
 * smart_fade_order: one path by end/start match, outro/intro BPM,
   intensity, sound, key (30 s edges, no silence) or a kept order; a window
   by a fingerprint change wins a near tie. A pair lacking two current
-  profiles keeps the old flat score.tempo penalty and no key
+  profiles keeps the old flat score.tempo penalty and no key. The Classic
+  crossfade plays every song whole.
 * warmup_recording_models maps the index if Flask has not, preloads the encoder
   and arms the idle timer (every search re-arms it) that frees the session and
   the cell cache after RECORDING_SEARCH_WARMUP_DURATION seconds without a query.
@@ -631,16 +631,23 @@ def _stored_traits(item_ids):
         cur.close()
 
 
-def smart_fade_playlist(item_ids, keep_order=False):
+def _whole_songs(ordered):
+    return [(index, fade if fade is None else dict(fade, fade_in_seconds=0.0, fade_out_seconds=fade['duration_seconds']))
+            for index, fade in ordered]
+
+
+def smart_fade_playlist(item_ids, keep_order=False, classic=False):
     edges = _stored_edges(item_ids)
     if keep_order:
-        return smart_fade_order([edges.get(item_id) for item_id in item_ids], keep_order=True)
-    tempos = _stored_tempos(item_ids)
-    traits = _stored_traits(item_ids)
-    return smart_fade_order(
-        [edges.get(item_id) for item_id in item_ids], [tempos.get(item_id) for item_id in item_ids],
-        traits=[traits.get(item_id) for item_id in item_ids],
-    )
+        ordered = smart_fade_order([edges.get(item_id) for item_id in item_ids], keep_order=True)
+    else:
+        tempos = _stored_tempos(item_ids)
+        traits = _stored_traits(item_ids)
+        ordered = smart_fade_order(
+            [edges.get(item_id) for item_id in item_ids], [tempos.get(item_id) for item_id in item_ids],
+            traits=[traits.get(item_id) for item_id in item_ids],
+        )
+    return _whole_songs(ordered) if classic else ordered
 
 
 def search_by_track(item_id, n_results=None):

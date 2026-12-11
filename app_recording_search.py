@@ -24,23 +24,22 @@ Main Features:
   FLAC, MP3 and AAC as they are, any other format converted to lossless FLAC
   by tasks.flac_stream while it is sent; with start and seconds only that
   piece, cut on the sample; each song downloaded once into app_play_cache;
-  it answers with the neural
-  fingerprint off too), `/api/recording_search/transition` (JSON:
-  everything a player executes to mix the current song into the next, moved
-  by tasks.smart_fade_voice toward audible cues with bounded trimming and softer vocal overlap;
-  a beat lock the voice check drops is planned again without one; optional
-  transitions switches kinds for one call) and
-  `/api/recording_search/warmup`.
+  also with the neural fingerprint off), `/api/recording_search/transition`
+  (JSON: everything a player executes to mix the current song into the next,
+  moved by tasks.smart_fade_voice toward audible cues with bounded trimming
+  and softer vocal overlap; a beat lock the voice check drops is planned again
+  without one; optional transitions switches kinds for one call) and
+  `/api/recording_search/warmup`. The Classic crossfade (or classic_crossfade
+  in transitions): whole songs, planned by tasks.smart_fade_classic.
 * The upload is handed to the manager as a stream, never read into memory
   here; a Content-Length past RECORDING_SEARCH_MAX_UPLOAD_MB answers 413 before
   any byte is copied.
 * The manager's ValueError (the clip or the song is at fault) answers 400
   ERR_RECORDING_REJECTED and the index's IndexUnavailable (the index or the model
   is not ready) answers 503 ERR_RECORDING_INDEX_UNAVAILABLE, each registry message
-  naming what to fix; everything else, any other RuntimeError included, is a
-  generic 500. The exception text is only in the container log.
-* Results are scoped and id-translated to the selected server like every other
-  per-server search page.
+  naming what to fix; everything else is a generic 500, the exception text
+  only in the container log.
+* Results are scoped and id-translated to the selected server.
 * The page carries the built-in HTTPS state so that, on a plain-HTTP address,
   a short notice can give the same page's HTTPS address (self-signed
   certificate, one browser warning) or say why the built-in HTTPS is off.
@@ -176,6 +175,17 @@ def _scoped_response(payload, n_results):
     payload['results'] = app_server_context.scope_results(payload['results'], n_results, id_key='item_id')
     payload['count'] = len(payload['results'])
     return jsonify(payload)
+
+
+def _requested_transitions(chosen):
+    from tasks.smart_fade_classic import NAME
+    from tasks.smart_fade_levels import TYPES
+
+    styles = {name: style for style, name in TYPES.items()}
+    names = {name.strip() for name in chosen.split(',') if name.strip()} if isinstance(chosen, str) else None
+    if names is None or not names <= styles.keys() | {NAME}:
+        return False, set(), f'transitions is a comma list of: {", ".join([*styles, NAME])}.'
+    return NAME in names, {styles[name] for name in names - {NAME}}, None
 
 
 @recording_search_bp.route('/api/recording_search/search', methods=['POST'])
@@ -389,11 +399,19 @@ def recording_search_smart_fade_api():
                 type: boolean
                 default: false
                 description: Keep the songs in the order sent (a path, an album) and only say where each one starts and ends.
+              transitions:
+                type: string
+                description: |
+                  Optional, for a test such as the setup wizard's: the transition API's comma list
+                  for this request only; with classic_crossfade in it every song is given whole.
+                  Left out, the Classic crossfade switch saved in the setup wizard applies.
     responses:
       200:
         description: |
           The same songs in smart fade order; songs without a neural fingerprint come last with null times.
           With keep_order the order sent is kept and a song without a fingerprint keeps its place.
+          With the classic crossfade every song is given whole (fade_in_seconds 0, fade_out_seconds its
+          length): the transition API cuts the silence and the applause at its edges.
         content:
           application/json:
             schema:
@@ -438,8 +456,14 @@ def recording_search_smart_fade_api():
     except ValueError as exc:
         return json_exception(exc, ERR_INVALID_REQUEST, results=[])
     keep_order = data.get('keep_order') is True
+    classic = config.SMART_FADE_CLASSIC_CROSSFADE_ENABLED
+    if (chosen := data.get('transitions')) is not None:
+        classic, _styles, problem = _requested_transitions(chosen)
+        if problem:
+            return json_error(ERR_INVALID_REQUEST, problem, results=[])
     ordered, failure = _run_search(
-        lambda: smart_fade_playlist([canonical.get(i, i) for i in sent], keep_order=keep_order), 'Smart fade'
+        lambda: smart_fade_playlist([canonical.get(i, i) for i in sent], keep_order=keep_order, classic=classic),
+        'Smart fade'
     )
     if failure is not None:
         return failure
@@ -664,7 +688,8 @@ def recording_search_transition_api():
         description: |
           Optional, for a test such as the setup wizard's: the transitions
           switched on for this request only, as a comma list of the type
-          names below (crossfade is always on; empty = only the crossfade).
+          names below (crossfade is always on; empty = only the crossfade),
+          or with classic_crossfade in it the classic crossfade.
           Left out, the switches saved in the setup wizard apply.
     responses:
       200:
@@ -731,6 +756,13 @@ def recording_search_transition_api():
           intact. A long preferred ending margin can yield this many seconds
           after energy and later vocal checks, leaving at least two audible
           seconds or the configured margin when it is smaller.
+          With the classic crossfade (setup wizard) the answer is a crossfade at
+          native speed with flat filters and no beat, voice or AI step: it ends
+          where the current song's music ends (at or before out, its silence and
+          closing applause cut), the next song comes in where its music starts
+          (at or after in, past an opening applause), it lasts the saved
+          SMART_FADE_CLASSIC_CROSSFADE_SECONDS, and info.beat_rejection is
+          classic_crossfade.
         content:
           application/json:
             schema:
@@ -843,8 +875,9 @@ def recording_search_transition_api():
     started = perf_counter()
     from tasks.smart_fade_analysis import available, backfill, stored
     from tasks.smart_fade_cache import transition_measurements
+    from tasks.smart_fade_classic import plan as classic_plan
     from tasks.smart_fade_judge import best
-    from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
+    from tasks.smart_fade_levels import crossfade_plan, prepare_song, transition
     from tasks.smart_fade_mix import plan_transition, release, switched_on
     from tasks.smart_fade_voice import clear_voice, reader
 
@@ -859,13 +892,15 @@ def recording_search_transition_api():
         out_seconds = in_seconds = float('nan')
     if not (from_id and to_id and math.isfinite(out_seconds) and math.isfinite(in_seconds)) or min(out_seconds, in_seconds) < 0:
         return json_error(ERR_INVALID_REQUEST, 'Give from_id, to_id, out and in (seconds).')
+    classic = config.SMART_FADE_CLASSIC_CROSSFADE_ENABLED
     switches = contextlib.nullcontext()
     if (chosen := request.args.get('transitions')) is not None:
-        styles = {name: style for style, name in TYPES.items()}
-        names = {name.strip() for name in chosen.split(',') if name.strip()}
-        if not names <= styles.keys():
-            return json_error(ERR_INVALID_REQUEST, f'transitions is a comma list of: {", ".join(styles)}.')
-        switches = switched_on({styles[name] for name in names})
+        classic, styles, problem = _requested_transitions(chosen)
+        if problem:
+            return json_error(ERR_INVALID_REQUEST, problem)
+        switches = switched_on(styles)
+    if classic:
+        switches = switched_on(())
     folder = tempfile.mkdtemp(prefix='audiomuse_mix_')
     marked = perf_counter()
     timings = {'setup': (marked - started) * 1000.0}
@@ -886,40 +921,47 @@ def recording_search_transition_api():
         fetched = perf_counter()
         timings['fetch'] = (fetched - marked) * 1000.0
         try:
-            profiles = stored(ids)
-            missing = {item_id: path for item_id, path in zip(ids, paths) if item_id not in profiles}
-            if missing and available():
-                profiles.update(backfill(missing))
-                timings['backfill'] = (perf_counter() - fetched) * 1000.0
-                fetched = perf_counter()
-            analysis = tuple(profiles.get(item_id) for item_id in ids)
-            covered = (all(analysis) and out_seconds <= analysis[0]['seconds'] + 0.1
-                       and in_seconds < analysis[1]['seconds'])
-            options = {'analysis': analysis} if covered else {}
-            assess = {'assess': True} if covered and config.SMART_FADE_DJUSTIFY else {}
+            options, assess = {}, {}
+            if not classic:
+                profiles = stored(ids)
+                missing = {item_id: path for item_id, path in zip(ids, paths) if item_id not in profiles}
+                if missing and available():
+                    profiles.update(backfill(missing))
+                    timings['backfill'] = (perf_counter() - fetched) * 1000.0
+                    fetched = perf_counter()
+                analysis = tuple(profiles.get(item_id) for item_id in ids)
+                covered = (all(analysis) and out_seconds <= analysis[0]['seconds'] + 0.1
+                           and in_seconds < analysis[1]['seconds'])
+                options = {'analysis': analysis} if covered else {}
+                assess = {'assess': True} if covered and config.SMART_FADE_DJUSTIFY else {}
             with transition_measurements(zip(ids, paths)), switches, ThreadPoolExecutor(
                 max_workers=2, thread_name_prefix='smart-fade-levels'
             ) as pool:
                 measured = [pool.submit(prepare_song, path) for path in paths]
-                try:
-                    plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, **options)
-                except ValueError as err:
-                    plan = crossfade_plan(paths[0], out_seconds, paths[1], in_seconds, getattr(err, 'fade_seconds', None))
-                    plan['beat_rejection'] = 'no_beat_grid'
+                if classic:
+                    plan = classic_plan(paths[0], out_seconds, paths[1], in_seconds)
+                else:
+                    try:
+                        plan = plan_transition(paths[0], out_seconds, paths[1], in_seconds, **options)
+                    except ValueError as err:
+                        plan = crossfade_plan(paths[0], out_seconds, paths[1], in_seconds, getattr(err, 'fade_seconds', None))
+                        plan['beat_rejection'] = 'no_beat_grid'
                 plan['requested_end'] = out_seconds
                 planned = perf_counter()
                 timings['plan'] = (planned - fetched) * 1000.0
-                locked = plan.get('style', 'fade') != 'fade'
-                hear = reader()
-                plan = clear_voice(paths[0], paths[1], plan, hear=hear, **assess)
-                if locked and plan.get('style') == 'fade':
-                    plan = _planned_without_lock(paths, out_seconds, in_seconds, plan, assess=bool(assess),
-                                                 hear=hear, **options)
-                voiced = perf_counter()
-                timings['voice'] = (voiced - planned) * 1000.0
+                if not classic:
+                    locked = plan.get('style', 'fade') != 'fade'
+                    hear = reader()
+                    plan = clear_voice(paths[0], paths[1], plan, hear=hear, **assess)
+                    if locked and plan.get('style') == 'fade':
+                        plan = _planned_without_lock(paths, out_seconds, in_seconds, plan, assess=bool(assess),
+                                                     hear=hear, **options)
+                    voiced = perf_counter()
+                    timings['voice'] = (voiced - planned) * 1000.0
+                    planned = voiced
                 prepared = [future.result() for future in measured]
                 measured_at = perf_counter()
-                timings['level_wait'] = (measured_at - voiced) * 1000.0
+                timings['level_wait'] = (measured_at - planned) * 1000.0
                 if assess:
                     from tasks.smart_fade_planner import choose_transition
 

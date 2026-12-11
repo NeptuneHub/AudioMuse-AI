@@ -26,6 +26,9 @@ Main Features:
 * Its test box (saved configuration and Neural Fingerprint on) picks two songs
   with the shared search box and plays them through the shared player with
   the switches as they stand; its inputs have no name, so a Save never sends them
+* The Classic crossfade switch ships off on top with its length field under
+  it; on, it greys every other transition and the fine tuning (their saved
+  values stay) and the test sends only the switches still enabled
 """
 
 import os
@@ -37,6 +40,7 @@ from tasks import smart_fade_mix as mix
 
 REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
 FLAGS = tuple(mix.SWITCHES.values())
+CLASSIC = ('SMART_FADE_CLASSIC_CROSSFADE_ENABLED', 'SMART_FADE_CLASSIC_CROSSFADE_SECONDS')
 
 
 def _read(*parts):
@@ -84,23 +88,25 @@ def test_setup_js_loads_the_switches_and_keeps_them_out_of_the_advanced_list():
     for flag in FLAGS:
         assert "'%s'" % flag not in sections, flag
     load = _js_block(source, 'function loadSetupData', 'function saveCurrentServerValues')
-    assert '!SMART_FADE_FLAGS.includes(f.name)' in re.search(r'visibleAdvancedData = (.*?);', load, re.DOTALL).group(1)
+    assert '!SMART_FADE_SWITCH_FLAGS.includes(f.name)' in re.search(r'visibleAdvancedData = (.*?);', load, re.DOTALL).group(1)
     assert 'renderSmartFadeSwitches(advancedData)' in load
     render = _js_block(source, 'function renderSmartFadeSwitches', 'function loadFlagSwitches')
-    assert 'loadFlagSwitches(SMART_FADE_FLAGS, smartFadeSwitchFor, fields)' in render
+    assert 'loadFlagSwitches(SMART_FADE_SWITCH_FLAGS, smartFadeSwitchFor, fields)' in render
     assert "#smart-fade-config input[type=\"checkbox\"][data-flag=\"' + flag + '\"]" in source
-    listener = _js_block(source, 'SMART_FADE_FLAGS.forEach', 'var modelDetailsToggles')
+    listener = _js_block(source, 'SMART_FADE_SWITCH_FLAGS.forEach', 'var modelDetailsToggles')
     assert "hidden.value = checkbox.checked ? 'true' : 'false'" in listener
+    assert 'updateSmartFadeAvailability();' in listener
 
 
 def test_the_switches_are_disabled_while_the_neural_fingerprint_is_off():
     source = _read('static', 'setup.js')
     body = _js_block(source, 'function updateSmartFadeAvailability', 'function updateModelSwitchDependencies')
     assert "modelSwitchFor('NEURAL_FINGERPRINT_ENABLED')" in body
-    assert 'checkbox.disabled = !neuralOn' in body
+    assert 'var open = neuralOn && (!classicOn || checkbox === classic);' in body
+    assert 'checkbox.disabled = !open;' in body
     assert "querySelectorAll('#smart-fade-fields input, #smart-fade-fields select')" in body
     assert 'input.disabled = !neuralOn' in body
-    assert "classList.toggle('is-locked', !neuralOn || !checkbox)" in body
+    assert "classList.toggle('is-locked', !open || !checkbox)" in body
     assert 'note.hidden = neuralOn' in body
     dependencies = _js_block(source, 'function updateModelSwitchDependencies', 'function renderModelSwitches')
     assert 'updateSmartFadeAvailability()' in dependencies
@@ -114,7 +120,7 @@ def test_the_other_smart_fade_parameters_sit_in_the_panel_and_every_one_is_docum
     source = _read('static', 'setup.js')
     models = re.findall(r"'([A-Z_]+)'", re.search(r'var ML_MODEL_FLAGS = \[(.*?)\];', source).group(1))
     assert 'SMART_FADE_ADVANCED' in models
-    knobs = sorted(name for name in dir(config) if name.startswith('SMART_FADE_') and name not in FLAGS and name not in models)
+    knobs = sorted(name for name in dir(config) if name.startswith('SMART_FADE_') and name not in FLAGS + CLASSIC and name not in models)
     tuning = re.findall(r"'([A-Z_]+)'", re.search(r'var SMART_FADE_TUNING = \[(.*?)\];', source, re.DOTALL).group(1))
     assert knobs and sorted(tuning) == knobs and len(tuning) == len(knobs)
     assert 'SMART_FADE_' not in _js_block(source, 'var ADVANCED_SECTIONS', 'var ADVANCED_OTHER_TITLE')
@@ -129,7 +135,7 @@ def test_the_other_smart_fade_parameters_sit_in_the_panel_and_every_one_is_docum
     panel = _panel(_read('templates', 'setup.html'))
     assert panel.index('class="ml-model-list"') < panel.index('<div id="smart-fade-fields"></div>')
     parameters = _read('docs', 'PARAMETERS.md')
-    for name in knobs + list(FLAGS):
+    for name in knobs + list(FLAGS + CLASSIC):
         row = re.search(r'^\| `' + name + r'` .*\| `([^`]+)` +\|$', parameters, re.MULTILINE)
         assert row, name + ' has no PARAMETERS.md row'
         default = getattr(config, name)
@@ -157,3 +163,33 @@ def test_the_panel_tests_two_picked_songs_with_the_unsaved_switches_through_the_
     assert "if (event.key === 'Enter')" in script and 'fetch(' not in script
     layout = _read('templates', 'includes', 'layout.html')
     assert "'album_creation', 'setup'] %}" in layout
+
+
+def test_the_classic_crossfade_ships_off_on_top_and_greys_every_other_transition_while_on():
+    from tasks import smart_fade_classic
+
+    panel = _panel(_read('templates', 'setup.html'))
+    flag, seconds = CLASSIC
+    row = re.search(r'data-transition="([a-z_]+)">(.*?)</div>\s*</div>\s*</div>', panel, re.DOTALL)
+    assert row.group(1) == smart_fade_classic.NAME and 'Classic crossfade' in row.group(2)
+    assert 'type="checkbox" id="smart-fade-classic-crossfade" data-flag="%s"' % flag in row.group(2)
+    assert 'type="hidden" id="%s" name="%s" value="false"' % (flag, flag) in row.group(2)
+    assert panel.index(row.group(0)) < panel.index('<div id="smart-fade-classic-fields" hidden></div>') < panel.index('data-transition="crossfade"')
+    assert config.SMART_FADE_CLASSIC_CROSSFADE_ENABLED is False and config.SMART_FADE_CLASSIC_CROSSFADE_SECONDS == 7.5
+    for name in CLASSIC:
+        assert app_setup.should_show_advanced(name) and name not in config.SETUP_BOOTSTRAP_EXCLUDED_KEYS, name
+    source = _read('static', 'setup.js')
+    assert "var SMART_FADE_CLASSIC_FLAG = '%s';" % flag in source
+    assert 'var SMART_FADE_SWITCH_FLAGS = [SMART_FADE_CLASSIC_FLAG].concat(SMART_FADE_FLAGS);' in source
+    assert "var SMART_FADE_CLASSIC_FIELDS = ['%s'];" % seconds in source
+    load = _js_block(source, 'function loadSetupData', 'function saveCurrentServerValues')
+    assert '!SMART_FADE_CLASSIC_FIELDS.includes(f.name)' in re.search(r'visibleAdvancedData = (.*?);', load, re.DOTALL).group(1)
+    render = _js_block(source, 'function renderSmartFadeSwitches', 'function fieldsByName')
+    assert "getElementById('smart-fade-classic-fields')" in render
+    assert 'classicFields.appendChild(buildAdvancedFieldRow(byName[name]))' in render
+    body = _js_block(source, 'function updateSmartFadeAvailability', 'function updateModelSwitchDependencies')
+    assert 'var classic = smartFadeSwitchFor(SMART_FADE_CLASSIC_FLAG);' in body
+    assert 'input.disabled = !neuralOn || classicOn;' in body and 'classicFields.hidden = !classicOn;' in body
+    template = _read('templates', 'setup.html')
+    script = template[template.index("var list = document.getElementById('smart-fade-test-list');"):]
+    assert 'return checkbox.checked && !checkbox.disabled;' in script[:script.index('</script>')]

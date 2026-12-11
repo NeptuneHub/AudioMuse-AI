@@ -3271,6 +3271,38 @@ hears them; changing a switch plans the pair again. Skip to the fade jumps
 to the transition. The box needs a saved configuration with the neural
 fingerprint on.
 
+**The classic crossfade**
+
+Some listeners find the smart fade too much like a DJ set: it may skip up to
+30 seconds of a song's ending and of the next song's opening and overlap them
+for 5 to 21 seconds. A separate switch at the top of the panel, off by
+default, is for listeners who would rather hear every song whole. On, the
+six transitions and the fine tuning are greyed (their saved values stay and
+come back when it is switched off), and smart fade becomes:
+
+- The order still puts each song next to the one it flows into, but gives
+  every song whole: `fade_in_seconds` 0 and `fade_out_seconds` its length.
+- The transition (`tasks/smart_fade_classic.py`) runs no beat tracker, no
+  voice check, no saved analysis and no AI pick. The current song ends where
+  its music ends: the end of its last 0.4-second BS.1770 block louder than
+  its own loudness minus 40 LU, never after the requested end, moved back to
+  where the music stops when a closing crowd follows (the same applause
+  check as the smart fade's live songs). The next song comes in where its
+  music starts: its first such block, moved on past an opening crowd.
+- The two cross over for `SMART_FADE_CLASSIC_CROSSFADE_SECONDS` (7.5 by
+  default, kept within 1 to 12), ending where the current song's music
+  ends, with the default crossfade's own render: equal-power faders at
+  native speed, flat filters, matched loudness, the continuity floor, the
+  fader fit and the peak trim. The answer is a `crossfade` whose
+  `info.beat_rejection` is `classic_crossfade`; the page labels it "Classic
+  crossfade".
+- The wizard's test sends `classic_crossfade` in `transitions` to both
+  endpoints, so the switch is heard before it is saved, at the saved length.
+
+The price of keeping both songs whole: where a song fades out on its own and
+the next one starts quietly, both are quiet during the overlap and the level
+dips, which the smart fade avoids by moving the mix earlier.
+
 **How long a transition lasts**
 
 Every transition is counted in beats, so its length in seconds follows the
@@ -3330,13 +3362,17 @@ same way. With the neural fingerprint off both answer 503.
    - Called once, right after the search.
    - Takes `item_ids`, the songs as ids of the selected server, the first one
      (the seed) first. `keep_order: true` keeps the order sent (a path, an
-     album) and only adds the times.
+     album) and only adds the times. Optional `transitions`, the transition
+     endpoint's comma list for this one request (the setup wizard's test):
+     with `classic_crossfade` in it every song is given whole; left out, the
+     saved Classic crossfade switch applies.
    - Returns the same songs in smart fade order, each with
      `fade_in_seconds` (where it starts: within its first 30 seconds, 0 for the
      first song), `fade_out_seconds` (where it ends: within its last 30
      seconds; the last song plays to its end) and `duration_seconds`. A song
      without a neural fingerprint comes last with `null` times (with
-     `keep_order` it keeps its place).
+     `keep_order` it keeps its place). With the classic crossfade every song
+     has `fade_in_seconds` 0 and `fade_out_seconds` its length.
 
    ```json
    {"count": 3, "results": [
@@ -3354,7 +3390,8 @@ same way. With the neural fingerprint off both answer 503.
    - Optional `transitions`: the kinds switched on for this one request, a
      comma list of the type names below (`crossfade` is always on; empty
      means only the crossfade), as the setup wizard's test sends its unsaved
-     switches. Left out, the saved switches apply.
+     switches; `classic_crossfade` in it plays the classic crossfade.
+     Left out, the saved switches apply.
    - Returns the transition timing and curves for the player.
      - `type`: `beat_mix`, `beat_rise`, `percussion_mix`, `eq_blend`,
        `filter_rise`, `vocal_handoff` or `crossfade` (section 19.1).
@@ -4312,6 +4349,11 @@ the end of its file and the next song starts right after.
   (all `true`): the setup wizard's Smart Fade switches, one per transition
   ("Switching transitions off" in section 19.1). The default crossfade has
   no switch.
+- `SMART_FADE_CLASSIC_CROSSFADE_ENABLED` (`false`) and
+  `SMART_FADE_CLASSIC_CROSSFADE_SECONDS` (7.5, kept within 1 to 12): the
+  classic crossfade switch and its length ("The classic crossfade" in
+  section 19.1); `SILENCE_LU` 40 in `tasks/smart_fade_classic.py` is how far
+  under a song's loudness its edges count as silence.
 - `SMART_FADE_END_MARGIN_SECONDS` (2), `SMART_FADE_SEARCH_SECONDS` (32),
   `SMART_FADE_ENERGY_DROP_DB` (3), `SMART_FADE_RECOVER_SECONDS` (4),
   `SMART_FADE_END_RECOVER_SECONDS` (4), `SMART_FADE_ENTRY_LIMIT_SECONDS` (12),

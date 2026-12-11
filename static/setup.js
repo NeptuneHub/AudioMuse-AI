@@ -611,6 +611,9 @@ var SMART_FADE_FLAGS = [
     'SMART_FADE_BEAT_MIX_ENABLED', 'SMART_FADE_BEAT_RISE_ENABLED', 'SMART_FADE_PERCUSSION_MIX_ENABLED',
     'SMART_FADE_EQ_BLEND_ENABLED', 'SMART_FADE_FILTER_RISE_ENABLED', 'SMART_FADE_VOCAL_HANDOFF_ENABLED'
 ];
+var SMART_FADE_CLASSIC_FLAG = 'SMART_FADE_CLASSIC_CROSSFADE_ENABLED';
+var SMART_FADE_SWITCH_FLAGS = [SMART_FADE_CLASSIC_FLAG].concat(SMART_FADE_FLAGS);
+var SMART_FADE_CLASSIC_FIELDS = ['SMART_FADE_CLASSIC_CROSSFADE_SECONDS'];
 var SMART_FADE_TUNING = [
     'SMART_FADE_END_MARGIN_SECONDS', 'SMART_FADE_SEARCH_SECONDS', 'SMART_FADE_ENERGY_DROP_DB',
     'SMART_FADE_RECOVER_SECONDS', 'SMART_FADE_END_RECOVER_SECONDS', 'SMART_FADE_ENTRY_LIMIT_SECONDS',
@@ -640,16 +643,26 @@ function smartFadeSwitchFor(flag) {
 function updateSmartFadeAvailability() {
     var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
     var neuralOn = !!(neural && neural.checked);
+    var classic = smartFadeSwitchFor(SMART_FADE_CLASSIC_FLAG);
+    var classicOn = !!(classic && classic.checked);
     document.querySelectorAll('#smart-fade-config .ml-model-row').forEach(function(row) {
         var checkbox = row.querySelector('input[type="checkbox"][data-flag]');
+        var open = neuralOn && (!classicOn || checkbox === classic);
         if (checkbox) {
-            checkbox.disabled = !neuralOn;
+            checkbox.disabled = !open;
         }
-        row.classList.toggle('is-locked', !neuralOn || !checkbox);
+        row.classList.toggle('is-locked', !open || !checkbox);
     });
     document.querySelectorAll('#smart-fade-fields input, #smart-fade-fields select').forEach(function(input) {
-        input.disabled = !neuralOn;
+        input.disabled = !neuralOn || classicOn;
     });
+    var classicFields = document.getElementById('smart-fade-classic-fields');
+    if (classicFields) {
+        classicFields.hidden = !classicOn;
+        classicFields.querySelectorAll('input, select').forEach(function(input) {
+            input.disabled = !neuralOn;
+        });
+    }
     var note = document.getElementById('smart-fade-needs-neural');
     if (note) {
         note.hidden = neuralOn;
@@ -681,7 +694,17 @@ function renderModelSwitches(fields) {
 }
 
 function renderSmartFadeSwitches(fields) {
-    loadFlagSwitches(SMART_FADE_FLAGS, smartFadeSwitchFor, fields);
+    loadFlagSwitches(SMART_FADE_SWITCH_FLAGS, smartFadeSwitchFor, fields);
+    var classicFields = document.getElementById('smart-fade-classic-fields');
+    if (classicFields) {
+        var byName = fieldsByName(fields);
+        classicFields.innerHTML = '';
+        SMART_FADE_CLASSIC_FIELDS.forEach(function(name) {
+            if (byName[name]) {
+                classicFields.appendChild(buildAdvancedFieldRow(byName[name]));
+            }
+        });
+    }
     var tuning = document.getElementById('smart-fade-fields');
     if (tuning) {
         tuning.innerHTML = '';
@@ -763,7 +786,7 @@ ML_MODEL_FLAGS.forEach(function(flag) {
     });
 });
 
-SMART_FADE_FLAGS.forEach(function(flag) {
+SMART_FADE_SWITCH_FLAGS.forEach(function(flag) {
     var checkbox = smartFadeSwitchFor(flag);
     if (!checkbox) {
         return;
@@ -773,6 +796,7 @@ SMART_FADE_FLAGS.forEach(function(flag) {
         if (hidden) {
             hidden.value = checkbox.checked ? 'true' : 'false';
         }
+        updateSmartFadeAvailability();
     });
 });
 
@@ -957,8 +981,8 @@ function loadSetupData() {
         }
         var visibleAdvancedData = Array.isArray(advancedData)
             ? advancedData.filter(function(f) {
-                return f && f.name !== 'MUSIC_LIBRARIES' && !ML_MODEL_FLAGS.includes(f.name) && !SMART_FADE_FLAGS.includes(f.name)
-                    && !SMART_FADE_TUNING.includes(f.name);
+                return f && f.name !== 'MUSIC_LIBRARIES' && !ML_MODEL_FLAGS.includes(f.name) && !SMART_FADE_SWITCH_FLAGS.includes(f.name)
+                    && !SMART_FADE_CLASSIC_FIELDS.includes(f.name) && !SMART_FADE_TUNING.includes(f.name);
             })
             : advancedData;
         currentSelectedLibraries = splitLibraryList(data.music_libraries);

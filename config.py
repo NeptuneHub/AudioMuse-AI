@@ -1399,6 +1399,12 @@ SMART_FADE_PERCUSSION_MIX_ENABLED = os.environ.get("SMART_FADE_PERCUSSION_MIX_EN
 SMART_FADE_EQ_BLEND_ENABLED = os.environ.get("SMART_FADE_EQ_BLEND_ENABLED", "true").lower() == "true"
 SMART_FADE_FILTER_RISE_ENABLED = os.environ.get("SMART_FADE_FILTER_RISE_ENABLED", "true").lower() == "true"
 SMART_FADE_VOCAL_HANDOFF_ENABLED = os.environ.get("SMART_FADE_VOCAL_HANDOFF_ENABLED", "true").lower() == "true"
+# Classic crossfade (setup wizard, Smart Fade): on, smart fade keeps every song whole, cuts
+# only the silence and the applause at its edges and crosses into the next one over
+# SMART_FADE_CLASSIC_CROSSFADE_SECONDS (1 to 12), with no beat, voice or AI step; the
+# transition switches above are then ignored but keep their saved values.
+SMART_FADE_CLASSIC_CROSSFADE_ENABLED = os.environ.get("SMART_FADE_CLASSIC_CROSSFADE_ENABLED", "false").lower() == "true"
+SMART_FADE_CLASSIC_CROSSFADE_SECONDS = float(os.environ.get("SMART_FADE_CLASSIC_CROSSFADE_SECONDS", "7.5"))
 # Smart Fade Advanced (setup wizard, Machine Learning Models; needs the neural fingerprint).
 # On: the analysis saves each song's beats, BPM and keys (overlapping 8-second windows,
 # intro, outro), about 6 s for a 4-minute song, and the next run revisits every song once.

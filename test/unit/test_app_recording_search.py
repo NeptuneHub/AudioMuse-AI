@@ -12,7 +12,7 @@ Main Features:
 * No clip or a bad count answers 400, a clip over
   RECORDING_SEARCH_MAX_UPLOAD_MB 413
 * The manager's ValueError answers 400 and IndexUnavailable 503 with its
-  message, any other exception a generic 500 without internal detail
+  message, any other a generic 500
 * A search streams the clip to the manager (never read into memory here),
   passes the count (config default when missing) and scopes the results to it
 * by_track answers 400 without a song, with a bad count or an unknown song,
@@ -27,11 +27,11 @@ Main Features:
 * With Smart fade every song plays at its transition's gain; without a beat
   lock it is the one "Default crossfade"; only the playing song's transition
   is planned, the next row's icon says how its song comes in; the page only
-  executes the answer and uses none of the old names; a beat mix's pieces are
+  executes the answer; a beat mix's pieces are
   resampled along its speeds (warpPiece) to play at rate 1 (else playbackRate)
 * The smart_fade endpoint answers 400 without a list, resolves the ids, returns
   the manager's order (keep_order only on JSON true) under the ids as sent,
-  null times without a fingerprint, never a canonical id
+  null times without a fingerprint, never a canonical id; Classic: whole songs
 * play (fingerprint off too) streams a song while it downloads, a WAV as
   bit-exact FLAC, an unreadable file as it is, then removes the copy; outside
   the library 404, a failed download 502
@@ -40,7 +40,7 @@ Main Features:
   404 outside the library, plans from both downloads, answers the JSON in
   its order (type ... info), removes them; without the planner the render
   still goes to the judge; no steady beat gets the crossfade, 400 only
-  without room
+  without room; Classic plans with smart_fade_classic alone
 * warmup relays the manager status; with NEURAL_FINGERPRINT_ENABLED false
   every route but play answers 503 naming the flag and the page says so
 * The page gets the HTTPS port, zero when it is off, and why it did not start
@@ -654,7 +654,8 @@ def test_smart_fade_returns_the_songs_in_order_under_the_ids_as_sent(client, mon
     )
     seen = []
 
-    def playlist(item_ids, keep_order=False):
+    def playlist(item_ids, keep_order=False, classic=False):
+        assert classic is False
         seen.append((list(item_ids), keep_order))
         if len(item_ids) != 3:
             return [(index, None) for index in range(len(item_ids))]
@@ -1196,6 +1197,74 @@ def test_transition_plans_one_request_with_the_switches_it_sends_and_refuses_an_
     assert client.get(url).get_json() == {'eq_blend': True}
     assert seen == ['42', {'blend'}, '42', set(), '42', {'eq_blend'}, '42', set(smart_fade_mix.SWITCHES)]
     assert all(smart_fade_mix.enabled(style) for style in smart_fade_mix.SWITCHES)
+
+
+def test_the_classic_crossfade_plans_where_the_music_meets_with_every_smart_step_skipped(client, bp_mod, monkeypatch):
+    import config
+    from tasks import smart_fade_analysis, smart_fade_classic, smart_fade_levels, smart_fade_mix, smart_fade_voice
+
+    for flag in smart_fade_mix.SWITCHES.values():
+        monkeypatch.setattr(config, flag, True)
+    monkeypatch.setattr(config, 'SMART_FADE_CLASSIC_CROSSFADE_ENABLED', True)
+    seen = []
+
+    def smart(*args, **kwargs):
+        seen.append('smart')
+        return {'style': 'fade'}
+
+    def classic(path_out, out_seconds, path_in, in_seconds):
+        seen.append(('classic', out_seconds, in_seconds))
+        return {'style': 'fade', 'beat_rejection': 'classic_crossfade'}
+
+    def render(a, b, plan, prepared):
+        on = sorted(style for style in smart_fade_mix.SWITCHES if smart_fade_mix.enabled(style))
+        return {'type': 'crossfade', 'info': {'beat_rejection': plan.get('beat_rejection'), 'on': on, 'end': plan['requested_end']}}
+
+    monkeypatch.setattr(bp_mod, '_fetch_song', lambda item_id, folder: (os.path.join(folder, item_id), item_id, None))
+    monkeypatch.setattr(smart_fade_levels, 'prepare_song', lambda path: path)
+    monkeypatch.setattr(smart_fade_levels, 'transition', render)
+    monkeypatch.setattr(smart_fade_classic, 'plan', classic)
+    monkeypatch.setattr(smart_fade_mix, 'plan_transition', smart)
+    monkeypatch.setattr(smart_fade_analysis, 'stored', lambda ids: seen.append('stored') or {})
+    monkeypatch.setattr(smart_fade_analysis, 'available', lambda: False)
+    monkeypatch.setattr(smart_fade_voice, 'clear_voice', lambda a, b, plan, hear: seen.append('voice') or plan)
+    url = '/api/recording_search/transition?from_id=42&to_id=43&out=200&in=0'
+
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.get_json() == {'type': 'crossfade', 'info': {'beat_rejection': 'classic_crossfade', 'on': [], 'end': 200.0}}
+    assert seen == [('classic', 200.0, 0.0)]
+    timings = dict(part.strip().split(';dur=') for part in response.headers['Server-Timing'].split(','))
+    assert set(timings) == {'setup', 'fetch', 'plan', 'level_wait', 'mix', 'total'}
+    assert client.get(url + '&transitions=eq_blend').get_json()['info']['on'] == ['eq_blend']
+    assert seen[1:] == ['stored', 'smart', 'voice']
+    monkeypatch.setattr(config, 'SMART_FADE_CLASSIC_CROSSFADE_ENABLED', False)
+    seen.clear()
+    assert client.get(url + '&transitions=classic_crossfade,beat_mix').get_json()['info']['on'] == []
+    assert seen == [('classic', 200.0, 0.0)]
+    response = client.get(url + '&transitions=classic')
+    assert response.status_code == 400 and 'classic_crossfade' in response.get_json()['error']
+    assert all(smart_fade_mix.enabled(style) for style in smart_fade_mix.SWITCHES)
+
+
+def test_the_order_gives_whole_songs_with_the_classic_crossfade_saved_or_sent(client, monkeypatch):
+    import app_server_context
+    import config
+    import tasks.recording_search_manager as rsm
+
+    _translating_scope(monkeypatch)
+    monkeypatch.setattr(app_server_context, 'resolve_input_item_ids', lambda ids, data=None: {i: i for i in ids})
+    seen = []
+    monkeypatch.setattr(rsm, 'smart_fade_playlist', lambda ids, keep_order=False, classic=False: seen.append(classic) or [(0, None)])
+    for saved, sent, classic in ((False, None, False), (True, None, True), (True, 'eq_blend', False),
+                                 (False, 'classic_crossfade', True), (True, '', False)):
+        monkeypatch.setattr(config, 'SMART_FADE_CLASSIC_CROSSFADE_ENABLED', saved)
+        body = {'item_ids': ['a']} if sent is None else {'item_ids': ['a'], 'transitions': sent}
+        assert _post_fade(client, body).status_code == 200
+        assert seen.pop() is classic
+    for bad in ('nope', ['classic_crossfade']):
+        response = _post_fade(client, {'item_ids': ['a'], 'transitions': bad})
+        assert response.status_code == 400 and 'classic_crossfade' in response.get_json()['error'] and seen == []
 
 
 def test_transition_reuses_completed_playback_downloads(client, monkeypatch, tmp_path):

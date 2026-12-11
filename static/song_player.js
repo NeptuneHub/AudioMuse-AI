@@ -24,7 +24,8 @@
  *     rendering: with Smart fade the rows come back in smart fade order with
  *     where each one starts and ends (keepOrder keeps a path or an album in its order;
  *     the setup wizard's test adds smartFade, Smart fade without the checkbox, and
- *     transitions, the kinds its unsaved switches leave on, sent to the transition API);
+ *     transitions, the kinds its unsaved switches leave on, sent to the smart fade
+ *     order and the transition API);
  *   AudioMusePlayer.show(list) once renderSongList filled the list;
  *   AudioMusePlayer.hide(list) when a new search starts.
  * The songs played are the list's .result-item rows (data-item-id, data-title),
@@ -51,6 +52,10 @@
  * equal-power curves limited by their peak headroom. Incomplete buffers,
  * demo fades and joins within one recording use complementary S-curves. A row
  * click plays from that row.
+ *
+ * With the setup wizard's Classic crossfade (data-classic) the Smart fade help
+ * says so, the order gives whole songs and a transition whose info.beat_rejection
+ * is classic_crossfade is labelled Classic crossfade.
  *
  * With Smart fade the server plans the next ten transitions from the active
  * song, TRANSITION_REQUESTS at a time (one: two at once share the server's
@@ -125,10 +130,13 @@
     const URLS = { play: settings.playUrl || '', smartFade: settings.smartFadeUrl || '', transition: settings.transitionUrl || '' };
     const READY = !!URLS.play;
     const NEURAL = settings.neural === 'true' && !!URLS.smartFade;
+    const CLASSIC = settings.classic === 'true';
     const OPTIONS = {
         smart: {
             label: 'Smart fade',
-            help: 'Orders the songs so each one flows into the next (a path or an album keeps its order), matches loudness, and makes a gradual transition while both songs have energy. It balances how much is trimmed against competing voices, with gentle EQ where needed. Confirmed beats keep their tempo glide and bass swap. Skip to the fade jumps to the planned transition. Set it before the search.'
+            help: CLASSIC
+                ? 'Orders the songs so each one flows into the next (a path or an album keeps its order), matches loudness, and plays every song whole: only the silence and the applause at its start and end are cut, then the next song comes in with a plain crossfade (the Classic crossfade of the setup wizard). Skip to the fade jumps to the crossfade. Set it before the search.'
+                : 'Orders the songs so each one flows into the next (a path or an album keeps its order), matches loudness, and makes a gradual transition while both songs have energy. It balances how much is trimmed against competing voices, with gentle EQ where needed. Confirmed beats keep their tempo glide and bass swap. Skip to the fade jumps to the planned transition. Set it before the search.'
         },
         demo: {
             label: 'Demo',
@@ -175,6 +183,7 @@
         vocal_handoff: { kind: 'vocals', label: 'Vocal handoff', short: 'Vocal handoff' },
         crossfade: { kind: 'crossfade', label: 'Default crossfade', short: 'Crossfade' }
     };
+    const CLASSIC_CROSSFADE = { kind: 'crossfade', label: 'Classic crossfade', short: 'Crossfade' };
     const TRANSITION_MARKS = Object.values(TRANSITIONS);
     const MARK_LABELS = Object.fromEntries(TRANSITION_MARKS.map(({ kind, short }) => [kind, short]));
 
@@ -745,7 +754,8 @@
 
         function markFor(plan, to) {
             const tempo = (plan && plan.info) || {};
-            const { kind, label, glides } = (plan && TRANSITIONS[plan.type]) || TRANSITIONS.crossfade;
+            const classic = tempo.beat_rejection === 'classic_crossfade';
+            const { kind, label, glides } = classic ? CLASSIC_CROSSFADE : (plan && TRANSITIONS[plan.type]) || TRANSITIONS.crossfade;
             const bpm = tempo.tempo_from && tempo.tempo_to
                 ? ` (${tempo.tempo_from} ${glides ? 'to' : 'and'} ${tempo.tempo_to} BPM)` : '';
             return { kind, title: `${label} into ${to.title}${bpm}` };
@@ -1212,6 +1222,7 @@
                 const ids = rows.map(row => String(row.item_id));
                 const body = { item_ids: seed ? [seed.item_id, ...ids.filter(id => id !== seed.item_id)] : ids };
                 if (options.keepOrder) body.keep_order = true;
+                if (transitions !== null) body.transitions = transitions;
                 const response = await fetch(URLS.smartFade, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
                 const data = await readJsonBody(response);
                 if (!response.ok || data === null) throw new Error(apiErrorText(data, `Smart fade failed (HTTP ${response.status})`));

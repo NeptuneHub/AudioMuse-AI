@@ -995,9 +995,27 @@
                     Smart fade, ticked on a song list before the search, mixes each song into the next with one of the transitions below, chosen from what the audio of the two songs allows.
                     The default crossfade is always on. Switch off a transition you do not want: its songs then get the next transition that fits them, down to the default crossfade.
                     The beat-matched transitions sound the most like a DJ when they work but are the most likely to miss the beat; the default crossfade and the EQ blend work on almost every pair.
+                    For listeners who prefer to hear every song whole, the Classic crossfade replaces all of them with one plain crossfade where the music of two songs meets.
                     These switches apply to everyone who uses this AudioMuse-AI.
                 </div>
                 <p id="smart-fade-needs-neural" class="smart-fade-needs-neural" hidden>Smart fade needs the Neural Fingerprint model. Turn it on under Machine Learning Models to use these transitions.</p>
+                <div class="ml-model-list">
+                    <div class="ml-model-row" data-transition="classic_crossfade">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-classic-crossfade" class="ml-model-name">Classic crossfade</label>
+                            <small class="ml-model-role">Keeps each song whole: only the silence and the applause at its start and end are cut, then one song goes down while the next comes up for the seconds set below, with no beat, voice or AI step. On, the transitions below and Fine tuning are off; their switches keep what you saved.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-classic-crossfade" data-flag="SMART_FADE_CLASSIC_CROSSFADE_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Classic crossfade on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_CLASSIC_CROSSFADE_ENABLED" name="SMART_FADE_CLASSIC_CROSSFADE_ENABLED" value="false">
+                        </div>
+                    </div>
+                </div>
+                <div id="smart-fade-classic-fields" hidden></div>
                 <div class="ml-model-list">
                     <div class="ml-model-row is-locked" data-transition="crossfade">
                         <div class="ml-model-info">
@@ -1103,6 +1121,7 @@
                     {% if neural_enabled and setup_saved %}
                     <p class="smart-fade-tuning-help">
                         Pick two songs and press Play: the first song plays, then the second comes in with the transition the switches above choose for them, saved or not.
+                        The classic crossfade plays with its saved length.
                         Skip to the fade jumps to the transition.
                     </p>
                     <div class="param-group">
@@ -1166,7 +1185,7 @@
             return;
         }
         var rows = songs.slice();
-        var transitions = Array.prototype.filter.call(switches, function(checkbox) { return checkbox.checked; })
+        var transitions = Array.prototype.filter.call(switches, function(checkbox) { return checkbox.checked && !checkbox.disabled; })
             .map(function(checkbox) { return checkbox.closest('.ml-model-row').dataset.transition; });
         AudioMusePlayer.arrange(list, rows, { keepOrder: true, smartFade: true, transitions: transitions }).then(function() {
             if (token !== run) {

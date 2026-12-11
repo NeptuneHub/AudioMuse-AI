@@ -218,6 +218,7 @@ def inject_globals():
         clap_enabled=CLAP_ENABLED,
         lyrics_enabled=LYRICS_ENABLED,
         neural_enabled=NEURAL_FINGERPRINT_ENABLED,
+        smart_fade_classic=config.SMART_FADE_CLASSIC_CROSSFADE_ENABLED,
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),
