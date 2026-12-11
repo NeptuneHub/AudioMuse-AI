@@ -48,6 +48,7 @@ Main Features:
   outgoing voice taper; assessed renders estimate how long vocals compete.
 """
 
+import contextlib
 import functools
 import hashlib
 import itertools
@@ -153,6 +154,16 @@ FIT_OVERLAP_COST = {'locked': 0.08, 'unlocked': 0.28}
 
 
 _shared_decks = ContextVar('smart_fade_shared_decks', default=None)
+_heard_ahead = ContextVar('smart_fade_heard_ahead', default=None)
+
+
+@contextlib.contextmanager
+def hearing_ahead(prepare):
+    token = _heard_ahead.set(prepare)
+    try:
+        yield
+    finally:
+        _heard_ahead.reset(token)
 
 
 def sharing_decks(function):
@@ -225,7 +236,8 @@ def _channel_energy(squares):
 
 def song_level(source):
     import soundfile
-    from scipy.signal import lfilter
+
+    from .smart_fade_dsp import k_weighted_carried
 
     if source['mono'] is not None:
         handle, rate, guessed, mono = None, mix.RATE, True, source['mono']
@@ -243,9 +255,8 @@ def song_level(source):
             peak = max(peak, float(np.abs(block).max(initial=0.0)))
             lanes = np.ascontiguousarray(block.T)
             if states is None:
-                states = [np.zeros((lanes.shape[0], 2)) for _ in filters]
-            for n, (b, a) in enumerate(filters):
-                lanes, states[n] = lfilter(b, a, lanes, axis=1, zi=states[n])
+                states = np.zeros((len(filters), lanes.shape[0], 2))
+            lanes = k_weighted_carried(lanes, filters, states)
             energy = np.concatenate([carry, _channel_energy(np.square(lanes, dtype=np.float64))])
             whole = energy.size // hop
             hops.append(energy[:whole * hop].reshape(whole, hop).sum(axis=1) / hop)
@@ -422,7 +433,8 @@ def _drum_share(audio):
 def unlocked_style(plan, part_a, part_b, energy_a, energy_b):
     if mix.enabled('eq_blend'):
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-drums') as pool:
-            shares = list(pool.map(lambda part: _per_deck('drums', part, _drum_share), (part_a, part_b)))
+            shares = [future.result() for future in [pool.submit(copy_context().run, _per_deck, 'drums', part, _drum_share)
+                                                       for part in (part_a, part_b)]]
         if min(share if share is not None else 0.0 for share in shares) <= DRUMLESS_SHARE:
             return 'eq_blend'
     tempo_from, tempo_to = plan.get('tempo_from'), plan.get('tempo_to')
@@ -528,9 +540,11 @@ def _block_energy(signal, zero, centers):
 
 
 def _low_energy(signal, zero, centers, hz=BASS_HZ, order=2):
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import sosfilt
 
-    return _block_power(sosfilt(butter(order, hz, btype='lowpass', fs=mix.RATE, output='sos'), signal, axis=1), zero, centers)
+    from .smart_fade_dsp import butter_sections
+
+    return _block_power(sosfilt(butter_sections(order, hz, 'lowpass', mix.RATE), signal, axis=1), zero, centers)
 
 
 def _block_power(filtered, zero, centers):
@@ -604,11 +618,10 @@ def band_shifts(heard, own_from, own_to, step):
 
 
 def _band_filters():
-    from scipy.signal import butter
+    from .smart_fade_dsp import butter_sections
 
-    return [butter(2, BASS_HZ, btype='lowpass', fs=mix.RATE, output='sos'),
-            butter(2, MID_BAND_HZ, btype='bandpass', fs=mix.RATE, output='sos'),
-            butter(2, HIGH_HZ, btype='highpass', fs=mix.RATE, output='sos')]
+    return [butter_sections(2, BASS_HZ, 'lowpass', mix.RATE), butter_sections(2, MID_BAND_HZ, 'bandpass', mix.RATE),
+            butter_sections(2, HIGH_HZ, 'highpass', mix.RATE)]
 
 
 def _band_powers(signal, zero, centers):
@@ -814,14 +827,16 @@ def _beat_conflicts(dry, start, seconds, windows, rate):
 
 
 def fit_blocks(heard, dry, start, seconds, songs, voices=None, locked=False):
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import sosfilt
+
+    from .smart_fade_dsp import butter_sections
 
     rate = mix.RATE
     grid = _fit_grid(seconds)
     edges = np.clip(start + np.round(np.append(grid, grid[-1] + FIT_HOP) * rate).astype(np.int64), 0, heard[0].size)
     counts = np.diff(edges).astype(np.float64)
     weighted = [mix._k_weighted(signal, rate) for signal in heard]
-    band = butter(2, FIT_BASS_BAND_HZ, btype='bandpass', fs=rate, output='sos')
+    band = butter_sections(2, FIT_BASS_BAND_HZ, 'bandpass', rate)
     bass = [sosfilt(band, signal) for signal in heard]
     energy = (_fit_sums(weighted[0], weighted[0], edges), _fit_sums(weighted[1], weighted[1], edges),
               _fit_sums(weighted[0], weighted[1], edges))
@@ -1139,6 +1154,14 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
     count = max(1, int(round(seconds / mix.STEP_SECONDS)))
     step = seconds / count
     points = np.arange(count + 1) * step
+    timing = {'start': round(plan['mix_at'], 4), 'duration': round(seconds, 4), 'step': round(step, 6),
+              'from': {'gain': round(gain_a, 4), 'speed': _rounded(np.gradient(lead(points), step), 5)},
+              'to': {'gain': round(gain_b, 4), 'start': round(float(follow(0.0)), 4),
+                     'speed': _rounded(np.gradient(follow(points), step), 5),
+                     'continue_from': round(float(follow(seconds)), 4)}}
+    ahead = _heard_ahead.get()
+    if ahead is not None:
+        ahead(dict(timing, **{side: dict(timing[side], speed=list(timing[side]['speed'])) for side in ('from', 'to')}))
     zero = int(round(WARM_SECONDS * rate))
     reach = int(round((ANCHOR_SECONDS + WARM_SECONDS) * rate))
     t = np.arange(-zero, int(round(seconds * rate))) / rate
@@ -1238,29 +1261,29 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
 
     answer = {
         'type': TYPES[style],
-        'start': round(plan['mix_at'], 4),
-        'duration': round(seconds, 4),
+        'start': timing['start'],
+        'duration': timing['duration'],
         'middle': round(swap, 4),
-        'step': round(step, 6),
+        'step': timing['step'],
         'filters': {'high_hz': HIGH_HZ, 'mid_hz': MID_HZ, 'mid_q': MID_Q, 'bass_hz': BASS_HZ},
         'from': {
-            'gain': round(gain_a, 4),
-            'speed': _rounded(np.gradient(lead(points), step), 5),
+            'gain': timing['from']['gain'],
+            'speed': timing['from']['speed'],
             'volume': _rounded(fade_from, 4),
             'high_db': curve('from_high_db'),
             'mid_db': curve('from_mid_db'),
             'bass_db': curve('from_bass_db'),
         },
         'to': {
-            'gain': round(gain_b, 4),
-            'start': round(float(follow(0.0)), 4),
-            'speed': _rounded(np.gradient(follow(points), step), 5),
+            'gain': timing['to']['gain'],
+            'start': timing['to']['start'],
+            'speed': timing['to']['speed'],
             'volume': _rounded(fade_to, 4),
             'high_db': curve('to_high_db'),
             'mid_db': curve('to_mid_db'),
             'bass_db': curve('to_bass_db'),
             'highpass_hz': None if eq is None or eq['to_highpass_hz'] is None else _rounded(eq['to_highpass_hz'], 2),
-            'continue_from': round(float(follow(seconds)), 4),
+            'continue_from': timing['to']['continue_from'],
         },
         'info': {
             'tempo_from': plan['tempo_from'],

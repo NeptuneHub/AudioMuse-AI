@@ -61,7 +61,7 @@ from . import smart_fade_judge as judge
 from . import smart_fade_mix as mix
 from .smart_fade_analysis import clashes, region_key, wheel_steps
 from .smart_fade_beats import STEADY_SECONDS
-from .smart_fade_levels import TYPES, sharing_decks, transition
+from .smart_fade_levels import TYPES, hearing_ahead, sharing_decks, transition
 from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
@@ -477,7 +477,7 @@ def _heard_by(hearing):
 
 @sharing_decks
 def choose_transition(paths, plan, prepared, analysis, hear=None):
-    with judge.Hearing(paths) as hearing:
+    with judge.Hearing(paths) as hearing, hearing_ahead(hearing.prepare):
         return _planned(paths, plan, prepared, analysis, hear, hearing)
 
 

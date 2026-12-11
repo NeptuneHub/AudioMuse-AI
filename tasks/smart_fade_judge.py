@@ -33,10 +33,12 @@ Main Features:
   it is done (with the other fader pair the render did not keep, info
   other_volume), so THREADS threads hear the candidates while the rest
   render, and waits for them when the request ends. Each song is decoded in
-  pieces on a PIECE_GRID seconds grid, shared by the answers inside one;
+  pieces on a PIECE_GRID seconds grid (both songs at once), shared by the
+  answers inside one;
   answers of one window share the dry decks, their Silero voice and dry
   measures and the EQ chain (each computed once, by the first thread to
-  ask); the numbers are those of judging each alone, to the last digit.
+  ask; prepare starts pieces, voice, onsets and chroma on AHEAD_THREADS
+  from a render's timing); numbers equal judging each alone.
   Without the Silero model it hears no voice measures
 * best: the lowest badness of every answer and fader pair wins, a tie the
   earlier answer; one it cannot hear is left out (none heard keeps the
@@ -51,13 +53,14 @@ import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
-from scipy.signal import butter, lfilter, resample_poly, sosfilt
+from scipy.signal import lfilter, resample_poly, sosfilt
 
 from . import smart_fade_mix as mix
 from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
-THREADS = 2
+THREADS = 3
+AHEAD_THREADS = 2
 RATE = 22050
 VAD_RATE = 16000
 BLOCK = 256
@@ -161,11 +164,15 @@ def to_rate(samples, rate):
     return audio.astype(np.float32)
 
 
+def _amplitudes(gain_db):
+    return np.array([10.0 ** (value / 40.0) for value in gain_db], dtype=np.float64)
+
+
 def _shelf(kind, freq, gain_db):
-    amp = 10.0 ** (gain_db / 40.0)
+    amp = _amplitudes(gain_db)
     w0 = 2.0 * math.pi * freq / RATE
     cos, alpha = math.cos(w0), math.sin(w0) / 2.0 * math.sqrt(2.0)
-    root = 2.0 * math.sqrt(amp) * alpha
+    root = 2.0 * np.sqrt(amp) * alpha
     sign = 1.0 if kind == 'high' else -1.0
     b = [amp * ((amp + 1) + sign * (amp - 1) * cos + root), -2.0 * sign * amp * ((amp - 1) + sign * (amp + 1) * cos),
          amp * ((amp + 1) + sign * (amp - 1) * cos - root)]
@@ -175,16 +182,22 @@ def _shelf(kind, freq, gain_db):
 
 
 def _peaking(freq, q, gain_db):
-    amp = 10.0 ** (gain_db / 40.0)
+    amp = _amplitudes(gain_db)
     w0 = 2.0 * math.pi * freq / RATE
     cos, alpha = math.cos(w0), math.sin(w0) / (2.0 * q)
     return [1 + alpha * amp, -2 * cos, 1 - alpha * amp], [1 + alpha / amp, -2 * cos, 1 - alpha / amp]
 
 
 def _highpass(freq):
-    w0 = 2.0 * math.pi * min(max(freq, 1.0), 0.45 * RATE) / RATE
-    cos, alpha = math.cos(w0), math.sin(w0) / (2.0 * 10.0 ** (HIGHPASS_Q_DB / 20.0))
+    w0 = [2.0 * math.pi * min(max(value, 1.0), 0.45 * RATE) / RATE for value in freq]
+    cos = np.array([math.cos(value) for value in w0])
+    alpha = np.array([math.sin(value) for value in w0]) / (2.0 * 10.0 ** (HIGHPASS_Q_DB / 20.0))
     return [(1 + cos) / 2, -(1 + cos), (1 + cos) / 2], [1 + alpha, -2 * cos, 1 - alpha]
+
+
+def _normalized_rows(numerator, denominator, count):
+    return np.stack([np.broadcast_to(np.asarray(value / denominator[0], dtype=np.float64), (count,)) for value in numerator],
+                    axis=-1)
 
 
 def _curve(values, duration, times):
@@ -205,14 +218,10 @@ def _chain(signal, side, filters, duration):
     mid = _curve(side['mid_db'], duration, centers)
     high = _curve(side['high_db'], duration, centers)
     corner = None if side.get('highpass_hz') is None else _curve(side['highpass_hz'], duration, centers)
-    b, a = np.empty((3, centers.size, 3)), np.empty((3, centers.size, 3))
-    for block in range(centers.size):
-        tone = _highpass(corner[block]) if corner is not None else _shelf('low', filters['bass_hz'], bass[block])
-        stages = (tone, _peaking(filters['mid_hz'], filters['mid_q'], mid[block]),
-                  _shelf('high', filters['high_hz'], high[block]))
-        for n, (numerator, denominator) in enumerate(stages):
-            b[n, block] = [value / denominator[0] for value in numerator]
-            a[n, block] = [value / denominator[0] for value in denominator]
+    tone = _highpass(corner) if corner is not None else _shelf('low', filters['bass_hz'], bass)
+    stages = (tone, _peaking(filters['mid_hz'], filters['mid_q'], mid), _shelf('high', filters['high_hz'], high))
+    b = np.stack([_normalized_rows(numerator, denominator, centers.size) for numerator, denominator in stages])
+    a = np.stack([_normalized_rows(denominator, denominator, centers.size) for _, denominator in stages])
     if not jit_config.DISABLE_JIT:
         return biquad_cascade(np.ascontiguousarray(signal, dtype=np.float64), b, a, BLOCK)
     states = [np.zeros(2) for _ in range(3)]
@@ -311,6 +320,8 @@ def _song_level(loudness, gain):
 
 
 def _k_weighted(signal):
+    from .smart_fade_dsp import k_weighted
+
     k = math.tan(math.pi * 1681.9744509555319 / RATE)
     q, vh = 0.7071752369554193, 10.0 ** (3.99984385397 / 20.0)
     vb, norm = vh ** 0.499666774155, 1.0 + k / q + k * k
@@ -320,7 +331,7 @@ def _k_weighted(signal):
     q = 0.5003270373253953
     norm = 1.0 + k / q + k * k
     high = ([1.0, -2.0, 1.0], [1.0, 2.0 * (k * k - 1.0) / norm, (1.0 - k / q + k * k) / norm])
-    return lfilter(*high, lfilter(*shelf, signal))
+    return k_weighted(signal, (shelf, high))
 
 
 def _levels(signal, window, grid, pre, weighted=True):
@@ -341,7 +352,9 @@ def _level_pair(signal, windows, grid, pre, weighted=True):
 
 
 def _band(signal, band):
-    return sosfilt(butter(2, band, btype='bandpass', fs=RATE, output='sos'), signal)
+    from .smart_fade_dsp import butter_sections
+
+    return sosfilt(butter_sections(2, band, 'bandpass', RATE), signal)
 
 
 def voice_probability(signal, session):
@@ -358,18 +371,19 @@ def voice_probabilities(signals, session):
         audios.append(audio)
     frames = [max(0, (audio.size - 512) // 512 + 1) for audio in audios]
     count = max(frames, default=0)
-    block = np.zeros((len(audios), count * 512), dtype=np.float32)
+    if not count:
+        return [np.zeros(0) for _ in audios]
+    padded = np.zeros((len(audios), 64 + count * 512), dtype=np.float32)
     for row, audio in enumerate(audios):
-        block[row, :frames[row] * 512] = audio[:frames[row] * 512]
-    state = np.zeros((2, len(audios), 128), dtype=np.float32)
-    context = np.zeros((len(audios), 64), dtype=np.float32)
-    rate = np.array(VAD_RATE, dtype=np.int64)
-    found = np.zeros((len(audios), count))
-    for at in range(count):
-        window = np.concatenate([context, block[:, at * 512:(at + 1) * 512]], axis=1)
-        output, state = session.run(None, {'input': window, 'state': state, 'sr': rate})[:2]
-        context = window[:, -64:]
-        found[:, at] = np.asarray(output, dtype=np.float64).reshape(len(audios), -1)[:, 0]
+        padded[row, 64:64 + frames[row] * 512] = audio[:frames[row] * 512]
+    windows = np.ascontiguousarray(np.lib.stride_tricks.sliding_window_view(padded, 576, axis=1)[:, ::512].transpose(1, 0, 2))
+    feed = {'state': np.zeros((2, len(audios), 128), dtype=np.float32), 'sr': np.array(VAD_RATE, dtype=np.int64)}
+    outputs = []
+    for window in windows:
+        feed['input'] = window
+        output, feed['state'] = session.run(None, feed)[:2]
+        outputs.append(np.asarray(output).reshape(len(audios), -1)[:, 0])
+    found = np.stack(outputs, axis=1).astype(np.float64)
     return [found[row, :frames[row]] for row in range(len(audios))]
 
 
@@ -518,6 +532,18 @@ def measure(played, vad_session=None, *, diagnostics=None):
     both = audible[0] & audible[1]
     prominent = both & (np.abs(wet_moment[0] - wet_moment[1]) <= PROMINENT_DB)
     vocal = [_levels(_band(deck, VOCAL_BAND), MOMENTARY, grid, pre, weighted=False) for deck in wet]
+    bass = [_levels(_band(deck, BASS_BAND), MOMENTARY, grid, pre, weighted=False) for deck in wet]
+    bass_mix = _levels(_band(mix, BASS_BAND), MOMENTARY, grid, pre, weighted=False)
+    bass_clash = float(np.count_nonzero(inside & both & (np.abs(bass[0] - bass[1]) <= BASS_CLASH_DB)
+                                        & (np.minimum(bass[0], bass[1]) >= bass_mix - BASS_CLASH_DB)
+                                        & (bass_mix >= moment - BASS_PRESENT_DB))) * HOP
+
+    def prominent_at(center):
+        window = inside & (np.abs(grid - center) <= WINDOW_SECONDS / 2.0)
+        return bool(window.any() and prominent[window].mean() >= 0.5)
+
+    beat_clash = _beat_clash(played, prominent_at, pre)
+    key_clash = _key_clash(played, prominent_at, pre)
     if vad_session is not None:
         voices = [_voiced(probability, grid, pre) for probability in _dry_part(
             played, ('probability', id(vad_session)), lambda: voice_probabilities(dry, vad_session))]
@@ -533,16 +559,6 @@ def measure(played, vad_session=None, *, diagnostics=None):
             }
     else:
         vocal_clash, cuts = 0.0, 0
-    bass = [_levels(_band(deck, BASS_BAND), MOMENTARY, grid, pre, weighted=False) for deck in wet]
-    bass_mix = _levels(_band(mix, BASS_BAND), MOMENTARY, grid, pre, weighted=False)
-    bass_clash = float(np.count_nonzero(inside & both & (np.abs(bass[0] - bass[1]) <= BASS_CLASH_DB)
-                                        & (np.minimum(bass[0], bass[1]) >= bass_mix - BASS_CLASH_DB)
-                                        & (bass_mix >= moment - BASS_PRESENT_DB))) * HOP
-
-    def prominent_at(center):
-        window = inside & (np.abs(grid - center) <= WINDOW_SECONDS / 2.0)
-        return bool(window.any() and prominent[window].mean() >= 0.5)
-
     peak = float(np.max(np.abs(mix), initial=0.0))
     cents = max(abs(1200.0 * math.log2(speed)) for speeds in played['speeds'] for speed in speeds)
     return {
@@ -555,8 +571,8 @@ def measure(played, vad_session=None, *, diagnostics=None):
         'vocal_clash_s': round(vocal_clash, 3),
         'vocal_cuts': cuts,
         'bass_clash_s': round(bass_clash, 3),
-        'beat_clash_s': round(_beat_clash(played, prominent_at, pre), 3),
-        'key_clash_s': round(_key_clash(played, prominent_at, pre), 3),
+        'beat_clash_s': round(beat_clash, 3),
+        'key_clash_s': round(key_clash, 3),
         'clip_db': round(max(0.0, 20.0 * math.log10(max(peak, SILENCE))), 3),
         'pitch_cents': round(cents, 2),
     }
@@ -590,14 +606,33 @@ def _opened_vad():
         return None
 
 
-def _heard(paths, answer, vad_session, memo):
-    pieces = [_kept(memo, ('piece', spec), lambda spec=spec: _decoded(*spec)) for spec in _pieces_of(paths, answer)]
-    key = _dry_key(answer, *pieces)
-    dry = _kept(memo, ('dry', key), lambda: _dry(answer, *pieces))
+def _prepared(paths, timing, vad_session, memo):
+    pieces = [_kept(memo, ('piece', spec), lambda spec=spec: _decoded(*spec)) for spec in _pieces_of(paths, timing)]
+    key = _dry_key(timing, *pieces)
+    dry = _kept(memo, ('dry', key), lambda: _dry(timing, *pieces))
     session = _kept(memo, 'vad', _opened_vad) if vad_session is None else vad_session
     if session is not None:
         _kept(memo, (('probability', id(session)), key), lambda: voice_probabilities(list(dry[0]), session))
-    measures = measure(render(answer, *pieces, memo=memo), session)
+    _kept(memo, ('onsets', key), lambda: [_onsets(deck) for deck in dry[0]])
+    _kept(memo, ('chroma', key), lambda: [_chroma(deck) for deck in dry[0]])
+
+
+def _heard(paths, answer, vad_session, memo):
+    specs = _pieces_of(paths, answer)
+    side = ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-hear')
+    try:
+        later = side.submit(_kept, memo, ('piece', specs[1]), lambda: _decoded(*specs[1]))
+        pieces = [_kept(memo, ('piece', specs[0]), lambda: _decoded(*specs[0])), later.result()]
+        key = _dry_key(answer, *pieces)
+        dry = _kept(memo, ('dry', key), lambda: _dry(answer, *pieces))
+        session = _kept(memo, 'vad', _opened_vad) if vad_session is None else vad_session
+        if session is not None:
+            side.submit(_kept, memo, (('probability', id(session)), key), lambda: voice_probabilities(list(dry[0]), session))
+        side.submit(_kept, memo, ('onsets', key), lambda: [_onsets(deck) for deck in dry[0]])
+        side.submit(_kept, memo, ('chroma', key), lambda: [_chroma(deck) for deck in dry[0]])
+        measures = measure(render(answer, *pieces, memo=memo), session)
+    finally:
+        side.shutdown(wait=False)
     return badness(measures), measures
 
 
@@ -621,12 +656,17 @@ class Hearing:
         self.memo = {} if memo is None else memo
         self.found, self.lock = {}, threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=THREADS, thread_name_prefix='smart-fade-judge')
+        self.ahead = ThreadPoolExecutor(max_workers=AHEAD_THREADS, thread_name_prefix='smart-fade-ahead')
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self.ahead.shutdown(wait=False, cancel_futures=True)
         self.pool.shutdown(wait=True, cancel_futures=True)
+
+    def prepare(self, timing):
+        self.ahead.submit(_prepared, self.paths, timing, self.session, self.memo)
 
     def _entry(self, key, answer, origin):
         if key not in self.found:

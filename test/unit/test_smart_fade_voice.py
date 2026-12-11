@@ -27,7 +27,11 @@ Main Features:
 * Cues: an unlocked entry moves onto a strong cue and stays there through the
   recovery; an end on a cue or at a natural fade is not moved later; no entry
   in the middle of a sung phrase.
-* The warm-up also runs the drum share and the onset picking once.
+* The warm-up also runs the drum share and the onset picking once and
+  compiles the K-weighting for float32 and float64.
+* Voice activity of any point shape equals the span-by-span test; a read's
+  80th-percentile loudness is computed once an array, at most
+  REFERENCE_MEMORY arrays kept.
 * A quiet outro under the song level stays out of the lead-in; an applause
   opening keeps the entry after the music starts; the ranking hands nearby
   distinct runner-up ends to the planner; one reader slices sub-windows.
@@ -46,6 +50,7 @@ import numpy as np
 import pytest
 import soundfile
 
+from tasks import smart_fade_dsp
 from tasks import smart_fade_voice as voice
 
 PLAN = {
@@ -730,8 +735,12 @@ def test_warmup_initializes_detectors_and_the_beat_tracker_without_library_audio
     monkeypatch.setattr(voice.mix, '_phrase_entry', lambda audio, grid, at: calls.append(('phrase', at)))
     monkeypatch.setattr(voice.mix, 'drum_share', lambda audio, start, seconds: calls.append(('drums', seconds)))
     monkeypatch.setattr(voice.mix, '_felt', lambda audio, tempo: calls.append(('felt', len(audio))))
+    monkeypatch.setattr(smart_fade_dsp, 'k_weighted', lambda audio, filters: calls.append(('k', audio.dtype.name)))
+    monkeypatch.setattr(smart_fade_dsp, 'k_weighted_carried',
+                        lambda lanes, filters, state: calls.append(('carried', lanes.dtype.name)))
     voice.warmup()
-    assert calls == [('voice', (voice.PATCH_FRAMES - 1) * voice.MEL_HOP + voice.FFT_SIZE), ('beats', 12 * voice.mix.RATE),
+    assert calls == [('k', 'float32'), ('k', 'float64'), ('carried', 'float32'),
+                     ('voice', (voice.PATCH_FRAMES - 1) * voice.MEL_HOP + voice.FFT_SIZE), ('beats', 12 * voice.mix.RATE),
                      ('blas', 1), ('phrase', 4.0), ('drums', 12.0), ('felt', 12 * voice.mix.RATE)]
 
 
@@ -817,6 +826,40 @@ def test_a_cue_bonus_fades_with_the_distance_and_keeps_its_strength():
     assert voice._cue_bonus([[10.0, 0.8]], 10.0) == pytest.approx(0.8)
     assert voice._cue_bonus([[10.0, 0.8]], 10.0 + voice.CUE_REACH_SECONDS / 2) == pytest.approx(0.4)
     assert voice._cue_bonus([[10.0, 0.8]], 11.0) == 0.0 and voice._cue_bonus([], 10.0) == 0.0
+
+
+def test_voice_activity_matches_the_span_by_span_test_for_any_point_shape():
+    rng = np.random.default_rng(5)
+    spans = [(1.0, 2.5), (2.0, 4.0), (7.25, 7.5), (9.0, 12.0)]
+    heard = {'at': 30.1, 'spans': spans}
+    for points in (np.float64(31.0), 30.1 + rng.uniform(-1.0, 14.0, 37), 30.1 + rng.uniform(-1.0, 14.0, (5, 81)),
+                   np.array([31.1, 32.6, 34.1, 37.35, 37.6, 39.1, 42.1])):
+        expected = np.zeros(np.shape(points), dtype=bool)
+        for begin, end in spans:
+            expected |= (points >= heard['at'] + begin) & (points < heard['at'] + end)
+        found = voice._activity(heard, points)
+        assert found.shape == expected.shape and np.array_equal(found, expected)
+    for empty in (None, []):
+        assert not voice._activity({'at': 0.0, 'spans': empty}, np.arange(4.0)).any()
+
+
+def test_a_reads_loudness_reference_is_computed_once_an_array_and_the_memory_is_bounded(monkeypatch):
+    calls = []
+    real = np.percentile
+    monkeypatch.setattr(voice, '_references', voice.OrderedDict())
+    monkeypatch.setattr(voice.np, 'percentile', lambda values, q: (calls.append(q), real(values, q))[1])
+    loudness = np.linspace(-30.0, -5.0, 101)
+    heard = {'at': 0.0, 'loudness': loudness}
+    points = np.linspace(0.0, 5.0, 11)
+    first = voice._energy_cost(heard, points, np.ones(points.size))
+    assert voice._energy_cost(heard, points, np.ones(points.size)) == first and calls == [80]
+    grid = np.arange(101) * voice.mix.STEP_SECONDS + voice.mix.BLOCK_SECONDS / 2
+    assert np.allclose(voice._relative_levels(heard, points), np.interp(points, grid, loudness) - real(loudness, 80))
+    assert calls == [80]
+    assert voice._reference(loudness.copy()) == voice._reference(loudness) and calls == [80, 80]
+    for _ in range(voice.REFERENCE_MEMORY + 5):
+        voice._reference(np.arange(3.0))
+    assert len(voice._references) == voice.REFERENCE_MEMORY
 
 
 def test_the_speech_detector_runs_on_its_own_single_thread_session_without_spinning(monkeypatch):

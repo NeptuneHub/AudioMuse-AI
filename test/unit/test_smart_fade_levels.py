@@ -608,6 +608,24 @@ def test_both_parts_drum_shares_are_measured_at_once(monkeypatch):
         assert levels.unlocked_style({}, np.full(10, 0.9), np.full(10, 0.05), 1.0, 1.0) == 'eq_blend'
 
 
+def test_a_request_measures_each_parts_drum_share_once(monkeypatch):
+    measured = []
+
+    def share(part, start, seconds, sample_rate=mix.RATE):
+        measured.append(float(part[0]))
+        return float(part[0])
+
+    monkeypatch.setattr(mix, 'drum_share', share)
+
+    @levels.sharing_decks
+    def request():
+        with mix.switched_on({'eq_blend'}):
+            return [levels.unlocked_style({}, np.full(10, 0.9), np.full(10, 0.05), 1.0, 1.0) for _ in range(2)]
+
+    assert request() == ['eq_blend', 'eq_blend']
+    assert sorted(measured) == [0.05, 0.9]
+
+
 def test_the_eq_blend_and_the_filter_rise_cross_equal_power_and_swap_the_bass_once():
     points = np.linspace(0.0, 10.0, 1001)
     for style in ('eq_blend', 'filter_rise'):

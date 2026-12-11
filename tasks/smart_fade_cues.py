@@ -42,8 +42,12 @@ Main Features:
   block held two of three; a gap of noise-like blocks with CROWD_CONFIRM_BLOCKS
   applause-like ones gives where music stops before a closing crowd (music back
   within CROWD_MUSIC_AFTER_SECONDS of the end is a break) or starts after an
-  opening one.
+  opening one. The last CROWD_MEMORY exact sample runs are reused.
 """
+
+import hashlib
+import threading
+from collections import OrderedDict
 
 import numpy as np
 
@@ -85,6 +89,10 @@ CROWD_MUSIC_AFTER_SECONDS = 2.0
 CROWD_GUARD_SECONDS = 0.2
 MUSIC_BASS_SHARE = 0.25
 MUSIC_TONAL_SHARE = 0.6
+CROWD_MEMORY = 16
+
+_crowd_memory = OrderedDict()
+_crowd_lock = threading.Lock()
 
 
 def features(audio, rate):
@@ -215,6 +223,22 @@ def _blocks(power, size, step):
 
 
 def _crowd_blocks(audio, rate):
+    audio = np.ascontiguousarray(audio)
+    key = (rate, audio.dtype.str, audio.shape, hashlib.blake2b(audio.data, digest_size=16).digest())
+    with _crowd_lock:
+        found = _crowd_memory.get(key)
+        if found is not None:
+            _crowd_memory.move_to_end(key)
+            return found
+    found = _measured_crowd(audio, rate)
+    with _crowd_lock:
+        _crowd_memory[key] = found
+        while len(_crowd_memory) > CROWD_MEMORY:
+            _crowd_memory.popitem(last=False)
+    return found
+
+
+def _measured_crowd(audio, rate):
     from scipy.signal import stft
 
     size = int(round(CROWD_FRAME_SECONDS * rate))
@@ -271,16 +295,14 @@ def crowd_head(audio, rate):
 
 
 def ending(audio, rate, loudness, cut):
-    from scipy.signal import lfilter
-
+    from tasks.smart_fade_dsp import k_weighted
     from tasks.smart_fade_mix import k_filters
 
     audio = np.atleast_2d(np.asarray(audio, dtype=np.float64))
     step = int(round(STEP_SECONDS * rate))
     raw = np.square(audio).mean(axis=0)
     rms = 10.0 * np.log10(_blocks(raw, int(round(RMS_SECONDS * rate)), step) + 1e-14)
-    (shelf_b, shelf_a), (pass_b, pass_a) = k_filters(rate)
-    weighted = lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, audio, axis=1), axis=1)
+    weighted = k_weighted(audio, k_filters(rate))
     level = -0.691 + 10.0 * np.log10(_blocks(np.square(weighted).sum(axis=0), int(round(BLOCK_SECONDS * rate)), step) + 1e-14)
     relative = level - loudness
     times = np.arange(relative.size) * STEP_SECONDS

@@ -52,6 +52,7 @@ import logging
 import math
 import sys
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -73,6 +74,7 @@ PATCH_FRAMES = 187
 PATCH_HOP_FRAMES = 31
 PATCH_SECONDS = ((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE) / VAD_RATE
 PREDICT_PATCHES = 8 if sys.platform == 'darwin' else 2
+PREDICT_THREADS = 2
 SHARED_SPECTRAL_MIN_PATCHES = 12
 VOCAL_SCORE_RECHECK = 0.0001
 VAD_THREADS = 1
@@ -110,6 +112,8 @@ QUIET_TAIL_COST = 2.0
 RUNNER_UPS = 3
 RUNNER_UP_COST = 1.0
 RUNNER_UP_SPACING_SECONDS = 1.0
+REFERENCE_MEMORY = 64
+ENTRY_BLOCK = 1 << 18
 SUNG_END_SECONDS = 12.0
 SUNG_END_SHARE = 0.7
 STEADY_ENERGY_COST = 3.0
@@ -130,6 +134,8 @@ PREDICTION_OUTPUT = 'PartitionedCall:0'
 _sessions = None
 _vad = None
 _sessions_lock = threading.Lock()
+_references = OrderedDict()
+_references_lock = threading.Lock()
 
 
 def _vad_session():
@@ -224,8 +230,8 @@ def _predict(patches):
 
 def _predict_shared(shared, spectrum, starts, windows, indices):
     _, prediction, tags = _musicnn()
-    scores = []
-    for first in range(0, len(indices), PREDICT_PATCHES):
+
+    def chunk(first):
         frames = starts[indices[first:first + PREDICT_PATCHES]]
         patches = windows[frames]
         logits = _vocal_logits(prediction, shared.embed(spectrum, frames, patches), tags)
@@ -233,8 +239,13 @@ def _predict_shared(shared, spectrum, starts, windows, indices):
         near = np.abs(sung - VOCAL_SCORE) <= VOCAL_SCORE_RECHECK
         if near.any():
             sung[near] = _predict(patches[near])
-        scores.append(sung)
-    return np.concatenate(scores)
+        return sung
+
+    firsts = range(0, len(indices), PREDICT_PATCHES)
+    if PREDICT_THREADS < 2 or len(firsts) < 2:
+        return np.concatenate([chunk(first) for first in firsts])
+    with ThreadPoolExecutor(max_workers=PREDICT_THREADS, thread_name_prefix='smart-fade-musicnn') as pool:
+        return np.concatenate(list(pool.map(chunk, firsts)))
 
 
 def vocal_scores(audio):
@@ -300,9 +311,12 @@ def sung_spans(audio):
 def warmup():
     """Initialize numerical runtimes before the web worker accepts transitions."""
     try:
-        from .smart_fade_dsp import biquad_blocks
+        from .smart_fade_dsp import biquad_blocks, k_weighted, k_weighted_carried
 
         biquad_blocks(np.zeros((1, 16)), np.array([[1.0, 0.0, 0.0]]), np.array([[1.0, 0.0, 0.0]]), 16)
+        for kind in (np.float32, np.float64):
+            k_weighted(np.zeros((1, 16), dtype=kind), mix.k_filters(mix.RATE))
+        k_weighted_carried(np.zeros((2, 16), dtype=np.float32), mix.k_filters(mix.RATE), np.zeros((2, 2, 2)))
         voiced_spans(np.zeros((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE, dtype=np.float32))
         _shared_spectral()
         audio = np.zeros(12 * mix.RATE, dtype=np.float32)
@@ -557,10 +571,11 @@ def reader():
 
 def _activity(heard, points):
     """A soft cue preference: uncertain or absent detections impose no veto."""
-    active = np.zeros(np.asarray(points).shape, dtype=bool)
-    for begin, end in heard['spans'] or []:
-        active |= (points >= heard['at'] + begin) & (points < heard['at'] + end)
-    return active
+    points = np.asarray(points)
+    if not heard['spans']:
+        return np.zeros(points.shape, dtype=bool)
+    edges = heard['at'] + np.asarray(heard['spans'], dtype=np.float64)
+    return ((points[..., None] >= edges[:, 0]) & (points[..., None] < edges[:, 1])).any(axis=-1)
 
 
 def _candidates(anchor, lower, upper, step):
@@ -602,18 +617,35 @@ def _with_cues(candidates, points, lower, upper):
     return np.unique(np.concatenate([candidates, extra])) if extra else candidates
 
 
-def _energy_cost(heard, points, weights):
+def _reference(loudness):
+    with _references_lock:
+        held = _references.get(id(loudness))
+    if held is not None and held[0] is loudness:
+        return held[1]
+    value = float(np.percentile(loudness, 80))
+    with _references_lock:
+        _references[id(loudness)] = (loudness, value)
+        while len(_references) > REFERENCE_MEMORY:
+            _references.popitem(last=False)
+    return value
+
+
+def _energy_costs(heard, points, weights):
     grid = heard['at'] + np.arange(heard['loudness'].size) * mix.STEP_SECONDS
     level = np.interp(points, grid, heard['loudness'])
-    reference = float(np.percentile(heard['loudness'], 80))
+    reference = _reference(heard['loudness'])
     weak = np.maximum(0.0, reference - level - config.SMART_FADE_ENERGY_DROP_DB)
     silent = level < max(SILENT_DBFS, reference - 18.0)
-    return float(np.average(weak + 12.0 * silent, weights=weights))
+    return np.average(weak + 12.0 * silent, axis=-1, weights=weights)
+
+
+def _energy_cost(heard, points, weights):
+    return float(_energy_costs(heard, points, weights))
 
 
 def _relative_levels(heard, points):
     grid = heard['at'] + np.arange(heard['loudness'].size) * mix.STEP_SECONDS + mix.BLOCK_SECONDS / 2
-    return np.interp(points, grid, heard['loudness']) - np.percentile(heard['loudness'], 80)
+    return np.interp(points, grid, heard['loudness']) - _reference(heard['loudness'])
 
 
 def _quiet(heard, points):
@@ -949,35 +981,40 @@ def _moved(path_out, path_in, plan, assess=False, hear=None, placements=True):
     sung = float(np.mean(_activity(ending, np.linspace(original_end - SUNG_END_SECONDS, original_end, 121))))
     steady = sung >= SUNG_END_SHARE or bool(plan.get('energy_placement'))
     if steady or assess:
-        incoming_energy = np.array([_energy_cost(starting, points, in_weights) for points in incoming_points])
+        incoming_energy = _energy_costs(starting, incoming_points, in_weights)
 
-    def best_entry(at, points, out_levels, quiet, energy=steady):
+    def entry_costs(part, energy):
+        ats = outgoing[part]
+        points = outgoing_points[part]
+        displacement = np.abs(ats + seconds - original_end)[:, None] + incoming_move
+        trim = np.maximum(0.0, original_end - ats - seconds)[:, None] + incoming
+        cue = np.array([_cue_bonus(cues_out, at + seconds) for at in ats])[:, None] + incoming_cue
+        cut = np.array([_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) for at in ats])[:, None] + incoming_cut
+        clash = np.average(_activity(ending, points)[:, None] & incoming_activity, axis=-1, weights=central)
         if energy:
-            costs = (STEADY_ENERGY_COST * (_energy_cost(ending, points, out_weights) + incoming_energy)
-                     + STEADY_CLASH_COST * np.average(_activity(ending, points) & incoming_activity, axis=1, weights=central)
-                     + STEADY_DISPLACEMENT_COST * (abs(at + seconds - original_end) + incoming_move)
-                     + 0.025 * (max(0.0, original_end - at - seconds) + incoming)
-                     - CUE_WEIGHT * (_cue_bonus(cues_out, at + seconds) + incoming_cue)
-                     + STEADY_PHRASE_CUT_COST * (_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) + incoming_cut))
-            best = int(costs.argmin())
-            return (costs[best], float(at), float(incoming[best]))
-        out_cost = np.average(np.maximum(0.0, -out_levels - config.SMART_FADE_ENERGY_DROP_DB), weights=out_weights)
-        out_power = 10.0 ** (out_levels / 10.0) * outgoing_fader
-        mixed_level = 10.0 * np.log10(np.maximum(out_power + incoming_power, 1e-12))
+            return (STEADY_ENERGY_COST * (_energy_costs(ending, points, out_weights)[:, None] + incoming_energy)
+                    + STEADY_CLASH_COST * clash + STEADY_DISPLACEMENT_COST * displacement + 0.025 * trim
+                    - CUE_WEIGHT * cue + STEADY_PHRASE_CUT_COST * cut)
+        levels = outgoing_levels[part]
+        out_cost = np.average(np.maximum(0.0, -levels - config.SMART_FADE_ENERGY_DROP_DB), axis=-1, weights=out_weights)
+        out_power = 10.0 ** (levels / 10.0) * outgoing_fader
+        mixed_level = 10.0 * np.log10(np.maximum(out_power[:, None] + incoming_power, 1e-12))
         deficit = np.maximum(0.0, -mixed_level - config.SMART_FADE_ENERGY_DROP_DB)
-        gap = np.mean(deficit, axis=1)
-        deep_gap = np.percentile(deficit * central, 90, axis=1)
-        simultaneous = _activity(ending, points) & incoming_activity
-        clash = np.average(simultaneous, axis=1, weights=central)
-        displacement = abs(at + seconds - original_end) + incoming_move
-        trim = max(0.0, original_end - at - seconds) + incoming
-        cue = CUE_WEIGHT * (_cue_bonus(cues_out, at + seconds) + incoming_cue)
-        cut = PHRASE_CUT_COST * (_phrase_cut(ending, at + seconds, PHRASE_GAP_SECONDS) + incoming_cut)
-        costs = (out_cost + incoming_cost + MIX_GAP_COST * gap + DEEP_GAP_COST * deep_gap
-                 + VOCAL_OVERLAP_COST * clash + DENSE_OVERLAP_COST * clash ** 2
-                 + CUE_DISPLACEMENT_COST * displacement + 0.025 * trim - cue + cut + quiet)
-        best = int(costs.argmin())
-        return (costs[best], float(at), float(incoming[best]))
+        gap = np.mean(deficit, axis=-1)
+        deep_gap = np.percentile(deficit * central, 90, axis=-1)
+        return (out_cost[:, None] + incoming_cost + MIX_GAP_COST * gap + DEEP_GAP_COST * deep_gap
+                + VOCAL_OVERLAP_COST * clash + DENSE_OVERLAP_COST * clash ** 2
+                + CUE_DISPLACEMENT_COST * displacement + 0.025 * trim - CUE_WEIGHT * cue + PHRASE_CUT_COST * cut
+                + outgoing_quiet[part][:, None])
+
+    def best_entries(energy=steady):
+        found = []
+        rows = max(1, ENTRY_BLOCK // max(1, incoming.size * share.size))
+        for first in range(0, outgoing.size, rows):
+            costs = entry_costs(slice(first, first + rows), energy)
+            found += [(costs[row, best], float(at), float(incoming[best]))
+                      for row, (at, best) in enumerate(zip(outgoing[first:first + rows], costs.argmin(axis=-1)))]
+        return found
 
     def settled(at, entry, runner_ups, classic=False):
         keep_lock, length, source = locked, seconds, source_seconds
@@ -1015,8 +1052,7 @@ def _moved(path_out, path_in, plan, assess=False, hear=None, placements=True):
             moved = dict(_crossfade_instead(moved, incoming_end), beat_rejection='bar_phase')
         return dict(moved if classic else _beat_aligned(moved, ending, starting), voice_spans=_song_spans(ending, starting))
 
-    rows = list(zip(outgoing, outgoing_points, outgoing_levels, outgoing_quiet))
-    choices = sorted((best_entry(*row) for row in rows), key=lambda row: row[0])
+    choices = sorted(best_entries(), key=lambda row: row[0])
     _, at, entry = choices[0]
     moved = settled(at, entry, _runner_ups(choices, seconds, step_out), classic=bool(plan.get('classic')))
     if assess and not placements:
@@ -1027,7 +1063,7 @@ def _moved(path_out, path_in, plan, assess=False, hear=None, placements=True):
             moved['placements'].append(pause)
         energy_at, energy_entry = at, entry
         if not steady:
-            _, energy_at, energy_entry = min((best_entry(*row, energy=True) for row in rows), key=lambda row: row[0])
+            _, energy_at, energy_entry = min(best_entries(energy=True), key=lambda row: row[0])
             if abs(energy_at - at) > 0.001 or abs(energy_entry - entry) > 0.001:
                 energy_cue = dict(settled(energy_at, energy_entry, []), placements=[], alternatives=[],
                                   cue_adjustment='energy_cue')

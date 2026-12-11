@@ -57,6 +57,9 @@ class _Hearing:
     def hear(self, answer):
         return None
 
+    def prepare(self, timing):
+        return None
+
     def best(self, answers):
         return planner.judge.best(self.paths, answers)
 

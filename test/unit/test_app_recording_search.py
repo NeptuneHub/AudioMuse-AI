@@ -112,6 +112,9 @@ class _Hearing:
     def hear(self, answer):
         return None
 
+    def prepare(self, timing):
+        return None
+
     def best(self, answers):
         from tasks import smart_fade_judge
 

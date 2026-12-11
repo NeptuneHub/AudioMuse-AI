@@ -13,7 +13,10 @@ Main Features:
 * A patch's first and last EDGE_FRAMES convolutions see the patch's own zero
   padding, so those edges run again on six-frame inputs to match a patch
   heard alone.
+* The window's blocks run on SPECTRUM_THREADS threads, each the same call.
 """
+
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -23,6 +26,7 @@ SPECTRAL = ('model/Squeeze:0', 'model/Squeeze_1:0')
 EMBEDDING_SHA256 = 'a48ad887950a557aefbb4dcddf58ad4802213ff5fc6fb51eda3507cd797bb9b0'
 EDGE_FRAMES = 3
 BLOCK_FRAMES = 512
+SPECTRUM_THREADS = 2
 
 
 def _graphs(path):
@@ -67,15 +71,16 @@ class SharedSpectralEmbedding:
         self.rest = InferenceSession(rest, options, providers=['CPUExecutionProvider'])
 
     def spectrum(self, mel):
-        results = [[], []]
-        for start in range(0, len(mel), BLOCK_FRAMES):
+        def block(start):
             begin = max(0, start - EDGE_FRAMES)
             end = min(len(mel), start + BLOCK_FRAMES + EDGE_FRAMES)
             first = start - begin
             last = first + min(BLOCK_FRAMES, len(mel) - start)
-            for parts, found in zip(results, self.front.run(None, {INPUT: mel[None, begin:end]})):
-                parts.append(found[0, :, first:last].copy())
-        return [np.concatenate(parts, axis=1) for parts in results]
+            return [found[0, :, first:last].copy() for found in self.front.run(None, {INPUT: mel[None, begin:end]})]
+
+        with ThreadPoolExecutor(max_workers=SPECTRUM_THREADS, thread_name_prefix='smart-fade-spectrum') as pool:
+            blocks = list(pool.map(block, range(0, len(mel), BLOCK_FRAMES)))
+        return [np.concatenate(parts, axis=1) for parts in zip(*blocks)]
 
     def embed(self, spectrum, starts, patches):
         edge = EDGE_FRAMES

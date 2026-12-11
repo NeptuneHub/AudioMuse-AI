@@ -40,8 +40,11 @@ Main Features:
   sliding medians over symmetric padding (scipy's median filter with the JIT
   off), both directions at once, and its two soft masks share one scale and
   squared denominator. _medians divides the 2-D filter across HPSS_THREADS.
+* _mono averages the decoded channels in the installed librosa.to_mono's
+  float32 steps without its transposed copy.
 """
 
+import functools
 import logging
 import math
 import os
@@ -208,7 +211,6 @@ def _load(path, rate, start=0.0, seconds=None):
 
 
 def _read_mono(path, begin, seconds):
-    import librosa
     import soundfile
 
     with soundfile.SoundFile(path) as handle:
@@ -216,7 +218,27 @@ def _read_mono(path, begin, seconds):
         if begin:
             handle.seek(int(begin * native))
         frames = -1 if seconds is None else int(seconds * native)
-        return native, librosa.to_mono(np.ascontiguousarray(handle.read(frames=frames, dtype='float32', always_2d=False).T))
+        return native, _mono(handle.read(frames=frames, dtype='float32', always_2d=False))
+
+
+def _mono(frames):
+    import librosa
+
+    if frames.ndim != 2 or frames.shape[1] < 2:
+        return librosa.to_mono(np.ascontiguousarray(frames.T))
+    librosa.util.valid_audio(frames)
+    total = frames[:, 0] + frames[:, 1]
+    for channel in range(2, frames.shape[1]):
+        total += frames[:, channel]
+    np.true_divide(total, np.intp(frames.shape[1]), out=total, casting='unsafe')
+    return np.add(total, np.float32(0.0), out=total) if _mono_adds_zero() else total
+
+
+@functools.cache
+def _mono_adds_zero():
+    import librosa
+
+    return not np.signbit(librosa.to_mono(np.full((2, 1), -0.0, dtype=np.float32))[0])
 
 
 def _librosa_load(path, rate, begin, seconds):
@@ -251,11 +273,9 @@ def k_filters(rate):
 
 
 def _k_weighted(audio, rate):
-    from scipy.signal import lfilter
+    from .smart_fade_dsp import k_weighted
 
-    (shelf_b, shelf_a), (pass_b, pass_a) = k_filters(rate)
-    shelved = lfilter(shelf_b, shelf_a, audio.astype(np.float32))
-    return lfilter(pass_b, pass_a, shelved)
+    return k_weighted(audio.astype(np.float32), k_filters(rate))
 
 
 def _lufs(energy):
@@ -398,34 +418,37 @@ def _hpss(audio):
     import librosa
 
     magnitude, phase = librosa.magphase(librosa.stft(audio))
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='smart-fade-median') as pool:
-        across_time = pool.submit(_line_medians, magnitude)
-        percussive = np.ascontiguousarray(_line_medians(np.ascontiguousarray(magnitude.T)).T)
-        harmonic = across_time.result()
+    with ThreadPoolExecutor(max_workers=HPSS_THREADS, thread_name_prefix='smart-fade-median') as pool:
+        jobs = [[pool.submit(_line_medians, rows) for rows in np.array_split(lines, max(1, HPSS_THREADS // 2))]
+                for lines in (magnitude, np.ascontiguousarray(magnitude.T))]
+        harmonic = np.concatenate([job.result() for job in jobs[0]])
+        percussive = np.ascontiguousarray(np.concatenate([job.result() for job in jobs[1]]).T)
 
-    scale = np.maximum(harmonic, percussive)
-    silent = scale < np.finfo(scale.dtype).tiny
-    scale[silent] = 1.0
-    np.divide(harmonic, scale, out=harmonic)
-    np.divide(percussive, scale, out=percussive)
-    np.square(harmonic, out=harmonic)
-    np.square(percussive, out=percussive)
-    denom = harmonic + percussive
-    audible = ~silent
-    for mask in (harmonic, percussive):
-        np.divide(mask, denom, out=mask, where=audible)
-        mask[silent] = 0.5
-    return [librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1])
-            for mask in (harmonic, percussive)]
+        scale = np.maximum(harmonic, percussive)
+        silent = scale < np.finfo(scale.dtype).tiny
+        scale[silent] = 1.0
+        np.divide(harmonic, scale, out=harmonic)
+        np.divide(percussive, scale, out=percussive)
+        np.square(harmonic, out=harmonic)
+        np.square(percussive, out=percussive)
+        denom = harmonic + percussive
+        audible = ~silent
+        for mask in (harmonic, percussive):
+            np.divide(mask, denom, out=mask, where=audible)
+            mask[silent] = 0.5
+        return list(pool.map(lambda mask: librosa.istft((magnitude * mask) * phase, dtype=audio.dtype, length=audio.shape[-1]),
+                             (harmonic, percussive)))
 
 
 def drum_share(audio, start, seconds, sample_rate=RATE):
-    from scipy.signal import butter, sosfilt
+    from scipy.signal import sosfilt
+
+    from .smart_fade_dsp import butter_sections
 
     part = audio[max(0, round(start * sample_rate)):round((start + seconds) * sample_rate)]
     if part.size < sample_rate // 2:
         return None
-    above = butter(4, PERCUSSION_BAND_HZ, btype='highpass', fs=sample_rate, output='sos')
+    above = butter_sections(4, PERCUSSION_BAND_HZ, 'highpass', sample_rate)
     harmonic, percussive = (sosfilt(above, layer) for layer in _hpss(part))
     return float(np.dot(percussive, percussive) / max(float(np.dot(harmonic, harmonic)), 1e-12))
 
