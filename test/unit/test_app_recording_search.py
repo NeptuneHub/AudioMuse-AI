@@ -982,6 +982,17 @@ def test_transition_answer_keeps_the_main_info_keys_and_logs_the_planner_diagnos
     assert '"cue_adjustment":"vocal_cue"' in logged[0]
 
 
+def test_transition_diagnostics_log_the_requested_ids_on_one_line(caplog):
+    import app_recording_search
+
+    answer = {'info': {'planner': {'compared': 1}, 'tempo_from': 120.0}}
+    with caplog.at_level(logging.INFO, logger='app_recording_search'):
+        kept = app_recording_search._without_internal_info(answer, ('42\r\nFAKE ENTRY', '43', 200.0, 5.0))
+    assert kept == {'info': {'tempo_from': 120.0}}
+    logged = [record.getMessage() for record in caplog.records if 'transition diagnostics' in record.getMessage()]
+    assert len(logged) == 1
+    assert '"link":["42??FAKE ENTRY","43",200.0,5.0]' in logged[0]
+
 def test_transition_answers_what_to_play_in_order_and_a_pair_without_a_beat_gets_the_crossfade(client, monkeypatch, tmp_path):
     import tasks.commons
     import tasks.smart_fade_levels

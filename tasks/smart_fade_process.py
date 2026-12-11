@@ -173,7 +173,7 @@ def _read(helper):
             try:
                 reply = json.loads(line)
             except ValueError:
-                logger.error('The Smart Fade helper process sent a line that is not an answer')
+                logger.exception('The Smart Fade helper process sent a line that is not an answer')
                 continue
             with _timer.lock():
                 future = helper.pending.pop(reply.get('id'), None)
@@ -247,9 +247,11 @@ def compute(job):
     from tasks.smart_fade_cache import transition_measurements
     from tasks.smart_fade_judge import best
     from tasks.smart_fade_levels import crossfade_plan, prepare_song, transition as mixed
+    from tasks.audio_open_lock import serialize_opens
     from tasks.smart_fade_mix import plan_transition, release, switched_on
     from tasks.smart_fade_voice import clear_voice, reader
 
+    serialize_opens()
     paths, ids = job['paths'], job['ids']
     out_seconds, in_seconds = job['out'], job['in']
     styles = job.get('styles')

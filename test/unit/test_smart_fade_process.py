@@ -199,6 +199,7 @@ def test_the_child_ends_itself_after_the_orphan_window_only_when_free(monkeypatc
 
 def test_the_child_command_is_the_module_or_the_frozen_app_with_its_flag(monkeypatch):
     command, cwd = process._command()
-    assert command == [sys.executable, '-m', 'tasks.smart_fade_process'] and os.path.isdir(cwd)
+    assert command == [sys.executable, '-m', 'tasks.smart_fade_process']
+    assert os.path.isdir(cwd)
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     assert process._command() == ([sys.executable, process.CHILD_FLAG], None)

@@ -71,6 +71,7 @@ from error.error_dictionary import (
     ERR_TRACK_NOT_ANALYZABLE,
 )
 from error.responses import json_error, json_exception
+from sanitization import sanitize_for_log
 from tasks import flac_stream, smart_fade_process
 
 logger = logging.getLogger(__name__)
@@ -903,6 +904,7 @@ def _without_internal_info(answer, link):
     if isinstance(info, dict):
         internal = {key: info.pop(key) for key in _INTERNAL_INFO_KEYS if key in info}
         if internal:
+            link = [sanitize_for_log(part) if isinstance(part, str) else part for part in link]
             logger.info('Smart fade transition diagnostics: %s', json.dumps(dict(internal, link=link), separators=(',', ':')))
     return answer
 
