@@ -29,7 +29,8 @@ Main Features:
   integrate to the plan's seconds, filters only for a beat mix; a louder next
   bass raises the first song's before the swap; a boost over quiet clicks is
   lowered where the sum would peak above the louder song; crossfade_plan is
-  the default crossfade at the fade points, its tempos null
+  the default crossfade at the fade points, its tempos null; a fitted render
+  hands back the fader pair it did not keep (other_volume, for the judge)
 * percussion_mix: equal-power faders, one kick at a time (amplitude
   crossover, correlated kicks) and a hats exchange one side at a time,
   executable on real files; over clashing voices the ending song's highs stay
@@ -459,8 +460,9 @@ def _assert_executable(plan, answer):
     assert list(answer) == ['type', 'start', 'duration', 'middle', 'step', 'filters', 'from', 'to', 'info']
     assert list(answer['from']) == ['gain', 'speed', 'volume', 'high_db', 'mid_db', 'bass_db']
     assert list(answer['to']) == ['gain', 'start', 'speed', 'volume', 'high_db', 'mid_db', 'bass_db', 'highpass_hz', 'continue_from']
-    assert list(answer['info']) == ['tempo_from', 'tempo_to', 'confidence', 'loudness_from', 'loudness_to',
-                                   *[key for key in ('beat_rejection', 'selection_reason', 'beat_source') if key in plan]]
+    assert [key for key in answer['info'] if key != 'other_volume'] == [
+        'tempo_from', 'tempo_to', 'confidence', 'loudness_from', 'loudness_to',
+        *[key for key in ('beat_rejection', 'selection_reason', 'beat_source') if key in plan]]
     assert answer['info'].get('beat_source') == plan.get('beat_source')
     assert list(answer['filters'].items()) == [('high_hz', levels.HIGH_HZ), ('mid_hz', levels.MID_HZ), ('mid_q', levels.MID_Q), ('bass_hz', levels.BASS_HZ)]
     current, upcoming = answer['from'], answer['to']
@@ -550,6 +552,28 @@ def test_beatless_crossfade_catches_a_late_energy_dip_without_changing_cues(tmp_
     assert tuned['from']['volume'][50] > old['from']['volume'][50]
     assert tuned['to']['volume'][50] > old['to']['volume'][50]
     assert tuned['from']['bass_db'] == old['from']['bass_db'] == [0.0] * 101
+
+
+def test_a_fitted_render_hands_back_the_fader_pair_it_did_not_keep(tmp_path, monkeypatch):
+    t = np.arange(int(40.0 * mix.RATE)) / mix.RATE
+    song_out = _write(tmp_path / 'a.wav', _click_audio(120, 40.0) + (0.2 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32))
+    song_in = _write(tmp_path / 'b.wav', _click_audio(150, 40.0) + (0.2 * np.sin(2 * np.pi * 330.0 * t)).astype(np.float32))
+    monkeypatch.setattr(levels, 'unlocked_style', lambda *args: 'fade')
+    plan = dict(levels.crossfade_plan(song_out, 30.0, song_in, 5.0), beat_rejection='tempo_gap')
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (fall, rise, 0.0))
+    plain = levels.transition(song_out, song_in, plan)
+    assert 'other_volume' not in plain['info']
+    monkeypatch.setattr(levels, 'fitted_faders', lambda fall, rise, *args: (np.sqrt(fall), np.sqrt(rise), 0.0))
+    kept = {}
+    for costs in ((0.0, 1.0), (1.0, 0.0)):
+        monkeypatch.setattr(levels, '_fit_score', lambda *args, costs=costs: (np.array(costs), None))
+        kept[costs] = levels.transition(song_out, song_in, plan)
+    fitted, chosen_plain = kept[(0.0, 1.0)], kept[(1.0, 0.0)]
+    _assert_executable(plan, fitted)
+    assert fitted['from']['volume'] != plain['from']['volume']
+    assert fitted['info']['other_volume'] == {'from': plain['from']['volume'], 'to': plain['to']['volume']}
+    assert chosen_plain['from']['volume'] == plain['from']['volume'] and chosen_plain['to']['volume'] == plain['to']['volume']
+    assert chosen_plain['info']['other_volume'] == {'from': fitted['from']['volume'], 'to': fitted['to']['volume']}
 
 
 def test_unlocked_pairs_get_the_transition_their_parts_allow():

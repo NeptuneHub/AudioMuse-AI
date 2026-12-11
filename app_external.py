@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 # Create a Blueprint for external API routes
 external_bp = Blueprint('external_bp', __name__)
 
-INTERNAL_SCORE_COLUMNS = ('smart_fade_analysis',)
+INTERNAL_SCORE_COLUMNS = ('smart_fade_analysis', 'smart_fade_runtime')
 
 
 def _resolve_external_id(raw_id):

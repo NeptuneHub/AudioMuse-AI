@@ -12,34 +12,34 @@ Main Features:
 * Hear the union of MusiCNN singing patches and Silero speech spans;
   measure the outgoing energy over a bounded cue search.
 * Rank nearby cue pairs by energy, simultaneous voices and distance from
-  the cues. Penalize deep or sustained level dips and a lead-in
-  QUIET_TAIL_DB under the song's loudness; finish before an applause-like
-  tail, enter after an applause-like opening.
-* Preserve a sustained overlap. Dense vocals can shorten a long mix to a few
-  bars, never to a sequential handoff or delayed entrance.
+  the cues; penalize deep or long dips and a lead-in QUIET_TAIL_DB under the
+  song's loudness; finish before applause, enter after an applause intro.
+* Keep a sustained overlap: dense vocals shorten a long mix to a few bars,
+  never to a sequential handoff or delayed entrance.
 * Keep beat locks when moved cues keep their grids and onsets; a lost lock
   gives back the verified original cues if no voices clash there, else the
   pair's crossfade (fade_seconds) ending on the same second. The vocal
   competition goes to smart_fade_levels for a gradual EQ exchange. The
   planner gets the next RUNNER_UPS distinct ends within RUNNER_UP_COST
   (runner_ups) and placements: entry later within the recovered seconds,
-  both later, and (no sung ending) the energy and clash cost's own pick.
+  both later, (no sung ending) the energy and clash cost's own pick, and
+  that pick with no quiet-tail cost or beat alignment (classic_cue).
 * A percussion mix alternative wins when no voice overlaps another there;
   a locked one with clashing voices plays the beat mix, or (beat mix off,
   mix.enabled) the crossfade ending on that second.
 * Recover a few skipped seconds locally, keeping fade length, energy, vocal
   balance and each song's whole-bar grid (the next one's entry_bar); final
   cues off the planned downbeats play the crossfade ('bar_phase').
-* Restore early endings toward the requested cue in a bounded pass that
-  keeps the incoming cue, rejects fading energy or more late competition,
-  and leaves a small audible tail.
-* Detector failures keep the normal crossfade; energy checks still apply.
+* Restore early endings toward the requested cue (bounded), keeping the
+  incoming cue, no fading energy or more late competition, a small tail.
+* Detector failures keep the normal crossfade; energy checks stay.
   The ending song is read to TAIL_READ_SECONDS past its end; reader() keeps
   one read a song, slices later windows, hears only a wider one's edge.
 * Skip singing patches inside a proven vocal union; refine the rest and
-  neighbours at the original resolution.
-* MusiCNN (PREDICT_PATCHES a call) and Silero (own VAD_THREADS session)
-  hear each read at once, no spinning.
+  neighbours at full resolution.
+* MusiCNN (PREDICT_PATCHES a call: 8 on macOS, where larger batches run
+  faster, 2 elsewhere) and Silero (VAD_THREADS) hear a read at once,
+  no spinning.
 * The plan's cues add CUE_WEIGHT times their strength within CUE_REACH_SECONDS
   (unlocked, they join the candidates); a sung phrase cut at the end or the
   entry costs PHRASE_CUT_COST; the recovery keeps a point on a cue (CUE_KEEP)
@@ -72,7 +72,6 @@ FFT_SIZE = 512
 PATCH_FRAMES = 187
 PATCH_HOP_FRAMES = 31
 PATCH_SECONDS = ((PATCH_FRAMES - 1) * MEL_HOP + FFT_SIZE) / VAD_RATE
-# Larger batches help Apple CPUs, while two patches performed better on Linux.
 PREDICT_PATCHES = 8 if sys.platform == 'darwin' else 2
 SHARED_SPECTRAL_MIN_PATCHES = 12
 VOCAL_SCORE_RECHECK = 0.0001
@@ -654,7 +653,7 @@ def _finish_limit(plan, latest):
     return min(latest, plan.get('crowd_tail_at', latest), plan.get('latest_mix_end', latest))
 
 
-def _recover(ending, starting, plan):
+def _recover(ending, starting, plan, quiet_tail=True):
     budget = max(0.0, config.SMART_FADE_RECOVER_SECONDS)
     if not budget or ending['spans'] is None or starting['spans'] is None:
         return plan
@@ -676,8 +675,9 @@ def _recover(ending, starting, plan):
     out_weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     in_weights = np.maximum(0.05, np.sin(np.pi / 2 * share) ** 2)
     central = np.sin(np.pi * share) ** 2
+    tail_cost = QUIET_TAIL_COST if quiet_tail else 0.0
     out_cost = {float(d): _energy_cost(ending, plan['mix_at'] + d + seconds * share, out_weights)
-                + QUIET_TAIL_COST * _quiet_from(ending, plan['mix_at'] + d, seconds) for d in outgoing}
+                + tail_cost * _quiet_from(ending, plan['mix_at'] + d, seconds) for d in outgoing}
     in_cost = {float(d): _energy_cost(starting, plan['in_at'] - d + source_seconds * share, in_weights) for d in incoming}
 
     def clash(a, b):
@@ -710,7 +710,7 @@ def _recover(ending, starting, plan):
                            recovered_seconds=round(a + b, 4), recovered_in=round(b, 4)))
 
 
-def _later_ending(ending, starting, plan):
+def _later_ending(ending, starting, plan, quiet_tail=True):
     budget = max(0.0, config.SMART_FADE_END_RECOVER_SECONDS)
     requested = plan.get('requested_end')
     if requested is not None and plan.get('ending_at') is not None:
@@ -729,12 +729,13 @@ def _later_ending(ending, starting, plan):
     weights = np.maximum(0.05, np.cos(np.pi / 2 * share) ** 2)
     central = np.sin(np.pi * share) ** 2
     late = central * (share >= 0.5)
+    tail_cost = QUIET_TAIL_COST if quiet_tail else 0.0
     incoming = _activity(starting, plan['in_at'] + (plan['resume_at'] - plan['in_at']) * share)
 
     def quality(delta):
         points = plan['mix_at'] + delta + seconds * share
         simultaneous = _activity(ending, points) & incoming
-        return (_energy_cost(ending, points, weights) + QUIET_TAIL_COST * _quiet_from(ending, plan['mix_at'] + delta, seconds),
+        return (_energy_cost(ending, points, weights) + tail_cost * _quiet_from(ending, plan['mix_at'] + delta, seconds),
                 float(np.average(simultaneous, weights=central)),
                 float(np.average(simultaneous, weights=late)))
 
@@ -946,7 +947,7 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
     outgoing_levels = _relative_levels(ending, outgoing_points)
     outgoing_quiet = QUIET_TAIL_COST * _quiet_from(ending, outgoing, seconds)
     sung = float(np.mean(_activity(ending, np.linspace(original_end - SUNG_END_SECONDS, original_end, 121))))
-    steady = sung >= SUNG_END_SHARE
+    steady = sung >= SUNG_END_SHARE or bool(plan.get('energy_placement'))
     if steady or assess:
         incoming_energy = np.array([_energy_cost(starting, points, in_weights) for points in incoming_points])
 
@@ -978,7 +979,7 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
         best = int(costs.argmin())
         return (costs[best], float(at), float(incoming[best]))
 
-    def settled(at, entry, runner_ups):
+    def settled(at, entry, runner_ups, classic=False):
         keep_lock, length, source = locked, seconds, source_seconds
         if keep_lock and any(abs(value - anchor - round((value - anchor) / step) * step) > 0.001
                              for value, anchor, step in ((at, plan['mix_at'], step_out), (entry, plan['in_at'], step_in))):
@@ -994,8 +995,8 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
                      stretch=plan['stretch'] if keep_lock else 1.0, confidence=plan['confidence'] if keep_lock else 'medium',
                      voice={'clash': clash > 0.1, 'overlap': round(clash, 4),
                             'end_margin': round(audible_end - at - length, 4)}, runner_ups=runner_ups)
-        moved = _recover(ending, starting, moved)
-        moved = _later_ending(ending, starting, moved)
+        moved = _recover(ending, starting, moved, quiet_tail=not classic)
+        moved = _later_ending(ending, starting, moved, quiet_tail=not classic)
         if (moved['style'] != 'fade' and 'samples' in ending and 'samples' in starting
                 and (abs(moved['mix_at'] - plan['mix_at']) > 0.001 or abs(moved['in_at'] - plan['in_at']) > 0.001)):
             duration = moved['mix_seconds']
@@ -1012,7 +1013,7 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
                 moved = dict(_crossfade_instead(moved, incoming_end), beat_rejection='switched_off')
         if not _whole_bars(plan, moved):
             moved = dict(_crossfade_instead(moved, incoming_end), beat_rejection='bar_phase')
-        return dict(_beat_aligned(moved, ending, starting), voice_spans=_song_spans(ending, starting))
+        return dict(moved if classic else _beat_aligned(moved, ending, starting), voice_spans=_song_spans(ending, starting))
 
     rows = list(zip(outgoing, outgoing_points, outgoing_levels, outgoing_quiet))
     choices = sorted((best_entry(*row) for row in rows), key=lambda row: row[0])
@@ -1022,12 +1023,16 @@ def _moved(path_out, path_in, plan, assess=False, hear=None):
         moved['placements'] = _placements(ending, starting, moved)
         if pause := _entry_at_pause(ending, starting, moved):
             moved['placements'].append(pause)
+        energy_at, energy_entry = at, entry
         if not steady:
             _, energy_at, energy_entry = min((best_entry(*row, energy=True) for row in rows), key=lambda row: row[0])
             if abs(energy_at - at) > 0.001 or abs(energy_entry - entry) > 0.001:
                 energy_cue = dict(settled(energy_at, energy_entry, []), placements=[], alternatives=[],
                                   cue_adjustment='energy_cue')
                 moved['placements'].append(_assessed(energy_cue, ending, starting))
+        classic = dict(settled(energy_at, energy_entry, [], classic=True), placements=[], alternatives=[],
+                       cue_adjustment='classic_cue')
+        moved['placements'].append(_assessed(classic, ending, starting))
     moved = _assessed(moved, ending, starting, assess=assess)
     logger.info("Smart crossfade at %.2f s for %.2f s, incoming cue %.2f s, audible tail %.2f s, vocal competition %.2f",
                 moved['mix_at'], moved['mix_seconds'], moved['in_at'], moved['voice']['end_margin'], moved['voice']['overlap'])

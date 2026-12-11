@@ -1218,15 +1218,18 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
 
     fitted = not (np.array_equal(fade_from, plain_from) and np.array_equal(fade_to, plain_to))
     fade_from, fade_to = limited(fade_from, fade_to)
-    scored = None
+    scored = other = None
     if fitted:
         plain_from, plain_to = limited(plain_from, plain_to)
         parts = {}
         costs, _ = _fit_score(blocks, _fit_faders(np.stack([fade_from, plain_from]), points, blocks['grid'], 1.0, 0.0),
                               _fit_faders(np.stack([fade_to, plain_to]), points, blocks['grid'], 0.0, 1.0), parts)
         pick = int(costs[1] < costs[0])
+        other = (fade_from, fade_to)
         if pick:
             fade_from, fade_to = plain_from, plain_to
+        else:
+            other = (plain_from, plain_to)
         scored = costs[pick:pick + 1], {name: value[pick:pick + 1] for name, value in parts.items()}
     flat = [0.0] * points.size
 
@@ -1277,6 +1280,8 @@ def transition(path_out, path_in, plan, prepared=None, assess=False):
             answer['info'][key] = plan[key]
     if 'beat_source' in plan:
         answer['info']['beat_source'] = plan['beat_source']
+    if other is not None:
+        answer['info']['other_volume'] = {'from': _rounded(other[0], 4), 'to': _rounded(other[1], 4)}
     if assess:
         ap = sa * np.interp(t, points, fade_from)
         bp = sb * np.interp(t, points, fade_to)

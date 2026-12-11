@@ -13,7 +13,8 @@ candidate. An optional LLM can advise on the choice among acoustically viable
 plans. It receives timings and musical measurements, never audio or lyrics.
 
 Main Features:
-* choose_transition compares the original with shorter mixes, adjacent vocal
+* choose_transition compares the original with shorter mixes (placed by the
+  voice step's energy and clash cost, energy_placement), adjacent vocal
   cues, the voice step's same-length placements and, for an unlocked fade, a
   later cue before a detected crowd tail. It skips repeat timings, lost beat
   grids, new vocal cuts and overlap, and key clashes in the saved profiles.
@@ -27,6 +28,15 @@ Main Features:
   or level error.
 * Every candidate's voice check reuses the transition's voice.reader, so each
   song is decoded and heard once.
+* The voice step's classic placement (classic_cue, the earlier rules) is
+  rendered too, with its two shorter mixes checked against it (also at a
+  timing the plan's own shorter mix was refused at), and the pick and the
+  classic one also as a plain crossfade when an unlocked mix chose another
+  kind. The audible judge (smart_fade_judge.Hearing) hears each
+  render as soon as it is done, while the rest render, each also with the
+  fader pair its render did not keep; then it ranks them all, the pick
+  first, then the safe ones by rank and the unsafe ones; the lowest badness
+  is the answer, a tie keeps the pick.
 * A mix still dipping RETRY_DIP_DB renders up to RETRY_RENDERS of the voice
   step's runner-up ends (none at its own end); the best ranked one that
   ranks above the mix and passes the same checks wins.
@@ -47,10 +57,11 @@ from contextvars import copy_context
 from threading import BoundedSemaphore
 
 import config
+from . import smart_fade_judge as judge
 from . import smart_fade_mix as mix
 from .smart_fade_analysis import clashes, region_key, wheel_steps
 from .smart_fade_beats import STEADY_SECONDS
-from .smart_fade_levels import sharing_decks, transition
+from .smart_fade_levels import TYPES, sharing_decks, transition
 from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
@@ -93,7 +104,7 @@ def _alternatives(plan):
         entry = plan['in_at'] + advance
         variant = dict(plan, mix_at=start, in_at=entry, mix_seconds=shorter,
                        resume_at=entry + shorter * ratio, swap_at=start + shorter / 2.0,
-                       alternatives=[])
+                       alternatives=[], energy_placement=True)
         variants.append(variant)
     if not beat and (crowd_at := plan.get('crowd_tail_at')) is not None:
         finish = min(crowd_at, plan.get('requested_end', crowd_at))
@@ -229,6 +240,27 @@ def _runner_variants(plan):
                  latest_mix_end=end + 0.01, cue_adjustment='smoother_cue', alternatives=[], runner_ups=[])
             for end in plan.get('runner_ups') or ()
             if end >= earliest and abs(end - finish) >= voice.RUNNER_UP_SPACING_SECONDS]
+
+
+def _classic(paths, plan, analysis, hear):
+    placed = next((option for option in plan.get('placements') or () if option.get('cue_adjustment') == 'classic_cue'), None)
+    if placed is None:
+        return []
+    found = [placed]
+    end = placed['mix_at'] + placed['mix_seconds']
+    for variant in _alternatives(placed):
+        try:
+            candidate = voice.clear_voice(*paths, variant, assess=True, hear=hear)
+        except ValueError:
+            continue
+        if (candidate['mix_at'] + candidate['mix_seconds'] < end - 0.5
+                or (placed.get('beat_seconds') and not candidate.get('beat_seconds'))
+                or not _safe_voice(candidate, placed)
+                or (candidate.get('beat_rejection') and not placed.get('beat_rejection'))
+                or _key_clash(analysis, candidate)):
+            continue
+        found.append(dict(candidate, cue_adjustment='classic_alternative', placements=[]))
+    return found
 
 
 def _key_clash(analysis, candidate):
@@ -410,14 +442,65 @@ def _choose(rendered, use_ai, *, plans=None, analysis=(None, None)):
     return (comparable[choice][0], 'selected') if isinstance(choice, int) and 0 <= choice < len(comparable) else (winner, 'unavailable')
 
 
+def _crossfaded(paths, plan, prepared):
+    with mix.switched_on(()):
+        return transition(*paths, plan, prepared=prepared, assess=True)
+
+
+def _crossfades(paths, plans, rendered, order, prepared, hearing):
+    kinds = [number for number in dict.fromkeys([order[0], *(number for number in order
+                                                             if plans[number].get('cue_adjustment') == 'classic_cue')])
+             if plans[number].get('style') == 'fade' and rendered[number]['type'] != TYPES['fade']]
+    if not kinds:
+        return []
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
+        futures = [(number, pool.submit(copy_context().run, _crossfaded, paths, plans[number], prepared)) for number in kinds]
+        for _number, future in futures:
+            future.add_done_callback(_heard_by(hearing))
+    found = []
+    for number, future in futures:
+        try:
+            found.append((number, future.result()))
+        except ValueError:
+            continue
+    return found
+
+
+def _heard_by(hearing):
+    def heard(future):
+        if not future.cancelled() and future.exception() is None:
+            hearing.hear(future.result())
+    return heard
+
+
 @sharing_decks
 def choose_transition(paths, plan, prepared, analysis, hear=None):
+    with judge.Hearing(paths) as hearing:
+        return _planned(paths, plan, prepared, analysis, hear, hearing)
+
+
+def _plan_variant_kept(plan, variant, candidate, analysis):
+    lost_tail = plan['mix_at'] + plan['mix_seconds'] - candidate['mix_at'] - candidate['mix_seconds']
+    if lost_tail > 0.5 and (variant.get('cue_adjustment') != 'vocal_cue'
+                            or lost_tail > config.SMART_FADE_END_RECOVER_SECONDS + 0.01
+                            or candidate['phrase_cuts'] >= plan['phrase_cuts']):
+        return False
+    if plan.get('beat_seconds') and not candidate.get('beat_seconds'):
+        return False
+    if not _safe_voice(candidate, plan) or (candidate.get('beat_rejection') and not plan.get('beat_rejection')):
+        return False
+    return not _key_clash(analysis, candidate)
+
+
+def _planned(paths, plan, prepared, analysis, hear, hearing):
     seen = {_timing(plan)}
+    refused = set()
     plans = {0: plan}
     pending = {}
     hear = hear or voice.reader()
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='smart-fade-render') as pool:
         original = pool.submit(copy_context().run, transition, *paths, plan, prepared=prepared, assess=True)
+        original.add_done_callback(_heard_by(hearing))
         variants = [*_alternatives(plan), *_voice_variants(plan)]
         for number, variant in enumerate(variants, 1):
             try:
@@ -426,31 +509,29 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
                 if timing in seen:
                     continue
                 seen.add(timing)
-                lost_tail = plan['mix_at'] + plan['mix_seconds'] - candidate['mix_at'] - candidate['mix_seconds']
-                if lost_tail > 0.5 and (variant.get('cue_adjustment') != 'vocal_cue'
-                                        or lost_tail > config.SMART_FADE_END_RECOVER_SECONDS + 0.01
-                                        or candidate['phrase_cuts'] >= plan['phrase_cuts']):
-                    continue
-                if plan.get('beat_seconds') and not candidate.get('beat_seconds'):
-                    continue
-                if not _safe_voice(candidate, plan) or (candidate.get('beat_rejection') and not plan.get('beat_rejection')):
-                    continue
-                if _key_clash(analysis, candidate):
+                if not _plan_variant_kept(plan, variant, candidate, analysis):
+                    refused.add(timing)
                     continue
                 pending[number] = pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
+                pending[number].add_done_callback(_heard_by(hearing))
                 plans[number] = candidate
             except ValueError:
                 continue
-        for candidate in plan.get('placements') or ():
+        placed = [(candidate, True) for candidate in plan.get('placements') or ()
+                  if candidate.get('cue_adjustment') != 'classic_cue']
+        for candidate, checked in [*placed, *((candidate, False) for candidate in _classic(paths, plan, analysis, hear))]:
             timing = _timing(candidate)
-            if timing in seen or not _safe_voice(candidate, plan) or _key_clash(analysis, candidate):
+            if ((timing in seen and timing not in refused)
+                    or (checked and (not _safe_voice(candidate, plan) or _key_clash(analysis, candidate)))):
                 continue
             seen.add(timing)
+            refused.discard(timing)
             number = max([*plans, *pending]) + 1
             plans[number] = candidate
             pending[number] = pool.submit(copy_context().run, transition, *paths, candidate, prepared=prepared, assess=True)
+            pending[number].add_done_callback(_heard_by(hearing))
     baseline = original.result()
-    rendered = {0: baseline}
+    rendered, unsafe = {0: baseline}, {}
     for number, future in pending.items():
         try:
             result = future.result()
@@ -461,13 +542,15 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
         if (extra_hole is None or extra_hole < VOCAL_CUE_HOLE_TOLERANCE_DB) and _safe(
                 result, baseline, vocal_repair=vocal_cue):
             rendered[number] = result
+        else:
+            unsafe[number] = result
     pauses = [number for number in rendered if plans[number].get('cue_adjustment') == 'vocal_pause']
     if pauses:
         reference = min((value for number, value in rendered.items() if number not in pauses), key=_rank)
         for number in pauses:
             extra_hole = _extra_hole_without_saving_a_cut(rendered[number], reference)
             if extra_hole is None or extra_hole > 0.0:
-                del rendered[number]
+                unsafe[number] = rendered.pop(number)
     use_ai = config.AI_MODEL_PROVIDER not in ('', 'NONE')
     winner = min(rendered, key=lambda number: _rank(rendered[number]))
     first_winner = winner
@@ -505,14 +588,27 @@ def choose_transition(paths, plan, prepared, analysis, hear=None):
         answer = rendered[winner]
     else:
         ai_status = 'repaired' if use_ai else 'disabled'
+    order = [winner, *sorted((number for number in rendered if number != winner), key=lambda number: _rank(rendered[number])),
+             *sorted(unsafe, key=lambda number: _rank(unsafe[number]))]
+    heard_from = {**rendered, **unsafe}
+    for number, result in _crossfades(paths, plans, heard_from, order, prepared, hearing):
+        added = max(plans) + 1
+        plans[added], heard_from[added] = plans[number], result
+        order.append(added)
+    answer, heard = hearing.best([heard_from[number] for number in order])
+    if heard is not None:
+        winner = order[heard['pick']]
     penalties = answer['info'].pop('advice', {}).get('penalties', {})
-    for result in rendered.values():
+    for result in heard_from.values():
+        result['info'].pop('advice', None)
         result['info']['mix_quality'].pop('artifact_cost', None)
     answer['info']['planner'] = {
         'compared': len(seen), 'viable': len(rendered), 'alternative': winner != 0, 'ai': ai_status,
         'original_quality': baseline['info']['mix_quality'],
     }
     answer['info']['planner'].update({key: penalties[key] for key in ('beat_clash_s', 'hole_db') if key in penalties})
+    if heard is not None:
+        answer['info']['planner']['judge'] = heard
     selected = plans[winner]
     if spans := selected.get('voice_spans'):
         ranges = ((selected['mix_at'], selected['mix_at'] + selected['mix_seconds']),

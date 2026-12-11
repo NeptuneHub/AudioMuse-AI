@@ -101,16 +101,6 @@ TEXT_SEARCH_QUERIES_RANK_INDEX_DDL = (
     "ON text_search_queries(rank)"
 )
 
-SMART_FADE_RUNTIME_DDL = """
-    CREATE TABLE IF NOT EXISTS smart_fade_runtime (
-        item_id TEXT NOT NULL REFERENCES score (item_id) ON UPDATE CASCADE ON DELETE CASCADE,
-        audio_digest BYTEA NOT NULL,
-        version INTEGER NOT NULL,
-        measurements JSONB NOT NULL,
-        PRIMARY KEY (item_id, audio_digest)
-    )
-"""
-
 DEFAULT_TEXT_SEARCH_QUERIES = [
     "female vocal romantic trap",
     "synth indie pop raspy",
@@ -1754,7 +1744,7 @@ def init_db():
             _ensure_column(cur, 'score', 'rating', 'rating INTEGER')
             _ensure_column(cur, 'score', 'file_path', 'file_path TEXT')
             _ensure_column(cur, 'score', 'smart_fade_analysis', 'smart_fade_analysis JSONB')
-            cur.execute(SMART_FADE_RUNTIME_DDL)
+            _ensure_column(cur, 'score', 'smart_fade_runtime', 'smart_fade_runtime JSONB')
             cur.execute(
                 "ALTER TABLE score ADD COLUMN IF NOT EXISTS duration DOUBLE PRECISION"
             )

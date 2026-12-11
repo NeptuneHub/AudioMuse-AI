@@ -15,7 +15,9 @@ tasks.smart_fade_voice ranks the cues with its energy and voice terms.
 
 Main Features:
 * features: chroma, 13 MFCC and RMS every NOVELTY_HOP samples, computed once
-  per window beside the beat model and shared with the planner's novelty.
+  per window beside the beat model and shared with the planner's novelty;
+  chroma and MFCC share one power spectrogram (the same frames librosa takes
+  for each from the samples).
 * novelty: a Foote checkerboard over beat-synchronous features (BEAT_KERNEL
   beats a side) and bar-synchronous ones (BAR_KERNEL bars a side); a peak's
   strength is its height in standard deviations of the curve, 0 up to MIN_Z
@@ -88,8 +90,10 @@ MUSIC_TONAL_SHARE = 0.6
 def features(audio, rate):
     import librosa
 
-    return (librosa.feature.chroma_stft(y=audio, sr=rate, hop_length=NOVELTY_HOP),
-            librosa.feature.mfcc(y=audio, sr=rate, n_mfcc=13, hop_length=NOVELTY_HOP),
+    power = np.abs(librosa.stft(audio, n_fft=2048, hop_length=NOVELTY_HOP)) ** 2
+    mel = librosa.power_to_db(librosa.feature.melspectrogram(S=power, sr=rate))
+    return (librosa.feature.chroma_stft(S=power, sr=rate, hop_length=NOVELTY_HOP),
+            librosa.feature.mfcc(S=mel, sr=rate, n_mfcc=13),
             librosa.feature.rms(y=audio, hop_length=NOVELTY_HOP))
 
 

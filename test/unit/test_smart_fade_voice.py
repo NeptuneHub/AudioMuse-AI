@@ -32,7 +32,9 @@ Main Features:
   opening keeps the entry after the music starts; the ranking hands nearby
   distinct runner-up ends to the planner; one reader slices sub-windows.
 * Outside a sung ending, the energy and clash cost's own pick joins the
-  placements as energy_cue when it lands elsewhere.
+  placements as energy_cue when it lands elsewhere; settled without the
+  quiet-tail cost it is always there as classic_cue.
+* A shorter alternative (energy_placement) is placed like a sung ending.
 """
 
 from types import SimpleNamespace
@@ -193,11 +195,14 @@ def test_outside_a_sung_ending_the_energy_and_clash_pick_joins_the_placements(mo
     song = {'energy': np.where(grid < 118.0, 1.0, 10.0 ** -1.4), 'loudness': float(voice.mix._lufs(1.0))}
     plan = dict(PLAN, mix_at=120.0, mix_seconds=10.0, swap_at=125.0, resume_at=18.0, style='fade')
 
-    def energy_cues(moved):
-        return [option for option in moved['placements'] if option.get('cue_adjustment') == 'energy_cue']
+    def energy_cues(moved, name='energy_cue'):
+        return [option for option in moved['placements'] if option.get('cue_adjustment') == name]
 
     _inspect_pair(monkeypatch, out_spans=[], in_spans=[])
-    assert energy_cues(voice.clear_voice('out', 'in', plan, assess=True)) == []
+    plain = voice.clear_voice('out', 'in', plan, assess=True)
+    assert energy_cues(plain) == []
+    classic, = energy_cues(plain, 'classic_cue')
+    assert (classic['mix_at'], classic['in_at'], classic['mix_seconds']) == (plain['mix_at'], plain['in_at'], plain['mix_seconds'])
     heard = voice._heard
     monkeypatch.setattr(voice, '_heard', lambda path, start, seconds: dict(heard(path, start, seconds), song=song))
     moved = voice.clear_voice('out', 'in', plan, assess=True)
@@ -205,6 +210,9 @@ def test_outside_a_sung_ending_the_energy_and_clash_pick_joins_the_placements(mo
     assert moved['mix_at'] <= 114.0
     assert len(cues) == 1 and cues[0]['mix_at'] + cues[0]['mix_seconds'] >= 129.0
     assert cues[0]['placements'] == [] and cues[0]['alternatives'] == [] and 'phrase_cuts' in cues[0]
+    classic, = energy_cues(moved, 'classic_cue')
+    assert classic['mix_at'] + classic['mix_seconds'] >= 129.0
+    assert classic['placements'] == [] and classic['alternatives'] == [] and 'phrase_cuts' in classic
     _inspect_pair(monkeypatch, in_spans=[])
     heard = voice._heard
     monkeypatch.setattr(voice, '_heard', lambda path, start, seconds: dict(heard(path, start, seconds), song=song))
@@ -893,3 +901,4 @@ def test_a_sung_ending_does_not_pull_the_entry_into_a_quiet_intro_to_dodge_the_s
     assert voice.clear_voice('out', 'in', plan)['in_at'] == 6.0
     monkeypatch.setattr(voice, 'SUNG_END_SHARE', 1.1)
     assert voice.clear_voice('out', 'in', plan)['in_at'] < 4.0
+    assert voice.clear_voice('out', 'in', dict(plan, energy_placement=True))['in_at'] == 6.0

@@ -8,9 +8,25 @@
 
 """Persist exact per-song measurements made by the Transition API.
 
-The request thread reads and writes PostgreSQL in batches. Analysis threads
-share the resulting snapshot and collect new measurements for the final write.
-Audio samples and pair-specific plans stay outside this store.
+They live on the song's score row (column smart_fade_runtime), filled as
+transitions are asked for: nothing is analysed ahead of time. The request
+thread reads and writes PostgreSQL in batches. Analysis threads share the
+resulting snapshot and collect new measurements for the final write. Audio
+samples and pair-specific plans stay outside this store.
+
+Main Features:
+* collect() tracks a request's temporary files while it runs, reads its songs
+  in one query and writes the new measurements in one update when it ends
+* A song keeps one entry per audio digest (a retagged or other file of the
+  same song never gets another file's numbers), each with VERSION, bumped
+  when an analyzer changes what a measurement means; at most FILES_PER_SONG
+  digests of the current version, the most recently saved
+* Arrays keep their frame layout (C or Fortran order): NumPy reductions can
+  round differently along contiguous and strided axes with equal values
+* The write locks the songs' rows (in item order) and merges with what is
+  saved, so two workers adding different windows keep both; at most
+  MEASUREMENTS_PER_SONG a file, the whole-song energy and loudness kept
+  first, the oldest exact windows dropped
 """
 
 import base64
@@ -24,17 +40,16 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# Bump when the transition analyzers change the meaning of a measurement.
 VERSION = 1
 MEASUREMENTS_PER_SONG = 48
+FILES_PER_SONG = 4
+WHOLE_SONG = ('energy', 'loudness')
 _active = {}
 _lock = threading.Lock()
 
 
 def _encode(value):
     if isinstance(value, np.ndarray):
-        # Preserve frame layout: NumPy reductions can round differently along
-        # contiguous and strided axes even when the element values agree.
         order = 'F' if value.flags.f_contiguous and not value.flags.c_contiguous else 'C'
         raw = zlib.compress(value.tobytes(order=order), level=1)
         return {'dtype': value.dtype.str, 'shape': value.shape, 'order': order,
@@ -84,69 +99,71 @@ def profile_key(profile):
     return profile[0] + ':' + json.dumps(profile[1:], separators=(',', ':'), default=_encode)
 
 
+def _current(entry):
+    return isinstance(entry, dict) and entry.get('version') == VERSION and isinstance(entry.get('measurements'), dict)
+
+
 def _read(songs):
     from database import get_db
-    from psycopg2.extras import execute_values
 
+    wanted = sorted(set(songs))
     with get_db() as conn, conn.cursor() as cur:
-        rows = execute_values(cur, """
-            SELECT s.item_id, s.audio_digest, s.measurements
-            FROM (VALUES %%s) AS v(item_id, audio_digest)
-            JOIN smart_fade_runtime AS s USING (item_id, audio_digest)
-            WHERE s.version = %d
-        """ % VERSION, sorted(set(songs)), fetch=True,
-        )
-        return {(item_id, bytes(digest)): values for item_id, digest, values in rows}
+        cur.execute("SELECT item_id, smart_fade_runtime FROM score "
+                    "WHERE item_id = ANY(%s) AND smart_fade_runtime IS NOT NULL",
+                    (sorted({item_id for item_id, _ in wanted}),))
+        rows = dict(cur.fetchall())
+    found = {}
+    for item_id, digest in wanted:
+        entry = (rows.get(item_id) or {}).get(digest.hex())
+        if _current(entry):
+            found[(item_id, digest)] = entry['measurements']
+    return found
+
+
+def _newest(measurements):
+    return max((entry.get('saved', '') for entry in measurements.values()), default='')
+
+
+def _kept(measurements):
+    ordered = sorted(measurements.items(), key=lambda item: item[0])
+    ordered.sort(key=lambda item: item[1].get('saved', ''), reverse=True)
+    ordered.sort(key=lambda item: item[0].split(':', 1)[0] not in WHOLE_SONG)
+    return dict(ordered[:MEASUREMENTS_PER_SONG])
+
+
+def _merged(saved, pending, now):
+    files = {digest: entry for digest, entry in (saved or {}).items() if _current(entry)}
+    for digest, values in pending.items():
+        measurements = dict(files[digest]['measurements']) if digest in files else {}
+        measurements.update({key: {'value': value, 'saved': now} for key, value in values.items()})
+        files[digest] = {'version': VERSION, 'measurements': _kept(measurements)}
+    newest = sorted(files, key=lambda digest: (_newest(files[digest]['measurements']), digest), reverse=True)
+    return {digest: files[digest] for digest in newest[:FILES_PER_SONG]}
 
 
 def _write(songs):
     from database import get_db
     from psycopg2.extras import Json, execute_values
 
-    rows = []
+    pending = {}
     for (item_id, digest), song in sorted(songs.items()):
         if song.pending:
-            values = {key: json.dumps(value, default=_encode, separators=(',', ':'))
-                      for key, value in song.pending.items()}
-            rows.append((item_id, digest, VERSION, Json(values)))
-    if not rows:
+            pending.setdefault(item_id, {})[digest.hex()] = {
+                key: json.dumps(value, default=_encode, separators=(',', ':')) for key, value in song.pending.items()}
+    if not pending:
         return
-    # Merge inside the upsert so two workers adding different windows retain both.
-    # Keep whole-song measurements while rotating out the oldest exact windows.
     with get_db() as conn, conn.cursor() as cur:
-        execute_values(cur, """
-            INSERT INTO smart_fade_runtime AS cache (item_id, audio_digest, version, measurements)
-            SELECT s.item_id, v.audio_digest, v.version, (
-                SELECT jsonb_object_agg(key, jsonb_build_object('value', value, 'saved', statement_timestamp()))
-                FROM (
-                    SELECT key, value FROM jsonb_each(v.measurements::jsonb)
-                    ORDER BY split_part(key, ':', 1) IN ('energy', 'loudness') DESC, key
-                    LIMIT %d
-                ) AS recent
-            )
-            FROM (VALUES %%s) AS v(item_id, audio_digest, version, measurements)
-            JOIN score AS s ON s.item_id = v.item_id
-            ORDER BY s.item_id, v.audio_digest
-            ON CONFLICT (item_id, audio_digest) DO UPDATE SET
-                version = EXCLUDED.version,
-                measurements = CASE
-                    WHEN cache.version = EXCLUDED.version THEN (
-                        SELECT jsonb_object_agg(key, value)
-                        FROM (
-                            SELECT key, value FROM jsonb_each(cache.measurements || EXCLUDED.measurements)
-                            ORDER BY split_part(key, ':', 1) IN ('energy', 'loudness') DESC,
-                                     value->>'saved' DESC, key
-                            LIMIT %d
-                        ) AS recent
-                    )
-                    ELSE EXCLUDED.measurements
-                END
-            """ % (MEASUREMENTS_PER_SONG, MEASUREMENTS_PER_SONG), rows)
+        cur.execute("SELECT item_id, smart_fade_runtime, statement_timestamp() AT TIME ZONE 'UTC' FROM score "
+                    "WHERE item_id = ANY(%s) ORDER BY item_id FOR UPDATE", (sorted(pending),))
+        rows = [(item_id, Json(_merged(saved, pending[item_id], now.isoformat(timespec='microseconds'))))
+                for item_id, saved, now in cur.fetchall()]
+        if rows:
+            execute_values(cur, "UPDATE score AS s SET smart_fade_runtime = v.runtime::jsonb "
+                                "FROM (VALUES %s) AS v(item_id, runtime) WHERE s.item_id = v.item_id", rows)
 
 
 @contextlib.contextmanager
 def collect(signatures):
-    """Track temporary files only for the lifetime of their transition request."""
     if not signatures:
         yield
         return

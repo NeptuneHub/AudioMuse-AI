@@ -12,14 +12,13 @@ Main Features:
 * No clip or a bad count answers 400, a clip over
   RECORDING_SEARCH_MAX_UPLOAD_MB 413
 * The manager's ValueError answers 400 and IndexUnavailable 503 with its
-  message, any other exception (a plain RuntimeError too) a generic 500
-  without internal detail
+  message, any other exception a generic 500 without internal detail
 * A search streams the clip to the manager (never read into memory here),
   passes the count (config default when missing) and scopes the results to it
 * by_track answers 400 without a song, with a bad count or an unknown song,
   passes the canonical id through, scopes the results and maps the errors
-* No response carries an internal canonical id: results use the selected
-  server's ids and the echoed id goes through provider_echo_id
+* No response carries a canonical id: results use the selected server's
+  ids, the echoed id goes through provider_echo_id
 * by_track ignores a smart_fade field; static/song_player.js reorders through
   the smart_fade endpoint and plays the decoded songs on one device-rate clock
   made in the Play click (Safari); the playing row seeks up to its fade;
@@ -38,9 +37,10 @@ Main Features:
   the library 404, a failed download 502
 * transition answers 400 for bad from_id, to_id, out or in (other names
   refused) or an unknown kind in the optional transitions (for that call),
-  404 outside the library, plans from both downloads,
-  answers the JSON in its order (type ... info), removes them; a pair
-  without a steady beat gets the crossfade, 400 only without room
+  404 outside the library, plans from both downloads, answers the JSON in
+  its order (type ... info), removes them; without the planner the render
+  still goes to the judge; no steady beat gets the crossfade, 400 only
+  without room
 * warmup relays the manager status; with NEURAL_FINGERPRINT_ENABLED false
   every route but play answers 503 naming the flag and the page says so
 * The page gets the HTTPS port, zero when it is off, and why it did not start
@@ -97,6 +97,35 @@ def empty_play_cache():
     app_play_cache.clear()
     yield
     app_play_cache.clear()
+
+
+class _Hearing:
+    def __init__(self, paths, *args, **kwargs):
+        self.paths = paths
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def hear(self, answer):
+        return None
+
+    def best(self, answers):
+        from tasks import smart_fade_judge
+
+        return smart_fade_judge.best(self.paths, answers)
+
+
+@pytest.fixture(autouse=True)
+def judge_heard(monkeypatch):
+    from tasks import smart_fade_judge
+
+    heard = []
+    monkeypatch.setattr(smart_fade_judge, 'Hearing', _Hearing)
+    monkeypatch.setattr(smart_fade_judge, 'best', lambda paths, answers: (heard.append((paths, answers)), (answers[0], None))[1])
+    return heard
 
 
 @pytest.fixture(autouse=True)
@@ -848,7 +877,8 @@ def test_transition_returns_the_local_winner_without_an_ai_provider(client, monk
 
 
 @pytest.mark.parametrize('ready', [True, False])
-def test_transition_analyses_a_song_without_a_profile_on_the_fly_and_plans_with_it(client, monkeypatch, tmp_path, ready):
+def test_transition_analyses_a_song_without_a_profile_on_the_fly_and_plans_with_it(client, monkeypatch, tmp_path, ready,
+                                                                                  judge_heard):
     import app_server_context
     import config
     from tasks import commons, smart_fade_analysis, smart_fade_levels, smart_fade_mix, smart_fade_planner, smart_fade_voice
@@ -878,6 +908,8 @@ def test_transition_analyses_a_song_without_a_profile_on_the_fly_and_plans_with_
     assert response.status_code == 200
     assert asked == ([['fp_43']] if ready else [])
     assert seen == ([{'analysis': (left, right)}] if ready else [{}])
+    (paths, answers), = judge_heard
+    assert len(paths) == 2 and answers == [{'mix': 'original'}]
 
 
 def test_transition_with_smart_fade_advanced_off_plans_as_before_without_stored_profiles(client, monkeypatch, tmp_path):

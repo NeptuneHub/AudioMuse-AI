@@ -843,6 +843,7 @@ def recording_search_transition_api():
     started = perf_counter()
     from tasks.smart_fade_analysis import available, backfill, stored
     from tasks.smart_fade_cache import transition_measurements
+    from tasks.smart_fade_judge import best
     from tasks.smart_fade_levels import TYPES, crossfade_plan, prepare_song, transition
     from tasks.smart_fade_mix import plan_transition, release, switched_on
     from tasks.smart_fade_voice import clear_voice, reader
@@ -924,7 +925,7 @@ def recording_search_transition_api():
 
                     answer = choose_transition(paths, plan, prepared, analysis, hear=hear)
                 else:
-                    answer = transition(paths[0], paths[1], plan, prepared=prepared)
+                    answer, _heard = best(paths, [transition(paths[0], paths[1], plan, prepared=prepared)])
                 timings['mix'] = (perf_counter() - measured_at) * 1000.0
         except ValueError:
             return json_error(ERR_INVALID_REQUEST, 'These two songs have no audible room for a crossfade at these points.')

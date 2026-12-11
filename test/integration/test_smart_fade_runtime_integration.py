@@ -6,7 +6,16 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Transition requests reuse exact per-song measurements through PostgreSQL."""
+"""Transition requests reuse exact per-song measurements saved on the score row.
+
+Main Features:
+* A repeated pair measures nothing again; B's intro and outro hold different
+  samples, so its two windows are measured once each
+* Replacing B's audio under the same library id invalidates its earlier
+  measurements; the new mix may open another cue window on A (beat grid)
+* Two concurrent requests both read before either writes, and their merged
+  rows keep both new windows and the whole-song measurements
+"""
 
 import os
 import uuid
@@ -41,8 +50,7 @@ def app(shared_pg_dsn, monkeypatch):
 
     with connect() as conn, conn.cursor() as cur:
         cur.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
-        cur.execute('CREATE TABLE score (item_id TEXT PRIMARY KEY)')
-        cur.execute(database.SMART_FADE_RUNTIME_DDL)
+        cur.execute('CREATE TABLE score (item_id TEXT PRIMARY KEY, smart_fade_runtime JSONB)')
         cur.execute("INSERT INTO score VALUES ('a'), ('b'), ('c')")
     conn.close()
     monkeypatch.setattr(database, 'connect_raw', connect)
@@ -116,21 +124,19 @@ def test_transition_reuses_song_analysis_after_switching_decks_and_keeps_respons
     second_windows = set(scanned['singing'])
     assert {song for song, _ in second_windows} == {'b', 'c'}
     assert second_windows == set(scanned['speech'])
-    assert first_windows.isdisjoint(second_windows)  # B's intro and outro have different samples.
+    assert first_windows.isdisjoint(second_windows)
     for calls in scanned.values():
         calls.clear()
     assert transition('a', 'b') == first
     assert transition('b', 'c') == second
     assert all(not calls for calls in scanned.values())
 
-    # Replace B's audio under the same library ID and verify earlier measurements cannot be used.
     soundfile.write(tmp_path / 'b.wav', 0.08 * np.sin(2 * np.pi * 540.0 * t), rate)
     replaced = transition('a', 'b')
     assert scanned['energy'] == scanned['loudness'] == ['b']
     changed_windows = set(scanned['singing'])
     assert changed_windows == set(scanned['speech'])
     assert any(song == 'b' for song, _ in changed_windows)
-    # The new mix may open a different cue window on A, depending on the beat grid.
     assert first_windows.isdisjoint(changed_windows)
     for calls in scanned.values():
         calls.clear()
@@ -148,7 +154,7 @@ def test_concurrent_requests_merge_new_windows_and_keep_whole_song_measurements(
 
     def save(path, start):
         with app.app_context(), cache.transition_measurements([('b', path)]):
-            gate.wait(timeout=5)  # Both snapshots precede either write.
+            gate.wait(timeout=5)
             cache.remember(path, ('energy',), lambda: {'energy': expected_energy})
             cache.remember(path, ('cues', start), lambda: {'cue': start})
 
@@ -167,6 +173,7 @@ def test_concurrent_requests_merge_new_windows_and_keep_whole_song_measurements(
         assert np.array_equal(energy, expected_energy)
         cache.remember(path, ('cues', 2), lambda: {'cue': 2})
     with app.app_context(), database.get_db().cursor() as cur:
-        cur.execute("SELECT measurements FROM smart_fade_runtime WHERE item_id = 'b'")
-        saved = cur.fetchone()[0]
+        cur.execute("SELECT smart_fade_runtime FROM score WHERE item_id = 'b'")
+        (entry,) = cur.fetchone()[0].values()
+        saved = entry['measurements']
         assert len(saved) == 3 and 'energy:[]' in saved and 'cues:[2]' in saved

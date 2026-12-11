@@ -36,9 +36,10 @@ Main Features:
   lock=False (the API's replan), is the fade ('switched_off').
 * confidence 'high' locked, 'low' a fade into a DROP_LU quieter start, else
   'medium'; k_filters is the BS.1770 K-weighting shared with the levels.
-* Windows, energy curves and the ending are read in parallel. _hpss uses
-  joined 1-D median filters with reflected edges. _medians divides the 2-D
-  filter across HPSS_THREADS threads.
+* Windows, energy curves and the ending are read in parallel. _hpss takes
+  sliding medians over symmetric padding (scipy's median filter with the JIT
+  off), both directions at once, and its two soft masks share one scale and
+  squared denominator. _medians divides the 2-D filter across HPSS_THREADS.
 """
 
 import logging
@@ -402,7 +403,6 @@ def _hpss(audio):
         percussive = np.ascontiguousarray(_line_medians(np.ascontiguousarray(magnitude.T)).T)
         harmonic = across_time.result()
 
-    # Both soft masks use the same scale and squared denominator.
     scale = np.maximum(harmonic, percussive)
     silent = scale < np.finfo(scale.dtype).tiny
     scale[silent] = 1.0

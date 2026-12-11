@@ -2,7 +2,18 @@
 # Copyright (C) 2025 NeptuneHub
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Share MusiCNN's two wide spectral convolutions across overlapping patches."""
+"""Share MusiCNN's two wide spectral convolutions across overlapping patches.
+
+Main Features:
+* Split the embedding graph at its two spectral convolutions: run them once
+  over a whole window's mel frames (BLOCK_FRAMES at a time), the rest per
+  patch. Only the published model (EMBEDDING_SHA256) is split.
+* The published graph reshapes the input and its normalization to
+  [batch, 1, 187, 96]; the split keeps that axis order for any frame count.
+* A patch's first and last EDGE_FRAMES convolutions see the patch's own zero
+  padding, so those edges run again on six-frame inputs to match a patch
+  heard alone.
+"""
 
 import numpy as np
 
@@ -22,8 +33,6 @@ def _graphs(path):
     front = extractor.extract_model([INPUT], list(SPECTRAL))
     rest = extractor.extract_model([INPUT, *SPECTRAL], [OUTPUT])
 
-    # The published graph reshapes the input and normalization result to
-    # [batch, 1, 187, 96]. Keep the same axis order for any frame count.
     before_norm = 'model/batch_normalization/cond/FusedBatchNorm_1__107:0'
     after_norm = 'model/conv2d/Conv2D__8:0'
     nodes = []
@@ -69,8 +78,6 @@ class SharedSpectralEmbedding:
         return [np.concatenate(parts, axis=1) for parts in results]
 
     def embed(self, spectrum, starts, patches):
-        # A patch's first and last three convolutions see its own zero padding.
-        # Run those edges on six-frame inputs so they use the original context.
         edge = EDGE_FRAMES
         width = 2 * edge
         edges = np.concatenate([patches[:, :width], patches[:, -width:]], axis=0)
