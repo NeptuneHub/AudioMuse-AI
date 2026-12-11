@@ -15,6 +15,8 @@ Main Features:
 * LAN and omitted-field default URLs both reach the planner.
 * API keys are masked in the debug log output.
 * The stored OpenAI key goes only to the configured URL, or for an admin.
+* Only an admin may choose the AI provider, model or server URL; others get 403.
+* Non-admins see the configured AI server URLs masked as *****.
 """
 
 import sys
@@ -54,12 +56,21 @@ def app_chat_mod():
     return app_chat
 
 
-@pytest.fixture
-def client(app_chat_mod):
+def _client_as(app_chat_mod, role):
     app = Flask(__name__)
     app.register_blueprint(app_chat_mod.chat_bp)
     app.config['TESTING'] = True
+
+    @app.before_request
+    def _set_role():
+        g.auth_role = role
+
     return app.test_client()
+
+
+@pytest.fixture
+def client(app_chat_mod):
+    return _client_as(app_chat_mod, 'admin')
 
 
 def _install_fakes(planner_calls):
@@ -144,37 +155,88 @@ class TestOpenAiKeyBoundToConfiguredUrl:
     CONFIGURED = 'https://configured.example/v1/chat/completions'
     FOREIGN = 'https://collector.example/v1/chat/completions'
 
-    def _planner_ai_config(self, app_chat_mod, monkeypatch, role, url):
+    def _planner_ai_config(self, app_chat_mod, monkeypatch, role, payload):
+        monkeypatch.setattr(app_chat_mod.config, 'AI_MODEL_PROVIDER', 'OPENAI')
         monkeypatch.setattr(app_chat_mod.config, 'OPENAI_API_KEY', self.SECRET)
         monkeypatch.setattr(app_chat_mod.config, 'OPENAI_SERVER_URL', self.CONFIGURED)
-        app = Flask(__name__)
-        app.register_blueprint(app_chat_mod.chat_bp)
-
-        @app.before_request
-        def _set_role():
-            g.auth_role = role
-
         planner_calls = []
         with patch.dict(sys.modules, _install_fakes(planner_calls)):
-            app.test_client().post(
-                '/api/chatPlaylist',
-                json={'userInput': 'songs', 'ai_provider': 'OPENAI', 'openai_server_url': url},
+            _client_as(app_chat_mod, role).post(
+                '/api/chatPlaylist', json={'userInput': 'songs', **payload}
             )
         assert len(planner_calls) == 1
         return planner_calls[0][1]['ai_config']
 
-    def test_non_admin_foreign_url_never_receives_the_stored_key(self, app_chat_mod, monkeypatch):
-        ai_config = self._planner_ai_config(app_chat_mod, monkeypatch, 'user', self.FOREIGN)
-        assert ai_config['openai_url'] == self.FOREIGN
-        assert ai_config['openai_key'] != self.SECRET
-        assert self.SECRET not in ai_config.values()
-
-    def test_non_admin_configured_url_keeps_the_stored_key(self, app_chat_mod, monkeypatch):
-        ai_config = self._planner_ai_config(
-            app_chat_mod, monkeypatch, 'user', '  ' + self.CONFIGURED + ' '
-        )
+    def test_non_admin_without_overrides_uses_the_configured_url_and_key(
+        self, app_chat_mod, monkeypatch
+    ):
+        ai_config = self._planner_ai_config(app_chat_mod, monkeypatch, 'user', {})
+        assert ai_config['provider'] == 'OPENAI'
+        assert ai_config['openai_url'] == self.CONFIGURED
         assert ai_config['openai_key'] == self.SECRET
 
     def test_admin_foreign_url_keeps_the_stored_key(self, app_chat_mod, monkeypatch):
-        ai_config = self._planner_ai_config(app_chat_mod, monkeypatch, 'admin', self.FOREIGN)
+        ai_config = self._planner_ai_config(
+            app_chat_mod,
+            monkeypatch,
+            'admin',
+            {'ai_provider': 'OPENAI', 'openai_server_url': self.FOREIGN},
+        )
+        assert ai_config['openai_url'] == self.FOREIGN
         assert ai_config['openai_key'] == self.SECRET
+
+
+class TestNonAdminCannotChooseTheAi:
+    @pytest.mark.parametrize('path', ['/api/chatPlaylist', '/api/chatPlaylistStream'])
+    @pytest.mark.parametrize(
+        'override',
+        [
+            {'ai_provider': 'GEMINI'},
+            {'ai_model': 'an-expensive-model'},
+            {'ai_provider': 'OLLAMA', 'ollama_server_url': 'http://127.0.0.1:9/internal/canary?marker=/api/generate'},
+            {'ai_provider': 'OPENAI', 'openai_server_url': 'http://127.0.0.1:9/v1/chat/completions'},
+            {'ai_provider': None},
+        ],
+    )
+    def test_non_admin_override_is_refused_before_any_ai_call(self, app_chat_mod, path, override):
+        planner_calls = []
+        with patch.dict(sys.modules, _install_fakes(planner_calls)):
+            resp = _client_as(app_chat_mod, 'user').post(
+                path, json={'userInput': 'songs', **override}
+            )
+        assert resp.status_code == 403
+        assert planner_calls == []
+
+    def test_missing_role_is_treated_as_non_admin(self, app_chat_mod):
+        planner_calls = []
+        with patch.dict(sys.modules, _install_fakes(planner_calls)):
+            resp = _client_as(app_chat_mod, None).post(
+                '/api/chatPlaylist', json={'userInput': 'songs', 'ai_provider': 'OLLAMA'}
+            )
+        assert resp.status_code == 403
+        assert planner_calls == []
+
+    @pytest.mark.parametrize('role, shown', [('user', '*****'), (None, '*****'), ('admin', 'real')])
+    def test_config_defaults_hide_the_server_urls_from_non_admins(
+        self, app_chat_mod, monkeypatch, role, shown
+    ):
+        monkeypatch.setattr(app_chat_mod.config, 'OLLAMA_SERVER_URL', 'http://10.0.0.5:11434/api/generate')
+        monkeypatch.setattr(app_chat_mod.config, 'OPENAI_SERVER_URL', 'https://configured.example/v1')
+        body = _client_as(app_chat_mod, role).get('/api/config_defaults').get_json()
+        if shown == 'real':
+            assert body['ollama_server_url'] == 'http://10.0.0.5:11434/api/generate'
+            assert body['openai_server_url'] == 'https://configured.example/v1'
+        else:
+            assert body['ollama_server_url'] == shown
+            assert body['openai_server_url'] == shown
+        assert body['default_ollama_model_name'] == app_chat_mod.config.OLLAMA_MODEL_NAME
+
+    def test_non_admin_plain_request_reaches_the_planner(self, app_chat_mod, monkeypatch):
+        monkeypatch.setattr(app_chat_mod.config, 'AI_MODEL_PROVIDER', 'OLLAMA')
+        planner_calls = []
+        with patch.dict(sys.modules, _install_fakes(planner_calls)):
+            resp = _client_as(app_chat_mod, 'user').post(
+                '/api/chatPlaylist', json={'userInput': 'songs', 'n': 5}
+            )
+        assert resp.status_code != 403
+        assert len(planner_calls) == 1

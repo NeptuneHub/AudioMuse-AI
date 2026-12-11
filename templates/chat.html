@@ -154,6 +154,12 @@
     .tool-chain-arrow {
         color: var(--text-muted);
     }
+
+    .ai-config-value {
+        margin: 0.35rem 0 0 0;
+        color: var(--text-main);
+        overflow-wrap: anywhere;
+    }
 </style>
 
 <section>
@@ -167,13 +173,15 @@
         <!-- AI Configuration Section -->
         <fieldset>
             <legend>AI Configuration</legend>
+            {% set admin_note = " If you are a normal user, this value is set by your admin and cannot be changed here." %}
+            {% if is_admin %}
             <div class="param-group">
                 <div>
                     <label for="aiProvider" class="label-with-tooltip">
                         AI Provider
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Choose an AI service to help create your playlist. Gemini and Mistral are cloud services (require API key). Ollama runs locally on your computer. "None" lets you describe moods manually.</span>
+                            <span class="tooltip-text">Choose an AI service to help create your playlist. Gemini and Mistral are cloud services (require API key). Ollama runs locally on your computer. "None" lets you describe moods manually.{{ admin_note }}</span>
                         </span>
                     </label>
                     <select id="aiProvider">
@@ -189,7 +197,7 @@
                         Ollama Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Enter the name and tag of a model installed on your Ollama server. Larger models generally require more memory.</span>
+                            <span class="tooltip-text">Enter the name and tag of a model installed on your Ollama server. Larger models generally require more memory.{{ admin_note }}</span>
                         </span>
                     </label>
                     <input type="text" id="ollamaModel" placeholder="e.g., mistral:7b">
@@ -198,7 +206,7 @@
                             Ollama Server URL
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Enter the address of the Ollama generate endpoint, including the protocol, port, and /api/generate. Use an address the AudioMuse-AI server can reach.</span>
+                                <span class="tooltip-text">Enter the address of the Ollama generate endpoint, including the protocol, port, and /api/generate. Use an address the AudioMuse-AI server can reach.{{ admin_note }}</span>
                             </span>
                         </label>
                         <input type="text" id="ollamaServerUrl" placeholder="e.g., http://localhost:11434/api/generate">
@@ -218,7 +226,7 @@
                         Gemini Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Enter a Gemini model ID available to your API key. Choose a model based on how quickly it responds and how well it follows your playlist prompts.</span>
+                            <span class="tooltip-text">Enter a Gemini model ID available to your API key. Choose a model based on how quickly it responds and how well it follows your playlist prompts.{{ admin_note }}</span>
                         </span>
                     </label>
                     <input type="text" id="geminiModel" placeholder="e.g., gemini-2.5-pro">
@@ -228,12 +236,46 @@
                         Mistral Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Enter a Mistral model ID available to your API key. Smaller models typically respond faster, while larger models can handle more complex prompts.</span>
+                            <span class="tooltip-text">Enter a Mistral model ID available to your API key. Smaller models typically respond faster, while larger models can handle more complex prompts.{{ admin_note }}</span>
                         </span>
                     </label>
                     <input type="text" id="mistralModel" placeholder="e.g., ministral-3b-latest">
                 </div>
             </div>
+            {% else %}
+            <div class="param-group">
+                <div>
+                    <span class="label-with-tooltip">
+                        AI Provider
+                        <span class="info-tooltip" tabindex="0">
+                            <span class="info-icon"></span>
+                            <span class="tooltip-text">The AI service that helps create your playlist.{{ admin_note }}</span>
+                        </span>
+                    </span>
+                    <p id="aiProviderLabel" class="ai-config-value"></p>
+                </div>
+                <div id="aiModelLabelRow" class="hidden">
+                    <span class="label-with-tooltip">
+                        AI Model
+                        <span class="info-tooltip" tabindex="0">
+                            <span class="info-icon"></span>
+                            <span class="tooltip-text">The model the AI service uses for your playlist.{{ admin_note }}</span>
+                        </span>
+                    </span>
+                    <p id="aiModelLabel" class="ai-config-value"></p>
+                </div>
+                <div id="aiServerUrlLabelRow" class="hidden">
+                    <span class="label-with-tooltip">
+                        AI Server URL
+                        <span class="info-tooltip" tabindex="0">
+                            <span class="info-icon"></span>
+                            <span class="tooltip-text">The address of the AI server.{{ admin_note }}</span>
+                        </span>
+                    </span>
+                    <p id="aiServerUrlLabel" class="ai-config-value"></p>
+                </div>
+            </div>
+            {% endif %}
         </fieldset>
 
         <!-- User Input Section -->
@@ -319,6 +361,7 @@
             let defaultN = {{ instant_playlist_n_results_default }};
             let maxN = {{ instant_playlist_max_n_results }};
             const maxInputChars = {{ instant_playlist_max_input_chars }};
+            const IS_ADMIN = {{ 'true' if is_admin else 'false' }};
             let loadingTimer = null;
             let liveState = null;
             const CHAT_URL = "{{ url_for('chat_bp.chat_playlist_api') }}";
@@ -360,7 +403,11 @@
                     }
                     globalConfig = await response.json();
                     populateAIConfigSelectors();
-                    updateAIProviderVisibility(); // Call this after populating
+                    if (IS_ADMIN) {
+                        updateAIProviderVisibility(); // Call this after populating
+                    } else {
+                        fillAIConfigLabels();
+                    }
                 } catch (error) {
                     console.error("Failed to fetch config:", error);
                     showError('Could not load AI configuration: ' + (error.message || 'request failed'));
@@ -371,25 +418,44 @@
              * Populates the model dropdowns based on the fetched configuration.
              */
             function populateAIConfigSelectors() {
-                if (globalConfig.default_ai_provider) {
-                    aiProviderSelect.value = globalConfig.default_ai_provider.toUpperCase();
+                if (IS_ADMIN) {
+                    if (globalConfig.default_ai_provider) {
+                        aiProviderSelect.value = globalConfig.default_ai_provider.toUpperCase();
+                    }
+
+                    // ollamaModelSelect.innerHTML = ''; // Not needed for input field
+                    ollamaModelSelect.value = globalConfig.default_ollama_model_name || ""; // Set default value for input
+                    ollamaServerUrlInput.value = globalConfig.ollama_server_url || "http://localhost:11434/api/generate"; // Pre-fill Ollama Server URL
+
+                    openaiModelSelect.value = globalConfig.default_openai_model_name || ""; // Set default value for OpenAI
+                    openaiServerUrlInput.value = globalConfig.openai_server_url || "https://openrouter.ai/api/v1/chat/completions"; // Pre-fill OpenAI Server URL
+
+                    geminiModelSelect.value = globalConfig.default_gemini_model_name || "gemini-2.5-pro";
+                    mistralModelSelect.value = globalConfig.default_mistral_model_name || "ministral-3b-latest";
                 }
-
-                // ollamaModelSelect.innerHTML = ''; // Not needed for input field
-                ollamaModelSelect.value = globalConfig.default_ollama_model_name || ""; // Set default value for input
-                ollamaServerUrlInput.value = globalConfig.ollama_server_url || "http://localhost:11434/api/generate"; // Pre-fill Ollama Server URL
-
-                openaiModelSelect.value = globalConfig.default_openai_model_name || ""; // Set default value for OpenAI
-                openaiServerUrlInput.value = globalConfig.openai_server_url || "https://openrouter.ai/api/v1/chat/completions"; // Pre-fill OpenAI Server URL
-
-                geminiModelSelect.value = globalConfig.default_gemini_model_name || "gemini-2.5-pro";
-                mistralModelSelect.value = globalConfig.default_mistral_model_name || "ministral-3b-latest";
 
                 if (globalConfig.instant_playlist_default_n_results) defaultN = globalConfig.instant_playlist_default_n_results;
                 if (globalConfig.instant_playlist_max_n_results) maxN = globalConfig.instant_playlist_max_n_results;
                 numResultsInput.max = Math.max(defaultN, maxN);
                 numResultsInput.min = Math.min(defaultN, 1);
                 numResultsInput.value = defaultN;
+            }
+
+            function fillAIConfigLabels() {
+                const provider = (globalConfig.default_ai_provider || 'NONE').toUpperCase();
+                const names = { NONE: 'None', OLLAMA: 'Ollama', OPENAI: 'OpenAI / OpenRouter', GEMINI: 'Gemini', MISTRAL: 'Mistral' };
+                const models = {
+                    OLLAMA: globalConfig.default_ollama_model_name,
+                    OPENAI: globalConfig.default_openai_model_name,
+                    GEMINI: globalConfig.default_gemini_model_name,
+                    MISTRAL: globalConfig.default_mistral_model_name
+                };
+                const urls = { OLLAMA: globalConfig.ollama_server_url, OPENAI: globalConfig.openai_server_url };
+                document.getElementById('aiProviderLabel').textContent = names[provider] || provider;
+                document.getElementById('aiModelLabel').textContent = models[provider] || '';
+                document.getElementById('aiServerUrlLabel').textContent = urls[provider] || '';
+                document.getElementById('aiModelLabelRow').classList.toggle('hidden', !models[provider]);
+                document.getElementById('aiServerUrlLabelRow').classList.toggle('hidden', !urls[provider]);
             }
 
             /**
@@ -447,22 +513,23 @@
                 const nInput = parseInt(numResultsInput.value, 10);
                 const payload = {
                     userInput: userInput.value,
-                    ai_provider: aiProviderSelect.value,
-                    ai_model: null,
                     n: Math.min(Math.max(Number.isNaN(nInput) ? defaultN : nInput, 1), maxN)
                 };
-
-                if (payload.ai_provider === 'OLLAMA') {
-                    payload.ai_model = ollamaModelSelect.value;
-                    payload.ollama_server_url = ollamaServerUrlInput.value; // Include Ollama Server URL
-                } else if (payload.ai_provider === 'OPENAI') {
-                    payload.ai_model = openaiModelSelect.value;
-                    payload.openai_server_url = openaiServerUrlInput.value; // Include OpenAI Server URL
-                } else if (payload.ai_provider === 'GEMINI') {
-                    payload.ai_model = geminiModelSelect.value;
-                    // REMOVED: The API key is no longer sent from the frontend
-                } else if (payload.ai_provider === 'MISTRAL') {
-                    payload.ai_model = mistralModelSelect.value;
+                if (IS_ADMIN) {
+                    payload.ai_provider = aiProviderSelect.value;
+                    payload.ai_model = null;
+                    if (payload.ai_provider === 'OLLAMA') {
+                        payload.ai_model = ollamaModelSelect.value;
+                        payload.ollama_server_url = ollamaServerUrlInput.value; // Include Ollama Server URL
+                    } else if (payload.ai_provider === 'OPENAI') {
+                        payload.ai_model = openaiModelSelect.value;
+                        payload.openai_server_url = openaiServerUrlInput.value; // Include OpenAI Server URL
+                    } else if (payload.ai_provider === 'GEMINI') {
+                        payload.ai_model = geminiModelSelect.value;
+                        // REMOVED: The API key is no longer sent from the frontend
+                    } else if (payload.ai_provider === 'MISTRAL') {
+                        payload.ai_model = mistralModelSelect.value;
+                    }
                 }
                 try {
                     await streamChat(payload);
@@ -1221,7 +1288,7 @@
 
             // --- Event Listeners ---
             document.addEventListener('DOMContentLoaded', fetchConfig);
-            aiProviderSelect.addEventListener('change', updateAIProviderVisibility);
+            if (IS_ADMIN) aiProviderSelect.addEventListener('change', updateAIProviderVisibility);
             playlistForm.addEventListener('submit', handleChatSubmit);
             createPlaylistForm.addEventListener('submit', handleCreateMediaServerPlaylist);
             

@@ -76,6 +76,7 @@ from app_auth import (
     check_setup_needed,
     seed_admin_from_env,
     resolve_jwt_secret,
+    server_url_for_role,
 )
 
 from error.error_manager import AudioMuseError
@@ -985,9 +986,9 @@ def get_config_endpoint():
             "min_songs_per_genre_for_stratification": config.MIN_SONGS_PER_GENRE_FOR_STRATIFICATION,
             "stratified_sampling_target_percentile": config.STRATIFIED_SAMPLING_TARGET_PERCENTILE,
             "ai_model_provider": config.AI_MODEL_PROVIDER,
-            "ollama_server_url": config.OLLAMA_SERVER_URL,
+            "ollama_server_url": server_url_for_role(config.OLLAMA_SERVER_URL),
             "ollama_model_name": config.OLLAMA_MODEL_NAME,
-            "openai_server_url": config.OPENAI_SERVER_URL,
+            "openai_server_url": server_url_for_role(config.OPENAI_SERVER_URL),
             "openai_model_name": config.OPENAI_MODEL_NAME,
             "gemini_model_name": config.GEMINI_MODEL_NAME,
             "mistral_model_name": config.MISTRAL_MODEL_NAME,

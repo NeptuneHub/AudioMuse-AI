@@ -97,6 +97,15 @@ def _normalize_role(role):
     return role
 
 
+MASKED_SERVER_URL = '*****'
+
+
+def server_url_for_role(url):
+    if not url or getattr(g, 'auth_role', None) == USER_ROLE_ADMIN:
+        return url
+    return MASKED_SERVER_URL
+
+
 def _get_password_hasher():
     from argon2 import PasswordHasher
 
