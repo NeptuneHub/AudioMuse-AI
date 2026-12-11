@@ -34,9 +34,11 @@ import re
 import time
 
 import app_server_context
+from app_auth import server_url_for_role
 from error import error_manager
 from error.error_dictionary import (
     ERR_CONFIG_INVALID,
+    ERR_FORBIDDEN,
     ERR_INVALID_REQUEST,
     ERR_PLAYLIST_REJECTED,
     UNKNOWN_ERROR_CODE,
@@ -150,9 +152,9 @@ def chat_config_defaults_api():
         {
             "default_ai_provider": cfg.AI_MODEL_PROVIDER,
             "default_ollama_model_name": cfg.OLLAMA_MODEL_NAME,
-            "ollama_server_url": cfg.OLLAMA_SERVER_URL,
+            "ollama_server_url": server_url_for_role(cfg.OLLAMA_SERVER_URL),
             "default_openai_model_name": cfg.OPENAI_MODEL_NAME,
-            "openai_server_url": cfg.OPENAI_SERVER_URL,
+            "openai_server_url": server_url_for_role(cfg.OPENAI_SERVER_URL),
             "default_gemini_model_name": cfg.GEMINI_MODEL_NAME,
             "default_mistral_model_name": cfg.MISTRAL_MODEL_NAME,
             "instant_playlist_default_n_results": cfg.INSTANT_PLAYLIST_DEFAULT_N_RESULTS,
@@ -161,9 +163,13 @@ def chat_config_defaults_api():
     ), 200
 
 
+_ADMIN_ONLY_AI_FIELDS = ('ai_provider', 'ai_model', 'ollama_server_url', 'openai_server_url')
+
+
 def _reject_invalid_user_input(data):
     # Shared guard for both chat endpoints: 400 on non-dict body, blank userInput,
-    # or userInput longer than INSTANT_PLAYLIST_MAX_INPUT_CHARS.
+    # or userInput longer than INSTANT_PLAYLIST_MAX_INPUT_CHARS; 403 when a
+    # non-admin sends an AI provider, model or server URL.
     if (
         not isinstance(data, dict)
         or not isinstance(data.get('userInput'), str)
@@ -174,6 +180,11 @@ def _reject_invalid_user_input(data):
     if len(data['userInput']) > max_chars:
         return json_error(
             ERR_INVALID_REQUEST, f"userInput is too long (max {max_chars} characters)"
+        )
+    if getattr(g, 'auth_role', None) != 'admin' and any(k in data for k in _ADMIN_ONLY_AI_FIELDS):
+        logger.warning("chat_playlist_api: non-admin request tried to choose the AI provider, model or URL")
+        return json_error(
+            ERR_FORBIDDEN, "Only an admin can change the AI provider, model or server URL"
         )
     return None
 
