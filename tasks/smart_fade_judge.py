@@ -56,7 +56,6 @@ import numpy as np
 from scipy.signal import lfilter, resample_poly, sosfilt
 
 from . import smart_fade_mix as mix
-from . import smart_fade_voice as voice
 
 logger = logging.getLogger(__name__)
 THREADS = 3
@@ -598,6 +597,7 @@ def _pieces_of(paths, answer):
 
 
 def _opened_vad():
+    from . import smart_fade_voice as voice
     try:
         return voice._vad_session()
     except Exception:

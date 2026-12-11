@@ -101,7 +101,7 @@ def biquad_cascade(signal, b, a, block):
 @njit(cache=True, nogil=True)
 def biquad_pair(signal, b, a):
     result = np.empty_like(signal)
-    zero = b[0, 0] - b[0, 0]
+    zero = b[0, 0] * np.float32(0.0)
     for row in range(signal.shape[0]):
         first_one, first_two, second_one, second_two = zero, zero, zero, zero
         for sample in range(signal.shape[1]):

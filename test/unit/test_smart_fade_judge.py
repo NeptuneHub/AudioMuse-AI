@@ -38,6 +38,7 @@ import pytest
 import soundfile
 
 from tasks import smart_fade_judge as judge
+from tasks import smart_fade_voice as voice
 
 POINTS = 41
 
@@ -151,12 +152,15 @@ def test_the_judge_waits_for_its_running_work_when_the_request_ends(monkeypatch)
         finished.append(answer['start'])
         return 0.0, {}
 
-    monkeypatch.setattr(judge, '_heard', heard)
-    with pytest.raises(ValueError):
+    def mix_and_abandon():
         with judge.Hearing(('a', 'b')) as hearing:
             hearing.hear(_answer(10.0))
             assert started.wait(5)
             raise ValueError('no room for the mix')
+
+    monkeypatch.setattr(judge, '_heard', heard)
+    with pytest.raises(ValueError, match='no room for the mix'):
+        mix_and_abandon()
     assert finished == [10.0]
 
 
@@ -169,7 +173,7 @@ def _song(path, seed, hz):
 
 
 def test_answers_of_one_window_measure_together_as_they_do_alone_and_as_the_live_test(tmp_path, monkeypatch):
-    monkeypatch.setattr(judge.voice, '_vad_session', lambda: None)
+    monkeypatch.setattr(voice, '_vad_session', lambda: None)
     paths = (_song(tmp_path / 'a.wav', 1, 220.0), _song(tmp_path / 'b.wav', 2, 330.0))
     linear = _linear()
     answers = [_answer(12.0), _answer(12.0, linear['from'], linear['to']), _answer(14.5, entry=3.0)]
@@ -191,7 +195,7 @@ def test_answers_of_one_window_measure_together_as_they_do_alone_and_as_the_live
 
 
 def test_nearby_answers_share_each_songs_decoded_piece(tmp_path, monkeypatch):
-    monkeypatch.setattr(judge.voice, '_vad_session', lambda: None)
+    monkeypatch.setattr(voice, '_vad_session', lambda: None)
     paths = (_song(tmp_path / 'a.wav', 1, 220.0), _song(tmp_path / 'b.wav', 2, 330.0))
     loads, load = [], judge.mix._load
 
@@ -213,10 +217,10 @@ def test_without_the_voice_model_the_candidates_are_heard_without_voice(tmp_path
 
     paths = (_song(tmp_path / 'a.wav', 1, 220.0), _song(tmp_path / 'b.wav', 2, 330.0))
     answers = [_answer(12.0), _answer(14.5, entry=3.0)]
-    monkeypatch.setattr(judge.voice, '_vad_session', missing)
+    monkeypatch.setattr(voice, '_vad_session', missing)
     with caplog.at_level(logging.WARNING, logger=judge.__name__):
         heard = judge.judged(paths, answers)
     assert opened == [True]
     assert sum('Silero' in record.getMessage() and bool(record.exc_info) for record in caplog.records) == 1
-    monkeypatch.setattr(judge.voice, '_vad_session', lambda: None)
+    monkeypatch.setattr(voice, '_vad_session', lambda: None)
     assert heard == judge.judged(paths, answers)

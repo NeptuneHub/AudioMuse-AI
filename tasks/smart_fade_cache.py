@@ -171,9 +171,9 @@ def _remember(cache, key, measure, limit):
                     del cache[key]
             raise
         with _lock:
-            for previous in list(cache):
-                if len(cache) <= limit:
+            while len(cache) > limit:
+                stale = next((key for key, pending in cache.items() if pending.done()), None)
+                if stale is None:
                     break
-                if cache[previous].done():
-                    del cache[previous]
+                del cache[stale]
     return dict(future.result())

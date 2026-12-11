@@ -947,11 +947,10 @@ _INTERNAL_INFO_KEYS = ('beat_source', 'mix_quality', 'planner')
 
 def _without_internal_info(answer, link):
     info = answer.get('info')
-    if not isinstance(info, dict):
-        return answer
-    internal = {key: info.pop(key) for key in _INTERNAL_INFO_KEYS if key in info}
-    if internal:
-        logger.info('Smart fade transition diagnostics: %s', json.dumps(dict(internal, link=link), separators=(',', ':')))
+    if isinstance(info, dict):
+        internal = {key: info.pop(key) for key in _INTERNAL_INFO_KEYS if key in info}
+        if internal:
+            logger.info('Smart fade transition diagnostics: %s', json.dumps(dict(internal, link=link), separators=(',', ':')))
     return answer
 
 
