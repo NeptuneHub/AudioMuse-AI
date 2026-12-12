@@ -208,6 +208,7 @@ def inject_globals():
         song_player = {
             'play': url_for('recording_search_bp.recording_search_play_api', item_id='__ID__'),
             'smart_fade': url_for('recording_search_bp.recording_search_smart_fade_api'),
+            'smart_fade_warmup': url_for('recording_search_bp.recording_search_smart_fade_warmup_api'),
             'transition': url_for('recording_search_bp.recording_search_transition_api'),
             'demo': url_for('demo_bp.demo_api'),
         }
@@ -1158,10 +1159,6 @@ def listen_for_index_reloads():
 
                     logger.info("Reloading the neural fingerprint index...")
                     neural_success = reload_from_db()
-                    if neural_success:
-                        from tasks.smart_fade_voice import warmup as warmup_smart_fade
-
-                        warmup_smart_fade()
                 except Exception:
                     logger.exception("Neural fingerprint index reload failed")
                     neural_success = False
@@ -1384,9 +1381,6 @@ if not _is_worker:
             neural_tracks = load_neural_fingerprint_index()
             if neural_tracks:
                 logger.info("Neural fingerprint index loaded at startup (%d tracks).", neural_tracks)
-                from tasks.smart_fade_voice import warmup as warmup_smart_fade
-
-                warmup_smart_fade()
             elif not config.NEURAL_FINGERPRINT_ENABLED:
                 logger.info("Neural fingerprint disabled (NEURAL_FINGERPRINT_ENABLED=false); Search by Recording is off.")
             else:
@@ -1568,6 +1562,10 @@ if not _is_worker:
     from taskqueue.maintenance import start_blob_reclaim_thread
 
     start_blob_reclaim_thread(app)
+
+    import app_play_cache
+
+    app_play_cache.start_sweeper()
 else:
     logger.info('Running as a queue worker: skipping index loading, the event listener and the cron thread.')
 
