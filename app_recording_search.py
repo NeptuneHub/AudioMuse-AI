@@ -28,8 +28,9 @@ Main Features:
   fingerprint off too), `/api/recording_search/transition` (JSON:
   everything a player executes to mix the current song into the next, made
   by tasks.smart_fade_process in its helper process, which ends when idle so
-  Flask gets the memory back; optional transitions switches kinds for one call) and
-  `/api/recording_search/warmup`.
+  Flask gets the memory back; optional transitions switches kinds for one call),
+  `/api/recording_search/smart_fade/warmup` (starts that helper when a page
+  with the Smart fade checkbox opens) and `/api/recording_search/warmup`.
 * The upload is handed to the manager as a stream, never read into memory
   here; a Content-Length past RECORDING_SEARCH_MAX_UPLOAD_MB answers 413 before
   any byte is copied.
@@ -860,7 +861,7 @@ def recording_search_transition_api():
         if not names <= styles.keys():
             return json_error(ERR_INVALID_REQUEST, f'transitions is a comma list of: {", ".join(styles)}.')
         switches = sorted(styles[name] for name in names)
-    folder = tempfile.mkdtemp(prefix='audiomuse_mix_')
+    folder = app_play_cache.owned_folder(app_play_cache.OWNED_PREFIXES[1])
     marked = perf_counter()
     timings = {'setup': (marked - started) * 1000.0}
     try:
@@ -953,3 +954,35 @@ def recording_search_warmup_api():
     except Exception as exc:
         logger.exception('Recording search warmup failed')
         return json_exception(exc, ERR_CACHE_REFRESH_FAILED, 'Warmup failed.', loaded=False)
+
+
+@recording_search_bp.route('/api/recording_search/smart_fade/warmup', methods=['POST'])
+def recording_search_smart_fade_warmup_api():
+    """
+    Warm up the Smart Fade helper process.
+    ---
+    tags:
+      - Recording Search
+    summary: Start the Smart Fade helper process ahead of the first transition and reset its idle timer.
+    responses:
+      200:
+        description: The helper is starting or already running, and when it ends if idle.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                warming:
+                  type: boolean
+                expiry_seconds:
+                  type: integer
+      500:
+        description: Warmup failed.
+    """
+    if disabled := _disabled_response():
+        return disabled
+    try:
+        return jsonify(smart_fade_process.warm())
+    except Exception as exc:
+        logger.exception('Smart Fade warmup failed')
+        return json_exception(exc, ERR_CACHE_REFRESH_FAILED, 'Warmup failed.', warming=False)

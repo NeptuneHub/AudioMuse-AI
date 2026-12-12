@@ -208,6 +208,7 @@ def inject_globals():
         song_player = {
             'play': url_for('recording_search_bp.recording_search_play_api', item_id='__ID__'),
             'smart_fade': url_for('recording_search_bp.recording_search_smart_fade_api'),
+            'smart_fade_warmup': url_for('recording_search_bp.recording_search_smart_fade_warmup_api'),
             'transition': url_for('recording_search_bp.recording_search_transition_api'),
             'demo': url_for('demo_bp.demo_api'),
         }
@@ -1561,6 +1562,10 @@ if not _is_worker:
     from taskqueue.maintenance import start_blob_reclaim_thread
 
     start_blob_reclaim_thread(app)
+
+    import app_play_cache
+
+    app_play_cache.start_sweeper()
 else:
     logger.info('Running as a queue worker: skipping index loading, the event listener and the cron thread.')
 

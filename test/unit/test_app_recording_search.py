@@ -41,8 +41,8 @@ Main Features:
   its order (type ... info), removes them; without the planner the render
   still goes to the judge; no steady beat gets the crossfade, 400 only
   without room
-* warmup relays the manager status; with NEURAL_FINGERPRINT_ENABLED false
-  every route but play answers 503 naming the flag and the page says so
+* warmup relays manager status; smart_fade/warmup starts the helper. With
+  NEURAL_FINGERPRINT_ENABLED off all but play answer 503 naming it (page too)
 * The page gets the HTTPS port, zero when it is off, and why it did not start
 """
 
@@ -1312,6 +1312,7 @@ def test_a_disabled_feature_answers_503_on_every_route_but_play_and_the_page_say
         _post_fade(client, {'item_ids': ['x']}),
         client.get('/api/recording_search/transition?from_id=x&to_id=y&out=1&in=1'),
         client.post('/api/recording_search/warmup'),
+        client.post('/api/recording_search/smart_fade/warmup'),
     ):
         assert response.status_code == 503
         assert 'NEURAL_FINGERPRINT_ENABLED' in response.get_json()['error']
@@ -1350,6 +1351,42 @@ def test_warmup_relays_the_manager_status(client, monkeypatch):
     response = client.post('/api/recording_search/warmup')
     assert response.status_code == 200
     assert response.get_json()['models']['neural'] is True
+
+
+def test_the_smart_fade_warmup_starts_the_helper_and_answers_when_it_ends_if_idle(client, monkeypatch):
+    import tasks.smart_fade_process
+
+    calls = []
+    monkeypatch.setattr(tasks.smart_fade_process, 'warm', lambda: calls.append(1) or {'warming': True, 'expiry_seconds': 300})
+    response = client.post('/api/recording_search/smart_fade/warmup')
+    assert response.status_code == 200
+    assert response.get_json() == {'warming': True, 'expiry_seconds': 300}
+    assert calls == [1]
+
+
+def test_a_smart_fade_warmup_that_cannot_start_the_helper_answers_500(client, monkeypatch):
+    import tasks.smart_fade_process
+
+    def broken():
+        raise OSError('no helper')
+
+    monkeypatch.setattr(tasks.smart_fade_process, 'warm', broken)
+    response = client.post('/api/recording_search/smart_fade/warmup')
+    assert response.status_code == 500
+    assert response.get_json()['warming'] is False
+
+
+def test_the_player_warms_smart_fade_once_when_it_draws_the_first_checkbox():
+    source = _repo_file('static', 'song_player.js')
+    assert "smartFadeWarmup: settings.smartFadeWarmupUrl || ''" in source
+    warm = source[source.index('function warmSmartFade() {'):source.index('function renderOptions(box) {')]
+    assert 'if (warmupSent || !URLS.smartFadeWarmup) return;' in warm and 'warmupSent = true;' in warm
+    assert "fetch(URLS.smartFadeWarmup, { method: 'POST' })" in warm
+    render = source[source.index('function renderOptions(box) {'):source.index('function renderAllOptions() {')]
+    assert render.index("box.dataset.ready = 'true';") < render.index('warmSmartFade();')
+    assert render.index('if (!READY || !NEURAL || box.dataset.ready) return;') < render.index('warmSmartFade();')
+    layout = _repo_file('templates', 'includes', 'layout.html')
+    assert 'data-smart-fade-warmup-url="{{ player_urls.get(\'smart_fade_warmup\', \'\') }}"' in layout
 
 
 def test_an_unsupported_song_is_announced_and_skipped_and_the_clock_runs_at_the_device_rate():

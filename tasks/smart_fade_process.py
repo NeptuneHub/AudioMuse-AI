@@ -32,6 +32,11 @@ Main Features:
   restarted or crashed, the system closes the pipe on every platform); on Linux
   and macOS also when its parent changes (Flask died while some other process
   held the pipe), and after ORPHAN_SECONDS without a transition as a last guard
+* warm() starts the helper ahead of the first transition (the pages with the
+  Smart fade checkbox call it on load) and restarts its idle timer
+* After each answer with no other transition in flight the helper returns its
+  freed heap to the OS, so between transitions it holds its models, not the
+  judge's peak
 * A config refresh in Flask retires the helper at the next transition that
   finds it free; the new one reads the new settings
 * A helper that dies fails only the transitions it held; the next transition
@@ -54,6 +59,7 @@ from time import perf_counter
 
 import config
 from tasks.idle_unload import IdleUnloadTimer
+from tasks.memory_utils import release_memory_to_os
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +204,13 @@ def _read(helper):
             logger.info('The Smart Fade helper process %s ended', helper.process.pid)
 
 
+def warm():
+    with _timer.lock():
+        _current()
+        _timer.arm(_idle_seconds(), _stop_idle)
+    return {'warming': True, 'expiry_seconds': _idle_seconds()}
+
+
 def transition(job):
     with _timer.lock():
         helper = _current()
@@ -339,6 +352,9 @@ def _answer(app, line, reply, busy):
             reply.flush()
         busy['count'] -= 1
         busy['last'] = time.monotonic()
+        quiet = not busy['count']
+    if quiet:
+        release_memory_to_os(full_gc=False)
 
 
 def _guard(busy, parent):

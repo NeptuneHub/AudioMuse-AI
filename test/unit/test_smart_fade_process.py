@@ -14,11 +14,14 @@ any model.
 
 Main Features:
 * Concurrent transitions share one helper and each gets its own answer
+* warm() starts the helper ahead, the next transition uses it, and a warm
+  helper nobody uses ends after the idle window
 * The helper ends after the idle window and the next transition starts a new one
 * A transition in flight keeps the helper alive past the idle window
 * A crashed helper fails only its transition; no room is a ValueError
 * A config refresh retires the free helper; the next one reads the new settings
-* The child answers each line: the answer, no room, or a failure, by id
+* The child answers each line: the answer, no room, or a failure, by id, and
+  returns its freed heap only after the last answer in flight
 * The child ends itself when its parent is gone, or after the orphan window
 * The command is the module, or the frozen app with its flag
 """
@@ -106,6 +109,24 @@ def test_concurrent_transitions_share_one_helper_and_each_gets_its_own_answer(he
     assert answers['a'][1] == {'mix': 1.5}
 
 
+def test_warm_starts_the_helper_ahead_and_the_next_transition_uses_it(helper):
+    assert helper.warm() == {'warming': True, 'expiry_seconds': 60}
+    child = _live()
+    assert child is not None and child.poll() is None
+    helper.warm()
+    assert _live() is child
+    answer, _timings = helper.transition({'tag': 'after'})
+    assert answer['tag'] == 'after' and _live() is child
+
+
+def test_a_warm_helper_nobody_uses_ends_after_the_idle_window(helper, monkeypatch):
+    monkeypatch.setattr(config, 'SMART_FADE_IDLE_SECONDS', 1)
+    helper.warm()
+    child = _live()
+    assert child is not None
+    assert _until(lambda: child.poll() is not None and _live() is None)
+
+
 def test_the_helper_ends_after_the_idle_window_and_the_next_transition_starts_a_new_one(helper, monkeypatch):
     monkeypatch.setattr(config, 'SMART_FADE_IDLE_SECONDS', 1)
     first, _timings = helper.transition({})
@@ -144,13 +165,22 @@ def test_a_config_refresh_retires_the_free_helper(helper, monkeypatch):
     assert child.poll() is not None
 
 
-def _child_answers(monkeypatch, compute):
+def _child_answers(monkeypatch, compute, in_flight=1, trims=None):
     monkeypatch.setattr(process, 'compute', compute)
+    monkeypatch.setattr(process, 'release_memory_to_os', lambda full_gc=True: (trims if trims is not None else []).append(full_gc))
     reply = io.BytesIO()
-    busy = {'lock': threading.Lock(), 'count': 1, 'last': 0.0}
+    busy = {'lock': threading.Lock(), 'count': in_flight, 'last': 0.0}
     process._answer(Flask(__name__), json.dumps({'id': 7}).encode() + b'\n', reply, busy)
-    assert busy['count'] == 0
+    assert busy['count'] == in_flight - 1
     return json.loads(reply.getvalue())
+
+
+def test_the_child_returns_its_freed_heap_only_after_the_last_answer_in_flight(monkeypatch):
+    trims = []
+    _child_answers(monkeypatch, lambda job: ({'type': 'crossfade'}, {}), in_flight=2, trims=trims)
+    assert trims == []
+    _child_answers(monkeypatch, lambda job: ({'type': 'crossfade'}, {}), in_flight=1, trims=trims)
+    assert trims == [False]
 
 
 def test_the_child_answers_with_the_transition_and_its_timings(monkeypatch):
