@@ -79,13 +79,6 @@ def smart_fade_click_events(audio, rate=44100):
 
 
 def same_as_lfilter(got, wanted, bitwise=False):
-    """Compare a Smart Fade filter result with scipy's lfilter on this machine.
-
-    x86-64 wheels round every multiply and add, as the numba kernels do, so
-    the numbers must match exactly. arm64 wheels (macOS, Linux aarch64) fuse
-    multiply-adds, so lfilter itself rounds differently there: the numbers
-    must agree within the rounding of the dtype.
-    """
     import platform
 
     import numpy as np

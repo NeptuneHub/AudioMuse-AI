@@ -18,24 +18,29 @@ Main Features:
   path that decodes through soundfile (SoundFile, soundfile.info,
   librosa.load) opens one file at a time; reads and seeks stay parallel
 * Wrapping again is a no-op, and a soundfile without _open is left as is
+* Threads wrapping at once (the first transitions of a new helper) wrap once,
+  so every open shares the same lock
 """
 
 import functools
 import threading
 
+_patching = threading.Lock()
+
 
 def serialize_opens():
     import soundfile
 
-    original = getattr(soundfile.SoundFile, '_open', None)
-    if original is None or getattr(original, 'serialized', False):
-        return
-    opening = threading.Lock()
+    with _patching:
+        original = getattr(soundfile.SoundFile, '_open', None)
+        if original is None or getattr(original, 'serialized', False):
+            return
+        opening = threading.Lock()
 
-    @functools.wraps(original)
-    def _open(self, *args, **kwargs):
-        with opening:
-            return original(self, *args, **kwargs)
+        @functools.wraps(original)
+        def _open(self, *args, **kwargs):
+            with opening:
+                return original(self, *args, **kwargs)
 
-    _open.serialized = True
-    soundfile.SoundFile._open = _open
+        _open.serialized = True
+        soundfile.SoundFile._open = _open

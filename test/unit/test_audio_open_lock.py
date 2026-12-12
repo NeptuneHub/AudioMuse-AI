@@ -10,7 +10,8 @@
 
 Main Features:
 * Threads opening at once run soundfile's open one after another; wrapping
-  twice keeps one lock; a soundfile without _open is left alone
+  twice keeps one lock; threads wrapping at once wrap once; a soundfile
+  without _open is left alone
 * MP3 files opened by three threads at once in fresh processes all open (on
   arm64 libsndfile's per-open CPU probe crashed such a process with SIGBUS)
 """
@@ -53,6 +54,36 @@ def test_threads_open_one_at_a_time_and_wrapping_twice_keeps_one_lock(monkeypatc
     [thread.start() for thread in threads]
     [thread.join() for thread in threads]
     assert state['most'] == 1
+
+
+def test_threads_wrapping_at_once_wrap_once_so_every_open_shares_one_lock(monkeypatch):
+    def raw_open(self, *args, **kwargs):
+        return args
+
+    real_wraps = audio_open_lock.functools.wraps
+    wrapped_count = []
+
+    def slow_wraps(original):
+        wrapped_count.append(original)
+        time.sleep(0.05)
+        return real_wraps(original)
+
+    monkeypatch.setattr(soundfile.SoundFile, '_open', raw_open)
+    monkeypatch.setattr(audio_open_lock.functools, 'wraps', slow_wraps)
+    barrier = threading.Barrier(2)
+    seen = []
+
+    def wrap():
+        barrier.wait()
+        audio_open_lock.serialize_opens()
+        seen.append(soundfile.SoundFile._open)
+
+    threads = [threading.Thread(target=wrap) for _ in range(2)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    assert wrapped_count == [raw_open]
+    assert seen[0] is seen[1] is soundfile.SoundFile._open
+    assert soundfile.SoundFile._open.__wrapped__ is raw_open
 
 
 def test_a_soundfile_without_open_is_left_alone(monkeypatch):
