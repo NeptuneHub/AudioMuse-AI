@@ -53,7 +53,7 @@ import time
 from tasks import smart_fade_levels as levels
 from tasks import smart_fade_mix as mix
 from tasks import smart_fade_voice as voice
-from test.unit.conftest import smart_fade_click_events
+from test.unit.conftest import same_as_lfilter, smart_fade_click_events
 
 
 @pytest.fixture(autouse=True)
@@ -410,7 +410,8 @@ def test_reading_ahead_with_a_channel_per_row_gives_the_whole_signal_numbers(tmp
     soundfile.write(path, audio, mix.RATE, subtype='FLOAT')
     level = levels.song_level({'path': path, 'mono': None})
     loudness, peak = _whole_signal_level(audio, mix.RATE)
-    assert level['loudness'] == loudness and level['peak'] == peak and level['seconds'] == audio.shape[0] / mix.RATE
+    assert same_as_lfilter(np.float64(level['loudness']), np.float64(loudness))
+    assert level['peak'] == peak and level['seconds'] == audio.shape[0] / mix.RATE
 
 
 def test_a_stopped_measure_waits_for_the_read_in_flight_and_a_read_error_reaches_it(monkeypatch):

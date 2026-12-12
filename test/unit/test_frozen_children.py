@@ -19,6 +19,7 @@ Main Features:
 * Non-spawn argv, unlisted modules and unfrozen processes are left alone
 * The analysis decode flag (pyav_decode.CHILD_FLAG) runs the decode child with the
   four values after it
+* The Smart Fade helper flag (smart_fade_process.CHILD_FLAG) runs the helper
 * The forms are also taken from the installed multiprocessing/loky themselves,
   so an upstream change to how a child is spawned fails here instead of in a bundle
 """
@@ -351,6 +352,22 @@ def test_dispatch_child_invocation_runs_the_flac_child_for_transcode_argv(
     with pytest.raises(SystemExit):
         frozen_children.dispatch_child_invocation(lambda role: ran.append(role))
     assert calls == [['-']]
+    assert ran == []
+
+
+def test_dispatch_child_invocation_runs_the_smart_fade_helper_for_its_argv(
+    frozen_children, monkeypatch
+):
+    from tasks import smart_fade_process
+
+    monkeypatch.setattr(frozen_children, 'run_frozen_child', lambda: False)
+    monkeypatch.setattr(sys, 'argv', [EXE, smart_fade_process.CHILD_FLAG], raising=False)
+    calls = []
+    monkeypatch.setattr(smart_fade_process, 'run', lambda: calls.append('run') or 0)
+    ran = []
+    with pytest.raises(SystemExit):
+        frozen_children.dispatch_child_invocation(lambda role: ran.append(role))
+    assert calls == ['run']
     assert ran == []
 
 

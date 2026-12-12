@@ -57,7 +57,7 @@ import soundfile
 
 from tasks import smart_fade_cache
 from tasks import smart_fade_mix as mix
-from test.unit.conftest import smart_fade_click_events
+from test.unit.conftest import same_as_lfilter, smart_fade_click_events
 
 _REAL_PERCUSSIVE = mix._percussive
 _LENGTHS = []
@@ -566,15 +566,15 @@ def test_one_pass_k_weighting_gives_the_numbers_of_two_lfilter_calls(monkeypatch
             audio = (0.3 * rng.standard_normal(shape)).astype(np.float32)
             single = lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, audio))
             weighted = mix._k_weighted(audio, rate)
-            assert weighted.dtype == single.dtype == np.float32 and np.array_equal(weighted, single)
+            assert weighted.dtype == single.dtype == np.float32 and same_as_lfilter(weighted, single)
             wide = audio.astype(np.float64)
             double = smart_fade_dsp.k_weighted(wide, mix.k_filters(rate))
             assert double.dtype == np.float64
-            assert np.array_equal(double, lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, wide)))
+            assert same_as_lfilter(double, lfilter(pass_b, pass_a, lfilter(shelf_b, shelf_a, wide)))
     listed = ([1.0002, -1.9, 0.91], [1.0, -1.89, 0.9]), ([1.0, -2.0, 1.0], [1.0, -1.99, 0.99])
     signal = (0.3 * rng.standard_normal(9001)).astype(np.float32)
     expected = lfilter(*listed[1], lfilter(*listed[0], signal))
-    assert np.array_equal(smart_fade_dsp.k_weighted(signal, listed), expected)
+    assert same_as_lfilter(smart_fade_dsp.k_weighted(signal, listed), expected)
     monkeypatch.setattr(smart_fade_dsp.jit_config, 'DISABLE_JIT', 1)
     assert np.array_equal(smart_fade_dsp.k_weighted(signal, listed), expected)
 
@@ -599,8 +599,8 @@ def test_carried_k_weighting_gives_the_numbers_of_lfilter_with_zi_block_after_bl
             for n, (b, a) in enumerate(filters):
                 wanted, wanted_state[n] = lfilter(b, a, wanted, axis=1, zi=wanted_state[n])
             got = smart_fade_dsp.k_weighted_carried(lanes, filters, state)
-            assert got.dtype == np.float64 and np.array_equal(got.view(np.uint64), wanted.view(np.uint64))
-            assert all(np.array_equal(kept, carried) for kept, carried in zip(wanted_state, state))
+            assert got.dtype == np.float64 and same_as_lfilter(got, wanted, bitwise=True)
+            assert all(same_as_lfilter(carried, kept) for kept, carried in zip(wanted_state, state))
 
 
 def test_a_full_scale_997_hz_tone_measures_minus_3_lufs(tmp_path):

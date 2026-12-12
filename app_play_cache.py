@@ -23,6 +23,11 @@ Main Features:
 * An entry unused for IDLE_SECONDS is removed, and the oldest unused ones go
   when the copies pass MAX_BYTES; a sweeper thread checks every SWEEP_SECONDS. A
   folder is removed only after its download has ended
+* owned_folder names every temporary folder (song copies, transition mixes)
+  with the pid of the process that made it; sweep_orphans removes the folders
+  of processes that are gone (a Flask restart or crash), using the worker's
+  pid check (psutil on Windows, where os.kill would end the process), and the
+  older unnamed ones after LEGACY_SECONDS. A live process's folders stay
 """
 
 import contextlib
@@ -34,6 +39,8 @@ import tempfile
 import threading
 import time
 
+from taskqueue.process import _pid_is_alive
+
 logger = logging.getLogger(__name__)
 
 IDLE_SECONDS = 900
@@ -41,6 +48,9 @@ MAX_BYTES = 4 * 2 ** 30
 SWEEP_SECONDS = 60
 POLL_SECONDS = 0.02
 CHUNK_BYTES = 1024 * 1024
+OWNED_PREFIXES = ('audiomuse_play-', 'audiomuse_mix-')
+LEGACY_PREFIXES = ('audiomuse_play_', 'audiomuse_mix_')
+LEGACY_SECONDS = 24 * 3600
 
 
 class GrowingDownload:
@@ -154,8 +164,54 @@ def sweep():
         _sweep_locked()
 
 
+def owned_folder(prefix):
+    return tempfile.mkdtemp(prefix=f'{prefix}{os.getpid()}-')
+
+
+def _owner(name):
+    for prefix in OWNED_PREFIXES:
+        if name.startswith(prefix):
+            pid = name[len(prefix):].split('-', 1)[0]
+            return int(pid) if pid.isdigit() else None
+    return None
+
+
+def _orphaned(base, name, now):
+    if name.startswith(OWNED_PREFIXES):
+        owner = _owner(name)
+        return owner is not None and owner != os.getpid() and not _pid_is_alive(owner)
+    if name.startswith(LEGACY_PREFIXES):
+        try:
+            return now - os.path.getmtime(os.path.join(base, name)) > LEGACY_SECONDS
+        except OSError:
+            return False
+    return False
+
+
+def sweep_orphans():
+    base = tempfile.gettempdir()
+    try:
+        names = os.listdir(base)
+    except OSError:
+        logger.exception('Could not list %s to remove the temporary folders of stopped processes', base)
+        return 0
+    now = time.time()
+    removed = 0
+    for name in names:
+        if _orphaned(base, name, now):
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+            removed += 1
+    if removed:
+        logger.info('Removed %d temporary song folder(s) left by stopped processes', removed)
+    return removed
+
+
 def _sweep_forever():
     while True:
+        try:
+            sweep_orphans()
+        except Exception:
+            logger.exception('Could not remove the temporary folders of stopped processes')
         time.sleep(SWEEP_SECONDS)
         try:
             sweep()
@@ -163,21 +219,26 @@ def _sweep_forever():
             logger.exception('Could not remove the old playback copies')
 
 
-def acquire(key, item_id):
+def start_sweeper():
     global _sweeper
+    with _lock:
+        if _sweeper is None:
+            _sweeper = threading.Thread(target=_sweep_forever, name='play-cache-sweep', daemon=True)
+            _sweeper.start()
+
+
+def acquire(key, item_id):
     with _lock:
         _sweep_locked()
         entry = _entries.get(key)
         if entry is None or entry.failed():
             if entry is not None:
                 _remove(entry)
-            entry = Entry(item_id, tempfile.mkdtemp(prefix='audiomuse_play_'))
+            entry = Entry(item_id, owned_folder(OWNED_PREFIXES[0]))
             _entries[key] = entry
         entry.users += 1
         entry.last = time.monotonic()
-        if _sweeper is None:
-            _sweeper = threading.Thread(target=_sweep_forever, name='play-cache-sweep', daemon=True)
-            _sweeper.start()
+    start_sweeper()
     return entry
 
 

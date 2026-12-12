@@ -18,6 +18,8 @@ Main Features:
 * smart_fade_click_events stands in for the smart fade beat model on click
   tracks: beats at the 1 kHz clicks, downbeats at the louder ones, or every
   fourth click from the first when none is louder.
+* same_as_lfilter: bit for bit on x86-64; within rounding on arm64, where
+  scipy's lfilter wheel fuses multiply-adds
 """
 
 import sys as _sys
@@ -74,6 +76,25 @@ def smart_fade_click_events(audio, rate=44100):
     accented = peaks >= 0.9 * peaks.max()
     downbeats = beats[::4] if accented.all() else beats[accented]
     return {'beats': beats, 'downbeats': downbeats, 'strength': 1.0}
+
+
+def same_as_lfilter(got, wanted, bitwise=False):
+    import platform
+
+    import numpy as np
+
+    got, wanted = np.asarray(got), np.asarray(wanted)
+    if got.dtype != wanted.dtype or got.shape != wanted.shape:
+        return False
+    if platform.machine().lower() in ('x86_64', 'amd64'):
+        if bitwise:
+            return np.ascontiguousarray(got).tobytes() == np.ascontiguousarray(wanted).tobytes()
+        return bool(np.array_equal(got, wanted))
+    if not wanted.size:
+        return True
+    scale = max(float(np.abs(wanted).max()), 1e-30)
+    room = (1e-9 if wanted.dtype == np.float64 else 1e-3) * scale
+    return bool(np.all(np.abs(got.astype(np.float64) - wanted.astype(np.float64)) <= room))
 
 
 def make_dict_row(mapping: dict):

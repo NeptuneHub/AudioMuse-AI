@@ -10,11 +10,13 @@
  * interface lives in this file, so a change here reaches every page.
  *
  * templates/includes/layout.html loads it (not on the map and clustering pages)
- * with the play, smart fade and transition URLs and the neural fingerprint flag
- * on its script tag. Each .song-player-options element gets the Smart fade and
+ * with the play, smart fade, smart fade warmup and transition URLs and the
+ * neural fingerprint flag on its script tag. Each .song-player-options element gets the Smart fade and
  * Demo checkboxes, only with the neural fingerprint on; every copy on a page stays in step and
  * ticking one unticks the other, so a search plays whole songs, only demos or
- * only smart fade. They are read when a search runs. Every result list gets, right above
+ * only smart fade. They are read when a search runs. The first checkbox drawn on a
+ * page asks the server, once, to start its Smart Fade helper, so the first
+ * transition finds it warm. Every result list gets, right above
  * it, a bar with Play, Skip to the fade (shown only with Smart fade) and Stop, a
  * clock and a status line. While a list plays, Play is Pause: it suspends the
  * AudioContext, so every scheduled source and fade waits with its clock, and
@@ -122,7 +124,7 @@
     const TRANSITION_REQUESTS = 1;
     const TRANSITION_LOOKAHEAD = 10;
     const settings = document.currentScript ? document.currentScript.dataset : {};
-    const URLS = { play: settings.playUrl || '', smartFade: settings.smartFadeUrl || '', transition: settings.transitionUrl || '' };
+    const URLS = { play: settings.playUrl || '', smartFade: settings.smartFadeUrl || '', smartFadeWarmup: settings.smartFadeWarmupUrl || '', transition: settings.transitionUrl || '' };
     const READY = !!URLS.play;
     const NEURAL = settings.neural === 'true' && !!URLS.smartFade;
     const OPTIONS = {
@@ -136,6 +138,7 @@
         }
     };
     const picked = { smart: false, demo: false };
+    let warmupSent = false;
     const instances = new Map();
     let audioCtx = null;
     let demoClient = null;
@@ -1274,9 +1277,16 @@
         instances.forEach(player => player.stop());
     }
 
+    function warmSmartFade() {
+        if (warmupSent || !URLS.smartFadeWarmup) return;
+        warmupSent = true;
+        fetch(URLS.smartFadeWarmup, { method: 'POST' }).catch(error => console.error('Failed to warm up Smart fade:', error));
+    }
+
     function renderOptions(box) {
         if (!READY || !NEURAL || box.dataset.ready) return;
         box.dataset.ready = 'true';
+        warmSmartFade();
         box.innerHTML = Object.entries(OPTIONS).map(([name, option]) => '<span class="song-player-option-group">'
             + `<label class="song-player-option"><input type="checkbox" data-option="${name}"> ${option.label}</label>`
             + `<span class="info-tooltip" tabindex="0"><span class="info-icon"></span><span class="tooltip-text">${option.help}</span></span>`
