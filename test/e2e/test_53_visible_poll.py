@@ -104,6 +104,7 @@ def test_dashboard_timeout_reports_retry_and_recovers(polling_page, has_snapshot
         page.evaluate('pollTest.setHidden(false)')
 
     page.clock.run_for(150000)
+    expect(status).to_have_role('status')
     expect(status).to_have_text(TIMEOUT_MESSAGE)
     assert _states(page, SUMMARY) == ['responded' if has_snapshot else 'aborted', 'aborted', 'pending']
     if has_snapshot:
