@@ -7,5 +7,5 @@
     const getPlaylistsEndpointUrl = "{{ url_for('get_playlists_endpoint') }}";
     const cancelTaskEndpointUrl = "{{ url_for('cancel_task_endpoint', task_id=':taskId:') }}";
 </script>
-<script src="{{ url_for('static', filename='visible_poll.js') }}"></script>
-<script src="{{ url_for('static', filename='script.js') }}"></script>
+<script src="{{ url_for('static', filename='visible_poll.js', v=app_version) }}"></script>
+<script src="{{ url_for('static', filename='script.js', v=app_version) }}"></script>

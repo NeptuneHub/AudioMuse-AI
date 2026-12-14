@@ -49,6 +49,7 @@ const playlistsContainer = document.getElementById('playlists-container');
 // --- State Variables ---
 let currentTaskId = null;
 let lastPolledTaskDetails = {};
+let refreshTaskStatus;
 
 // --- Functions ---
 
@@ -448,7 +449,7 @@ async function cancelTask() {
         const result = await response.json().catch(() => ({}));
         if (response.ok) {
             showMessageBox('Success', result.message);
-            checkActiveTasks();
+            refreshTaskStatus?.();
         } else {
             throw new Error(apiErrorText(result, result.message || `Failed to cancel task (HTTP ${response.status}).`));
         }
@@ -569,7 +570,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     await fetchConfig();
     let showLastTask = false;
-    AudioMusePollWhenVisible(async (resumed, signal) => {
+    refreshTaskStatus = AudioMusePollWhenVisible(async (resumed, signal) => {
         showLastTask = showLastTask || resumed;
         const result = await checkActiveTasks(signal);
         if (result === null || signal.aborted) return;

@@ -11,13 +11,12 @@
  *
  * Used by the dashboard (30 s) and the task page (3 s) in place of a bare
  * setInterval, as `poll(resumed, signal)`. Returning to the tab polls at once
- * and passes resumed = true (also on the first poll), so a page can catch up on
- * what happened while it was hidden. Exactly one request is live at a time:
- * hiding the tab, returning to it, or a request hanging past five intervals (at
- * least 15 s) aborts the older poll through its AbortSignal before a new one
- * starts, so a stale answer can never render over a newer one.
+ * and passes resumed = true (also on the first poll). The returned function
+ * refreshes immediately while visible, aborting any pending poll first.
+ * Hiding the tab aborts the pending poll. A poll that takes five intervals
+ * (at least 15 s) calls onTimeout, if provided, before retrying.
  */
-window.AudioMusePollWhenVisible = function (poll, intervalMs) {
+window.AudioMusePollWhenVisible = function (poll, intervalMs, onTimeout) {
     const staleAfterMs = Math.max(intervalMs * 5, 15000);
     let timer;
     let current = null;
@@ -25,16 +24,23 @@ window.AudioMusePollWhenVisible = function (poll, intervalMs) {
 
     function abortCurrent() {
         if (current) {
-            current.controller.abort();
+            const { controller, timeout } = current;
             current = null;
+            clearTimeout(timeout);
+            controller.abort();
         }
     }
 
     async function run() {
-        if (document.hidden) return;
-        if (current && Date.now() - current.startedAt < staleAfterMs) return;
-        abortCurrent();
-        const mine = { controller: new AbortController(), startedAt: Date.now() };
+        if (document.hidden || current) return;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => {
+            abortCurrent();
+            if (document.hidden) return;
+            onTimeout?.();
+            void run();
+        }, staleAfterMs);
+        const mine = { controller, timeout };
         current = mine;
         const resumed = resumePending;
         resumePending = false;
@@ -43,8 +49,17 @@ window.AudioMusePollWhenVisible = function (poll, intervalMs) {
         } catch (error) {
             if (!mine.controller.signal.aborted) console.error('Poll failed', error);
         } finally {
-            if (current === mine) current = null;
+            if (current === mine) {
+                clearTimeout(mine.timeout);
+                current = null;
+            }
         }
+    }
+
+    function refreshNow() {
+        if (document.hidden) return;
+        abortCurrent();
+        void run();
     }
 
     function updateVisibility() {
@@ -58,4 +73,5 @@ window.AudioMusePollWhenVisible = function (poll, intervalMs) {
 
     document.addEventListener('visibilitychange', updateVisibility);
     updateVisibility();
+    return refreshNow;
 };

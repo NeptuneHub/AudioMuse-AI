@@ -9,6 +9,10 @@
         margin-bottom: 0.75rem;
     }
 
+    #dashboard-refresh-status:not(:empty) {
+        display: block;
+    }
+
     .dash-grid {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -283,7 +287,10 @@
                 <p class="subtitle">Where Music Takes Shape</p>
             </div>
         </div>
-        <p class="muted dash-updated" id="keynumbers-updated">Loading…</p>
+        <p class="muted dash-updated">
+            <span id="keynumbers-updated">Loading…</span>
+            <span id="dashboard-refresh-status" role="status"></span>
+        </p>
         <div class="dash-grid" id="key-numbers"></div>
     </section>
 
@@ -434,7 +441,7 @@
 {% block postHTMLScripts %}
 <script src="{{ url_for('static', filename='menu.js') }}"></script>
 <script src="{{ url_for('static', filename='chart.js') }}"></script>
-<script src="{{ url_for('static', filename='visible_poll.js') }}"></script>
+<script src="{{ url_for('static', filename='visible_poll.js', v=app_version) }}"></script>
 <script>
 (function() {
     const charts = {};
@@ -1006,10 +1013,14 @@
         });
     }
 
-    function showLoadError(message) {
-        const caption = 'Could not load: ' + (message || 'check the container log.');
+    const refreshStatus = document.getElementById('dashboard-refresh-status');
+    let hasLoadedDashboard = false;
+
+    function showLoadStatus(caption) {
+        refreshStatus.textContent = caption;
+        if (hasLoadedDashboard) return;
         FAST_CAPTIONS.concat(CHARTS_CAPTIONS).concat(LIVE_CAPTIONS)
-            .forEach(id => setText(id, caption));
+            .forEach(id => setText(id, id === 'keynumbers-updated' ? '' : caption));
         ['music-servers-status-table', 'workers-table', 'recent-tasks-table', 'cron-table'].forEach(id => {
             const cell = document.querySelector('#' + id + ' tbody td[data-placeholder]');
             if (!cell) return;
@@ -1055,14 +1066,16 @@
             FAST_CAPTIONS.forEach(id => setText(id, fast));
             CHARTS_CAPTIONS.forEach(id => setText(id, charts));
             LIVE_CAPTIONS.forEach(id => setText(id, live));
+            hasLoadedDashboard = true;
+            refreshStatus.textContent = '';
         } catch (e) {
             if (signal && signal.aborted) return;
             console.error('Dashboard load failed', e);
-            showLoadError(e && e.message);
+            showLoadStatus('Could not load: ' + (e?.message || 'check the container log.'));
         }
     }
 
-    AudioMusePollWhenVisible(loadDashboard, 30000);
+    AudioMusePollWhenVisible(loadDashboard, 30000, () => showLoadStatus('Refresh timed out. Retrying…'));
 })();
 </script>
 {% endblock %}
