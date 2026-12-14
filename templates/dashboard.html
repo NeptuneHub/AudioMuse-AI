@@ -434,6 +434,7 @@
 {% block postHTMLScripts %}
 <script src="{{ url_for('static', filename='menu.js') }}"></script>
 <script src="{{ url_for('static', filename='chart.js') }}"></script>
+<script src="{{ url_for('static', filename='visible_poll.js') }}"></script>
 <script>
 (function() {
     const charts = {};
@@ -1039,18 +1040,13 @@
             renderMusicServers(servers);
             renderCron(d.cron);
 
-            // Three captions, one per cadence. A snapshot section stamps its own
-            // computed-at time and NEVER generated_at: stamping the request time
-            // made stale data look freshly computed, because the caption ticked
-            // every 30s while the data underneath it sat still. The charts section
-            // is hourly, so it uses its own charts_updated_at - not the fast tier's
-            // every-minute stamp, which is exactly what made the Genres/Moods
-            // charts read "recomputed every minute" when they are recomputed hourly.
+            // Snapshot timestamps advance when data is saved. The live section
+            // uses the current response time.
             const fast = d.stats_updated_at
-                ? 'Snapshot taken ' + d.stats_updated_at + ' - recomputed every minute'
+                ? 'Snapshot saved ' + d.stats_updated_at + ' - checked every minute'
                 : 'First snapshot is still being computed - it lands about a minute after startup';
             const charts = content.charts_updated_at
-                ? 'Snapshot taken ' + content.charts_updated_at + ' - recomputed hourly'
+                ? 'Charts saved ' + content.charts_updated_at + ' - checked hourly'
                 : 'Charts are still being computed - they land about a minute after startup';
             const live = d.generated_at
                 ? 'Live - updated ' + d.generated_at + ' - refreshes every 30s'
@@ -1064,8 +1060,7 @@
         }
     }
 
-    loadDashboard();
-    setInterval(loadDashboard, 30000);
+    AudioMusePollWhenVisible(loadDashboard, 30000);
 })();
 </script>
 {% endblock %}

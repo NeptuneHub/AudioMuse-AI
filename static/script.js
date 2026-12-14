@@ -556,11 +556,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.assert(cancelTaskEndpointUrl, "Missing cancelTaskEndpointUrl url variable");
 
     await fetchConfig();
-    if (!await checkActiveTasks()) {
-        await fetchAndDisplayOverallLastTask();
-        updateCancelButtonState(true);
-    }
-    setInterval(checkActiveTasks, 3000);
+    let initialPoll = true;
+    AudioMusePollWhenVisible(async () => {
+        const active = await checkActiveTasks();
+        if (initialPoll && !active) {
+            await fetchAndDisplayOverallLastTask();
+            updateCancelButtonState(true);
+        }
+        initialPoll = false;
+    }, 3000);
 });
 
 basicViewBtn.addEventListener('click', () => switchView('basic'));
