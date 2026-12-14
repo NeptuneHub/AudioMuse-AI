@@ -26,10 +26,11 @@ Main Features:
   `/api/dashboard/task_history` (one task type's recent runs).
 * SNAPSHOT tier: the FAST block (CATALOG counts, per-SERVER counts) via
   ``refresh_dashboard_stats()`` every 60s; the CHARTS block (Genres, Moods
-  Coverage, Tempo) via ``refresh_dashboard_charts_stats()`` hourly, carrying its
-  own ``charts_updated_at`` stamp so the UI can label it honestly. Each timer
-  skips its scan while PostgreSQL's per-table change counters say its tables are
-  unchanged, and an unchanged result is never rewritten (idle disk I/O, #1060).
+  Coverage, Tempo) via ``refresh_dashboard_charts_stats()`` at most hourly,
+  carrying its own ``charts_updated_at`` stamp so the UI can label it honestly.
+  Both are checked every minute and skip their scan while PostgreSQL's change
+  counters say their tables are unchanged, with a one-hour safety rescan; an
+  unchanged result is never rewritten (idle disk I/O, #1060).
 * LIVE tier: workers (pg_stat_activity), recent tasks (one line per task type)
   and cron (tiny tables) only.
 * Both distribution pies count each song ONCE under its winning label. Summing
@@ -381,7 +382,7 @@ def _counted_or_none(cur, sql, params=None):
         row = cur.fetchone()
         return int(row[0]) if row and row[0] is not None else 0
     except Exception as e:
-        logger.debug(f"dashboard count failed for [{sql}]: {e}")
+        logger.warning("dashboard count failed for [%s]: %s", sql, e)
         _safe_rollback(cur)
         return None
 
@@ -512,7 +513,8 @@ def _collect_music_server_metrics(cur, total_songs=None):
     # failed, so the caller refuses to publish (and retries on the next tick).
     servers = []
     try:
-        if not _table_exists(cur, 'music_servers'):
+        cur.execute("SELECT to_regclass('music_servers') IS NOT NULL")
+        if not cur.fetchone()[0]:
             return servers
         cur.execute(
             "SELECT ms.server_id, ms.name, ms.server_type, ms.is_default, "
@@ -524,7 +526,7 @@ def _collect_music_server_metrics(cur, total_songs=None):
             "GROUP BY server_id, item_id ORDER BY server_id, item_id) AS pairs "
             "GROUP BY server_id) m "
             "ON m.server_id = ms.server_id "
-            "ORDER BY ms.is_default DESC, ms.name ASC"
+            "ORDER BY ms.is_default DESC, ms.name ASC, ms.server_id ASC"
         )
         for r in cur.fetchall():
             rows_total = int(r[4] or 0)
@@ -587,7 +589,7 @@ def _collect_music_server_metrics(cur, total_songs=None):
                 }
             )
     except Exception as e:
-        logger.debug(f"dashboard: music server metrics failed: {e}")
+        logger.warning("dashboard: music server metrics failed: %s", e, exc_info=True)
         _safe_rollback(cur)
         return None
     return servers
@@ -731,19 +733,17 @@ def _collect_charts_metrics(cur):
                 "parses first", tied_songs,
             )
     except Exception as e:
-        logger.debug(f"dashboard: mood aggregation failed: {e}")
+        logger.warning("dashboard: mood aggregation failed: %s", e, exc_info=True)
         _safe_rollback(cur)
         complete = False
 
     # Genre breakdown: dominant-mood counts from mood_vector (genre-like labels).
-    top_genre = sorted(mood_dominant_counts.items(), key=lambda kv: kv[1], reverse=True)
+    top_genre = sorted(mood_dominant_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     # Moods Coverage: how many songs each emotional label (danceable /
     # aggressive / happy / party / relaxed / sad) actually WINS. `count`, not the
     # old `score`: the key rename is deliberate, so a stale snapshot holding the
     # summed scores renders the placeholder instead of the flat six-way pie.
-    emotional = sorted(
-        other_feature_dominant_counts.items(), key=lambda kv: kv[1], reverse=True
-    )
+    emotional = sorted(other_feature_dominant_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     metrics = {
         'top_genre': [{'label': k, 'count': int(v)} for k, v in top_genre],
         'moods_coverage': [{'label': k, 'count': int(v)} for k, v in emotional],
@@ -1074,32 +1074,49 @@ def _merge_dashboard_content(db, content):
 
 
 # The tables each block reads. A refresh is skipped while PostgreSQL's own
-# per-table change counters (pg_stat_user_tables, kept in shared memory, so
-# reading them touches no disk) show no insert, update or delete since the last
-# published refresh of this process. No table, trigger or column is added for it.
+# change bookkeeping says none of them changed since this process last
+# published the block: the per-table counters (pg_stat_user_tables, kept in
+# shared memory, so reading them touches no disk), each table's storage file
+# (a new one after TRUNCATE, VACUUM FULL or a restore) and the database's
+# statistics reset time. No table, trigger or column is added for it.
 _DASHBOARD_BLOCK_INPUTS = {
     'fast': ('score', 'track_server_map', 'music_servers', 'clap_embedding', 'analysis_exclusions'),
     'charts': ('score',),
 }
+# Safety rescan for anything the counters can miss (a crash, a reset by hand):
+# a block is rescanned at least once an hour even when its tables look unchanged.
+_DASHBOARD_BLOCK_MAX_SKIP_SECONDS = {'fast': 3600, 'charts': 3600}
+# The heavy charts keep at most one scan an hour. Known limit: the counters
+# cannot tell columns apart, so a score write the dashboard never reads (Smart
+# Fade caches) still costs one rescan; an identical result is not rewritten.
+_DASHBOARD_BLOCK_MIN_SCAN_SECONDS = {'fast': 0, 'charts': DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS}
+# A failed or partial scan waits this long (or the block's own spacing when
+# shorter) before the next try, also when no snapshot was ever published.
+_DASHBOARD_FAILED_SCAN_RETRY_SECONDS = 300
+_DASHBOARD_REFRESH_LOCKS = {'fast': 726354827, 'charts': 726354828}
 _last_published_inputs = {}
+_next_retry_at = {}
 
 
 def _catalogue_inputs(cur, block, required_key):
-    # Returns (inputs, saved): `inputs` is the change-counter signature of the
-    # block's tables, None when it cannot be trusted (track_counts off or the
-    # read failed) so the caller scans as before; `saved` says the snapshot
-    # already holds this block. The counters are read BEFORE the scan: a change
-    # committing during the scan moves them again, so the next tick rescans.
-    # n_live_tup = 0 catches a TRUNCATE, which moves no tuple counter; relid
-    # catches a dropped and recreated table (restore).
+    # Returns (inputs, saved): `inputs` is the change signature of the block's
+    # tables, None when it cannot be trusted (track_counts off or the read
+    # failed) so the caller scans as before; `saved` says the snapshot already
+    # holds this block. Read BEFORE the scan: a change committing during the scan
+    # moves the signature again, so the next tick rescans. n_live_tup = 0 and the
+    # storage file both catch a TRUNCATE, which moves no tuple counter.
     try:
         cur.execute(
             """
             SELECT current_setting('track_counts')::boolean,
                    (SELECT content ? %s FROM dashboard_stats WHERE id = 1),
-                   (SELECT json_agg(json_build_array(
-                                s.relid, s.n_tup_ins, s.n_tup_upd, s.n_tup_del,
-                                s.n_live_tup = 0) ORDER BY t.ord)::text
+                   (SELECT json_build_array(
+                                (SELECT stats_reset FROM pg_stat_database
+                                 WHERE datname = current_database()),
+                                json_agg(json_build_array(
+                                    s.relid, pg_relation_filenode(s.relid),
+                                    s.n_tup_ins, s.n_tup_upd, s.n_tup_del,
+                                    s.n_live_tup = 0) ORDER BY t.ord))::text
                     FROM unnest(%s::text[]) WITH ORDINALITY AS t(name, ord)
                     LEFT JOIN pg_stat_user_tables s ON s.relid = to_regclass(t.name))
             """,
@@ -1113,36 +1130,81 @@ def _catalogue_inputs(cur, block, required_key):
         return None, False
 
 
+def _scan_not_due(block, inputs, saved, now):
+    if not saved:
+        return False
+    last = _last_published_inputs.get(block)
+    if last is None:
+        return False
+    age = now - last[1]
+    if age < _DASHBOARD_BLOCK_MIN_SCAN_SECONDS[block]:
+        return True
+    return inputs is not None and inputs == last[0] and age < _DASHBOARD_BLOCK_MAX_SKIP_SECONDS[block]
+
+
+def _release_refresh_lock(db, block):
+    try:
+        db.rollback()
+        with db.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_unlock(%s)", (_DASHBOARD_REFRESH_LOCKS[block],),
+            )
+        db.commit()
+    except Exception:
+        logger.debug("dashboard: refresh lock release failed; the connection close frees it", exc_info=True)
+
+
 def _refresh_dashboard_block(app, collect, label, block, required_key):
-    # Shared driver for both cadences: skip the scan while the block's tables
-    # are unchanged, otherwise collect a block of metrics, refuse to publish a
-    # partial one, and merge it into the snapshot blob.
+    # Shared driver for both cadences: under the block's lock, skip the scan
+    # while the block's tables are unchanged, otherwise collect a block of
+    # metrics, refuse to publish a partial one, and merge it into the snapshot.
+    if time.monotonic() < _next_retry_at.get(block, 0):
+        return
     started = time.time()
+    spacing = _DASHBOARD_BLOCK_MIN_SCAN_SECONDS[block]
+    attempted = published = False
     try:
         with app.app_context():
             db = get_db()
             cur = db.cursor(cursor_factory=DictCursor)
+            locked = False
             try:
-                inputs, saved = _catalogue_inputs(cur, block, required_key)
-                if saved and inputs is not None and inputs == _last_published_inputs.get(block):
+                cur.execute("SELECT pg_try_advisory_lock(%s)", (_DASHBOARD_REFRESH_LOCKS[block],))
+                locked = bool(cur.fetchone()[0])
+                if not locked:
                     db.rollback()
+                    logger.debug("%s refresh skipped: another process is refreshing it", label)
                     return
+                checked_at = time.monotonic()
+                inputs, saved = _catalogue_inputs(cur, block, required_key)
+                if _scan_not_due(block, inputs, saved, checked_at):
+                    return
+                attempted = True
                 content = collect(cur)
+
+                if not content.pop('_complete', True):
+                    logger.warning(
+                        "%s refresh skipped: a query failed; keeping the previous snapshot",
+                        label,
+                    )
+                    return
+
+                _merge_dashboard_content(db, content)
+                _last_published_inputs[block] = (inputs, checked_at)
+                published = True
             finally:
                 cur.close()
-
-            if not content.pop('_complete', True):
-                logger.warning(
-                    "%s refresh skipped: a query failed; keeping the previous snapshot",
-                    label,
-                )
-                return
-
-            _merge_dashboard_content(db, content)
-            _last_published_inputs[block] = inputs
+                if locked:
+                    _release_refresh_lock(db, block)
         logger.debug("%s refreshed in %.1fs", label, time.time() - started)
     except Exception:
         logger.exception("%s refresh failed", label)
+    finally:
+        if attempted:
+            if published:
+                _next_retry_at.pop(block, None)
+            else:
+                _next_retry_at[block] = time.monotonic() + min(spacing, _DASHBOARD_FAILED_SCAN_RETRY_SECONDS)
 
 
 def refresh_dashboard_stats(app):
@@ -1152,9 +1214,9 @@ def refresh_dashboard_stats(app):
 
 
 def refresh_dashboard_charts_stats(app):
-    # CHARTS cadence (hourly): the whole-library distribution charts (Genres,
-    # Moods Coverage, Tempo), one of which needs a full-table mood scan; scanned
-    # only when score changed.
+    # CHARTS: the whole-library distribution charts (Genres, Moods Coverage,
+    # Tempo), one of which needs a full-table mood scan. Checked every minute,
+    # scanned only when score changed and at most once an hour.
     _refresh_dashboard_block(
         app, _collect_charts_metrics, "dashboard charts stats", 'charts', 'charts_updated_at'
     )

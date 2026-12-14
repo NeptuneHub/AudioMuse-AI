@@ -1018,14 +1018,15 @@
         });
     }
 
-    async function loadDashboard() {
+    async function loadDashboard(resumed, signal) {
         try {
-            const res = await fetch('/api/dashboard/summary', { credentials: 'same-origin' });
+            const res = await fetch('/api/dashboard/summary', { credentials: 'same-origin', signal });
             if (!res.ok) {
                 const body = await res.json().catch(() => null);
                 throw new Error(apiErrorText(body, 'HTTP ' + res.status));
             }
             const d = await res.json();
+            if (signal && signal.aborted) return;
             // A snapshot written by an older version carries no music_servers
             // key. Treat that as "not in this snapshot yet", not as "no servers".
             const content = d.content || {};
@@ -1055,6 +1056,7 @@
             CHARTS_CAPTIONS.forEach(id => setText(id, charts));
             LIVE_CAPTIONS.forEach(id => setText(id, live));
         } catch (e) {
+            if (signal && signal.aborted) return;
             console.error('Dashboard load failed', e);
             showLoadError(e && e.message);
         }

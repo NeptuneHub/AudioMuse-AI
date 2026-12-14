@@ -10,35 +10,49 @@
  * stops querying the server (and its database) until it is looked at again.
  *
  * Used by the dashboard (30 s) and the task page (3 s) in place of a bare
- * setInterval. Returning to the tab polls at once, so the page is never stale
- * when seen, and at most one request is in flight: a tick that lands while the
- * previous one is still running is skipped instead of piling up.
+ * setInterval, as `poll(resumed, signal)`. Returning to the tab polls at once
+ * and passes resumed = true (also on the first poll), so a page can catch up on
+ * what happened while it was hidden. Exactly one request is live at a time:
+ * hiding the tab, returning to it, or a request hanging past five intervals (at
+ * least 15 s) aborts the older poll through its AbortSignal before a new one
+ * starts, so a stale answer can never render over a newer one.
  */
 window.AudioMusePollWhenVisible = function (poll, intervalMs) {
+    const staleAfterMs = Math.max(intervalMs * 5, 15000);
     let timer;
-    let inFlight = false;
-    let refreshOnFinish = false;
+    let current = null;
+    let resumePending = true;
+
+    function abortCurrent() {
+        if (current) {
+            current.controller.abort();
+            current = null;
+        }
+    }
 
     async function run() {
-        if (document.hidden || inFlight) return;
-        inFlight = true;
+        if (document.hidden) return;
+        if (current && Date.now() - current.startedAt < staleAfterMs) return;
+        abortCurrent();
+        const mine = { controller: new AbortController(), startedAt: Date.now() };
+        current = mine;
+        const resumed = resumePending;
+        resumePending = false;
         try {
-            await poll();
+            await poll(resumed, mine.controller.signal);
+        } catch (error) {
+            if (!mine.controller.signal.aborted) console.error('Poll failed', error);
         } finally {
-            inFlight = false;
-            if (refreshOnFinish) {
-                refreshOnFinish = false;
-                void run();
-            }
+            if (current === mine) current = null;
         }
     }
 
     function updateVisibility() {
         clearInterval(timer);
-        refreshOnFinish = false;
+        abortCurrent();
         if (document.hidden) return;
-        if (inFlight) refreshOnFinish = true;
-        else void run();
+        resumePending = true;
+        void run();
         timer = setInterval(run, intervalMs);
     }
 

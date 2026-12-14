@@ -1527,7 +1527,6 @@ if not _is_worker:
                 refresh_dashboard_stats,
                 refresh_dashboard_charts_stats,
                 dashboard_refresh_interval,
-                DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS,
             )
 
             # Wait a minute after startup so the initial DB/index warm-up and
@@ -1535,18 +1534,15 @@ if not _is_worker:
             # the content scans.
             sleep(60)
             fast_interval = dashboard_refresh_interval()
-            ticks_per_charts = max(1, DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS // fast_interval)
-            tick = 0
             while True:
                 try:
+                    # Both blocks are checked every tick and scanned when their
+                    # tables changed or an hour passed; the distribution charts
+                    # keep at most one scan an hour (app_dashboard gates both).
                     refresh_dashboard_stats(app)
-                    # Distribution charts on their own hourly cadence: at startup
-                    # (tick 0) so they fill in, then once every ticks_per_charts.
-                    if tick % ticks_per_charts == 0:
-                        refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_charts_stats(app)
                 except Exception:
                     app.logger.exception('dashboard stats refresh failed')
-                tick += 1
                 sleep(fast_interval)
         except Exception:
             app.logger.exception('dashboard stats refresher main loop error')

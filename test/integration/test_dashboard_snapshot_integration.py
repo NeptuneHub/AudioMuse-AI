@@ -18,6 +18,15 @@ Main Features:
 * Idle refreshes skip both scans; a change to any input table rescans only the
   block that reads it, and TRUNCATE, a failed scan, a missing snapshot or
   disabled change counters all force a rescan.
+* A statistics reset, a TRUNCATE refilled in one transaction and the one-hour
+  safety rescan all force a rescan, and a change committed during a scan is
+  picked up by the next check; a refresh running in another process is never
+  overtaken, and its lock is freed even when the scan fails.
+* A failed server-registry probe keeps the last snapshot instead of
+  publishing an empty server list.
+* The charts scan at most hourly yet pick a change up past the hour, a failed
+  first or later charts scan waits the retry delay, and tied labels publish in
+  a stable order, so a rescan never rewrites equal charts.
 * The rewritten per-server and distinct counts match the plain COUNT(DISTINCT)
   queries, NULL ids, duplicate files and servers without rows included.
 """
@@ -126,6 +135,8 @@ def catalogue(shared_pg_dsn, monkeypatch):
                 cur.execute(sql.SQL("SET search_path TO {}").format(schema))
             monkeypatch.setattr(app_dashboard, 'get_db', lambda: db)
             monkeypatch.setattr(app_dashboard, '_last_published_inputs', {})
+            monkeypatch.setattr(app_dashboard, '_next_retry_at', {})
+            monkeypatch.setitem(app_dashboard._DASHBOARD_BLOCK_MIN_SCAN_SECONDS, 'charts', 0)
             yield Flask(__name__), db, writer
         finally:
             writer.rollback()
@@ -315,3 +326,221 @@ def test_rewritten_counts_match_the_plain_distinct_queries(catalogue):
     overlap = next(s for s in snapshot['music_servers'] if s.get('is_overlap'))
     assert overlap['unique_songs'] == -(sum(s['unique_songs'] for s in servers) - distinct_mapped) == -1
     assert snapshot['orphan_songs'] == 6 - distinct_mapped == 2
+
+
+def _flush_stats(conn):
+    if conn.server_version >= 150000:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_stat_force_next_flush()")
+
+
+def _refresh_until_scanned(app, scans):
+    deadline = time.monotonic() + 30
+    app_dashboard.refresh_dashboard_stats(app)
+    while not scans:
+        assert time.monotonic() < deadline, "the change never triggered a rescan"
+        time.sleep(0.1)
+        app_dashboard.refresh_dashboard_stats(app)
+
+
+def _age(block, seconds):
+    inputs, published_at = app_dashboard._last_published_inputs[block]
+    app_dashboard._last_published_inputs[block] = (inputs, published_at - seconds)
+
+
+def test_stats_reset_truncate_and_safety_rescan_force_a_rescan(catalogue, monkeypatch):
+    app, db, writer = catalogue
+    scans = _count_scans(monkeypatch)
+    _write(catalogue, 'score', "INSERT INTO score (item_id) VALUES ('a')")
+    app_dashboard.refresh_dashboard_stats(app)
+    scans.clear()
+    app_dashboard.refresh_dashboard_stats(app)
+    assert scans == []
+
+    with writer, writer.cursor() as cur:
+        try:
+            cur.execute("SELECT pg_stat_reset_single_table_counters('score'::regclass)")
+            reset = True
+        except psycopg2.errors.InsufficientPrivilege:
+            reset = False
+    if reset:
+        with writer, writer.cursor() as cur:
+            cur.execute("INSERT INTO score (item_id) VALUES ('b')")
+        _flush_stats(writer)
+        _refresh_until_scanned(app, scans)
+        assert _snapshot(db)[-1]['total_songs'] == 2
+
+    scans.clear()
+    with writer, writer.cursor() as cur:
+        cur.execute("TRUNCATE score")
+        cur.execute("INSERT INTO score (item_id, author) VALUES ('c', 'artist'), ('d', 'artist')")
+        if not reset:
+            cur.execute("INSERT INTO score (item_id) VALUES ('e')")
+            cur.execute("DELETE FROM score WHERE item_id = 'e'")
+    _flush_stats(writer)
+    _refresh_until_scanned(app, scans)
+    assert _snapshot(db)[-1]['distinct_artists'] == 1
+
+    scans.clear()
+    app_dashboard.refresh_dashboard_stats(app)
+    assert scans == []
+    _age('fast', 3599)
+    app_dashboard.refresh_dashboard_stats(app)
+    assert scans == []
+    _age('fast', 1)
+    app_dashboard.refresh_dashboard_stats(app)
+    assert scans == ['_collect_fast_metrics']
+
+
+def test_a_change_committed_during_a_scan_is_picked_up_next(catalogue, monkeypatch):
+    app, db, writer = catalogue
+    _write(catalogue, 'score', "INSERT INTO score (item_id) VALUES ('early')")
+    collect = app_dashboard._collect_fast_metrics
+
+    def collect_then_write(cur):
+        counts = collect(cur)
+        with writer, writer.cursor() as write_cur:
+            write_cur.execute("INSERT INTO score (item_id) VALUES ('late')")
+        _flush_stats(writer)
+        return counts
+
+    monkeypatch.setattr(app_dashboard, '_collect_fast_metrics', collect_then_write)
+    app_dashboard.refresh_dashboard_stats(app)
+    assert _snapshot(db)[-1]['total_songs'] == 1
+
+    monkeypatch.setattr(app_dashboard, '_collect_fast_metrics', collect)
+    scans = _count_scans(monkeypatch)
+    _refresh_until_scanned(app, scans)
+    assert _snapshot(db)[-1]['total_songs'] == 2
+
+
+def test_a_refresh_running_elsewhere_is_never_overtaken(catalogue, monkeypatch):
+    app, db, writer = catalogue
+    scans = _count_scans(monkeypatch)
+    lock = (app_dashboard._DASHBOARD_REFRESH_LOCKS['fast'],)
+    with writer, writer.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(%s)", lock)
+    app_dashboard.refresh_dashboard_stats(app)
+    assert scans == [] and _snapshot(db) is None
+    assert app_dashboard._last_published_inputs == {}
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert scans == ['_collect_charts_metrics']
+
+    with writer, writer.cursor() as cur:
+        cur.execute("SELECT pg_advisory_unlock(%s)", lock)
+    app_dashboard.refresh_dashboard_stats(app)
+    assert scans == ['_collect_charts_metrics', '_collect_fast_metrics']
+
+    def failing_scan(cur):
+        raise RuntimeError("scan failed")
+
+    monkeypatch.setattr(app_dashboard, '_collect_fast_metrics', failing_scan)
+    _age('fast', 3600)
+    app_dashboard.refresh_dashboard_stats(app)
+    with writer, writer.cursor() as cur:
+        cur.execute("SELECT pg_try_advisory_lock(%s)", lock)
+        assert cur.fetchone()[0], "a failed refresh kept the lock"
+        cur.execute("SELECT pg_advisory_unlock(%s)", lock)
+
+
+class _RegistryProbeFails:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+    def execute(self, query, params=None):
+        if 'music_servers' in str(params or '') + query and (
+            'to_regclass' in query or 'information_schema' in query
+        ):
+            raise psycopg2.OperationalError("registry probe failed")
+        return self._cur.execute(query, params)
+
+
+def test_a_failed_registry_probe_never_publishes_an_empty_server_list(catalogue, monkeypatch):
+    app, db, _ = catalogue
+    _write(catalogue, 'music_servers', "INSERT INTO music_servers VALUES ('s1', 'Main', 'jellyfin', TRUE)")
+    _write(catalogue, 'track_server_map', "INSERT INTO track_server_map VALUES ('s1', 'a')")
+    app_dashboard.refresh_dashboard_stats(app)
+    published = _snapshot(db)
+    assert [s['name'] for s in published[-1]['music_servers']] == ['Main']
+
+    collect = app_dashboard._collect_fast_metrics
+    monkeypatch.setattr(
+        app_dashboard, '_collect_fast_metrics', lambda cur: collect(_RegistryProbeFails(cur))
+    )
+    _age('fast', 3600)
+    app_dashboard.refresh_dashboard_stats(app)
+    assert _snapshot(db) == published
+    assert _snapshot(db)[-1]['music_servers'][0]['name'] == 'Main'
+
+
+def test_charts_scan_at_most_hourly_but_pick_up_a_change_past_the_hour(catalogue, monkeypatch):
+    app, db, _ = catalogue
+    monkeypatch.setitem(app_dashboard._DASHBOARD_BLOCK_MIN_SCAN_SECONDS, 'charts', 3600)
+    scans = _count_scans(monkeypatch)
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert scans == ['_collect_charts_metrics']
+
+    _write(catalogue, 'score', "INSERT INTO score (item_id, mood_vector) VALUES ('a', 'rock:0.9')")
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert scans == ['_collect_charts_metrics']
+
+    _age('charts', 3600)
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert scans == ['_collect_charts_metrics'] * 2
+    assert _snapshot(db)[-1]['top_genre'] == [{'label': 'rock', 'count': 1}]
+
+
+@pytest.mark.parametrize('published', [True, False], ids=['existing-charts', 'first-chart-scan'])
+def test_a_failed_charts_scan_retries_in_minutes_not_an_hour(catalogue, monkeypatch, published):
+    app, db, _ = catalogue
+    monkeypatch.setitem(app_dashboard._DASHBOARD_BLOCK_MIN_SCAN_SECONDS, 'charts', 3600)
+    if published:
+        app_dashboard.refresh_dashboard_charts_stats(app)
+        assert _snapshot(db)[-1]['top_genre'] == []
+        _age('charts', 3600)
+
+    _write(catalogue, 'score', "INSERT INTO score (item_id, mood_vector) VALUES ('a', 'rock:0.9')")
+    calls = []
+    collect = app_dashboard._collect_charts_metrics
+    monkeypatch.setattr(
+        app_dashboard, '_collect_charts_metrics',
+        lambda cur: calls.append('failed') or {'_complete': False},
+    )
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert calls == ['failed']
+
+    retry_in = app_dashboard._next_retry_at['charts'] - time.monotonic()
+    assert 0 < retry_in <= app_dashboard._DASHBOARD_FAILED_SCAN_RETRY_SECONDS
+    monkeypatch.setattr(
+        app_dashboard, '_collect_charts_metrics', lambda cur: calls.append('ok') or collect(cur)
+    )
+    app_dashboard._next_retry_at['charts'] -= app_dashboard._DASHBOARD_FAILED_SCAN_RETRY_SECONDS
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert calls == ['failed', 'ok']
+    assert _snapshot(db)[-1]['top_genre'] == [{'label': 'rock', 'count': 1}]
+    _write(catalogue, 'score', "UPDATE score SET mood_vector = 'pop:0.9'")
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert calls == ['failed', 'ok']
+
+
+def test_tied_chart_labels_publish_in_a_stable_order(catalogue, monkeypatch):
+    app, db, _ = catalogue
+    _write(catalogue, 'score', """
+        INSERT INTO score (item_id, mood_vector, other_features) VALUES
+            ('a', 'rock:0.9,pop:0.1', 'sad:0.9,happy:0.1'),
+            ('b', 'pop:0.9,rock:0.1', 'happy:0.9,sad:0.1')
+    """)
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    published = _snapshot(db)
+    assert [g['label'] for g in published[-1]['top_genre']] == ['pop', 'rock']
+    assert [m['label'] for m in published[-1]['moods_coverage']] == ['happy', 'sad']
+
+    _write(catalogue, 'score', "UPDATE score SET smart_fade_analysis = '{}'")
+    _write(catalogue, 'score', "DELETE FROM score WHERE item_id = 'a'")
+    _write(catalogue, 'score', "INSERT INTO score (item_id, mood_vector, other_features) VALUES ('a', 'rock:0.9,pop:0.1', 'sad:0.9,happy:0.1')")
+    app_dashboard.refresh_dashboard_charts_stats(app)
+    assert _snapshot(db)[:2] == published[:2]
