@@ -6,6 +6,14 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://www.gnu.org/licenses/agpl-3.0.html>.
 
+"""PostgreSQL regression test for the stale server mapping limit.
+
+Main Features:
+* Counts an album once when it has stale links on multiple servers.
+* Verifies that later runs remove deferred links while preserving live links
+  and links on unread servers.
+"""
+
 from contextlib import closing
 from unittest.mock import Mock
 

@@ -279,7 +279,6 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                         item_id for item_id, mapped in cur
                         if not mapped and item_id not in present_canonical_ids
                     }
-                    # The default server may still hold tracks with legacy IDs.
                     if default_server_unread and fully_unbound:
                         cur.execute(
                             "SELECT s.item_id FROM score s WHERE NOT EXISTS "
