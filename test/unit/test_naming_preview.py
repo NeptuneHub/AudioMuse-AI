@@ -145,7 +145,7 @@ class TestRegistration:
         assert side < check.index('getTaskStatusEndpointUrl'), (
             'a finished preview must reload the real last task before any final-status popup'
         )
-        assert 'fetchAndDisplayOverallLastTask()' in check[side:check.index('getTaskStatusEndpointUrl')]
+        assert 'fetchAndDisplayOverallLastTask(' in check[side:check.index('getTaskStatusEndpointUrl')]
 
 
 class TestSideJobRules:

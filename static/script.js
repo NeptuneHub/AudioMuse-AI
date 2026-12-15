@@ -49,6 +49,7 @@ const playlistsContainer = document.getElementById('playlists-container');
 // --- State Variables ---
 let currentTaskId = null;
 let lastPolledTaskDetails = {};
+let refreshTaskStatus;
 
 // --- Functions ---
 
@@ -218,14 +219,17 @@ function terminalTaskMessage(task, statusUpper) {
     return errorText ? `${sentence} ${errorText}` : sentence;
 }
 
-async function checkActiveTasks() {
+async function checkActiveTasks(signal) {
+    const trackedTaskId = currentTaskId;
+    const canUpdate = () => !signal?.aborted && currentTaskId === trackedTaskId;
     try {
-        const response = await fetch(getActiveTasksEndpointUrl);
+        const response = await fetch(getActiveTasksEndpointUrl, { signal });
         if (!response.ok) {
             const errorBody = await response.json().catch(() => null);
             throw new Error(apiErrorText(errorBody, `HTTP ${response.status}`));
         }
         const mainActiveTask = await response.json();
+        if (!canUpdate()) return null;
 
         if (mainActiveTask && mainActiveTask.task_id) {
             currentTaskId = mainActiveTask.task_id;
@@ -248,20 +252,17 @@ async function checkActiveTasks() {
         } else if (currentTaskId) {
             const finishedTaskId = currentTaskId;
             const previousDetails = lastPolledTaskDetails[finishedTaskId];
-            currentTaskId = null;
-
-            if (previousDetails?.side_job) {
-                delete lastPolledTaskDetails[finishedTaskId];
-                await fetchAndDisplayOverallLastTask();
-                disableTaskButtons(false);
-                updateCancelButtonState(true);
-                return true;
-            }
-
             try {
-                const finalStatusResponse = await fetch(getTaskStatusEndpointUrl.replace(':taskId:', encodeURIComponent(finishedTaskId)));
+                if (previousDetails?.side_job) {
+                    await fetchAndDisplayOverallLastTask(signal, canUpdate);
+                    return canUpdate() ? true : null;
+                }
+                const finalStatusResponse = await fetch(
+                    getTaskStatusEndpointUrl.replace(':taskId:', encodeURIComponent(finishedTaskId)), { signal }
+                );
                 if (finalStatusResponse.ok) {
                     const finalStatusData = await finalStatusResponse.json();
+                    if (!canUpdate()) return null;
                     const upperFinalStatus = (finalStatusData.state || 'UNKNOWN').toUpperCase();
 
                     const finalStatusIsTerminal = AudioMuseTaskStatus.isTerminal(upperFinalStatus);
@@ -276,16 +277,21 @@ async function checkActiveTasks() {
                     displayTaskStatus(finalStatusData);
                 } else {
                     const finalErrorBody = await finalStatusResponse.json().catch(() => null);
+                    if (!canUpdate()) return null;
                     const finalErrorText = apiErrorText(finalErrorBody, `HTTP ${finalStatusResponse.status}`);
                     showMessageBox('Task Finished', `Task ${finishedTaskId} is no longer active. Final status could not be retrieved: ${finalErrorText}`, true);
                     displayTaskStatus({ task_id: finishedTaskId, state: 'UNKNOWN', progress: 100 });
                 }
             } catch (e) {
-                 console.error(`Error fetching final status for ${finishedTaskId}:`, e);
+                if (!canUpdate()) return null;
+                console.error(`Error fetching final status for ${finishedTaskId}:`, e);
             } finally {
-                delete lastPolledTaskDetails[finishedTaskId];
-                disableTaskButtons(false);
-                updateCancelButtonState(true);
+                if (canUpdate()) {
+                    currentTaskId = null;
+                    delete lastPolledTaskDetails[finishedTaskId];
+                    disableTaskButtons(false);
+                    updateCancelButtonState(true);
+                }
             }
             return true;
         } else {
@@ -293,11 +299,13 @@ async function checkActiveTasks() {
             updateCancelButtonState(true);
         }
     } catch (error) {
+        if (!canUpdate()) return null;
         console.error('Error checking active tasks:', error);
         displayTaskStatus({ task_id: 'Error', task_type: 'Error', state: 'ERROR', progress: 0, details: `Polling error: ${error.message}` });
         currentTaskId = null;
         disableTaskButtons(false); 
         updateCancelButtonState(true);
+        return null;
     }
     return false;
 }
@@ -441,7 +449,7 @@ async function cancelTask() {
         const result = await response.json().catch(() => ({}));
         if (response.ok) {
             showMessageBox('Success', result.message);
-            checkActiveTasks();
+            refreshTaskStatus?.();
         } else {
             throw new Error(apiErrorText(result, result.message || `Failed to cancel task (HTTP ${response.status}).`));
         }
@@ -527,21 +535,26 @@ function showMessageBox(title, message, keepOpen = false) {
     document.body.appendChild(messageBox);
 }
 
-async function fetchAndDisplayOverallLastTask() {
+async function fetchAndDisplayOverallLastTask(signal, canUpdate = () => !signal?.aborted && !currentTaskId) {
     try {
-        const response = await fetch(getLastOverallTaskStatusEndpointUrl);
+        const response = await fetch(getLastOverallTaskStatusEndpointUrl, { signal });
         if (response.ok) {
             const lastTask = await response.json();
+            if (!canUpdate()) return false;
             if (lastTask && lastTask.task_id) displayTaskStatus(lastTask);
             else displayTaskStatus({ state: 'IDLE', details: 'No previous task found.' });
+            return true;
         } else {
             const errorBody = await response.json().catch(() => null);
+            if (!canUpdate()) return false;
             displayTaskStatus({ state: 'IDLE', details: apiErrorText(errorBody, 'Could not fetch last task status.') });
         }
     } catch (error) {
+        if (!canUpdate()) return false;
         console.error('Error fetching last task status:', error);
         displayTaskStatus({ state: 'IDLE', details: 'Error fetching last task status.' });
     }
+    return false;
 }
 
 // --- Event Listeners & Initialization ---
@@ -556,11 +569,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     console.assert(cancelTaskEndpointUrl, "Missing cancelTaskEndpointUrl url variable");
 
     await fetchConfig();
-    if (!await checkActiveTasks()) {
-        await fetchAndDisplayOverallLastTask();
-        updateCancelButtonState(true);
-    }
-    setInterval(checkActiveTasks, 3000);
+    let showLastTask = false;
+    refreshTaskStatus = AudioMusePollWhenVisible(async (resumed, signal) => {
+        showLastTask = showLastTask || resumed;
+        const result = await checkActiveTasks(signal);
+        if (result === null || signal.aborted) return;
+        if (showLastTask && !currentTaskId) {
+            if (!await fetchAndDisplayOverallLastTask(signal) || signal.aborted || currentTaskId) return;
+            updateCancelButtonState(true);
+        }
+        showLastTask = false;
+    }, 3000);
 });
 
 basicViewBtn.addEventListener('click', () => switchView('basic'));

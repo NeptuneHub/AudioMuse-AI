@@ -9,6 +9,10 @@
         margin-bottom: 0.75rem;
     }
 
+    #dashboard-refresh-status:not(:empty) {
+        display: block;
+    }
+
     .dash-grid {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -283,7 +287,10 @@
                 <p class="subtitle">Where Music Takes Shape</p>
             </div>
         </div>
-        <p class="muted dash-updated" id="keynumbers-updated">Loading…</p>
+        <p class="muted dash-updated">
+            <span id="keynumbers-updated">Loading…</span>
+            <output id="dashboard-refresh-status"></output>
+        </p>
         <div class="dash-grid" id="key-numbers"></div>
     </section>
 
@@ -434,6 +441,7 @@
 {% block postHTMLScripts %}
 <script src="{{ url_for('static', filename='menu.js') }}"></script>
 <script src="{{ url_for('static', filename='chart.js') }}"></script>
+<script src="{{ url_for('static', filename='visible_poll.js', v=app_version) }}"></script>
 <script>
 (function() {
     const charts = {};
@@ -1005,10 +1013,14 @@
         });
     }
 
-    function showLoadError(message) {
-        const caption = 'Could not load: ' + (message || 'check the container log.');
+    const refreshStatus = document.getElementById('dashboard-refresh-status');
+    let hasLoadedDashboard = false;
+
+    function showLoadStatus(caption) {
+        refreshStatus.textContent = caption;
+        if (hasLoadedDashboard) return;
         FAST_CAPTIONS.concat(CHARTS_CAPTIONS).concat(LIVE_CAPTIONS)
-            .forEach(id => setText(id, caption));
+            .forEach(id => setText(id, id === 'keynumbers-updated' ? '' : caption));
         ['music-servers-status-table', 'workers-table', 'recent-tasks-table', 'cron-table'].forEach(id => {
             const cell = document.querySelector('#' + id + ' tbody td[data-placeholder]');
             if (!cell) return;
@@ -1017,14 +1029,15 @@
         });
     }
 
-    async function loadDashboard() {
+    async function loadDashboard(resumed, signal) {
         try {
-            const res = await fetch('/api/dashboard/summary', { credentials: 'same-origin' });
+            const res = await fetch('/api/dashboard/summary', { credentials: 'same-origin', signal });
             if (!res.ok) {
                 const body = await res.json().catch(() => null);
                 throw new Error(apiErrorText(body, 'HTTP ' + res.status));
             }
             const d = await res.json();
+            if (signal && signal.aborted) return;
             // A snapshot written by an older version carries no music_servers
             // key. Treat that as "not in this snapshot yet", not as "no servers".
             const content = d.content || {};
@@ -1039,18 +1052,13 @@
             renderMusicServers(servers);
             renderCron(d.cron);
 
-            // Three captions, one per cadence. A snapshot section stamps its own
-            // computed-at time and NEVER generated_at: stamping the request time
-            // made stale data look freshly computed, because the caption ticked
-            // every 30s while the data underneath it sat still. The charts section
-            // is hourly, so it uses its own charts_updated_at - not the fast tier's
-            // every-minute stamp, which is exactly what made the Genres/Moods
-            // charts read "recomputed every minute" when they are recomputed hourly.
+            // Snapshot timestamps advance when data is saved. The live section
+            // uses the current response time.
             const fast = d.stats_updated_at
-                ? 'Snapshot taken ' + d.stats_updated_at + ' - recomputed every minute'
+                ? 'Snapshot saved ' + d.stats_updated_at + ' - checked every minute'
                 : 'First snapshot is still being computed - it lands about a minute after startup';
             const charts = content.charts_updated_at
-                ? 'Snapshot taken ' + content.charts_updated_at + ' - recomputed hourly'
+                ? 'Charts saved ' + content.charts_updated_at + ' - checked hourly'
                 : 'Charts are still being computed - they land about a minute after startup';
             const live = d.generated_at
                 ? 'Live - updated ' + d.generated_at + ' - refreshes every 30s'
@@ -1058,14 +1066,16 @@
             FAST_CAPTIONS.forEach(id => setText(id, fast));
             CHARTS_CAPTIONS.forEach(id => setText(id, charts));
             LIVE_CAPTIONS.forEach(id => setText(id, live));
+            hasLoadedDashboard = true;
+            refreshStatus.textContent = '';
         } catch (e) {
+            if (signal && signal.aborted) return;
             console.error('Dashboard load failed', e);
-            showLoadError(e && e.message);
+            showLoadStatus('Could not load: ' + (e?.message || 'check the container log.'));
         }
     }
 
-    loadDashboard();
-    setInterval(loadDashboard, 30000);
+    AudioMusePollWhenVisible(loadDashboard, 30000, () => showLoadStatus('Refresh timed out. Retrying…'));
 })();
 </script>
 {% endblock %}
