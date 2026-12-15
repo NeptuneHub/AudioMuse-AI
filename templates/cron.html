@@ -2,13 +2,13 @@
 
 {% macro runtime_limit(id) %}
 <div class="cron-runtime">
-    <label for="{{ id }}-runtime" class="label-with-tooltip">
-        Runtime limit (minutes)
-        <span class="info-tooltip" tabindex="0">
-            <span class="info-icon"></span>
-            <span class="tooltip-text" id="{{ id }}-runtime-help">0 means no limit. Leave it at 0 unless you have a specific use case for stopping the task after a set time, to avoid interruptions.</span>
-        </span>
-    </label>
+    <div class="label-with-tooltip">
+        <label for="{{ id }}-runtime">Runtime limit (minutes)</label>
+        <button type="button" class="info-tooltip" aria-label="About runtime limits" aria-describedby="{{ id }}-runtime-help">
+            <span class="info-icon" aria-hidden="true"></span>
+            <span class="tooltip-text" id="{{ id }}-runtime-help" role="tooltip">0 means no limit. Leave it at 0 unless you have a specific use case for stopping the task after a set time, to avoid interruptions.</span>
+        </button>
+    </div>
     <input id="{{ id }}-runtime" type="number" min="0" max="{{ max_runtime_minutes }}" step="1" value="0" required aria-describedby="{{ id }}-runtime-help">
 </div>
 {% endmacro %}
@@ -113,14 +113,14 @@
 
             <hr style="margin:1rem 0;">
 
-            <label for="cleaning-cron" style="display:block;margin-bottom:.5rem;" class="label-with-tooltip">
-                Database Cleaning
-                <span class="info-tooltip" tabindex="0">
-                    <span class="info-icon"></span>
-                    <span class="tooltip-text">Run Database Cleaning with the option to delete orphaned catalogue tracks switched off.</span>
-                </span>
-            </label>
-            <input id="cleaning-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 4 * * 0)">
+            <div class="label-with-tooltip" style="margin-bottom:.5rem;">
+                <label for="cleaning-cron" style="margin:0;">Database Cleaning</label>
+                <button type="button" class="info-tooltip" aria-label="About database cleaning" aria-describedby="cleaning-cron-help">
+                    <span class="info-icon" aria-hidden="true"></span>
+                    <span class="tooltip-text" id="cleaning-cron-help" role="tooltip">Run Database Cleaning with the option to delete orphaned catalogue tracks switched off.</span>
+                </button>
+            </div>
+            <input id="cleaning-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 4 * * 0)" aria-describedby="cleaning-cron-help">
             {{ runtime_limit('cleaning') }}
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="cleaning-enabled" type="checkbox"> Enable</label></div>
 
