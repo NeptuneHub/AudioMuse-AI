@@ -1675,7 +1675,8 @@ CRON_RETRY_MAX_MINUTES = int(os.environ.get("CRON_RETRY_MAX_MINUTES", "240")) # 
 CRON_RETRY_INTERVAL_MINUTES = int(os.environ.get("CRON_RETRY_INTERVAL_MINUTES", "10")) # Minutes between re-attempts of blocked scheduled runs
 
 # --- Database Cleaning Safety ---
-CLEANING_SAFETY_LIMIT = int(os.environ.get("CLEANING_SAFETY_LIMIT", "100"))  # Max orphaned albums (on no server) deleted from the catalogue in one cleaning run; the next run deletes the next ones
+# Per-run album caps for unbinding stale server mappings and for deleting orphans.
+CLEANING_SAFETY_LIMIT = int(os.environ.get("CLEANING_SAFETY_LIMIT", "100"))
 # When true, cleaning also DELETES catalogue rows bound to no server (orphans); when false it only
 # unbinds each server's stale mappings and leaves the catalogue untouched. Default false; the cleaning
 # page has a per-run checkbox to enable it for a single run without changing this default.

@@ -468,7 +468,7 @@
                 saveTaskStateToStorage();
                 displayTaskStatus(data);
                 const unread = (summary.failed_servers || []).join(', ') || 'a server';
-                alert(`Cleaning finished incomplete: ${unread} could not be read, so its songs were kept. Everything else was cleaned; see the summary below.`);
+                alert(`Cleaning finished incomplete: ${unread} could not be read, so its songs were kept. See the summary below.`);
                 return;
             }
             const structured = (typeof formatErrorText === 'function') ? formatErrorText(data.details?.error) : '';
@@ -480,7 +480,8 @@
             const summaryDiv = document.getElementById('cleaning-summary');
 
             const chromaprintSplits = data.chromaprint_splits || 0;
-            if ((data.unbound_mappings || 0) > 0 || (data.orphaned_tracks_count || 0) > 0 || chromaprintSplits > 0) {
+            const deferredMappings = Number(data.deferred_mappings) || 0;
+            if ((data.unbound_mappings || 0) > 0 || (data.orphaned_tracks_count || 0) > 0 || chromaprintSplits > 0 || deferredMappings > 0) {
                 const orphans = data.orphaned_tracks_count || 0;
                 const deleted = data.deleted_count || 0;
                 const deletedAlbums = data.deleted_albums_count || 0;
@@ -513,6 +514,7 @@
                     <p><strong>Unique tracks in the catalogue:</strong> ${data.total_database_tracks}</p>
                     <p style="color: var(--text-muted); font-size: 0.9em;">The catalogue counts each song once. A song on more than one server, or duplicate files of the same song, is a single catalogue entry, so this is normally lower than the media-server total (which sums the files on every server).</p>
                     <p><strong>Stale server mappings unbound:</strong> ${data.unbound_mappings}</p>
+                    ${deferredMappings > 0 ? `<p><strong>Stale server mappings kept due to the album limit:</strong> ${deferredMappings}</p>` : ''}
                     <p><strong>Catalogue tracks on no server:</strong> ${orphans}</p>
                     <p><strong>Orphaned tracks deleted:</strong> ${deleted}</p>
                     ${remaining > 0 && deleted > 0 ? `<p><strong>Orphaned tracks left for the next run:</strong> ${remaining}</p>` : ''}

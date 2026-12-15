@@ -9,21 +9,16 @@
 """Library cleanup task: unbind server mappings for tracks a server no longer has.
 
 Runs as a queue job. Fetches every configured server's track set through the
-sweep's OWN enumeration and pruning (multiserver_sync.fetch_server_catalogue /
-prune_stale_mappings, library filter applied), so the prune baseline can never
-disagree with the enumeration that created the mappings, and removes ONLY that
-server's track_server_map rows for tracks it no longer has. A song found on NO server (an orphan) is deleted
-from the catalogue when catalogue cleaning is on, at most CLEANING_SAFETY_LIMIT
-albums per run; the next run deletes the next albums. Every run then executes
+sweep's enumeration (with the library filter applied), then unbinds stale
+track_server_map rows for up to CLEANING_SAFETY_LIMIT albums across all servers.
+When catalogue cleaning is enabled it can also delete orphans, up to the same
+number of albums per run. Later runs process the remaining albums. Each run executes
 the same full similarity-index rebuild analysis runs, INLINE, and is not
 reported complete until Flask reloads the indexes.
 
 Main Features:
 * identify_and_clean_orphaned_albums_task: the queue entry point.
-* Reuses the sweep's helpers so cleaning and the sweep never drift apart.
-* What a server returns is what it has: no ratio or share guard ever blocks the
-  unbind or the orphan delete. The ONE limit is CLEANING_SAFETY_LIMIT albums
-  deleted per run.
+* Reuses the sweep's catalogue enumeration and provider ID normalization.
 * A server whose fetch raises, or returns an empty track list while AudioMuse
   still has songs on it (providers answer a failed library lookup with an empty
   list), was not read, so only the songs it may still hold (its own mappings,
@@ -64,6 +59,7 @@ from .mediaserver import registry
 from .recovery import row_heartbeat, slow_step_budget_minutes
 
 from psycopg2 import OperationalError
+from psycopg2.extras import execute_values
 
 logger = logging.getLogger(__name__)
 
@@ -72,23 +68,6 @@ STARTING_MESSAGE = "Starting per-server library cleanup..."
 
 class CleaningIncomplete(TaskFailed):
     pass
-
-
-def _songs_on_unread_servers(cur, unread_servers):
-    if not unread_servers:
-        return set()
-    cur.execute(
-        "SELECT item_id FROM track_server_map WHERE server_id = ANY(%s)",
-        ([s['server_id'] for s in unread_servers],),
-    )
-    kept = {row[0] for row in cur.fetchall()}
-    if any(s.get('is_default') for s in unread_servers):
-        cur.execute(
-            "SELECT s.item_id FROM score s WHERE NOT EXISTS "
-            "(SELECT 1 FROM track_server_map m WHERE m.item_id = s.item_id)"
-        )
-        kept.update(row[0] for row in cur.fetchall())
-    return kept
 
 
 def _server_still_holds_songs(server):
@@ -108,8 +87,83 @@ def _server_still_holds_songs(server):
         return bool(cur.fetchone()[0])
 
 
+def _prune_stale_mappings(db, present_by_server, album_limit, cancel):
+    from .index_availability import invalidate_availability_caches
+    from .multiserver_sync import normalize_present_ids
+
+    removed_by_server = dict.fromkeys(present_by_server, 0)
+    deferred = 0
+    if not present_by_server:
+        return removed_by_server, deferred
+
+    with db, db.cursor() as cur:
+        cur.execute("""
+            CREATE TEMP TABLE cleaning_present_ids (
+                server_id TEXT, provider_track_id TEXT,
+                PRIMARY KEY (server_id, provider_track_id)
+            ) ON COMMIT DROP
+        """)
+        scanned_servers = []
+        for server_id, present_ids in present_by_server.items():
+            cancel()
+            ids = normalize_present_ids(present_ids)
+            if not ids:
+                continue
+            scanned_servers.append(server_id)
+            execute_values(cur, "INSERT INTO cleaning_present_ids VALUES %s",
+                           [(server_id, provider_id) for provider_id in ids], page_size=5000)
+        if not scanned_servers:
+            return removed_by_server, deferred
+
+        cur.execute("ANALYZE cleaning_present_ids")
+        cancel(force=True)
+        cur.execute("""
+            WITH stale AS MATERIALIZED (
+                SELECT m.server_id, m.provider_track_id, m.item_id,
+                       COALESCE(NULLIF(s.album_artist, ''), NULLIF(s.author, ''),
+                                'Unknown Artist') AS album_artist,
+                       COALESCE(NULLIF(s.album, ''), 'Unknown Album') AS album
+                FROM track_server_map m
+                JOIN score s ON s.item_id = m.item_id
+                WHERE m.server_id = ANY(%s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM cleaning_present_ids p
+                      WHERE p.server_id = m.server_id AND p.provider_track_id = m.provider_track_id
+                  )
+            ), albums AS (
+                SELECT album_artist, album FROM stale
+                GROUP BY album_artist, album
+                ORDER BY COUNT(DISTINCT item_id) DESC, album_artist, album
+                LIMIT %s
+            ), removed AS (
+                DELETE FROM track_server_map m
+                USING stale s JOIN albums a USING (album_artist, album)
+                WHERE m.server_id = s.server_id AND m.provider_track_id = s.provider_track_id
+                  AND m.item_id = s.item_id
+                RETURNING m.server_id
+            )
+            SELECT s.server_id, s.total, COALESCE(r.total, 0)
+            FROM (SELECT server_id, COUNT(*) AS total FROM stale GROUP BY server_id) s
+            LEFT JOIN (SELECT server_id, COUNT(*) AS total FROM removed GROUP BY server_id) r
+              USING (server_id)
+        """, (scanned_servers, album_limit))
+        for server_id, total, removed in cur.fetchall():
+            removed_by_server[server_id] = removed
+            deferred += total - removed
+
+        changed_servers = [server_id for server_id, count in removed_by_server.items() if count]
+        if changed_servers:
+            cur.execute("UPDATE music_servers SET updated_at = now() WHERE server_id = ANY(%s)",
+                        (changed_servers,))
+
+    for server_id in changed_servers:
+        invalidate_availability_caches(server_id)
+    return removed_by_server, deferred
+
+
 def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
     clean_catalogue = CLEANING_CATALOGUE if clean_catalogue is None else bool(clean_catalogue)
+    album_limit = max(CLEANING_SAFETY_LIMIT, 0)
 
     from flask_app import app
     from database import (
@@ -118,7 +172,6 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
     )
     from .multiserver_sync import (
         fetch_server_catalogue,
-        prune_stale_mappings,
         _store_server_track_count,
     )
 
@@ -141,10 +194,10 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                 servers = registry.servers_for_scope('all')
                 present_canonical_ids = set()
                 failed_servers = []
-                unread_servers = []
+                default_server_unread = False
                 legacy_server_unread = False
-                unbound_total = 0
-                unbound_by_server = {}
+                present_by_server = {}
+                server_names = {}
                 total_tracks_on_servers = 0
                 deleted_analysis_exclusions = 0
 
@@ -179,10 +232,10 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                                 server_name,
                             )
                         failed_servers.append(server_name)
-                        if server_id:
-                            unread_servers.append(server)
-                        else:
+                        if server is None:
                             legacy_server_unread = True
+                        elif server.get('is_default'):
+                            default_server_unread = True
                         continue
                     tracks = None
                     total_tracks_on_servers += len(provider_ids)
@@ -193,17 +246,8 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
 
                     if server_id:
                         _store_server_track_count(get_db(), server_id, len(provider_ids))
-                        unbound = prune_stale_mappings(
-                            get_db(), server_id, sorted(provider_ids)
-                        )
-                        unbound_by_server[server_name] = unbound
-                        unbound_total += unbound
-                        if unbound:
-                            log_and_update_main(
-                                f"Unbound {unbound} tracks no longer on {server_name} "
-                                "(kept in the shared catalogue).",
-                                window_start + int(70 / len(servers)),
-                            )
+                        present_by_server[server_id] = provider_ids
+                        server_names[server_id] = server_name
                     marker_server_id = server_id or registry.get_default_server_id()
                     if marker_server_id:
                         deleted_analysis_exclusions += delete_stale_analysis_exclusions(
@@ -216,21 +260,32 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                         mapping = registry.reverse_translate_ids(chunk, server_id)
                         present_canonical_ids.update(str(v) for v in mapping.values())
 
+                log_and_update_main("Removing stale server mappings...", 80)
+                removed_by_server, deferred_mappings = _prune_stale_mappings(
+                    get_db(), present_by_server, album_limit, cancel
+                )
+                unbound_total = sum(removed_by_server.values())
+                unbound_by_server = {server_names[sid]: count for sid, count in removed_by_server.items()}
+
                 log_and_update_main("Checking for catalogue tracks bound to no server...", 85)
                 with get_db() as conn, conn.cursor() as cur:
                     cur.execute(
-                        "SELECT s.item_id FROM score s "
+                        "SELECT s.item_id, EXISTS (SELECT 1 FROM track_server_map m "
+                        "WHERE m.item_id = s.item_id) FROM score s "
                         "JOIN embedding e ON s.item_id = e.item_id"
                     )
-                    database_track_ids = {row[0] for row in cur.fetchall()}
-                    kept_on_unread_servers = _songs_on_unread_servers(cur, unread_servers)
-
-                if legacy_server_unread:
-                    fully_unbound = set()
-                else:
-                    fully_unbound = (
-                        database_track_ids - present_canonical_ids - kept_on_unread_servers
-                    )
+                    database_track_count = cur.rowcount
+                    fully_unbound = set() if legacy_server_unread else {
+                        item_id for item_id, mapped in cur
+                        if not mapped and item_id not in present_canonical_ids
+                    }
+                    # The default server may still hold tracks with legacy IDs.
+                    if default_server_unread and fully_unbound:
+                        cur.execute(
+                            "SELECT s.item_id FROM score s WHERE NOT EXISTS "
+                            "(SELECT 1 FROM track_server_map m WHERE m.item_id = s.item_id)"
+                        )
+                        fully_unbound.difference_update(row[0] for row in cur.fetchall())
 
                 orphan_albums = defaultdict(list)
                 orphan_list = sorted(fully_unbound)
@@ -264,7 +319,7 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                         "tracks": tracks_of_album,
                     }
                     for (artist, album), tracks_of_album
-                    in ordered_albums[:max(CLEANING_SAFETY_LIMIT, 0)]
+                    in ordered_albums[:album_limit]
                 ]
 
                 deleted_count = 0
@@ -275,15 +330,22 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                         for album in orphaned_albums_list
                         for track in album["tracks"]
                     ]
+                    deleted_ids = set()
                     with get_db() as conn, conn.cursor() as cur:
                         for start in range(0, len(orphan_ids), 5000):
                             cancel()
                             chunk = orphan_ids[start:start + 5000]
                             cur.execute(
-                                "DELETE FROM score WHERE item_id = ANY(%s)", (chunk,)
+                                "DELETE FROM score s WHERE s.item_id = ANY(%s) "
+                                "AND NOT EXISTS (SELECT 1 FROM track_server_map m "
+                                "WHERE m.item_id = s.item_id) RETURNING s.item_id", (chunk,)
                             )
-                            deleted_count += len(chunk)
-                    deleted_albums_count = len(orphaned_albums_list)
+                            deleted_ids.update(row[0] for row in cur.fetchall())
+                    deleted_count = len(deleted_ids)
+                    deleted_albums_count = sum(
+                        any(track['item_id'] in deleted_ids for track in album['tracks'])
+                        for album in orphaned_albums_list
+                    )
                     log_and_update_main(
                         f"Deleted {deleted_count} orphaned catalogue tracks from "
                         f"{deleted_albums_count} album(s) (on no server); their analysis "
@@ -322,11 +384,12 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                 summary = {
                     "total_media_server_tracks": total_tracks_on_servers,
                     "total_catalogue_tracks_present": len(present_canonical_ids),
-                    "total_database_tracks": len(database_track_ids),
+                    "total_database_tracks": database_track_count,
                     "orphaned_tracks_count": len(fully_unbound),
                     "orphaned_albums_count": len(orphan_albums),
                     "orphaned_albums": orphaned_albums_list,
                     "unbound_mappings": unbound_total,
+                    "deferred_mappings": deferred_mappings,
                     "unbound_by_server": unbound_by_server,
                     "failed_servers": failed_servers,
                     "deleted_count": deleted_count,
@@ -353,6 +416,11 @@ def identify_and_clean_orphaned_albums_task(clean_catalogue=None):
                         f"{len(fully_unbound)} catalogue tracks are on no server and were "
                         f"kept (catalogue cleaning is off - enable it to delete them); "
                         f"{deleted_analysis_exclusions} stale not-analyzable marker(s) removed."
+                    )
+                if deferred_mappings:
+                    message += (
+                        f" The {album_limit}-album limit deferred {deferred_mappings} stale "
+                        "server mappings."
                     )
                 if failed_servers:
                     message = (

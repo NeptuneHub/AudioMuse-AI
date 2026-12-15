@@ -2245,18 +2245,17 @@ or removed.
 3. The job reports which tracks each server no longer has, removes only that
    server's stale mappings, and rebuilds the similarity indexes.
 
-**The rule: what a server returns is what it has.**
-
 - A song that disappeared from **one** server keeps its analysis, its embeddings
   and its mappings on the other servers. It simply stops appearing in results for
-  the server that lost it.
+  the server that lost it once its stale mapping is removed. Each run removes
+  stale mappings for up to `CLEANING_SAFETY_LIMIT` distinct albums across all
+  servers. Remaining links stay for a later run.
 - A song found on **no** server is an orphan. By default it is only reported. It
   is deleted if `CLEANING_CATALOGUE` is on, or if the per-run checkbox is ticked,
   at most `CLEANING_SAFETY_LIMIT` albums per run. The next run deletes the next
   albums.
-- A server whose fetch raised an error was not read: its own mappings stay, and
-  the songs it may still hold are not treated as orphans. Every other server is
-  still cleaned.
+- A server whose fetch raised an error or returned an empty list while still
+  holding songs is skipped. Its mappings protect those songs from orphan cleanup.
 
 Both manual and scheduled cleaning cover every configured server. Scheduled
 cleaning runs with orphan deletion disabled.
@@ -2274,16 +2273,18 @@ cleaning runs with orphan deletion disabled.
    (`fetch_server_catalogue`), with that server's library filter applied. Reusing
    the sweep's own enumeration means the prune baseline can never disagree with
    the enumeration that created the mappings in the first place.
-3. **Prune per server.** `prune_stale_mappings` removes only that server's rows
-   from `track_server_map` for tracks it no longer has. No ratio guard applies:
-   an id the server did not return is unbound.
+3. **Prune stale links.** Compare each readable server's returned IDs with its
+   mappings. Group missing IDs across servers by album artist and album name.
+   Remove stale links for up to `CLEANING_SAFETY_LIMIT` albums, ordered by the
+   number of affected tracks. A successful partial listing can still qualify
+   links for removal within that limit.
 4. **Orphans.** Tracks found on no server are grouped by album (album artist and
    album name). When the catalogue option is enabled for this run, the first
    `CLEANING_SAFETY_LIMIT` albums (largest first) are deleted and reported; the
-   rest stay for the next run. Songs still mapped to a server whose fetch raised
-   are never orphans, and with the legacy single-server fallback an unread server
-   means nothing was checked. The delete removes the score row, the embeddings
-   and the playlist references together.
+   rest stay for the next run. Any remaining server mapping protects the track
+   from removal, including stale links deferred by the album cap. With the
+   legacy single-server fallback, an unread server prevents orphan deletion.
+   The delete removes the score row, the embeddings and the playlist references.
 5. **Library sizes.** Each server's stored track count is refreshed from the
    fetch that already happened, which keeps the dashboard coverage figure
    current.
@@ -2300,7 +2301,8 @@ collected and returned in the summary rather than aborting the run.
 
 ### 15.3. Environment Variable Configuration
 
-- `CLEANING_SAFETY_LIMIT`: maximum number of orphaned albums deleted in one run.
+- `CLEANING_SAFETY_LIMIT`: per-run album limit for stale link removal across all
+  servers. The same value caps orphaned album deletion when enabled.
 - `CLEANING_CATALOGUE`: whether orphan catalogue rows are deleted as well as
   reported. The page has a per-run checkbox that enables it for one run without
   changing the default.

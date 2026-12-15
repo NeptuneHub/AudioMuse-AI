@@ -32,6 +32,7 @@ import taskqueue
 
 from unittest.mock import MagicMock
 
+import pytest
 from flask import Flask
 
 import config
@@ -50,7 +51,8 @@ def _run_cleaning(monkeypatch, servers, tracks_by_server,
                   clean_catalogue=True, rebuild_calls=None,
                   chromaprint_split_result=None, current_job=None,
                   task_info=None, album_by_id=None, mapped_by_server=None,
-                  unmapped_ids=None, deleted_calls=None, title_by_id=None):
+                  unmapped_ids=None, deleted_calls=None, title_by_id=None,
+                  deferred_mappings=0, prune_limits=None):
     from tasks import cleaning
     from tasks import multiserver_sync
 
@@ -60,6 +62,7 @@ def _run_cleaning(monkeypatch, servers, tracks_by_server,
     albums = album_by_id or {}
     titles = title_by_id or {}
     mapped = mapped_by_server or {}
+    still_mapped = set().union(*mapped.values())
     deletes = deleted_calls if deleted_calls is not None else []
 
     fake_flask_app = types.ModuleType('flask_app')
@@ -73,11 +76,15 @@ def _run_cleaning(monkeypatch, servers, tracks_by_server,
         state['last'] = (sql, params)
         if sql and sql.startswith('DELETE FROM score'):
             deletes.extend(params[0])
+        if sql and 'JOIN embedding' in sql:
+            cur.rowcount = len(db_track_ids)
 
     def answer_fetchall():
         sql, params = state['last']
         if sql and 'JOIN embedding' in sql:
-            return [(item_id,) for item_id in sorted(db_track_ids)]
+            return [(item_id, item_id in still_mapped) for item_id in sorted(db_track_ids)]
+        if sql and sql.startswith('DELETE FROM score'):
+            return [(item_id,) for item_id in params[0]]
         if sql and sql.startswith('SELECT item_id, title, author, album, album_artist FROM score'):
             return [
                 (
@@ -86,10 +93,6 @@ def _run_cleaning(monkeypatch, servers, tracks_by_server,
                     albums.get(item_id, f'Album {item_id}'), None,
                 )
                 for item_id in params[0]
-            ]
-        if sql and sql.startswith('SELECT item_id FROM track_server_map WHERE server_id = ANY'):
-            return [
-                (item_id,) for sid in params[0] for item_id in sorted(mapped.get(sid, ()))
             ]
         if sql and 'NOT EXISTS' in sql and 'track_server_map' in sql:
             return [(item_id,) for item_id in sorted(unmapped_ids or ())]
@@ -106,6 +109,7 @@ def _run_cleaning(monkeypatch, servers, tracks_by_server,
     cur.execute.side_effect = record_execute
     cur.fetchall.side_effect = answer_fetchall
     cur.fetchone.side_effect = answer_fetchone
+    cur.__iter__.side_effect = lambda: iter(answer_fetchall())
     conn = MagicMock()
     conn.cursor.return_value.__enter__.return_value = cur
     get_db_cm = MagicMock()
@@ -170,11 +174,14 @@ def _run_cleaning(monkeypatch, servers, tracks_by_server,
 
     monkeypatch.setattr(multiserver_sync.provider_probe, 'fetch_all_tracks', fake_fetch)
 
-    def fake_prune(db, server_id, present_ids):
-        pruned_calls.append((server_id, sorted(present_ids)))
-        return (prune_results or {}).get(server_id, 0)
+    def fake_prune(db, present_by_server, album_limit, cancel):
+        if prune_limits is not None:
+            prune_limits.append(album_limit)
+        pruned_calls.extend((sid, sorted(ids)) for sid, ids in present_by_server.items())
+        removed = {sid: (prune_results or {}).get(sid, 0) for sid in present_by_server}
+        return removed, deferred_mappings
 
-    monkeypatch.setattr(multiserver_sync, 'prune_stale_mappings', fake_prune)
+    monkeypatch.setattr(cleaning, '_prune_stale_mappings', fake_prune)
 
     counts = stored_counts if stored_counts is not None else []
     monkeypatch.setattr(
@@ -394,6 +401,32 @@ class TestCleaningSkipsUnreadableServers:
 
 
 class TestCleaningOrphanHandling:
+    @pytest.mark.parametrize('clean_catalogue', [False, True])
+    def test_deferred_mappings_keep_tracks_out_of_orphan_cleanup(self, monkeypatch, clean_catalogue):
+        from tasks import cleaning
+
+        monkeypatch.setattr(cleaning, 'CLEANING_SAFETY_LIMIT', 1)
+        deleted = []
+        prune_limits = []
+        result, _statuses, _pruned = _run_cleaning(
+            monkeypatch,
+            servers=[_server('s1', 'One', default=True)],
+            tracks_by_server={'s1': [{'id': 'j1'}]},
+            reverse_by_server={'s1': {'j1': 'fp_present'}},
+            db_track_ids={'fp_present', 'fp_unbound', 'fp_deferred'},
+            mapped_by_server={'s1': {'fp_present', 'fp_deferred'}},
+            prune_results={'s1': 1},
+            deferred_mappings=1,
+            prune_limits=prune_limits,
+            clean_catalogue=clean_catalogue,
+            deleted_calls=deleted,
+        )
+
+        assert prune_limits == [1]
+        assert result['deferred_mappings'] == 1
+        assert result['orphaned_tracks_count'] == 1
+        assert deleted == (['fp_unbound'] if clean_catalogue else [])
+
     def test_full_coverage_unbinds_nothing_and_reports_clean(self, monkeypatch):
         result, statuses, pruned = _run_cleaning(
             monkeypatch,
