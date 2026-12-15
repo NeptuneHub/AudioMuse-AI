@@ -6,7 +6,7 @@
         Runtime limit (minutes)
         <span class="info-tooltip" tabindex="0">
             <span class="info-icon"></span>
-            <span class="tooltip-text" id="{{ id }}-runtime-help">0 means no limit.</span>
+            <span class="tooltip-text" id="{{ id }}-runtime-help">0 means no limit. Leave it at 0 unless you have a specific use case for stopping the task after a set time, to avoid interruptions.</span>
         </span>
     </label>
     <input id="{{ id }}-runtime" type="number" min="0" max="{{ max_runtime_minutes }}" step="1" value="0" required aria-describedby="{{ id }}-runtime-help">
@@ -49,7 +49,11 @@
         margin-top: 0.5rem;
     }
     .cron-runtime label { margin: 0; }
-    .cron-runtime input { width: 8rem; }
+    .cron-runtime input[type="number"] {
+        width: 6rem;
+        padding: 0.3rem 0.5rem;
+        font-size: 0.875rem;
+    }
     @media (max-width: 768px) {
         .cron-enable {
             display: inline-flex;
@@ -347,8 +351,20 @@
             box.hidden = !message;
         }
 
-        document.getElementById('main-content-inner').addEventListener('input', updateOverlapWarning);
-        document.getElementById('main-content-inner').addEventListener('change', updateOverlapWarning);
+        const cronForm = document.getElementById('main-content-inner');
+        cronForm.addEventListener('input', updateOverlapWarning);
+        cronForm.addEventListener('change', updateOverlapWarning);
+        cronForm.addEventListener('focusout', event => {
+            if(event.target.matches('.cron-runtime input')){
+                restoreDefaultRuntime(event.target);
+            }
+        });
+
+        function restoreDefaultRuntime(input){
+            if(input.value === '' && !input.validity.badInput){
+                input.value = '0';
+            }
+        }
 
         function loadBuiltInTasks(rows){
             for(const [, id, defaultExpr] of CRON_BUILT_IN_ROWS){
@@ -365,6 +381,7 @@
                 const row = rows.find(r => r.task_type === taskType);
                 const enabled = document.getElementById(id + '-enabled').checked;
                 const runtime = document.getElementById(id + '-runtime');
+                restoreDefaultRuntime(runtime);
                 if(!runtime.checkValidity()){
                     throw new Error('Enter a valid runtime limit in minutes for ' + name + '. Use 0 for no limit.');
                 }

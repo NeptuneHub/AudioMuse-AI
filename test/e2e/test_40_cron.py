@@ -41,6 +41,7 @@ pytestmark = pytest.mark.e2e
 TASK_TYPES = ('analysis', 'clustering', 'cleaning', 'sonic_fingerprint', 'album_of_the_week', 'alchemy_radio')
 NIGHTLY = '0 3 * * *'
 EVERY_MINUTE = '* * * * *'
+NEVER_FIRES = '0 4 31 2 *'
 TICK_TIMEOUT = 150
 PLAYLIST_TIMEOUT = 120
 TICK_TASK_TYPES = ('alchemy_radio', 'sonic_fingerprint')
@@ -130,8 +131,7 @@ def test_validation(stack, api, disable_all_rows):
 
 def test_cleaning_runtime_round_trip(stack, api, disable_all_rows):
     options = {'max_runtime_minutes': 90}
-    # Enabling cleaning requires no additional options. February 31 never fires.
-    _save(api, 'cleaning', 'Database Cleaning', '0 4 31 2 *', True, options=options)
+    _save(api, 'cleaning', 'Database Cleaning', NEVER_FIRES, True, options=options)
     cleaning = _by_type(api)['cleaning']
     assert cleaning['options'] == options
     assert cleaning['enabled'] is True

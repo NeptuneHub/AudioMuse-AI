@@ -2887,8 +2887,6 @@ def get_queue_blocking_task(conn=None, *, include_server_sweep=False):
     db = conn or get_db()
     cur = db.cursor(cursor_factory=DictCursor)
     non_terminal_statuses = (TASK_STATUS_PENDING, TASK_STATUS_STARTED, TASK_STATUS_PROGRESS)
-    # A provider migration can enqueue a sweep as a child. It still shares
-    # track_server_map with cleaning and has to finish before cleaning starts.
     sweep_gate = " OR task_type = 'server_sweep'" if include_server_sweep else ""
     try:
         cur.execute(

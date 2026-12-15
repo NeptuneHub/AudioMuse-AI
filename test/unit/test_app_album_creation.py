@@ -269,9 +269,10 @@ class TestOffWithoutBothAnalyses:
         page = _read('templates', 'cron.html')
         assert 'lyrics_enabled' not in page and '{% if' not in page.split('id="album-of-the-week-cron"')[0].split('id="sonic-fingerprint-enabled"')[1]
         assert 'id="album-of-the-week-cron"' in page and 'id="album-of-the-week-enabled"' in page
-        assert "{id:wn.id, name:'Album of the Week', task_type:'album_of_the_week', cron_expr:wexpr, enabled:wen}" in page
-        assert "{name:'Album of the Week', task_type:'album_of_the_week', cron_expr:wexpr, enabled:wen}" in page
-        assert "document.getElementById('album-of-the-week-cron').value = '30 0 * * 6'" in page
+        assert "['Album of the Week', 'album-of-the-week', '30 0 * * 6']" in page
+        assert 'for(const [, id, defaultExpr] of CRON_BUILT_IN_ROWS)' in page
+        assert 'return CRON_BUILT_IN_ROWS.map(([name, id]) =>' in page
+        assert 'builtInCronPayloads(rows).map(saveCron)' in page
 
     def test_the_scheduled_task_itself_reads_no_feature_flag(self):
         import ast

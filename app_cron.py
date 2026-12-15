@@ -18,8 +18,8 @@ Main Features:
   cleaning, plugin tasks) on the worker and runs the online ones (alchemy radio, sonic
   fingerprint, album of the week) INLINE here in Flask through one scaffold,
   `_run_inline`, because they query the in-memory similarity index, which only
-  this process holds. The playlist builders resolve their function from
-  task_types.CRON_INLINE_TASKS through taskqueue.resolve_func.
+  this process holds. Playlist builders resolve them from
+  task_types.CRON_INLINE_TASKS via taskqueue.resolve_func.
 * Each row is claimed atomically for its wall-clock minute, so a restart or a
   second web process cannot double-fire it. A tick evaluates the current minute
   only: a minute that passed while an inline run held the thread is simply

@@ -292,10 +292,9 @@ def test_runtime_limit_stops_only_expired_runs_and_their_children(cron_db):
 
     with patch.object(database, 'record_task_history'), patch.object(queue_sql, 'notify_cancel') as notify:
         maintenance.stop_expired_scheduled_runs(conn)
-        # A queued run with no first claim has its whole budget ahead of it.
         assert _rows(conn, 'SELECT status, start_time FROM task_status WHERE task_id = %s', (analysis_id,)) == [
             (config.TASK_STATUS_NEW, None),
-        ]
+        ], 'a queued run with no first claim has its whole budget ahead of it'
         assert {call.args[1] for call in notify.call_args_list} == {'limited-radio'}
         with conn.cursor() as cur:
             cur.execute(

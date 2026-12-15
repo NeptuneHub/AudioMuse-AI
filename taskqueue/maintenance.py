@@ -243,8 +243,6 @@ def stop_expired_scheduled_runs(conn):
     message = _RUNTIME_LIMIT_MESSAGE
     details = json.dumps({'message': message, 'status_message': message})
     with conn.cursor() as cur:
-        # Limited runs put the key first in payload. Ordinary jobs skip the JSON
-        # parse. start_time records the first claim, including across retries.
         cur.execute(
             _REVOKE_EXPIRED_SCHEDULES,
             ('{"max_runtime_minutes": %', now, status, now, details),

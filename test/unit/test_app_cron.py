@@ -546,6 +546,7 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
         assert ran_inline and not queued
     else:
         assert not ran_inline and len(queued) == 1 and queued[0].startswith('tasks.')
+        assert 'max_runtime_minutes' not in enqueue.call_args.kwargs
 
 
 class TestTheScheduledPlaylistTasksShareOneScaffold:
@@ -1247,6 +1248,30 @@ def _cron_page_script():
 
 def _js_function_body(script, name):
     return script.split('function %s(' % name, 1)[1].split('\n        }\n', 1)[0]
+
+
+def test_runtime_limit_defaults_to_zero_and_cannot_be_left_blank():
+    page, script = _cron_page_script()
+    assert '0 means no limit. Leave it at 0 unless you have a specific use case' in page
+    assert 'min="0" max="{{ max_runtime_minutes }}" step="1" value="0" required' in page
+    assert 'restoreDefaultRuntime(runtime)' in _js_function_body(script, 'builtInCronPayloads')
+    assert "input.value = '0'" in _js_function_body(script, 'restoreDefaultRuntime')
+
+
+def test_a_zero_or_omitted_runtime_limit_dispatches_with_no_limit():
+    import app_cron
+
+    db = _open_db()
+    with (
+        patch('app_cron.main_task_start_lock'),
+        patch('app_cron.get_queue_blocking_task', return_value=None),
+        patch('app_cron.taskqueue.enqueue') as enqueue,
+    ):
+        app_cron._dispatch_cron_row(db, {'task_type': 'analysis', 'options': {}})
+        app_cron._dispatch_cron_row(db, {'task_type': 'analysis', 'options': {'max_runtime_minutes': 0}})
+
+    assert len(enqueue.call_args_list) == 2
+    assert all('max_runtime_minutes' not in call.kwargs for call in enqueue.call_args_list)
 
 
 def test_the_overlap_warning_covers_every_row_the_save_sends():
