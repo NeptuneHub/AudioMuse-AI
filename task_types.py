@@ -78,7 +78,7 @@ ALL = (
              holds_main_index=True, watched_by_nudge=True, blocks_starts=True),
     TaskType('main_clustering', ROLE_MAIN, queue='high', cron='clustering',
              holds_main_index=True, watched_by_nudge=True, blocks_starts=True),
-    TaskType('cleaning', ROLE_MAIN, queue='high',
+    TaskType('cleaning', ROLE_MAIN, queue='high', cron='cleaning',
              holds_main_index=True, watched_by_nudge=True, blocks_starts=True),
     TaskType('provider_migration', ROLE_MAIN, queue='high',
              holds_main_index=True, watched_by_nudge=True, blocks_starts=True),

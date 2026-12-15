@@ -75,6 +75,32 @@ _FAIL = config.TASK_STATUS_FAIL
 _LIVE_IN_LIST = ','.join(f"'{status}'" for status in config.TASK_STATUS_LIVE)
 _TERMINAL_IN_LIST = ','.join(f"'{status}'" for status in config.TASK_STATUS_TERMINAL)
 
+_RUNTIME_LIMIT_MESSAGE = "Stopped because the scheduled runtime limit was reached."
+
+_REVOKE_EXPIRED_SCHEDULES = f"""
+    WITH RECURSIVE expired AS (
+        SELECT task_id FROM task_status
+        WHERE parent_task_id IS NULL AND status IN ({_LIVE_IN_LIST})
+          AND start_time IS NOT NULL
+          AND CASE WHEN payload LIKE %s
+                   THEN start_time + 60.0 * (payload::jsonb->>'max_runtime_minutes')::integer <= %s
+                   ELSE false END
+        FOR UPDATE SKIP LOCKED
+    ), task_tree AS (
+        SELECT task_id FROM expired
+        UNION ALL
+        SELECT child.task_id FROM task_status AS child
+        JOIN task_tree ON child.parent_task_id = task_tree.task_id
+    )
+    UPDATE task_status AS task
+    SET status = %s, progress = 100, end_time = %s, timestamp = NOW(),
+        details = %s, func = NULL, payload = NULL,
+        shared_token = NULL, shared_payload = NULL
+    FROM task_tree
+    WHERE task.task_id = task_tree.task_id AND task.status IN ({_LIVE_IN_LIST})
+    RETURNING task.task_id, task.parent_task_id, task.task_type, task.start_time
+"""
+
 _FAIL_STALE_INLINE_ROWS = f"""
     UPDATE task_status
     SET status = '{_FAIL}', progress = 100, end_time = %s, timestamp = NOW(),
@@ -207,6 +233,33 @@ def reclaim_orphans(conn, grace_seconds=None):
             sql.notify_job(cur, sql.QUEUE_DEFAULT)
         conn.commit()
     return reclaimed
+
+
+def stop_expired_scheduled_runs(conn):
+    from database import record_task_history
+
+    now = time.time()
+    status = config.TASK_STATUS_REVOKED
+    message = _RUNTIME_LIMIT_MESSAGE
+    details = json.dumps({'message': message, 'status_message': message})
+    with conn.cursor() as cur:
+        # Limited runs put the key first in payload. Ordinary jobs skip the JSON
+        # parse. start_time records the first claim, including across retries.
+        cur.execute(
+            _REVOKE_EXPIRED_SCHEDULES,
+            ('{"max_runtime_minutes": %', now, status, now, details),
+        )
+        revoked = cur.fetchall()
+        for task_id, _, _, _ in revoked:
+            sql.notify_cancel(cur, task_id)
+    conn.commit()
+    for task_id, parent_id, task_type, start_time in revoked:
+        if parent_id is None:
+            record_task_history(
+                task_id, task_type, status, duration_seconds=now - start_time,
+                note=message, conn=conn,
+            )
+            logger.info("Stopped scheduled task %s (%s) at its runtime limit", task_id, task_type)
 
 
 def _protected_migration_task_ids(conn):
@@ -460,6 +513,7 @@ def run_cycle(conn, with_retention=True):
     if not elected:
         return False
     try:
+        _retention_step(conn, 'scheduled runtime limits', stop_expired_scheduled_runs, conn)
         reclaim_orphans(conn)
         if with_retention:
             _retention_step(conn, 'stale inline rows', fail_stale_inline_rows, conn)

@@ -2258,7 +2258,8 @@ or removed.
   the songs it may still hold are not treated as orphans. Every other server is
   still cleaned.
 
-Like analysis and clustering, cleaning always covers **every** configured server.
+Both manual and scheduled cleaning cover every configured server. Scheduled
+cleaning runs with orphan deletion disabled.
 
 ### 15.2. Technical Analysis (Algorithm-Level)
 
@@ -2318,16 +2319,18 @@ Scheduled Tasks run the long jobs automatically.
 
 1. An admin opens **Administration > Scheduled Tasks**. Each supported task type
    has a cron expression field and an Enable checkbox.
-2. The supported types are **analysis**, **clustering**, **sonic fingerprint**,
+2. The supported types are **analysis**, **clustering**, **database cleaning**, **sonic fingerprint**,
    **album of the week**, **alchemy radio**, and any task a plugin has registered.
 3. The user enters an expression, for example `0 2 * * 0-5` for weeknights at 2
    am, enables it and saves. An expression that could never fire is rejected
    before it is stored as enabled.
-4. A scheduled job starts exactly like a manual one and appears in the same task
-   panel, so it can be monitored and inspected.
-
-Scheduled batch tasks always run against **all** configured music servers, the
-same as when they are started from the page.
+4. Scheduled cleaning uses the same process as manual cleaning with the
+   **Also delete orphans from the catalogue** checkbox off.
+5. Built-in schedules can have a runtime limit in minutes. A limit of 0 gives
+   the task unlimited time. The limit starts when the task first
+   runs and stays in effect across worker retries. Queue maintenance cancels an
+   expired task and its children. Online playlist tasks stop at their next
+   cancellation check. Later analysis runs skip tracks already analyzed.
 
 ### 16.2. Technical Analysis (Algorithm-Level)
 
@@ -2346,8 +2349,8 @@ same as when they are started from the page.
    firing late is worse than not firing). The claim re-checks that the row is
    still enabled with the same expression, so a change saved on the page
    during a long online run is honoured.
-4. **Batch work is enqueued, online work runs inline.** Analysis, clustering and
-   plugin tasks are **enqueued** as queue jobs, so a slow media server cannot
+4. **Batch work is enqueued, online work runs inline.** Analysis, clustering,
+   cleaning and plugin tasks are **enqueued** as queue jobs, so a slow media server cannot
    swallow a scheduling window or block the other schedules. The **alchemy
    radio**, the **sonic fingerprint** and the **album of the week** are online
    features that query the in-memory similarity index, which only the Flask
@@ -2368,13 +2371,14 @@ same as when they are started from the page.
    declared once: the registry holds the function each row runs, and
    `tasks.task_run.run_playlist_task_per_server` holds the per-server loop,
    cancel check, heartbeat, reporter and playlist upsert they share.
-5. **Queue guard.** Analysis, clustering, plugin tasks (and, when started
-   manually, cleaning and provider migration) are mutually exclusive: a
+5. **Queue guard.** Analysis, clustering, cleaning, provider migration and
+   plugin tasks are mutually exclusive: a
    scheduled batch run is skipped while any other queue-guard task is still
    queued or running, so a schedule cannot pile heavy runs on top of each
-   other. The online inline runs are outside the guard.
-6. **Retry on conflict.** A skipped scheduled batch run (analysis, clustering or
-   a plugin task) is recorded in a `cron_retry` list instead of being dropped
+   other. Cleaning also waits for a server sweep. The online inline runs are
+   outside the guard.
+6. **Retry on conflict.** A skipped scheduled batch run is recorded in a
+   `cron_retry` list instead of being dropped
    silently. The cron thread re-attempts it every
    `CRON_RETRY_INTERVAL_MINUTES` (clamped below `CRON_RETRY_MAX_MINUTES`), up to
    `CRON_RETRY_MAX_MINUTES` after the first block; once the guard clears it
@@ -2385,11 +2389,9 @@ same as when they are started from the page.
    happened and drops the retry. `GET /api/cron` exposes the pending state
    (`retry_pending`, `retry_attempts`, `retry_blocker_task_type`) so the
    Scheduled Tasks page can show that a schedule is waiting instead of looking
-   like it fired normally. AudioMuse-AI goes first: while a scheduled analysis
-   or clustering waits in the list, no plugin task starts, neither a plugin
-   schedule nor a plugin's own `enqueue`. A plugin task already running just
-   finishes, the waiting run starts at the next retry pass, and plugins resume
-   after it.
+   like it fired normally. A waiting analysis, clustering or cleaning schedule
+   takes priority over plugin starts. Plugins can start while cleaning waits
+   for a server sweep.
 7. **Error isolation.** An exception on one row is logged and the loop continues
    with the others. A failed enqueue is recorded as a failed task so it is
    visible in the UI.

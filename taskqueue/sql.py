@@ -369,9 +369,10 @@ def restore_secret_kwargs(kwargs, stripped):
 
 def insert_job(cur, task_id, task_type, func, args=None, kwargs=None, queue=QUEUE_DEFAULT,
                priority=0, parent_task_id=None, sub_type_identifier=None,
-               max_attempts=None, details=None):
+               max_attempts=None, details=None, max_runtime_minutes=None):
     clean_kwargs, stripped = strip_secret_kwargs(kwargs)
-    payload = json.dumps({
+    payload = {'max_runtime_minutes': max_runtime_minutes} if max_runtime_minutes else {}
+    payload.update({
         'args': list(args or ()),
         'kwargs': clean_kwargs,
         'stripped': stripped,
@@ -384,7 +385,7 @@ def insert_job(cur, task_id, task_type, func, args=None, kwargs=None, queue=QUEU
             task_type,
             sub_type_identifier,
             func,
-            payload,
+            json.dumps(payload),
             queue,
             priority,
             config.QUEUE_MAX_ATTEMPTS if max_attempts is None else int(max_attempts),

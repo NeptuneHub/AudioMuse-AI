@@ -130,12 +130,12 @@ def cron_db(shared_pg_dsn):
             conn.close()
 
 
-def _add_row(conn, task_type, cron_expr='* * * * *', enabled=True, last_run=None):
+def _add_row(conn, task_type, cron_expr='* * * * *', enabled=True, last_run=None, options=None):
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO cron (name, task_type, cron_expr, enabled, last_run) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (f'integration {task_type}', task_type, cron_expr, enabled, last_run),
+            "INSERT INTO cron (name, task_type, cron_expr, enabled, last_run, options) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (f'integration {task_type}', task_type, cron_expr, enabled, last_run, json.dumps(options or {})),
         )
         row_id = cur.fetchone()[0]
     conn.commit()
@@ -235,6 +235,89 @@ def _set_status(conn, task_id, status):
     with conn.cursor() as cur:
         cur.execute("UPDATE task_status SET status = %s WHERE task_id = %s", (status, task_id))
     conn.commit()
+
+
+def test_cleaning_waits_for_a_sweep_without_holding_back_plugins(cron_db):
+    import database
+
+    conn = cron_db
+    _add_row(conn, 'cleaning')
+    _insert_root(conn, 'sweep', 'server_sweep', config.TASK_STATUS_RUNNING)
+    _tick(conn)
+    assert _jobs(conn) == []
+    assert _rows(conn, 'SELECT task_type, blocker_task_type FROM cron_retry') == [('cleaning', 'server_sweep')]
+    assert database.get_waiting_core_cron_retry(conn=conn) is None
+
+    _set_status(conn, 'sweep', config.TASK_STATUS_SUCCESS)
+    assert database.get_waiting_core_cron_retry(conn=conn)['task_type'] == 'cleaning'
+    _retry(conn)
+    (job,) = _jobs(conn)
+    assert job['func'] == 'tasks.cleaning.identify_and_clean_orphaned_albums_task'
+    payload, = _rows(conn, 'SELECT payload FROM task_status WHERE task_id = %s', (job['task_id'],))[0]
+    assert json.loads(payload)['args'] == [False]
+    assert _rows(conn, 'SELECT task_type FROM cron_retry') == []
+
+
+def test_runtime_limit_stops_only_expired_runs_and_their_children(cron_db):
+    import database
+    import taskqueue
+    from taskqueue import maintenance
+
+    conn = cron_db
+    _add_row(conn, 'analysis', options={'max_runtime_minutes': 1})
+    _tick(conn)
+    (analysis,) = _jobs(conn)
+    analysis_id = analysis['task_id']
+    taskqueue.enqueue(
+        'tasks.analysis.analyze_album_task', task_id='album', task_type='album_analysis',
+        parent_task_id=analysis_id, conn=conn,
+    )
+    taskqueue.enqueue('plugin.manager.run_plugin_task', task_id='plugin', task_type='plugin.demo.sync', conn=conn)
+    with patch.object(database, 'get_db', return_value=conn):
+        database.save_task_status(
+            'limited-radio', 'alchemy_radio', config.TASK_STATUS_RUNNING, max_runtime_minutes=1,
+        )
+        database.save_task_status('unlimited-radio', 'alchemy_radio', config.TASK_STATUS_RUNNING)
+        database.save_task_status(
+            'recent-playlist', 'sonic_fingerprint', config.TASK_STATUS_RUNNING, max_runtime_minutes=1,
+        )
+
+    past = time.time() - 70
+    with conn.cursor() as cur:
+        cur.execute(
+            'UPDATE task_status SET start_time = %s WHERE task_id <> ALL(%s)',
+            (past, [analysis_id, 'recent-playlist']),
+        )
+    conn.commit()
+
+    with patch.object(database, 'record_task_history'), patch.object(queue_sql, 'notify_cancel') as notify:
+        maintenance.stop_expired_scheduled_runs(conn)
+        # A queued run with no first claim has its whole budget ahead of it.
+        assert _rows(conn, 'SELECT status, start_time FROM task_status WHERE task_id = %s', (analysis_id,)) == [
+            (config.TASK_STATUS_NEW, None),
+        ]
+        assert {call.args[1] for call in notify.call_args_list} == {'limited-radio'}
+        with conn.cursor() as cur:
+            cur.execute(
+                'UPDATE task_status SET start_time = %s, status = %s WHERE task_id = %s',
+                (past, config.TASK_STATUS_RUNNING, analysis_id),
+            )
+        conn.commit()
+        notify.reset_mock()
+        maintenance.stop_expired_scheduled_runs(conn)
+        assert {call.args[1] for call in notify.call_args_list} == {analysis_id, 'album'}
+        notify.reset_mock()
+        maintenance.stop_expired_scheduled_runs(conn)
+        notify.assert_not_called()
+
+    assert dict(_rows(conn, 'SELECT task_id, status FROM task_status')) == {
+        analysis_id: config.TASK_STATUS_REVOKED,
+        'album': config.TASK_STATUS_REVOKED,
+        'limited-radio': config.TASK_STATUS_REVOKED,
+        'plugin': config.TASK_STATUS_NEW,
+        'recent-playlist': config.TASK_STATUS_RUNNING,
+        'unlimited-radio': config.TASK_STATUS_RUNNING,
+    }
 
 
 class TestEveryScheduledTypeReachesTheRightPlace:

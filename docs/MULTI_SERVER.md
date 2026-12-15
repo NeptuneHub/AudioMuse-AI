@@ -249,7 +249,8 @@ re-analyzed if its file ever returns.
 
 Every cleaning run finishes with the same full similarity-index rebuild an
 analysis run does, INLINE, so the task is not reported complete until the
-indexes match the cleaned catalogue.
+indexes match the cleaned catalogue. Scheduled cleaning runs with orphan
+deletion disabled.
 
 ## One shared index, bounded build memory
 
