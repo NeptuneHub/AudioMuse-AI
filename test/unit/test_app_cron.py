@@ -520,7 +520,7 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
         patch('app_cron.main_task_start_lock'),
         patch('app_cron.get_queue_blocking_task', return_value=None),
         patch('app_cron.clean_up_previous_main_tasks'),
-        patch('app_cron.save_task_status'),
+        patch('app_cron.save_task_status') as save,
         patch('app_cron.taskqueue.enqueue') as enqueue,
         patch('tasks.radio_manager.run_radio_playlists', return_value=summary) as radio,
         patch(
@@ -532,7 +532,9 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
             return_value=summary,
         ) as album,
     ):
-        outcome = _dispatch_cron_row(db, {'task_type': task_type})
+        outcome = _dispatch_cron_row(
+            db, {'task_type': task_type, 'options': {'max_runtime_minutes': 10}},
+        )
         queued = [call[0][0] for call in enqueue.call_args_list]
         ran_inline = radio.called or fingerprint.called or album.called
 
@@ -544,9 +546,10 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
     )
     if inline:
         assert ran_inline and not queued
+        assert all('max_runtime_minutes' not in call.kwargs for call in save.call_args_list)
     else:
         assert not ran_inline and len(queued) == 1 and queued[0].startswith('tasks.')
-        assert 'max_runtime_minutes' not in enqueue.call_args.kwargs
+        assert enqueue.call_args.kwargs['max_runtime_minutes'] == 10
 
 
 class TestTheScheduledPlaylistTasksShareOneScaffold:
@@ -1256,6 +1259,13 @@ def test_runtime_limit_defaults_to_zero_and_cannot_be_left_blank():
     assert 'min="0" max="{{ max_runtime_minutes }}" step="1" value="0" required' in page
     assert 'restoreDefaultRuntime(runtime)' in _js_function_body(script, 'builtInCronPayloads')
     assert "input.value = '0'" in _js_function_body(script, 'restoreDefaultRuntime')
+    for task_id in ('analysis', 'clustering', 'cleaning'):
+        section = page.split(f'id="{task_id}-cron"', 1)[1].split('<hr', 1)[0]
+        assert '{{ runtime_limit(' in section
+        assert section.index('{{ runtime_limit(') < section.index(f'id="{task_id}-enabled"')
+    for task_id in ('sonic-fingerprint', 'album-of-the-week', 'alchemy-radio'):
+        assert f"runtime_limit('{task_id}')" not in page
+        assert f'id="{task_id}-runtime"' not in page
 
 
 def test_a_zero_or_omitted_runtime_limit_dispatches_with_no_limit():

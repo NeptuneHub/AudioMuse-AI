@@ -130,7 +130,10 @@ logger = logging.getLogger(__name__)
 
 _ENQUEUED_BY_CRON = "Enqueued by cron."
 _STARTED_BY_CRON = "Started by cron."
-_RUNTIME_LIMIT_TASKS = {*task_types.CRON_TASK_TYPE_TO_QUEUE_TYPE, 'alchemy_radio'}
+_RUNTIME_LIMIT_TASKS = {
+    cron for cron in task_types.CRON_TASK_TYPE_TO_QUEUE_TYPE
+    if cron not in task_types.CRON_INLINE_TASKS
+}
 _MAX_RUNTIME_MINUTES = 2_147_483_647
 
 # 'enqueued' = handed to the queue, 'ran' = an inline run that EXECUTED (success,
@@ -275,7 +278,7 @@ def save_cron_entry():
                     type: integer
                     minimum: 0
                     maximum: 2147483647
-                    description: Limit for a built-in task, measured from its first start. Omit or set to 0 for no limit.
+                    description: Limit for a batch task, measured from its first start. Omit or set to 0 for no limit.
     responses:
       200:
         description: Saved.
@@ -610,14 +613,14 @@ def _write_inline_terminal(job_id, task_type, status, details, db=None):
         )
 
 
-def _run_inline(db, job_id, task_type, run, error_code, **runtime_limit):
+def _run_inline(db, job_id, task_type, run, error_code):
     # One scaffold for every inline cron row. The row is self-managed: it takes
     # no one-live-main slot and refuses no batch start, so it is written without
     # the start lock and runs beside whatever batch is live.
     try:
         save_task_status(
             job_id, task_type, TASK_STATUS_STARTED, progress=0,
-            details={"message": _STARTED_BY_CRON}, raise_on_error=True, **runtime_limit,
+            details={"message": _STARTED_BY_CRON}, raise_on_error=True,
         )
     except Exception:
         logger.exception("Cron: could not write the row of inline run %s", task_type)
@@ -650,7 +653,7 @@ def _run_inline(db, job_id, task_type, run, error_code, **runtime_limit):
     return 'ran'
 
 
-def _run_playlist_inline(db, job_id, task_type, server_scope, **runtime_limit):
+def _run_playlist_inline(db, job_id, task_type, server_scope):
     dotted = task_types.CRON_INLINE_TASKS[task_type]
     return _run_inline(
         db, job_id, task_type,
@@ -658,7 +661,6 @@ def _run_playlist_inline(db, job_id, task_type, server_scope, **runtime_limit):
             server_scope=server_scope, inline_task_id=job_id
         ),
         taskqueue.TASK_FUNC_ERROR_CODES[dotted],
-        **runtime_limit,
     )
 
 
@@ -923,15 +925,10 @@ def _dispatch_cron_row(db, r):
 
         def run():
             report = _inline_progress_reporter(job_id, task_type)
-            if runtime_limit:
-                from tasks.task_run import cancel_guard
-
-                with cancel_guard(job_id) as cancel:
-                    return run_radio_playlists(server_scope=server_scope, report=report, cancel=cancel)
             return run_radio_playlists(server_scope=server_scope, report=report)
 
         return _run_inline(
-            db, job_id, task_type, run, ERR_SEARCH_FAILED, **runtime_limit,
+            db, job_id, task_type, run, ERR_SEARCH_FAILED,
         )
     elif task_type in task_types.CRON_INLINE_TASKS:
         # Run INLINE here in Flask, like the radios above and for the same
@@ -941,7 +938,7 @@ def _dispatch_cron_row(db, r):
         # no one-live-main slot, so they run beside a live batch and no batch
         # start waits for them. The registry's dotted path is the whole
         # difference between them.
-        return _run_playlist_inline(db, job_id, task_type, server_scope, **runtime_limit)
+        return _run_playlist_inline(db, job_id, task_type, server_scope)
     elif task_types.matches(task_type, prefixes=task_types.PREFIXES):
         from plugin.manager import plugin_manager
 

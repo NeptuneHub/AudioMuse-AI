@@ -2326,11 +2326,12 @@ Scheduled Tasks run the long jobs automatically.
    before it is stored as enabled.
 4. Scheduled cleaning uses the same process as manual cleaning with the
    **Also delete orphans from the catalogue** checkbox off.
-5. Built-in schedules can have a runtime limit in minutes. A limit of 0 gives
-   the task unlimited time. The limit starts when the task first
-   runs and stays in effect across worker retries. Queue maintenance cancels an
-   expired task and its children. Online playlist tasks stop at their next
-   cancellation check. Later analysis runs skip tracks already analyzed.
+5. Batch schedules (analysis, clustering, database cleaning) can have a runtime
+   limit in minutes. A limit of 0 gives the task unlimited time. The limit starts
+   when the task first runs and stays in effect across worker retries. Queue
+   maintenance cancels an expired task and its children. Online tasks (sonic
+   fingerprint, album of the week, alchemy radio) have no runtime limit. Later
+   analysis runs skip tracks already analyzed.
 
 ### 16.2. Technical Analysis (Algorithm-Level)
 

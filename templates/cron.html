@@ -77,7 +77,7 @@
         <div id="config-header">
             <div class="config-title-group">
                 <h1>AudioMuse-AI - Scheduled Tasks</h1>
-                <p class="subtitle">Schedule tasks using cron notation. Runtime limits start when a task begins running.</p>
+                <p class="subtitle">Schedule tasks using cron notation. Runtime limits apply to batch tasks and start when a task begins running.</p>
             </div>
             <div class="header-controls">
                 <!-- Header controls intentionally empty; the save button is placed under the form. -->
@@ -95,8 +95,8 @@
                 </span>
             </label>
             <input id="analysis-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 2 * * 0-5)">
-            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="analysis-enabled" type="checkbox"> Enable</label></div>
             {{ runtime_limit('analysis') }}
+            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="analysis-enabled" type="checkbox"> Enable</label></div>
 
             <hr style="margin:1rem 0;">
 
@@ -108,8 +108,8 @@
                 </span>
             </label>
             <input id="clustering-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 2 * * 6)">
-            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="clustering-enabled" type="checkbox"> Enable</label></div>
             {{ runtime_limit('clustering') }}
+            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="clustering-enabled" type="checkbox"> Enable</label></div>
 
             <hr style="margin:1rem 0;">
 
@@ -121,8 +121,8 @@
                 </span>
             </label>
             <input id="cleaning-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 4 * * 0)">
-            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="cleaning-enabled" type="checkbox"> Enable</label></div>
             {{ runtime_limit('cleaning') }}
+            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="cleaning-enabled" type="checkbox"> Enable</label></div>
 
             <hr style="margin:1rem 0;">
 
@@ -135,7 +135,6 @@
             </label>
             <input id="sonic-fingerprint-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 1 * * 6)">
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="sonic-fingerprint-enabled" type="checkbox"> Enable</label></div>
-            {{ runtime_limit('sonic-fingerprint') }}
 
             <hr style="margin:1rem 0;">
 
@@ -148,7 +147,6 @@
             </label>
             <input id="album-of-the-week-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 30 0 * * 6)">
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="album-of-the-week-enabled" type="checkbox"> Enable</label></div>
-            {{ runtime_limit('album-of-the-week') }}
 
             <hr style="margin:1rem 0;">
 
@@ -161,7 +159,6 @@
             </label>
             <input id="alchemy-radio-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 3 * * 6)">
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="alchemy-radio-enabled" type="checkbox"> Enable</label></div>
-            {{ runtime_limit('alchemy-radio') }}
 
             <div id="plugin-cron-section" style="display:none;">
                 <hr style="margin:1rem 0;">
@@ -371,7 +368,10 @@
                 const row = rows.find(r => r.task_type === id.replaceAll('-', '_'));
                 document.getElementById(id + '-cron').value = row ? row.cron_expr : defaultExpr;
                 document.getElementById(id + '-enabled').checked = !!row?.enabled;
-                document.getElementById(id + '-runtime').value = row?.options?.max_runtime_minutes ?? 0;
+                const runtime = document.getElementById(id + '-runtime');
+                if(runtime){
+                    runtime.value = row?.options?.max_runtime_minutes ?? 0;
+                }
             }
         }
 
@@ -381,11 +381,16 @@
                 const row = rows.find(r => r.task_type === taskType);
                 const enabled = document.getElementById(id + '-enabled').checked;
                 const runtime = document.getElementById(id + '-runtime');
-                restoreDefaultRuntime(runtime);
-                if(!runtime.checkValidity()){
-                    throw new Error('Enter a valid runtime limit in minutes for ' + name + '. Use 0 for no limit.');
+                const options = {...row?.options};
+                if(runtime){
+                    restoreDefaultRuntime(runtime);
+                    if(!runtime.checkValidity()){
+                        throw new Error('Enter a valid runtime limit in minutes for ' + name + '. Use 0 for no limit.');
+                    }
+                    options.max_runtime_minutes = Number(runtime.value);
+                } else {
+                    delete options.max_runtime_minutes;
                 }
-                const options = {...row?.options, max_runtime_minutes: Number(runtime.value)};
                 return {
                     id: row?.id, name, task_type: taskType,
                     cron_expr: document.getElementById(id + '-cron').value,
