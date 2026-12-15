@@ -661,6 +661,25 @@ class TestTheRetryPassRunsBeforeTheMinutePass:
             assert app_cron.cron_tick(self.NOW - interval) == self.NOW
             assert retry.call_count == 1
 
+    def test_a_slower_retry_pass_does_not_skip_the_next_due_minute(self):
+        import app_cron
+
+        def finish_retry():
+            clock.return_value += 0.3
+
+        with (
+            patch.object(app_cron.time, 'time', return_value=self.NOW + 0.5) as clock,
+            patch('app_cron.cron_retry_interval_seconds', return_value=60),
+            patch('app_cron.retry_due_cron_jobs', side_effect=finish_retry) as retry,
+            patch('app_cron.run_due_cron_jobs'),
+        ):
+            last_retry_ts = app_cron.cron_tick(self.NOW - 60)
+            clock.return_value = self.NOW + 60.2
+            last_retry_ts = app_cron.cron_tick(last_retry_ts)
+            app_cron.cron_tick(last_retry_ts)
+
+        assert retry.call_count == 2
+
     def test_a_failed_retry_pass_still_runs_the_minute_pass(self, caplog):
         import app_cron
 

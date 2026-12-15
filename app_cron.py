@@ -1206,12 +1206,16 @@ def cron_tick(last_retry_ts):
     # window expired. Here the retry sees the queue before this minute refills
     # it, and a row the minute pass then finds blocked goes into cron_retry like
     # any other.
-    if time.time() - last_retry_ts >= cron_retry_interval_seconds():
+    now = time.time()
+    # Compare minute boundaries so a late tick or a slow retry pass cannot
+    # make the next scheduled retry miss its minute.
+    elapsed_minutes = now // 60 - last_retry_ts // 60
+    if elapsed_minutes * 60 >= cron_retry_interval_seconds():
         # A failed retry pass must not cost this minute its schedules. The
         # timestamp is not advanced, so the retry is attempted again next minute.
         try:
             retry_due_cron_jobs()
-            last_retry_ts = time.time()
+            last_retry_ts = now
         except Exception:
             logger.exception("Cron: retry pass failed; it runs again next minute")
     run_due_cron_jobs()
