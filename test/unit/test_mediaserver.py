@@ -1936,8 +1936,10 @@ class TestLyrionFolderSelection:
         ([IN, OUT], 'artist%20a', [IN]),
         ([IN, OUT], 'Other', [OUT]),
         ([IN, OUT], 'Artist', []),
-        (['file:///music/Band%20%26%20Co%2C%20Vol%201/01.flac'], 'file:///music/Band%20%26%20Co%2C%20Vol%201',
-         ['file:///music/Band%20%26%20Co%2C%20Vol%201/01.flac']),
+        (['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT], 'file:///music/Band%20&%20Co%2C%20Vol%201',
+         ['file:///music/Band%20&%20Co,%20Vol%201/01.flac']),
+        (['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT], 'file:///music/Band%20&%20Co%2C%20Vol%201,Other',
+         ['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT]),
         (['file:///music/Caf%C3%A9%20Mix/01.flac'], 'Caf\u00e9 Mix', ['file:///music/Caf%C3%A9%20Mix/01.flac']),
         (['file:///C:/Music/Caf%E9%20Mix/01.flac'], 'file:///C:/Music/Caf%E9%20Mix', ['file:///C:/Music/Caf%E9%20Mix/01.flac']),
         (['spotify://track:0000000000000000000000', IN], 'Artist A', [IN]),
@@ -2827,6 +2829,7 @@ class TestLyrionListLibraries:
                 {'id': 10, 'name': 'Music', 'path': '/srv/music'},
                 {'id': 11, 'filename': 'My Music', 'url': 'file:///srv/My%20Music', 'type': 'folder'},
                 {'id': 12, 'name': 'NoPath'},
+                {'id': 13, 'filename': 'A, B', 'url': 'file:///srv/A,%20B', 'type': 'folder'},
             ]
         }
 
@@ -2836,6 +2839,7 @@ class TestLyrionListLibraries:
             {'id': '10', 'name': 'Music', 'value': '/srv/music'},
             {'id': '11', 'name': 'My Music', 'value': 'file:///srv/My%20Music'},
             {'id': '12', 'name': 'NoPath'},
+            {'id': '13', 'name': 'A, B', 'value': 'file:///srv/A%2C%20B'},
         ]
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')

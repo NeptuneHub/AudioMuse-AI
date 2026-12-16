@@ -1193,7 +1193,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
         var anyMatch = false;
         for (var j = 0; j < libraries.length; j++) {
             var libName = libraries[j] && libraries[j].name ? String(libraries[j].name).toLowerCase() : '';
-            var libValue = libraries[j] && libraries[j].value ? String(libraries[j].value).toLowerCase() : '';
+            var libValue = libraries[j]?.value ? String(libraries[j].value).toLowerCase() : '';
             if ((libName && selectedLower[libName]) || (libValue && selectedLower[libValue])) { anyMatch = true; break; }
         }
         if (!anyMatch) noRestriction = true;
