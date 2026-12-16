@@ -317,6 +317,7 @@ def run_playlist_task_per_server(task_type, label, playlist_name, fallback_name,
                 stop_after_minutes=stop_after_minutes,
             ):
                 track_ids = build_ids()
+                cancel(force=True)
                 if not track_ids:
                     logger.warning(
                         "The %s came out empty on %s; preserving the previous playlist.",

@@ -101,6 +101,7 @@ class TestTheCronTablesAreDerivedFromTheRegistry:
         assert task_types.CRON_TASK_TYPE_TO_QUEUE_TYPE == {
             'analysis': 'main_analysis',
             'clustering': 'main_clustering',
+            'cleaning': 'cleaning',
             'sonic_fingerprint': 'sonic_fingerprint',
             'album_of_the_week': 'album_of_the_week',
         }, (
@@ -111,7 +112,7 @@ class TestTheCronTablesAreDerivedFromTheRegistry:
 
     def test_the_retry_tuple_is_the_same_set_as_the_map(self):
         assert task_types.CRON_RETRY_TASK_TYPES == (
-            'analysis', 'clustering', 'sonic_fingerprint', 'album_of_the_week',
+            'analysis', 'clustering', 'cleaning', 'sonic_fingerprint', 'album_of_the_week',
         )
 
     def test_the_playlist_tasks_run_inline_because_only_flask_holds_the_index(self):

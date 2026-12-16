@@ -38,9 +38,10 @@ from test.e2e.e2e_helpers import assert_no_fp_ids, rows, unique_name
 
 pytestmark = pytest.mark.e2e
 
-TASK_TYPES = ('analysis', 'clustering', 'sonic_fingerprint', 'album_of_the_week', 'alchemy_radio')
+TASK_TYPES = ('analysis', 'clustering', 'cleaning', 'sonic_fingerprint', 'album_of_the_week', 'alchemy_radio')
 NIGHTLY = '0 3 * * *'
 EVERY_MINUTE = '* * * * *'
+NEVER_FIRES = '0 4 31 2 *'
 TICK_TIMEOUT = 150
 PLAYLIST_TIMEOUT = 120
 TICK_TASK_TYPES = ('alchemy_radio', 'sonic_fingerprint')
@@ -81,10 +82,12 @@ def _wait_for_playlist(navidrome, name):
         time.sleep(2)
 
 
-def _save(api, task_type, name, cron_expr, enabled, row_id=None):
+def _save(api, task_type, name, cron_expr, enabled, row_id=None, options=None):
     payload = {'name': name, 'task_type': task_type, 'cron_expr': cron_expr, 'enabled': enabled}
     if row_id is not None:
         payload['id'] = row_id
+    if options is not None:
+        payload['options'] = options
     assert api.json('POST', '/api/cron', json=payload) == {'message': 'saved'}
 
 
@@ -124,6 +127,17 @@ def test_validation(stack, api, disable_all_rows):
     bad_options = api.post('/api/cron', json={'name': 'e2e bad', 'task_type': 'clustering', 'cron_expr': NIGHTLY, 'enabled': False, 'options': 'x'})
     assert bad_options.status_code == 400, bad_options.text
     assert api.json('GET', '/api/cron/plugin_tasks') == []
+
+
+def test_cleaning_runtime_round_trip(stack, api, disable_all_rows):
+    options = {'max_runtime_minutes': 90}
+    _save(api, 'cleaning', 'Database Cleaning', NEVER_FIRES, True, options=options)
+    cleaning = _by_type(api)['cleaning']
+    assert cleaning['options'] == options
+    assert cleaning['enabled'] is True
+    _save(api, 'cleaning', 'Database Cleaning', NIGHTLY, False,
+          row_id=cleaning['id'], options={})
+    assert _by_type(api)['cleaning']['options'] == {}
 
 
 def _wait_for_fire(api, stamped_before, task_type):

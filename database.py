@@ -552,6 +552,7 @@ def save_task_status(
     progress=0,
     details=None,
     raise_on_error=False,
+    max_runtime_minutes=None,
 ):
     try:
         db = get_db()
@@ -563,14 +564,18 @@ def save_task_status(
         _normalize_task_details(details, status)
 
     details_json = json.dumps(details) if details is not None else None
+    payload = (
+        json.dumps({'max_runtime_minutes': max_runtime_minutes})
+        if max_runtime_minutes else None
+    )
 
     written = False
     cur = db.cursor()
     try:
         cur.execute(
             """
-            INSERT INTO task_status (task_id, parent_task_id, task_type, sub_type_identifier, status, progress, details, timestamp, start_time, end_time)
-            SELECT %s, %s, %s, %s, %s, %s, %s, NOW(), %s, CASE WHEN %s = ANY(%s) THEN %s ELSE NULL END
+            INSERT INTO task_status (task_id, parent_task_id, task_type, sub_type_identifier, status, progress, details, payload, timestamp, start_time, end_time)
+            SELECT %s, %s, %s, %s, %s, %s, %s, %s, NOW(), %s, CASE WHEN %s = ANY(%s) THEN %s ELSE NULL END
             WHERE %s IS NULL
                OR EXISTS (
                     SELECT 1 FROM task_status AS parent
@@ -614,6 +619,7 @@ def save_task_status(
                 status,
                 progress,
                 details_json,
+                payload,
                 current_unix_time,
                 status,
                 _TERMINAL_STATUSES,
@@ -2877,16 +2883,17 @@ def get_active_main_task(
     return dict(active_task) if active_task else None
 
 
-def get_queue_blocking_task(conn=None):
+def get_queue_blocking_task(conn=None, *, include_server_sweep=False):
     db = conn or get_db()
     cur = db.cursor(cursor_factory=DictCursor)
     non_terminal_statuses = (TASK_STATUS_PENDING, TASK_STATUS_STARTED, TASK_STATUS_PROGRESS)
+    sweep_gate = " OR task_type = 'server_sweep'" if include_server_sweep else ""
     try:
         cur.execute(
             "SELECT task_id, task_type, status, details "
             "FROM task_status "
-            "WHERE status IN %s AND parent_task_id IS NULL "
-            "AND (task_type = ANY(%s) OR task_type LIKE ANY(%s)) "
+            "WHERE status IN %s AND ((parent_task_id IS NULL "
+            "AND (task_type = ANY(%s) OR task_type LIKE ANY(%s)))" + sweep_gate + ") "
             "ORDER BY timestamp DESC LIMIT 1",
             (
                 non_terminal_statuses,
@@ -2907,8 +2914,10 @@ def get_waiting_core_cron_retry(conn=None):
         cur.execute(
             "SELECT task_type, retry_until FROM cron_retry "
             "WHERE NOT (task_type LIKE ANY(%s)) AND retry_until > %s "
+            "AND NOT (task_type = 'cleaning' AND EXISTS ("
+            "SELECT 1 FROM task_status WHERE task_type = 'server_sweep' AND status = ANY(%s))) "
             "ORDER BY first_blocked_at LIMIT 1",
-            ([prefix + '%' for prefix in task_types.PREFIXES], time.time()),
+            ([prefix + '%' for prefix in task_types.PREFIXES], time.time(), list(config.TASK_STATUS_LIVE)),
         )
         waiting = cur.fetchone()
     finally:

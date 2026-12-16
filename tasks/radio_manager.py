@@ -41,8 +41,9 @@ from .mediaserver import create_or_replace_playlist, create_playlist
 logger = logging.getLogger(__name__)
 
 
-def run_radio_playlists(server_scope="all", report=None):
+def run_radio_playlists(server_scope="all", report=None, cancel=None):
     from database import get_alchemy_radios
+    from taskqueue import TaskCancelled
     from .ivf_manager import ensure_ivf_index_loaded
     from .mediaserver import registry
 
@@ -78,6 +79,8 @@ def run_radio_playlists(server_scope="all", report=None):
         try:
             with registry.bind(server):
                 for radio in radios:
+                    if cancel is not None:
+                        cancel(force=True)
                     playlist_name = radio['name']
                     done += 1
                     beat(
@@ -90,6 +93,8 @@ def run_radio_playlists(server_scope="all", report=None):
                             n_results=int(radio['n_results']),
                             temperature=float(radio['temperature']),
                         )
+                        if cancel is not None:
+                            cancel(force=True)
                         item_ids = [
                             row['item_id']
                             for row in (outcome.get('results') or [])
@@ -121,6 +126,8 @@ def run_radio_playlists(server_scope="all", report=None):
                             "Radio playlist '%s' upserted on %s with %d tracks.",
                             playlist_name, server_name, len(item_ids),
                         )
+                    except TaskCancelled:
+                        raise
                     except Exception:
                         failed.append(
                             f"{playlist_name}@{server_name}" if len(servers) > 1 else playlist_name
@@ -128,6 +135,8 @@ def run_radio_playlists(server_scope="all", report=None):
                         logger.exception(
                             "Radio '%s' failed on %s; skipping.", playlist_name, server_name
                         )
+        except TaskCancelled:
+            raise
         except Exception:
             logger.exception(
                 "Radio playlist run failed on %s; continuing with remaining servers.",

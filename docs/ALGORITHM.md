@@ -2245,20 +2245,20 @@ or removed.
 3. The job reports which tracks each server no longer has, removes only that
    server's stale mappings, and rebuilds the similarity indexes.
 
-**The rule: what a server returns is what it has.**
-
 - A song that disappeared from **one** server keeps its analysis, its embeddings
   and its mappings on the other servers. It simply stops appearing in results for
-  the server that lost it.
-- A song found on **no** server is an orphan. By default it is only reported. It
-  is deleted if `CLEANING_CATALOGUE` is on, or if the per-run checkbox is ticked,
-  at most `CLEANING_SAFETY_LIMIT` albums per run. The next run deletes the next
-  albums.
-- A server whose fetch raised an error was not read: its own mappings stay, and
-  the songs it may still hold are not treated as orphans. Every other server is
-  still cleaned.
+  the server that lost it once its stale mapping is removed. Each run removes
+  stale mappings for up to `CLEANING_SAFETY_LIMIT` distinct albums across all
+  servers. Remaining links stay for a later run.
+- A song found on **no** server is an orphan. By default it is reported. When
+  orphan deletion is enabled for the run, cleaning deletes tracks from up to
+  `CLEANING_SAFETY_LIMIT` albums. Later runs process the remaining albums.
+- A server whose fetch raised an error or returned an empty list while still
+  holding songs is skipped. Its mappings protect those songs from orphan cleanup.
 
-Like analysis and clustering, cleaning always covers **every** configured server.
+Both manual and scheduled cleaning cover every configured server. `CLEANING_CATALOGUE`
+controls orphan deletion for scheduled cleaning and sets the initial value of
+the manual cleaning checkbox.
 
 ### 15.2. Technical Analysis (Algorithm-Level)
 
@@ -2273,16 +2273,18 @@ Like analysis and clustering, cleaning always covers **every** configured server
    (`fetch_server_catalogue`), with that server's library filter applied. Reusing
    the sweep's own enumeration means the prune baseline can never disagree with
    the enumeration that created the mappings in the first place.
-3. **Prune per server.** `prune_stale_mappings` removes only that server's rows
-   from `track_server_map` for tracks it no longer has. No ratio guard applies:
-   an id the server did not return is unbound.
+3. **Prune stale links.** Compare each readable server's returned IDs with its
+   mappings. Group missing IDs across servers by album artist and album name.
+   Remove stale links for up to `CLEANING_SAFETY_LIMIT` albums, ordered by the
+   number of affected tracks. A successful partial listing can still qualify
+   links for removal within that limit.
 4. **Orphans.** Tracks found on no server are grouped by album (album artist and
    album name). When the catalogue option is enabled for this run, the first
    `CLEANING_SAFETY_LIMIT` albums (largest first) are deleted and reported; the
-   rest stay for the next run. Songs still mapped to a server whose fetch raised
-   are never orphans, and with the legacy single-server fallback an unread server
-   means nothing was checked. The delete removes the score row, the embeddings
-   and the playlist references together.
+   rest stay for the next run. Any remaining server mapping protects the track
+   from removal, including stale links deferred by the album cap. With the
+   legacy single-server fallback, an unread server prevents orphan deletion.
+   The delete removes the score row, the embeddings and the playlist references.
 5. **Library sizes.** Each server's stored track count is refreshed from the
    fetch that already happened, which keeps the dashboard coverage figure
    current.
@@ -2299,10 +2301,10 @@ collected and returned in the summary rather than aborting the run.
 
 ### 15.3. Environment Variable Configuration
 
-- `CLEANING_SAFETY_LIMIT`: maximum number of orphaned albums deleted in one run.
-- `CLEANING_CATALOGUE`: whether orphan catalogue rows are deleted as well as
-  reported. The page has a per-run checkbox that enables it for one run without
-  changing the default.
+- `CLEANING_SAFETY_LIMIT`: per-run album limit for stale link removal across all
+  servers. The same value caps orphaned album deletion when enabled.
+- `CLEANING_CATALOGUE`: enables orphan deletion for scheduled cleaning and sets
+  the initial value of the manual cleaning checkbox. The default is `false`.
 - `CHROMAPRINT_GATE_ENABLED` and the other Chromaprint settings: used by the
   duplicate repair step, see
   [chapter 2](#2-catalogue-identity-and-deduplication).
@@ -2318,16 +2320,20 @@ Scheduled Tasks run the long jobs automatically.
 
 1. An admin opens **Administration > Scheduled Tasks**. Each supported task type
    has a cron expression field and an Enable checkbox.
-2. The supported types are **analysis**, **clustering**, **sonic fingerprint**,
+2. The supported types are **analysis**, **clustering**, **database cleaning**, **sonic fingerprint**,
    **album of the week**, **alchemy radio**, and any task a plugin has registered.
 3. The user enters an expression, for example `0 2 * * 0-5` for weeknights at 2
    am, enables it and saves. An expression that could never fire is rejected
    before it is stored as enabled.
-4. A scheduled job starts exactly like a manual one and appears in the same task
-   panel, so it can be monitored and inspected.
-
-Scheduled batch tasks always run against **all** configured music servers, the
-same as when they are started from the page.
+4. Scheduled cleaning uses the same process as manual cleaning. It reads
+   `CLEANING_CATALOGUE` from the saved Setup Wizard settings to decide whether
+   to delete orphaned catalogue tracks.
+5. Batch schedules (analysis, clustering, database cleaning) can have a runtime
+   limit in minutes. A limit of 0 gives the task unlimited time. The limit starts
+   when the task first runs and stays in effect across worker retries. Queue
+   maintenance cancels an expired task and its children. Online tasks (sonic
+   fingerprint, album of the week, alchemy radio) have no runtime limit. Later
+   analysis runs skip tracks already analyzed.
 
 ### 16.2. Technical Analysis (Algorithm-Level)
 
@@ -2346,8 +2352,8 @@ same as when they are started from the page.
    firing late is worse than not firing). The claim re-checks that the row is
    still enabled with the same expression, so a change saved on the page
    during a long online run is honoured.
-4. **Batch work is enqueued, online work runs inline.** Analysis, clustering and
-   plugin tasks are **enqueued** as queue jobs, so a slow media server cannot
+4. **Batch work is enqueued, online work runs inline.** Analysis, clustering,
+   cleaning and plugin tasks are **enqueued** as queue jobs, so a slow media server cannot
    swallow a scheduling window or block the other schedules. The **alchemy
    radio**, the **sonic fingerprint** and the **album of the week** are online
    features that query the in-memory similarity index, which only the Flask
@@ -2368,13 +2374,14 @@ same as when they are started from the page.
    declared once: the registry holds the function each row runs, and
    `tasks.task_run.run_playlist_task_per_server` holds the per-server loop,
    cancel check, heartbeat, reporter and playlist upsert they share.
-5. **Queue guard.** Analysis, clustering, plugin tasks (and, when started
-   manually, cleaning and provider migration) are mutually exclusive: a
+5. **Queue guard.** Analysis, clustering, cleaning, provider migration and
+   plugin tasks are mutually exclusive: a
    scheduled batch run is skipped while any other queue-guard task is still
    queued or running, so a schedule cannot pile heavy runs on top of each
-   other. The online inline runs are outside the guard.
-6. **Retry on conflict.** A skipped scheduled batch run (analysis, clustering or
-   a plugin task) is recorded in a `cron_retry` list instead of being dropped
+   other. Cleaning also waits for a server sweep. The online inline runs are
+   outside the guard.
+6. **Retry on conflict.** A skipped scheduled batch run is recorded in a
+   `cron_retry` list instead of being dropped
    silently. The cron thread re-attempts it every
    `CRON_RETRY_INTERVAL_MINUTES` (clamped below `CRON_RETRY_MAX_MINUTES`), up to
    `CRON_RETRY_MAX_MINUTES` after the first block; once the guard clears it
@@ -2385,11 +2392,9 @@ same as when they are started from the page.
    happened and drops the retry. `GET /api/cron` exposes the pending state
    (`retry_pending`, `retry_attempts`, `retry_blocker_task_type`) so the
    Scheduled Tasks page can show that a schedule is waiting instead of looking
-   like it fired normally. AudioMuse-AI goes first: while a scheduled analysis
-   or clustering waits in the list, no plugin task starts, neither a plugin
-   schedule nor a plugin's own `enqueue`. A plugin task already running just
-   finishes, the waiting run starts at the next retry pass, and plugins resume
-   after it.
+   like it fired normally. A waiting analysis, clustering or cleaning schedule
+   takes priority over plugin starts. Plugins can start while cleaning waits
+   for a server sweep.
 7. **Error isolation.** An exception on one row is logged and the loop continues
    with the others. A failed enqueue is recorded as a failed task so it is
    visible in the UI.

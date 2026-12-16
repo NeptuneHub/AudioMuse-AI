@@ -243,10 +243,12 @@ def _write_matches(db, server_id, result, path_by_id=None):
     return registry.upsert_track_maps(server_id, mapping, conn=db)
 
 
+def normalize_present_ids(present_ids):
+    return {_strip_nul(str(pid)) for pid in present_ids if pid is not None} - {''}
+
+
 def prune_stale_mappings(db, server_id, present_ids):
-    present_set = {_strip_nul(str(pid)) for pid in present_ids if pid is not None}
-    present_set.discard('')
-    present = [(pid,) for pid in present_set]
+    present = [(pid,) for pid in normalize_present_ids(present_ids)]
     if not present:
         logger.warning(
             "Server %s returned no tracks; its mappings are kept, since an empty list is "

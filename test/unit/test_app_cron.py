@@ -470,7 +470,7 @@ def test_plugin_branch_always_runs_against_all_servers(mock_get_db, _matches):
     from app_cron import run_due_cron_jobs
 
     row = _make_cron_row(task_type='plugin.demo.sync')
-    row['options'] = {'server_scope': 'default'}
+    row['options'] = {'server_scope': 'default', 'max_runtime_minutes': 15}
     cur = MagicMock()
     cur.fetchall.return_value = [row]
     cur.fetchone.return_value = None
@@ -493,6 +493,7 @@ def test_plugin_branch_always_runs_against_all_servers(mock_get_db, _matches):
 
     assert queue.called
     kwargs = queue.call_args.kwargs
+    assert 'max_runtime_minutes' not in kwargs
     assert kwargs['args'] == ('audiomuse_plugins.demo.tasks.sync',)
     assert kwargs['kwargs'] == {'server_scope': 'all'}, (
         'the shared cancel check enforces the live claim for every task now; '
@@ -505,7 +506,8 @@ def _task_types_the_page_can_schedule():
     page = (pathlib.Path(__file__).resolve().parents[2] / 'templates' / 'cron.html').read_text(
         encoding='utf-8'
     )
-    return sorted(set(re.findall(r"task_type:'([a-z_]+)'", page)))
+    rows = page.split('const CRON_BUILT_IN_ROWS', 1)[1].split('];', 1)[0]
+    return [task_id.replace('-', '_') for task_id in re.findall(r"\['[^']+', '([a-z-]+)',", rows)]
 
 
 @pytest.mark.parametrize('task_type', _task_types_the_page_can_schedule())
@@ -518,7 +520,7 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
         patch('app_cron.main_task_start_lock'),
         patch('app_cron.get_queue_blocking_task', return_value=None),
         patch('app_cron.clean_up_previous_main_tasks'),
-        patch('app_cron.save_task_status'),
+        patch('app_cron.save_task_status') as save,
         patch('app_cron.taskqueue.enqueue') as enqueue,
         patch('tasks.radio_manager.run_radio_playlists', return_value=summary) as radio,
         patch(
@@ -530,7 +532,9 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
             return_value=summary,
         ) as album,
     ):
-        outcome = _dispatch_cron_row(db, {'task_type': task_type})
+        outcome = _dispatch_cron_row(
+            db, {'task_type': task_type, 'options': {'max_runtime_minutes': 10}},
+        )
         queued = [call[0][0] for call in enqueue.call_args_list]
         ran_inline = radio.called or fingerprint.called or album.called
 
@@ -542,8 +546,10 @@ def test_every_row_the_page_can_save_reaches_a_real_branch(task_type):
     )
     if inline:
         assert ran_inline and not queued
+        assert all('max_runtime_minutes' not in call.kwargs for call in save.call_args_list)
     else:
         assert not ran_inline and len(queued) == 1 and queued[0].startswith('tasks.')
+        assert enqueue.call_args.kwargs['max_runtime_minutes'] == 10
 
 
 class TestTheScheduledPlaylistTasksShareOneScaffold:
@@ -1205,6 +1211,39 @@ def test_a_save_keeps_no_process_memory_of_the_schedule():
     )
 
 
+@pytest.mark.parametrize('minutes', [-1, True, 1.5, '30', 2147483648])
+def test_invalid_runtime_is_rejected_before_saving(minutes):
+    response = _cron_api_client().post('/api/cron', json={
+        'name': 'Analysis', 'task_type': 'analysis', 'cron_expr': '0 2 * * *',
+        'enabled': True, 'options': {'max_runtime_minutes': minutes},
+    })
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize('clean_catalogue', [False, True])
+def test_cleaning_uses_the_configured_catalogue_default_and_refuses_a_live_sweep(monkeypatch, clean_catalogue):
+    import app_cron
+
+    monkeypatch.setattr(config, 'CLEANING_CATALOGUE', clean_catalogue)
+    db = MagicMock()
+    row = {'task_type': 'cleaning', 'options': {'clean_catalogue': not clean_catalogue, 'max_runtime_minutes': 10}}
+    with (
+        patch('app_cron.main_task_start_lock'),
+        patch('app_cron.get_queue_blocking_task', return_value={
+            'task_id': 'sweep-1', 'task_type': 'server_sweep', 'status': config.TASK_STATUS_RUNNING,
+        }) as blocker,
+        patch('app_cron.taskqueue.enqueue') as enqueue,
+    ):
+        assert app_cron._dispatch_cron_row(db, row) == 'blocked'
+        blocker.assert_called_once_with(conn=db, include_server_sweep=True)
+        enqueue.assert_not_called()
+        blocker.return_value = None
+        assert app_cron._dispatch_cron_row(db, row) == 'enqueued'
+        assert enqueue.call_args.args == ('tasks.cleaning.identify_and_clean_orphaned_albums_task',)
+        assert enqueue.call_args.kwargs['args'] == (clean_catalogue,)
+        assert enqueue.call_args.kwargs['max_runtime_minutes'] == 10
+
+
 def _cron_page_script():
     page = (pathlib.Path(__file__).resolve().parents[2] / 'templates' / 'cron.html').read_text(
         encoding='utf-8'
@@ -1216,18 +1255,51 @@ def _js_function_body(script, name):
     return script.split('function %s(' % name, 1)[1].split('\n        }\n', 1)[0]
 
 
+def test_runtime_limit_defaults_to_zero_and_cannot_be_left_blank():
+    page, script = _cron_page_script()
+    assert '0 means no limit. Leave it at 0 unless you have a specific use case' in page
+    assert 'min="0" max="{{ max_runtime_minutes }}" step="1" value="0" required' in page
+    assert 'restoreDefaultRuntime(runtime)' in _js_function_body(script, 'builtInCronPayloads')
+    assert "input.value = '0'" in _js_function_body(script, 'restoreDefaultRuntime')
+    for task_id in ('analysis', 'clustering', 'cleaning'):
+        section = page.split(f'id="{task_id}-cron"', 1)[1].split('<hr', 1)[0]
+        assert '{{ runtime_limit(' in section
+        assert section.index('{{ runtime_limit(') < section.index(f'id="{task_id}-enabled"')
+    for task_id in ('sonic-fingerprint', 'album-of-the-week', 'alchemy-radio'):
+        assert f"runtime_limit('{task_id}')" not in page
+        assert f'id="{task_id}-runtime"' not in page
+
+
+def test_a_zero_or_omitted_runtime_limit_dispatches_with_no_limit():
+    import app_cron
+
+    db = _open_db()
+    with (
+        patch('app_cron.main_task_start_lock'),
+        patch('app_cron.get_queue_blocking_task', return_value=None),
+        patch('app_cron.taskqueue.enqueue') as enqueue,
+    ):
+        app_cron._dispatch_cron_row(db, {'task_type': 'analysis', 'options': {}})
+        app_cron._dispatch_cron_row(db, {'task_type': 'analysis', 'options': {'max_runtime_minutes': 0}})
+
+    assert len(enqueue.call_args_list) == 2
+    assert all('max_runtime_minutes' not in call.kwargs for call in enqueue.call_args_list)
+
+
 def test_the_overlap_warning_covers_every_row_the_save_sends():
     page, script = _cron_page_script()
     assert 'id="cron-overlap-warning"' in page
     assert 'class="status-warning cron-overlap-warning"' in page
     assert 'at your own risk' in script
     handler = script.split("document.getElementById('save-btn').addEventListener('click'", 1)[1]
-    saved_ids = set(re.findall(r"document\.getElementById\('([a-z-]+)-cron'\)\.value", handler))
-    checked_ids = set(re.findall(r"\['[^']+', '([a-z-]+)'\]", script.split('const CRON_BUILT_IN_ROWS', 1)[1].split('];', 1)[0]))
-    assert saved_ids == checked_ids == {
-        'analysis', 'clustering', 'sonic-fingerprint', 'album-of-the-week', 'alchemy-radio',
+    assert 'builtInCronPayloads(rows).map(saveCron)' in handler
+    saves = _js_function_body(script, 'builtInCronPayloads')
+    assert 'CRON_BUILT_IN_ROWS.map' in saves
+    assert set(_task_types_the_page_can_schedule()) == {
+        'analysis', 'clustering', 'cleaning', 'sonic_fingerprint', 'album_of_the_week', 'alchemy_radio',
     }
     rows = _js_function_body(script, 'cronScheduleRows')
+    assert 'CRON_BUILT_IN_ROWS.map' in rows
     assert 'window.pluginCronTasks' in rows and 'fields.enable.checked' in rows
 
 

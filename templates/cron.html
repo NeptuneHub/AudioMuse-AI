@@ -1,5 +1,18 @@
 {% extends "includes/layout.html" %}
 
+{% macro runtime_limit(id) %}
+<div class="cron-runtime">
+    <div class="label-with-tooltip">
+        <label for="{{ id }}-runtime">Runtime limit (minutes)</label>
+        <button type="button" class="info-tooltip" aria-label="About runtime limits" aria-describedby="{{ id }}-runtime-help">
+            <span class="info-icon" aria-hidden="true"></span>
+            <span class="tooltip-text" id="{{ id }}-runtime-help" role="tooltip">0 means no limit. Leave it at 0 unless you have a specific use case for stopping the task after a set time, to avoid interruptions.</span>
+        </button>
+    </div>
+    <input id="{{ id }}-runtime" type="number" min="0" max="{{ max_runtime_minutes }}" step="1" value="0" required aria-describedby="{{ id }}-runtime-help">
+</div>
+{% endmacro %}
+
 {% block headAdditions %}
 <style>
     .cron-enable {
@@ -28,6 +41,19 @@
         flex: 0 0 auto;
         margin-top: 0.1rem;
     }
+    .cron-runtime {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        margin-top: 0.5rem;
+    }
+    .cron-runtime label { margin: 0; }
+    .cron-runtime input[type="number"] {
+        width: 6rem;
+        padding: 0.3rem 0.5rem;
+        font-size: 0.875rem;
+    }
     @media (max-width: 768px) {
         .cron-enable {
             display: inline-flex;
@@ -51,7 +77,7 @@
         <div id="config-header">
             <div class="config-title-group">
                 <h1>AudioMuse-AI - Scheduled Tasks</h1>
-                <p class="subtitle">Configure scheduled Analysis and Clustering runs using cron notation.</p>
+                <p class="subtitle">Schedule tasks using cron notation. Runtime limits apply to batch tasks and start when a task begins running.</p>
             </div>
             <div class="header-controls">
                 <!-- Header controls intentionally empty; the save button is placed under the form. -->
@@ -69,6 +95,7 @@
                 </span>
             </label>
             <input id="analysis-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 2 * * 0-5)">
+            {{ runtime_limit('analysis') }}
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="analysis-enabled" type="checkbox"> Enable</label></div>
 
             <hr style="margin:1rem 0;">
@@ -81,7 +108,21 @@
                 </span>
             </label>
             <input id="clustering-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 2 * * 6)">
+            {{ runtime_limit('clustering') }}
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="clustering-enabled" type="checkbox"> Enable</label></div>
+
+            <hr style="margin:1rem 0;">
+
+            <div class="label-with-tooltip" style="margin-bottom:.5rem;">
+                <label for="cleaning-cron" style="margin:0;">Database Cleaning</label>
+                <button type="button" class="info-tooltip" aria-label="About database cleaning" aria-describedby="cleaning-cron-help">
+                    <span class="info-icon" aria-hidden="true"></span>
+                    <span class="tooltip-text" id="cleaning-cron-help" role="tooltip">Scheduled cleaning also deletes orphaned catalogue tracks when CLEANING_CATALOGUE is enabled in the Setup Wizard. The setting is off by default.</span>
+                </button>
+            </div>
+            <input id="cleaning-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 4 * * 0)" aria-describedby="cleaning-cron-help">
+            {{ runtime_limit('cleaning') }}
+            <div style="margin-top:.5rem;"><label class="cron-enable"><input id="cleaning-enabled" type="checkbox"> Enable</label></div>
 
             <hr style="margin:1rem 0;">
 
@@ -131,7 +172,7 @@
                 <div id="plugin-cron-list"></div>
             </div>
 
-            <p style="margin-top:.5rem;font-size:0.9rem;color:var(--text-muted);">Defaults are disabled. Analysis default: each night (2:00) except Saturday. Clustering default: Saturday at 2:00. Sonic Fingerprint default: Saturday at 1:00. Album of the Week default: Saturday at 0:30. Radio Playlists default: Saturday at 3:00.</p>
+            <p style="margin-top:.5rem;font-size:0.9rem;color:var(--text-muted);">Schedules are disabled by default. A playlist step already in progress may take longer to stop.</p>
 
             <output id="cron-overlap-warning" class="status-warning cron-overlap-warning" aria-live="polite" hidden>
                 <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M1 21h22L12 2 1 21zm12-3h-2v-2h2v2zm0-4h-2v-4h2v4z"/></svg>
@@ -173,11 +214,12 @@
         const CRON_OVERLAP_RISK_TEXT = 'You can save, at your own risk: of the online tasks due in the same minute only one runs and the others are skipped until their next occurrence, and a batch task that finds another batch task running waits and starts automatically after it ends, or is skipped if it is still blocked after {{ cron_retry_max_minutes }} minutes.';
         const CRON_MONTH_DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
         const CRON_BUILT_IN_ROWS = [
-            ['Analysis', 'analysis'],
-            ['Clustering', 'clustering'],
-            ['Sonic Fingerprint', 'sonic-fingerprint'],
-            ['Album of the Week', 'album-of-the-week'],
-            ['Radio Playlists', 'alchemy-radio'],
+            ['Analysis', 'analysis', '0 2 * * 0-5'],
+            ['Clustering', 'clustering', '0 2 * * 6'],
+            ['Database Cleaning', 'cleaning', '0 4 * * 0'],
+            ['Sonic Fingerprint', 'sonic-fingerprint', '0 1 * * 6'],
+            ['Album of the Week', 'album-of-the-week', '30 0 * * 6'],
+            ['Radio Playlists', 'alchemy-radio', '0 3 * * 6'],
         ];
 
         function cronInt(text){
@@ -306,8 +348,56 @@
             box.hidden = !message;
         }
 
-        document.getElementById('main-content-inner').addEventListener('input', updateOverlapWarning);
-        document.getElementById('main-content-inner').addEventListener('change', updateOverlapWarning);
+        const cronForm = document.getElementById('main-content-inner');
+        cronForm.addEventListener('input', updateOverlapWarning);
+        cronForm.addEventListener('change', updateOverlapWarning);
+        cronForm.addEventListener('focusout', event => {
+            if(event.target.matches('.cron-runtime input')){
+                restoreDefaultRuntime(event.target);
+            }
+        });
+
+        function restoreDefaultRuntime(input){
+            if(input.value === '' && !input.validity.badInput){
+                input.value = '0';
+            }
+        }
+
+        function loadBuiltInTasks(rows){
+            for(const [, id, defaultExpr] of CRON_BUILT_IN_ROWS){
+                const row = rows.find(r => r.task_type === id.replaceAll('-', '_'));
+                document.getElementById(id + '-cron').value = row ? row.cron_expr : defaultExpr;
+                document.getElementById(id + '-enabled').checked = !!row?.enabled;
+                const runtime = document.getElementById(id + '-runtime');
+                if(runtime){
+                    runtime.value = row?.options?.max_runtime_minutes ?? 0;
+                }
+            }
+        }
+
+        function builtInCronPayloads(rows){
+            return CRON_BUILT_IN_ROWS.map(([name, id]) => {
+                const taskType = id.replaceAll('-', '_');
+                const row = rows.find(r => r.task_type === taskType);
+                const enabled = document.getElementById(id + '-enabled').checked;
+                const runtime = document.getElementById(id + '-runtime');
+                const options = {...row?.options};
+                if(runtime){
+                    restoreDefaultRuntime(runtime);
+                    if(!runtime.checkValidity()){
+                        throw new Error('Enter a valid runtime limit in minutes for ' + name + '. Use 0 for no limit.');
+                    }
+                    options.max_runtime_minutes = Number(runtime.value);
+                } else {
+                    delete options.max_runtime_minutes;
+                }
+                return {
+                    id: row?.id, name, task_type: taskType,
+                    cron_expr: document.getElementById(id + '-cron').value,
+                    enabled, options,
+                };
+            });
+        }
 
         document.addEventListener('DOMContentLoaded', load);
         async function load(){
@@ -326,22 +416,7 @@
                 // cache rows to avoid refetching on save
                 window.cronRows = rows;
                 showRetryStatus(rows);
-                // find entries
-                const a = rows.find(r=>r.task_type==='analysis');
-                const c = rows.find(r=>r.task_type==='clustering');
-                const s = rows.find(r=>r.task_type==='sonic_fingerprint');
-                const w = rows.find(r=>r.task_type==='album_of_the_week');
-                const radio = rows.find(r=>r.task_type==='alchemy_radio');
-                if(a){ document.getElementById('analysis-cron').value = a.cron_expr; document.getElementById('analysis-enabled').checked = a.enabled }
-                else { document.getElementById('analysis-cron').value = '0 2 * * 0-5'; document.getElementById('analysis-enabled').checked = false }
-                if(c){ document.getElementById('clustering-cron').value = c.cron_expr; document.getElementById('clustering-enabled').checked = c.enabled }
-                else { document.getElementById('clustering-cron').value = '0 2 * * 6'; document.getElementById('clustering-enabled').checked = false }
-                if(s){ document.getElementById('sonic-fingerprint-cron').value = s.cron_expr; document.getElementById('sonic-fingerprint-enabled').checked = s.enabled }
-                else { document.getElementById('sonic-fingerprint-cron').value = '0 1 * * 6'; document.getElementById('sonic-fingerprint-enabled').checked = false }
-                if(w){ document.getElementById('album-of-the-week-cron').value = w.cron_expr; document.getElementById('album-of-the-week-enabled').checked = w.enabled }
-                else { document.getElementById('album-of-the-week-cron').value = '30 0 * * 6'; document.getElementById('album-of-the-week-enabled').checked = false }
-                if(radio){ document.getElementById('alchemy-radio-cron').value = radio.cron_expr; document.getElementById('alchemy-radio-enabled').checked = radio.enabled }
-                else { document.getElementById('alchemy-radio-cron').value = '0 3 * * 6'; document.getElementById('alchemy-radio-enabled').checked = false }
+                loadBuiltInTasks(rows);
                 await loadPluginTasks(rows);
                 updateOverlapWarning();
                 saveBtn.disabled = false;
@@ -414,25 +489,9 @@
             if (saveBtn.disabled) return; // prevent double-click
             saveBtn.disabled = true;
             updateOverlapWarning();
-            const aexpr = document.getElementById('analysis-cron').value;
-            const aen = document.getElementById('analysis-enabled').checked;
-            const cexpr = document.getElementById('clustering-cron').value;
-            const cen = document.getElementById('clustering-enabled').checked;
 
             // Use cached rows if available to avoid an extra GET
             const rows = window.cronRows || [];
-            const an = rows.find(r=>r.task_type==='analysis');
-            const cn = rows.find(r=>r.task_type==='clustering');
-            const sn = rows.find(r=>r.task_type==='sonic_fingerprint');
-            const wn = rows.find(r=>r.task_type==='album_of_the_week');
-            const rn = rows.find(r=>r.task_type==='alchemy_radio');
-
-            const sexpr = document.getElementById('sonic-fingerprint-cron').value;
-            const sen = document.getElementById('sonic-fingerprint-enabled').checked;
-            const wexpr = document.getElementById('album-of-the-week-cron').value;
-            const wen = document.getElementById('album-of-the-week-enabled').checked;
-            const rexpr = document.getElementById('alchemy-radio-cron').value;
-            const ren = document.getElementById('alchemy-radio-enabled').checked;
 
             try{
                 for (const t of (window.pluginCronTasks || [])) {
@@ -447,27 +506,17 @@
                 }
                 // Await every save before reloading so a stale cache can't trigger
                 // a duplicate INSERT on the next save (issue #719).
-                const saves = [
-                    saveCron(an ? {id:an.id, name:'Analysis', task_type:'analysis', cron_expr:aexpr, enabled:aen}
-                                : {name:'Analysis', task_type:'analysis', cron_expr:aexpr, enabled:aen}),
-                    saveCron(cn ? {id:cn.id, name:'Clustering', task_type:'clustering', cron_expr:cexpr, enabled:cen}
-                                : {name:'Clustering', task_type:'clustering', cron_expr:cexpr, enabled:cen}),
-                    saveCron(sn ? {id:sn.id, name:'Sonic Fingerprint', task_type:'sonic_fingerprint', cron_expr:sexpr, enabled:sen}
-                                : {name:'Sonic Fingerprint', task_type:'sonic_fingerprint', cron_expr:sexpr, enabled:sen}),
-                    saveCron(wn ? {id:wn.id, name:'Album of the Week', task_type:'album_of_the_week', cron_expr:wexpr, enabled:wen}
-                                : {name:'Album of the Week', task_type:'album_of_the_week', cron_expr:wexpr, enabled:wen}),
-                    saveCron(rn ? {id:rn.id, name:'Radio Playlists', task_type:'alchemy_radio', cron_expr:rexpr, enabled:ren}
-                                : {name:'Radio Playlists', task_type:'alchemy_radio', cron_expr:rexpr, enabled:ren}),
-                ];
+                const saves = builtInCronPayloads(rows).map(saveCron);
                 for (const t of (window.pluginCronTasks || [])) {
                     const fields = (window.pluginCronFields || new Map()).get(t.task_type);
                     if(!fields) continue;
                     const expr = fields.input.value.trim();
                     const existing = rows.find(r=>r.task_type===t.task_type);
                     if(!expr && !existing) continue;
-                    saves.push(saveCron(existing
-                        ? {id:existing.id, name:t.task_type, task_type:t.task_type, cron_expr:expr, enabled:fields.enable.checked}
-                        : {name:t.task_type, task_type:t.task_type, cron_expr:expr, enabled:fields.enable.checked}));
+                    saves.push(saveCron({
+                        id: existing?.id, name: t.task_type, task_type: t.task_type,
+                        cron_expr: expr, enabled: fields.enable.checked, options: existing?.options || {},
+                    }));
                 }
                 const results = await Promise.all(saves);
                 const failed = results.find(r=>!r.ok);
