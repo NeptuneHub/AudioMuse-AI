@@ -1903,61 +1903,63 @@ class TestDispatcherAutomaticPlaylistDeletion:
         assert 'nav2' in deleted_ids
 
 
-class TestLyrionAlbumFolderFilter:
+class TestLyrionFolderSelection:
+    IN = 'file:///music/Artist%20A/Album%20X/01.flac'
+    OUT = 'file:///music/Other/02.flac'
+
     @staticmethod
-    def _album(monkeypatch, urls):
+    def _server(monkeypatch, urls, selection):
         from tasks.mediaserver import lyrion
 
-        calls = []
+        tracks = [{'id': n, 'title': f'Track {n}', 'album_id': 7, 'url': url} for n, url in enumerate(urls, 1)]
 
         def jsonrpc(method, params, **kwargs):
-            calls.append((method, params))
             if method == 'albums':
-                return {'albums_loop': [{'id': 7, 'album': 'Album X'}]}
-            return {'titles_loop': [{'id': n, 'url': url} for n, url in enumerate(urls, 1)]}
+                return {'albums_loop': [{'id': 7, 'album': 'Album X'}], 'count': 1}
+            return {'titles_loop': tracks}
 
         monkeypatch.setattr(lyrion, '_jsonrpc_request', jsonrpc)
-        return lyrion, calls
+        monkeypatch.setattr(lyrion.config, 'MUSIC_LIBRARIES', selection)
+        return lyrion
 
-    @pytest.mark.parametrize(('url', 'target'), [
-        ('file:///music/Artist%20A/Album%20X/01.flac', 'artist a'),
-        ('file:///music/Artist%20A/Album%20X/01.flac', '/music/artist a/album x'),
-        ('file:///music/Band%20%26%20Co%20(Live)%2C%20Vol%201/01.flac', 'band & co (live), vol 1'),
-        ('file:///music/Folder%20%2342%3F/01.flac', 'folder #42?'),
-        ('file:///music/Caf%C3%A9%20Mix/01.flac', 'caf\u00e9 mix'),
-        ('file:///music/CAF%C3%89%20MIX/01.flac', 'caf\u00e9 mix'),
-        ('file:///C:/Music/Artist%20A/01.flac', 'c:/music/artist a'),
-        ('file:///music/Artist%20A/01.flac', 'file:///music/artist a'),
-        ('file://nas/share/Artist%20A/01.flac', '//nas/share/artist a'),
+    @staticmethod
+    def _analysed_and_kept(lyrion):
+        albums = lyrion.get_recent_albums(0)
+        analysed = [t['url'] for t in lyrion.get_tracks_from_album(7)] if albums else []
+        kept = [s['url'] for s in lyrion.get_all_songs()]
+        return analysed, kept
+
+    @pytest.mark.parametrize(('urls', 'selection', 'expected'), [
+        ([IN, OUT], 'Artist A', [IN]),
+        ([IN, OUT], 'file:///music/Artist%20A', [IN]),
+        ([IN, OUT], '/music/Artist A/Album X', [IN]),
+        ([IN, OUT], 'artist%20a', [IN]),
+        ([IN, OUT], 'Other', [OUT]),
+        ([IN, OUT], 'Artist', []),
+        (['file:///music/Band%20%26%20Co%2C%20Vol%201/01.flac'], 'file:///music/Band%20%26%20Co%2C%20Vol%201',
+         ['file:///music/Band%20%26%20Co%2C%20Vol%201/01.flac']),
+        (['file:///music/Caf%C3%A9%20Mix/01.flac'], 'Caf\u00e9 Mix', ['file:///music/Caf%C3%A9%20Mix/01.flac']),
+        (['file:///C:/Music/Caf%E9%20Mix/01.flac'], 'file:///C:/Music/Caf%E9%20Mix', ['file:///C:/Music/Caf%E9%20Mix/01.flac']),
+        (['spotify://track:0000000000000000000000', IN], 'Artist A', [IN]),
     ])
-    def test_folder_names_with_escaped_characters_match(self, monkeypatch, url, target):
-        lyrion, _ = self._album(monkeypatch, [url])
-        assert lyrion._album_has_tracks_in_target_path(7, {target}) is True
-        song = {'url': url, 'FilePath': lyrion._decode_lyrion_url(url)}
-        assert lyrion._song_in_target_paths(song, {target}) is True
+    def test_analysis_and_cleaning_pick_the_same_tracks(self, monkeypatch, urls, selection, expected):
+        lyrion = self._server(monkeypatch, urls, selection)
+        assert self._analysed_and_kept(lyrion) == (expected, expected)
 
-    @pytest.mark.parametrize('target', [
-        'artist%20a', '_sacd/artist', 'file:///music/_sacd/artist%20a', 'music', '/music/_sacd',
-    ])
-    def test_legacy_values_keep_matching(self, monkeypatch, target):
-        lyrion, _ = self._album(monkeypatch, ['file:///music/_SACD/Artist%20A/01.flac'])
-        assert lyrion._album_has_tracks_in_target_path(7, {target}) is True
+    def test_album_whose_first_tracks_are_elsewhere_is_found(self, monkeypatch):
+        others = [f'file:///music/Other/{n:02d}.flac' for n in range(30)]
+        lyrion = self._server(monkeypatch, others + [self.IN], 'Artist A')
+        assert self._analysed_and_kept(lyrion) == ([self.IN], [self.IN])
 
-    def test_unrelated_folder_does_not_match(self, monkeypatch):
-        lyrion, _ = self._album(monkeypatch, ['file:///music/Other/01.flac'])
-        assert lyrion._album_has_tracks_in_target_path(7, {'artist a'}) is False
-
-    def test_remote_plugin_tracks_do_not_break_the_scan(self, monkeypatch):
-        remote = ['spotify://track:0000000000000000000000', 'qobuz://12345.flac', 'deezer://67890.mp3', 'tidal://13579.flc']
-        lyrion, _ = self._album(monkeypatch, remote)
-        assert lyrion._album_has_tracks_in_target_path(7, {'artist a'}) is False
-        lyrion, _ = self._album(monkeypatch, remote + ['file:///music/Artist%20A/01.flac'])
-        assert lyrion._album_has_tracks_in_target_path(7, {'artist a'}) is True
-
-    def test_wizard_folder_with_a_space_finds_the_album(self, monkeypatch):
-        lyrion, _ = self._album(monkeypatch, ['file:///media/Library/Artist%20A/Album%20X/01.flac'])
-        monkeypatch.setattr(lyrion.config, 'MUSIC_LIBRARIES', 'Artist A')
+    def test_no_selection_keeps_every_track(self, monkeypatch):
+        lyrion = self._server(monkeypatch, [self.IN, self.OUT], '')
         assert lyrion.get_recent_albums(0) == [{'Id': 7, 'Name': 'Album X'}]
+        assert self._analysed_and_kept(lyrion) == ([self.IN, self.OUT], [self.IN, self.OUT])
+
+    def test_another_server_gets_the_whole_album(self, monkeypatch):
+        lyrion = self._server(monkeypatch, [self.IN, self.OUT], 'Artist A')
+        tracks = lyrion.get_tracks_from_album(7, user_creds={'url': 'http://other-lms:9000'})
+        assert [t['url'] for t in tracks] == [self.IN, self.OUT]
 
 
 class TestLyrionJsonRpcRequest:
@@ -2794,6 +2796,7 @@ class TestLyrionListLibraries:
         ]
         args, kwargs = mock_rpc.call_args
         assert args[0] == 'musicfolder'
+        assert args[1] == [0, 999999, 'tags:u']
         assert kwargs.get('user_creds') is None
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')
@@ -2816,13 +2819,13 @@ class TestLyrionListLibraries:
         ]
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')
-    def test_prefers_path_over_name_when_available(self, mock_rpc):
+    def test_shows_the_name_and_saves_the_lyrion_path(self, mock_rpc):
         from tasks.mediaserver.lyrion import list_libraries
 
         mock_rpc.return_value = {
             'folder_loop': [
                 {'id': 10, 'name': 'Music', 'path': '/srv/music'},
-                {'id': 11, 'name': 'Spoken', 'url': '/srv/audiobooks'},
+                {'id': 11, 'filename': 'My Music', 'url': 'file:///srv/My%20Music', 'type': 'folder'},
                 {'id': 12, 'name': 'NoPath'},
             ]
         }
@@ -2830,8 +2833,8 @@ class TestLyrionListLibraries:
         result = list_libraries()
 
         assert result == [
-            {'id': '10', 'name': '/srv/music'},
-            {'id': '11', 'name': '/srv/audiobooks'},
+            {'id': '10', 'name': 'Music', 'value': '/srv/music'},
+            {'id': '11', 'name': 'My Music', 'value': 'file:///srv/My%20Music'},
             {'id': '12', 'name': 'NoPath'},
         ]
 

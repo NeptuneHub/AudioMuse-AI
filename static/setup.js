@@ -1193,7 +1193,8 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
         var anyMatch = false;
         for (var j = 0; j < libraries.length; j++) {
             var libName = libraries[j] && libraries[j].name ? String(libraries[j].name).toLowerCase() : '';
-            if (libName && selectedLower[libName]) { anyMatch = true; break; }
+            var libValue = libraries[j] && libraries[j].value ? String(libraries[j].value).toLowerCase() : '';
+            if ((libName && selectedLower[libName]) || (libValue && selectedLower[libValue])) { anyMatch = true; break; }
         }
         if (!anyMatch) noRestriction = true;
     }
@@ -1222,6 +1223,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     libraries.forEach(function(lib) {
         var name = lib && lib.name ? String(lib.name) : '';
         if (!name) return;
+        var value = lib.value && !selectedLower[name.toLowerCase()] ? String(lib.value) : name;
         var row = document.createElement('label');
         row.style.display = 'flex';
         row.style.alignItems = 'center';
@@ -1229,11 +1231,11 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
         row.style.fontWeight = '400';
         var cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.dataset.libraryName = name;
+        cb.dataset.libraryName = value;
         // When "No restriction" is on, individual rows are visually checked
         // but disabled (the user shouldn't be picking from a list that is
         // already overridden). When off, honor the saved selection.
-        cb.checked = noRestriction ? false : !!selectedLower[name.toLowerCase()];
+        cb.checked = noRestriction ? false : !!selectedLower[value.toLowerCase()];
         // Override `.field-row input { width: 100% }` from setup.html - that
         // global rule would stretch each checkbox across the row and push
         // the label text to the far right.

@@ -277,7 +277,8 @@
         boxes.appendChild(row('No restriction (use all libraries)', { 'data-lib-all': '1' }, selected.length === 0));
         libraries.forEach(function (lib) {
             var name = lib.name || lib;
-            boxes.appendChild(row(name, { 'data-lib-name': name }, selected.indexOf(String(name).toLowerCase()) !== -1));
+            var value = lib.value && selected.indexOf(String(name).toLowerCase()) === -1 ? lib.value : name;
+            boxes.appendChild(row(name, { 'data-lib-name': value }, selected.indexOf(String(value).toLowerCase()) !== -1));
         });
         boxes.style.display = 'flex';
         syncLibraryBoxesToInput();
