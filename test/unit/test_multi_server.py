@@ -3045,6 +3045,87 @@ class TestLyrionFolderFilterIsAnchored:
         assert lyrion._song_in_target_paths(song, {'/music/myfolder'}) is True
 
 
+class TestLyrionPercentEncodedFolderFilter:
+    ENCODED_TRACK_URL = (
+        'file:///media/Fonoteca/_SACD/Jaco%20Pastorius/'
+        'Jaco%20Pastorius%20-%20Truth%2C%20Liberty%20%26%20Soul%20(SACD)/07-Bluesette.dsf'
+    )
+
+    def _album_track_response(self, url):
+        return {'titles_loop': [{'id': 193579, 'url': url}]}
+
+    def test_album_matches_target_with_spaces(self, monkeypatch):
+        from tasks.mediaserver import lyrion
+
+        monkeypatch.setattr(
+            lyrion,
+            '_jsonrpc_request',
+            lambda *args, **kwargs: self._album_track_response(self.ENCODED_TRACK_URL),
+        )
+        assert lyrion._album_has_tracks_in_target_path(193579, {'jaco pastorius'}) is True
+
+    def test_album_matches_full_folder_path_target_with_spaces(self, monkeypatch):
+        from tasks.mediaserver import lyrion
+
+        monkeypatch.setattr(
+            lyrion,
+            '_jsonrpc_request',
+            lambda *args, **kwargs: self._album_track_response(self.ENCODED_TRACK_URL),
+        )
+        target_paths = {'/media/fonoteca/_sacd/jaco pastorius'}
+        assert lyrion._album_has_tracks_in_target_path(193579, target_paths) is True
+
+    def test_album_does_not_match_another_artist_with_spaces(self, monkeypatch):
+        from tasks.mediaserver import lyrion
+
+        monkeypatch.setattr(
+            lyrion,
+            '_jsonrpc_request',
+            lambda *args, **kwargs: self._album_track_response(self.ENCODED_TRACK_URL),
+        )
+        assert lyrion._album_has_tracks_in_target_path(193579, {'miles davis'}) is False
+
+    def test_album_with_space_free_path_still_matches(self, monkeypatch):
+        from tasks.mediaserver import lyrion
+
+        url = 'file:///media/Fonoteca/Rock/Artist/Album/01.flac'
+        monkeypatch.setattr(
+            lyrion,
+            '_jsonrpc_request',
+            lambda *args, **kwargs: self._album_track_response(url),
+        )
+        assert lyrion._album_has_tracks_in_target_path(1, {'rock'}) is True
+        assert lyrion._album_has_tracks_in_target_path(1, {'/media/fonoteca/rock'}) is True
+
+    def test_path_is_under_decodes_percent_encoded_track_path(self):
+        from tasks.mediaserver import lyrion
+
+        track_path = 'file:///media/fonoteca/_sacd/jaco%20pastorius/07-bluesette.dsf'
+        assert lyrion._path_is_under(track_path, '/media/fonoteca/_sacd/jaco pastorius') is True
+        assert lyrion._path_is_under(track_path, 'jaco pastorius') is True
+        assert lyrion._path_is_under(track_path, '/media/fonoteca/_sacd/miles davis') is False
+
+    def test_song_in_target_paths_decodes_raw_url_field(self):
+        from tasks.mediaserver import lyrion
+
+        song = {'url': self.ENCODED_TRACK_URL, 'FilePath': ''}
+        assert lyrion._song_in_target_paths(song, {'jaco pastorius'}) is True
+        assert lyrion._song_in_target_paths(
+            song, {'/media/fonoteca/_sacd/jaco pastorius'}
+        ) is True
+        assert lyrion._song_in_target_paths(song, {'miles davis'}) is False
+
+    def test_target_paths_decode_percent_encoded_library_names(self, monkeypatch):
+        from tasks.mediaserver import lyrion
+
+        monkeypatch.setattr(
+            lyrion.config, 'MUSIC_LIBRARIES', '/media/Fonoteca/_SACD/Jaco%20Pastorius'
+        )
+        assert lyrion._get_target_paths_for_filtering() == {
+            '/media/fonoteca/_sacd/jaco pastorius'
+        }
+
+
 class TestServerParamCoercion:
     def test_int_server_id_reaches_the_registry_as_text_then_a_clean_400(self, monkeypatch):
         from flask import Flask

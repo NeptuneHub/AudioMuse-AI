@@ -178,7 +178,8 @@ def _get_target_paths_for_filtering():
         logger.info("DEBUG: MUSIC_LIBRARIES is empty, no path filtering")
         return None
 
-    target_paths = {path.strip().lower() for path in folder_names_str.split(',') if path.strip()}
+    target_paths = {unquote(path).strip().lower() for path in folder_names_str.split(',')}
+    target_paths.discard('')
     logger.info(f"DEBUG: Target paths for filtering: {list(target_paths)}")
     return target_paths
 
@@ -463,7 +464,8 @@ def _album_has_tracks_in_target_path(album_id, target_paths):
             for track in tracks[:8]:
                 for field in path_fields:
                     if field in track and track[field]:
-                        track_path = str(track[field]).lower()
+                        # Lyrion reports percent-encoded URLs; decode before matching folder names.
+                        track_path = unquote(str(track[field])).lower()
 
                         for target_path in target_paths:
                             if target_path in track_path:
@@ -587,11 +589,12 @@ def _path_is_under(track_path, target_path):
 
     Anchored on whole path components: a bare substring test would put
     '/music/Artist A Rock Anthology/x.flac' inside a folder configured as 'Rock'.
+    ``track_path`` is percent-decoded first, because Lyrion reports encoded URLs.
     """
     target = target_path.strip('/')
     if not target:
         return False
-    normalized = track_path.replace('\\', '/')
+    normalized = unquote(track_path).replace('\\', '/')
     return (
         normalized.startswith(target + '/')
         or normalized.startswith('/' + target + '/')
