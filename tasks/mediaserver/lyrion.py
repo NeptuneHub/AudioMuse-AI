@@ -463,7 +463,8 @@ def _album_has_tracks_in_target_path(album_id, target_paths):
             for track in tracks[:8]:
                 for field in path_fields:
                     if field in track and track[field]:
-                        track_path = str(track[field]).lower()
+                        raw_path = str(track[field])
+                        track_path = (raw_path + '\n' + unquote(raw_path)).lower()
 
                         for target_path in target_paths:
                             if target_path in track_path:
@@ -605,8 +606,9 @@ def _song_in_target_paths(song, target_paths):
         if not value:
             continue
         track_path = str(value).lower()
+        decoded_path = unquote(str(value)).lower()
         for target_path in target_paths:
-            if _path_is_under(track_path, target_path):
+            if _path_is_under(track_path, target_path) or _path_is_under(decoded_path, target_path):
                 return True
     return False
 

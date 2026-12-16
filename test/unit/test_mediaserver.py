@@ -1903,6 +1903,63 @@ class TestDispatcherAutomaticPlaylistDeletion:
         assert 'nav2' in deleted_ids
 
 
+class TestLyrionAlbumFolderFilter:
+    @staticmethod
+    def _album(monkeypatch, urls):
+        from tasks.mediaserver import lyrion
+
+        calls = []
+
+        def jsonrpc(method, params, **kwargs):
+            calls.append((method, params))
+            if method == 'albums':
+                return {'albums_loop': [{'id': 7, 'album': 'Album X'}]}
+            return {'titles_loop': [{'id': n, 'url': url} for n, url in enumerate(urls, 1)]}
+
+        monkeypatch.setattr(lyrion, '_jsonrpc_request', jsonrpc)
+        return lyrion, calls
+
+    @pytest.mark.parametrize(('url', 'target'), [
+        ('file:///music/Artist%20A/Album%20X/01.flac', 'artist a'),
+        ('file:///music/Artist%20A/Album%20X/01.flac', '/music/artist a/album x'),
+        ('file:///music/Band%20%26%20Co%20(Live)%2C%20Vol%201/01.flac', 'band & co (live), vol 1'),
+        ('file:///music/Folder%20%2342%3F/01.flac', 'folder #42?'),
+        ('file:///music/Caf%C3%A9%20Mix/01.flac', 'caf\u00e9 mix'),
+        ('file:///music/CAF%C3%89%20MIX/01.flac', 'caf\u00e9 mix'),
+        ('file:///C:/Music/Artist%20A/01.flac', 'c:/music/artist a'),
+        ('file:///music/Artist%20A/01.flac', 'file:///music/artist a'),
+        ('file://nas/share/Artist%20A/01.flac', '//nas/share/artist a'),
+    ])
+    def test_folder_names_with_escaped_characters_match(self, monkeypatch, url, target):
+        lyrion, _ = self._album(monkeypatch, [url])
+        assert lyrion._album_has_tracks_in_target_path(7, {target}) is True
+        song = {'url': url, 'FilePath': lyrion._decode_lyrion_url(url)}
+        assert lyrion._song_in_target_paths(song, {target}) is True
+
+    @pytest.mark.parametrize('target', [
+        'artist%20a', '_sacd/artist', 'file:///music/_sacd/artist%20a', 'music', '/music/_sacd',
+    ])
+    def test_legacy_values_keep_matching(self, monkeypatch, target):
+        lyrion, _ = self._album(monkeypatch, ['file:///music/_SACD/Artist%20A/01.flac'])
+        assert lyrion._album_has_tracks_in_target_path(7, {target}) is True
+
+    def test_unrelated_folder_does_not_match(self, monkeypatch):
+        lyrion, _ = self._album(monkeypatch, ['file:///music/Other/01.flac'])
+        assert lyrion._album_has_tracks_in_target_path(7, {'artist a'}) is False
+
+    def test_remote_plugin_tracks_do_not_break_the_scan(self, monkeypatch):
+        remote = ['spotify://track:0000000000000000000000', 'qobuz://12345.flac', 'deezer://67890.mp3', 'tidal://13579.flc']
+        lyrion, _ = self._album(monkeypatch, remote)
+        assert lyrion._album_has_tracks_in_target_path(7, {'artist a'}) is False
+        lyrion, _ = self._album(monkeypatch, remote + ['file:///music/Artist%20A/01.flac'])
+        assert lyrion._album_has_tracks_in_target_path(7, {'artist a'}) is True
+
+    def test_wizard_folder_with_a_space_finds_the_album(self, monkeypatch):
+        lyrion, _ = self._album(monkeypatch, ['file:///media/Library/Artist%20A/Album%20X/01.flac'])
+        monkeypatch.setattr(lyrion.config, 'MUSIC_LIBRARIES', 'Artist A')
+        assert lyrion.get_recent_albums(0) == [{'Id': 7, 'Name': 'Album X'}]
+
+
 class TestLyrionJsonRpcRequest:
     @patch('tasks.mediaserver.lyrion.requests.Session')
     @patch('tasks.mediaserver.lyrion.config')
