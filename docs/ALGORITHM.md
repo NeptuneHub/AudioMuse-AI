@@ -2258,7 +2258,8 @@ or removed.
   holding songs is skipped. Its mappings protect those songs from orphan cleanup.
 
 Both manual and scheduled cleaning cover every configured server. Scheduled
-cleaning runs with orphan deletion disabled.
+cleaning runs with orphan deletion disabled unless the schedule's
+**Also delete orphans from the catalogue** checkbox is ticked.
 
 ### 15.2. Technical Analysis (Algorithm-Level)
 
@@ -2326,8 +2327,9 @@ Scheduled Tasks run the long jobs automatically.
 3. The user enters an expression, for example `0 2 * * 0-5` for weeknights at 2
    am, enables it and saves. An expression that could never fire is rejected
    before it is stored as enabled.
-4. Scheduled cleaning uses the same process as manual cleaning with the
-   **Also delete orphans from the catalogue** checkbox off.
+4. Scheduled cleaning uses the same process as manual cleaning. The schedule has
+   its own **Also delete orphans from the catalogue** checkbox, off by default
+   and saved with the row.
 5. Batch schedules (analysis, clustering, database cleaning) can have a runtime
    limit in minutes. A limit of 0 gives the task unlimited time. The limit starts
    when the task first runs and stays in effect across worker retries. Queue

@@ -1220,7 +1220,16 @@ def test_invalid_runtime_is_rejected_before_saving(minutes):
     assert response.status_code == 400
 
 
-def test_cleaning_uses_the_manual_job_with_catalogue_deletion_disabled_and_refuses_a_live_sweep():
+@pytest.mark.parametrize('value', ['true', 1, 0, None])
+def test_invalid_catalogue_option_is_rejected_before_saving(value):
+    response = _cron_api_client().post('/api/cron', json={
+        'name': 'Database Cleaning', 'task_type': 'cleaning', 'cron_expr': '0 4 * * 0',
+        'enabled': True, 'options': {'clean_catalogue': value},
+    })
+    assert response.status_code == 400
+
+
+def test_cleaning_uses_the_manual_job_with_its_saved_catalogue_option_and_refuses_a_live_sweep():
     import app_cron
 
     db = MagicMock()
@@ -1238,8 +1247,53 @@ def test_cleaning_uses_the_manual_job_with_catalogue_deletion_disabled_and_refus
         blocker.return_value = None
         assert app_cron._dispatch_cron_row(db, row) == 'enqueued'
         assert enqueue.call_args.args == ('tasks.cleaning.identify_and_clean_orphaned_albums_task',)
-        assert enqueue.call_args.kwargs['args'] == (False,)
+        assert enqueue.call_args.kwargs['args'] == (True,)
         assert enqueue.call_args.kwargs['max_runtime_minutes'] == 10
+
+
+@pytest.mark.parametrize('options, expected', [
+    ({'clean_catalogue': True}, True),
+    ({'clean_catalogue': False}, False),
+    ({}, False),
+    ({'max_runtime_minutes': 5}, False),
+    ({'clean_catalogue': 'true'}, False),
+    ({'clean_catalogue': 1}, False),
+])
+def test_cleaning_dispatch_passes_the_rows_catalogue_option_and_defaults_to_off(options, expected):
+    import app_cron
+
+    with (
+        patch('app_cron.main_task_start_lock'),
+        patch('app_cron.get_queue_blocking_task', return_value=None),
+        patch('app_cron.taskqueue.enqueue') as enqueue,
+    ):
+        assert app_cron._dispatch_cron_row(MagicMock(), {'task_type': 'cleaning', 'options': options}) == 'enqueued'
+    assert enqueue.call_args.kwargs['args'] == (expected,)
+
+
+def test_cleaning_dispatch_without_an_options_object_defaults_to_off():
+    import app_cron
+
+    with (
+        patch('app_cron.main_task_start_lock'),
+        patch('app_cron.get_queue_blocking_task', return_value=None),
+        patch('app_cron.taskqueue.enqueue') as enqueue,
+    ):
+        app_cron._dispatch_cron_row(MagicMock(), {'task_type': 'cleaning', 'options': None})
+    assert enqueue.call_args.kwargs['args'] == (False,)
+
+
+def test_the_catalogue_option_is_ignored_for_other_task_types():
+    import app_cron
+
+    with (
+        patch('app_cron.main_task_start_lock'),
+        patch('app_cron.get_queue_blocking_task', return_value=None),
+        patch('app_cron.taskqueue.enqueue') as enqueue,
+    ):
+        app_cron._dispatch_cron_row(MagicMock(), {'task_type': 'analysis', 'options': {'clean_catalogue': True}})
+    assert enqueue.call_args.args == ('tasks.analysis.run_analysis_task',)
+    assert enqueue.call_args.kwargs['args'] == (0, config.TOP_N_MOODS)
 
 
 def _cron_page_script():
@@ -1251,6 +1305,17 @@ def _cron_page_script():
 
 def _js_function_body(script, name):
     return script.split('function %s(' % name, 1)[1].split('\n        }\n', 1)[0]
+
+
+def test_cleaning_card_has_a_catalogue_checkbox_saved_with_the_row():
+    page, script = _cron_page_script()
+    section = page.split('id="cleaning-cron"', 1)[1].split('<hr', 1)[0]
+    assert 'id="cleaning-catalogue" type="checkbox"' in section
+    assert 'checked' not in section.split('id="cleaning-catalogue"', 1)[1].split('>', 1)[0]
+    assert 'Also delete orphans from the catalogue' in section
+    assert 'id="analysis-catalogue"' not in page
+    assert "row?.options?.clean_catalogue === true" in _js_function_body(script, 'loadBuiltInTasks')
+    assert 'options.clean_catalogue = catalogue.checked' in _js_function_body(script, 'builtInCronPayloads')
 
 
 def test_runtime_limit_defaults_to_zero_and_cannot_be_left_blank():

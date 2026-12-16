@@ -117,11 +117,20 @@
                 <label for="cleaning-cron" style="margin:0;">Database Cleaning</label>
                 <button type="button" class="info-tooltip" aria-label="About database cleaning" aria-describedby="cleaning-cron-help">
                     <span class="info-icon" aria-hidden="true"></span>
-                    <span class="tooltip-text" id="cleaning-cron-help" role="tooltip">Run Database Cleaning with the option to delete orphaned catalogue tracks switched off.</span>
+                    <span class="tooltip-text" id="cleaning-cron-help" role="tooltip">Run Database Cleaning on this schedule. Orphaned catalogue tracks are only deleted if you tick the option below.</span>
                 </button>
             </div>
             <input id="cleaning-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 4 * * 0)" aria-describedby="cleaning-cron-help">
             {{ runtime_limit('cleaning') }}
+            <div style="margin-top:.5rem;">
+                <label class="cron-enable" for="cleaning-catalogue">
+                    <input id="cleaning-catalogue" type="checkbox" aria-describedby="cleaning-catalogue-help"> Also delete orphans from the catalogue
+                </label>
+                <button type="button" class="info-tooltip" aria-label="About deleting orphans from the catalogue" aria-describedby="cleaning-catalogue-help">
+                    <span class="info-icon" aria-hidden="true"></span>
+                    <span class="tooltip-text" id="cleaning-catalogue-help" role="tooltip">When ON, tracks that are on NO music server (orphans) are DELETED from the centralized catalogue, along with their analysis - it is re-created for free if the files ever return. When OFF (default), scheduled cleaning only unbinds each server's stale mappings and leaves the catalogue untouched.</span>
+                </button>
+            </div>
             <div style="margin-top:.5rem;"><label class="cron-enable"><input id="cleaning-enabled" type="checkbox"> Enable</label></div>
 
             <hr style="margin:1rem 0;">
@@ -372,6 +381,10 @@
                 if(runtime){
                     runtime.value = row?.options?.max_runtime_minutes ?? 0;
                 }
+                const catalogue = document.getElementById(id + '-catalogue');
+                if(catalogue){
+                    catalogue.checked = row?.options?.clean_catalogue === true;
+                }
             }
         }
 
@@ -390,6 +403,12 @@
                     options.max_runtime_minutes = Number(runtime.value);
                 } else {
                     delete options.max_runtime_minutes;
+                }
+                const catalogue = document.getElementById(id + '-catalogue');
+                if(catalogue){
+                    options.clean_catalogue = catalogue.checked;
+                } else {
+                    delete options.clean_catalogue;
                 }
                 return {
                     id: row?.id, name, task_type: taskType,

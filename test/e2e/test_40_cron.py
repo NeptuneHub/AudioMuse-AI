@@ -140,6 +140,21 @@ def test_cleaning_runtime_round_trip(stack, api, disable_all_rows):
     assert _by_type(api)['cleaning']['options'] == {}
 
 
+def test_cleaning_catalogue_option_round_trip(stack, api, disable_all_rows):
+    options = {'clean_catalogue': True, 'max_runtime_minutes': 30}
+    _save(api, 'cleaning', 'Database Cleaning', NEVER_FIRES, True, options=options)
+    cleaning = _by_type(api)['cleaning']
+    assert cleaning['options'] == options
+    _save(api, 'cleaning', 'Database Cleaning', NEVER_FIRES, True,
+          row_id=cleaning['id'], options={'clean_catalogue': False})
+    assert _by_type(api)['cleaning']['options'] == {'clean_catalogue': False}
+    bad = api.post('/api/cron', json={
+        'name': 'Database Cleaning', 'task_type': 'cleaning', 'cron_expr': NEVER_FIRES,
+        'enabled': True, 'options': {'clean_catalogue': 'yes'},
+    })
+    assert bad.status_code == 400, bad.text
+
+
 def _wait_for_fire(api, stamped_before, task_type):
     deadline = time.monotonic() + TICK_TIMEOUT
     while True:

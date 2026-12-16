@@ -258,6 +258,21 @@ def test_cleaning_waits_for_a_sweep_without_holding_back_plugins(cron_db):
     assert _rows(conn, 'SELECT task_type FROM cron_retry') == []
 
 
+@pytest.mark.parametrize('options, expected', [
+    (None, False),
+    ({'clean_catalogue': False}, False),
+    ({'clean_catalogue': True}, True),
+])
+def test_cleaning_row_hands_its_catalogue_option_to_the_queued_job(cron_db, options, expected):
+    conn = cron_db
+    _add_row(conn, 'cleaning', options=options)
+    _tick(conn)
+    (job,) = _jobs(conn)
+    assert job['func'] == 'tasks.cleaning.identify_and_clean_orphaned_albums_task'
+    payload, = _rows(conn, 'SELECT payload FROM task_status WHERE task_id = %s', (job['task_id'],))[0]
+    assert json.loads(payload)['args'] == [expected]
+
+
 def test_runtime_limit_stops_only_expired_runs_and_their_children(cron_db):
     import database
     import taskqueue

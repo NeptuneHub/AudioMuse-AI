@@ -200,7 +200,7 @@ def get_cron_entries():
                     type: string
                   options:
                     type: object
-                    description: Schedule settings, including an optional runtime limit.
+                    description: Schedule settings, including an optional runtime limit and, for cleaning, clean_catalogue.
     """
     db = get_db()
     cur = db.cursor(cursor_factory=DictCursor)
@@ -279,6 +279,9 @@ def save_cron_entry():
                     minimum: 0
                     maximum: 2147483647
                     description: Limit for a batch task, measured from its first start. Omit or set to 0 for no limit.
+                  clean_catalogue:
+                    type: boolean
+                    description: Cleaning only. When true the scheduled run also deletes catalogue tracks that are on no server. Omit or set to false to keep them.
     responses:
       200:
         description: Saved.
@@ -306,6 +309,9 @@ def save_cron_entry():
             return json_error(
                 ERR_INVALID_REQUEST, "The runtime limit must be a whole number of minutes (0 for no limit)."
             )
+
+    if task_type == 'cleaning' and 'clean_catalogue' in options and type(options['clean_catalogue']) is not bool:
+        return json_error(ERR_INVALID_REQUEST, "'clean_catalogue' must be true or false.")
 
     # Coerced, never None: cron_expr is NOT NULL, so a POST that omitted it used to
     # 500 rather than answer.
@@ -891,14 +897,16 @@ def _dispatch_cron_row(db, r):
             conn=db,
         )
     elif task_type == 'cleaning':
-        # Match manual cleaning with the catalogue deletion checkbox off,
+        # The row's own clean_catalogue option decides, as the checkbox on the
+        # cleaning page does for a manual run. Off when the row does not carry it,
         # even when CLEANING_CATALOGUE is enabled in the environment.
+        clean_catalogue = options.get('clean_catalogue') is True
         return _enqueue_cron_job(
             job_id,
             task_type,
             lambda: taskqueue.enqueue(
                 'tasks.cleaning.identify_and_clean_orphaned_albums_task',
-                args=(False,),
+                args=(clean_catalogue,),
                 task_id=job_id,
                 task_type=task_type,
                 queue=taskqueue.QUEUE_HIGH,
