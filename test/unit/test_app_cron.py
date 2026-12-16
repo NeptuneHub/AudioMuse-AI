@@ -1220,11 +1220,13 @@ def test_invalid_runtime_is_rejected_before_saving(minutes):
     assert response.status_code == 400
 
 
-def test_cleaning_uses_the_manual_job_with_catalogue_deletion_disabled_and_refuses_a_live_sweep():
+@pytest.mark.parametrize('clean_catalogue', [False, True])
+def test_cleaning_uses_the_configured_catalogue_default_and_refuses_a_live_sweep(monkeypatch, clean_catalogue):
     import app_cron
 
+    monkeypatch.setattr(config, 'CLEANING_CATALOGUE', clean_catalogue)
     db = MagicMock()
-    row = {'task_type': 'cleaning', 'options': {'clean_catalogue': True, 'max_runtime_minutes': 10}}
+    row = {'task_type': 'cleaning', 'options': {'clean_catalogue': not clean_catalogue, 'max_runtime_minutes': 10}}
     with (
         patch('app_cron.main_task_start_lock'),
         patch('app_cron.get_queue_blocking_task', return_value={
@@ -1238,7 +1240,7 @@ def test_cleaning_uses_the_manual_job_with_catalogue_deletion_disabled_and_refus
         blocker.return_value = None
         assert app_cron._dispatch_cron_row(db, row) == 'enqueued'
         assert enqueue.call_args.args == ('tasks.cleaning.identify_and_clean_orphaned_albums_task',)
-        assert enqueue.call_args.kwargs['args'] == (False,)
+        assert enqueue.call_args.kwargs['args'] == (clean_catalogue,)
         assert enqueue.call_args.kwargs['max_runtime_minutes'] == 10
 
 

@@ -241,16 +241,16 @@ across all servers per run (100 by default).
 
 A song left on NO server is an orphan. By default it is only REPORTED and stays
 in the catalogue as unbound - hidden by the per-server availability filter, and
-re-bound automatically if it ever comes back. Deleting orphans is opt-in
-(`CLEANING_CATALOGUE`, or the per-run checkbox on the cleaning page) and uses
-the same album limit for catalogue deletion. A track with a remaining server
-link, including a stale link deferred to a later run, is kept. A deleted orphan
-is re-analyzed if its file ever returns.
+re-bound automatically if it ever comes back. `CLEANING_CATALOGUE` controls
+orphan deletion for scheduled cleaning and sets the initial value of the
+manual cleaning checkbox. Orphan deletion uses the same album limit as stale
+link removal. A track with a remaining server link, including a stale link
+deferred to a later run, is kept. A deleted orphan is re-analyzed if its file
+ever returns.
 
 Every cleaning run finishes with the same full similarity-index rebuild an
 analysis run does, INLINE, so the task is not reported complete until the
-indexes match the cleaned catalogue. Scheduled cleaning runs with orphan
-deletion disabled.
+indexes match the cleaned catalogue.
 
 ## One shared index, bounded build memory
 

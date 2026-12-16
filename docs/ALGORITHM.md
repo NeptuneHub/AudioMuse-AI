@@ -2250,15 +2250,15 @@ or removed.
   the server that lost it once its stale mapping is removed. Each run removes
   stale mappings for up to `CLEANING_SAFETY_LIMIT` distinct albums across all
   servers. Remaining links stay for a later run.
-- A song found on **no** server is an orphan. By default it is only reported. It
-  is deleted if `CLEANING_CATALOGUE` is on, or if the per-run checkbox is ticked,
-  at most `CLEANING_SAFETY_LIMIT` albums per run. The next run deletes the next
-  albums.
+- A song found on **no** server is an orphan. By default it is reported. When
+  orphan deletion is enabled for the run, cleaning deletes tracks from up to
+  `CLEANING_SAFETY_LIMIT` albums. Later runs process the remaining albums.
 - A server whose fetch raised an error or returned an empty list while still
   holding songs is skipped. Its mappings protect those songs from orphan cleanup.
 
-Both manual and scheduled cleaning cover every configured server. Scheduled
-cleaning runs with orphan deletion disabled.
+Both manual and scheduled cleaning cover every configured server. `CLEANING_CATALOGUE`
+controls orphan deletion for scheduled cleaning and sets the initial value of
+the manual cleaning checkbox.
 
 ### 15.2. Technical Analysis (Algorithm-Level)
 
@@ -2303,9 +2303,8 @@ collected and returned in the summary rather than aborting the run.
 
 - `CLEANING_SAFETY_LIMIT`: per-run album limit for stale link removal across all
   servers. The same value caps orphaned album deletion when enabled.
-- `CLEANING_CATALOGUE`: whether orphan catalogue rows are deleted as well as
-  reported. The page has a per-run checkbox that enables it for one run without
-  changing the default.
+- `CLEANING_CATALOGUE`: enables orphan deletion for scheduled cleaning and sets
+  the initial value of the manual cleaning checkbox. The default is `false`.
 - `CHROMAPRINT_GATE_ENABLED` and the other Chromaprint settings: used by the
   duplicate repair step, see
   [chapter 2](#2-catalogue-identity-and-deduplication).
@@ -2326,8 +2325,9 @@ Scheduled Tasks run the long jobs automatically.
 3. The user enters an expression, for example `0 2 * * 0-5` for weeknights at 2
    am, enables it and saves. An expression that could never fire is rejected
    before it is stored as enabled.
-4. Scheduled cleaning uses the same process as manual cleaning with the
-   **Also delete orphans from the catalogue** checkbox off.
+4. Scheduled cleaning uses the same process as manual cleaning. It reads
+   `CLEANING_CATALOGUE` from the saved Setup Wizard settings to decide whether
+   to delete orphaned catalogue tracks.
 5. Batch schedules (analysis, clustering, database cleaning) can have a runtime
    limit in minutes. A limit of 0 gives the task unlimited time. The limit starts
    when the task first runs and stays in effect across worker retries. Queue

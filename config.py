@@ -1677,9 +1677,8 @@ CRON_RETRY_INTERVAL_MINUTES = int(os.environ.get("CRON_RETRY_INTERVAL_MINUTES", 
 # --- Database Cleaning Safety ---
 # Per-run album caps for unbinding stale server mappings and for deleting orphans.
 CLEANING_SAFETY_LIMIT = int(os.environ.get("CLEANING_SAFETY_LIMIT", "100"))
-# When true, cleaning also DELETES catalogue rows bound to no server (orphans); when false it only
-# unbinds each server's stale mappings and leaves the catalogue untouched. Default false; the cleaning
-# page has a per-run checkbox to enable it for a single run without changing this default.
+# Enables deletion of catalogue tracks bound to no server during scheduled cleaning.
+# The manual cleaning checkbox starts with this value and can override it for one run.
 CLEANING_CATALOGUE = os.environ.get("CLEANING_CATALOGUE", "False").lower() == "true"
 # --- Stratified Sampling Constants (New) ---
 # Genres for which to enforce equal representation during stratified sampling

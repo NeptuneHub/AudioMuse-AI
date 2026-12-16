@@ -64,6 +64,7 @@ from database import (
     cron_retry_task_already_done,
     INLINE_FLASK_TASK_TYPES,
 )
+import config
 import task_types
 import taskqueue
 from config import (
@@ -891,14 +892,12 @@ def _dispatch_cron_row(db, r):
             conn=db,
         )
     elif task_type == 'cleaning':
-        # Match manual cleaning with the catalogue deletion checkbox off,
-        # even when CLEANING_CATALOGUE is enabled in the environment.
         return _enqueue_cron_job(
             job_id,
             task_type,
             lambda: taskqueue.enqueue(
                 'tasks.cleaning.identify_and_clean_orphaned_albums_task',
-                args=(False,),
+                args=(config.CLEANING_CATALOGUE,),
                 task_id=job_id,
                 task_type=task_type,
                 queue=taskqueue.QUEUE_HIGH,

@@ -117,7 +117,7 @@
                 <label for="cleaning-cron" style="margin:0;">Database Cleaning</label>
                 <button type="button" class="info-tooltip" aria-label="About database cleaning" aria-describedby="cleaning-cron-help">
                     <span class="info-icon" aria-hidden="true"></span>
-                    <span class="tooltip-text" id="cleaning-cron-help" role="tooltip">Run Database Cleaning with the option to delete orphaned catalogue tracks switched off.</span>
+                    <span class="tooltip-text" id="cleaning-cron-help" role="tooltip">Scheduled cleaning also deletes orphaned catalogue tracks when CLEANING_CATALOGUE is enabled in the Setup Wizard. The setting is off by default.</span>
                 </button>
             </div>
             <input id="cleaning-cron" type="text" style="width:100%;" placeholder="cron expression (e.g. 0 4 * * 0)" aria-describedby="cleaning-cron-help">
