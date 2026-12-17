@@ -1903,6 +1903,67 @@ class TestDispatcherAutomaticPlaylistDeletion:
         assert 'nav2' in deleted_ids
 
 
+class TestLyrionFolderSelection:
+    IN = 'file:///music/Artist%20A/Album%20X/01.flac'
+    OUT = 'file:///music/Other/02.flac'
+
+    @staticmethod
+    def _server(monkeypatch, urls, selection):
+        from tasks.mediaserver import lyrion
+
+        tracks = [{'id': n, 'title': f'Track {n}', 'album_id': 7, 'url': url} for n, url in enumerate(urls, 1)]
+
+        def jsonrpc(method, params, **kwargs):
+            if method == 'albums':
+                return {'albums_loop': [{'id': 7, 'album': 'Album X'}], 'count': 1}
+            return {'titles_loop': tracks}
+
+        monkeypatch.setattr(lyrion, '_jsonrpc_request', jsonrpc)
+        monkeypatch.setattr(lyrion.config, 'MUSIC_LIBRARIES', selection)
+        return lyrion
+
+    @staticmethod
+    def _analysed_and_kept(lyrion):
+        albums = lyrion.get_recent_albums(0)
+        analysed = [t['url'] for t in lyrion.get_tracks_from_album(7)] if albums else []
+        kept = [s['url'] for s in lyrion.get_all_songs()]
+        return analysed, kept
+
+    @pytest.mark.parametrize(('urls', 'selection', 'expected'), [
+        ([IN, OUT], 'Artist A', [IN]),
+        ([IN, OUT], 'file:///music/Artist%20A', [IN]),
+        ([IN, OUT], '/music/Artist A/Album X', [IN]),
+        ([IN, OUT], 'artist%20a', [IN]),
+        ([IN, OUT], 'Other', [OUT]),
+        ([IN, OUT], 'Artist', []),
+        (['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT], 'file:///music/Band%20&%20Co%2C%20Vol%201',
+         ['file:///music/Band%20&%20Co,%20Vol%201/01.flac']),
+        (['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT], 'file:///music/Band%20&%20Co%2C%20Vol%201,Other',
+         ['file:///music/Band%20&%20Co,%20Vol%201/01.flac', OUT]),
+        (['file:///music/Caf%C3%A9%20Mix/01.flac'], 'Caf\u00e9 Mix', ['file:///music/Caf%C3%A9%20Mix/01.flac']),
+        (['file:///C:/Music/Caf%E9%20Mix/01.flac'], 'file:///C:/Music/Caf%E9%20Mix', ['file:///C:/Music/Caf%E9%20Mix/01.flac']),
+        (['spotify://track:0000000000000000000000', IN], 'Artist A', [IN]),
+    ])
+    def test_analysis_and_cleaning_pick_the_same_tracks(self, monkeypatch, urls, selection, expected):
+        lyrion = self._server(monkeypatch, urls, selection)
+        assert self._analysed_and_kept(lyrion) == (expected, expected)
+
+    def test_album_whose_first_tracks_are_elsewhere_is_found(self, monkeypatch):
+        others = [f'file:///music/Other/{n:02d}.flac' for n in range(30)]
+        lyrion = self._server(monkeypatch, others + [self.IN], 'Artist A')
+        assert self._analysed_and_kept(lyrion) == ([self.IN], [self.IN])
+
+    def test_no_selection_keeps_every_track(self, monkeypatch):
+        lyrion = self._server(monkeypatch, [self.IN, self.OUT], '')
+        assert lyrion.get_recent_albums(0) == [{'Id': 7, 'Name': 'Album X'}]
+        assert self._analysed_and_kept(lyrion) == ([self.IN, self.OUT], [self.IN, self.OUT])
+
+    def test_another_server_gets_the_whole_album(self, monkeypatch):
+        lyrion = self._server(monkeypatch, [self.IN, self.OUT], 'Artist A')
+        tracks = lyrion.get_tracks_from_album(7, user_creds={'url': 'http://other-lms:9000'})
+        assert [t['url'] for t in tracks] == [self.IN, self.OUT]
+
+
 class TestLyrionJsonRpcRequest:
     @patch('tasks.mediaserver.lyrion.requests.Session')
     @patch('tasks.mediaserver.lyrion.config')
@@ -2737,6 +2798,7 @@ class TestLyrionListLibraries:
         ]
         args, kwargs = mock_rpc.call_args
         assert args[0] == 'musicfolder'
+        assert args[1] == [0, 999999, 'tags:u']
         assert kwargs.get('user_creds') is None
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')
@@ -2759,23 +2821,25 @@ class TestLyrionListLibraries:
         ]
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')
-    def test_prefers_path_over_name_when_available(self, mock_rpc):
+    def test_shows_the_name_and_saves_the_lyrion_path(self, mock_rpc):
         from tasks.mediaserver.lyrion import list_libraries
 
         mock_rpc.return_value = {
             'folder_loop': [
                 {'id': 10, 'name': 'Music', 'path': '/srv/music'},
-                {'id': 11, 'name': 'Spoken', 'url': '/srv/audiobooks'},
+                {'id': 11, 'filename': 'My Music', 'url': 'file:///srv/My%20Music', 'type': 'folder'},
                 {'id': 12, 'name': 'NoPath'},
+                {'id': 13, 'filename': 'A, B', 'url': 'file:///srv/A,%20B', 'type': 'folder'},
             ]
         }
 
         result = list_libraries()
 
         assert result == [
-            {'id': '10', 'name': '/srv/music'},
-            {'id': '11', 'name': '/srv/audiobooks'},
+            {'id': '10', 'name': 'Music', 'value': '/srv/music'},
+            {'id': '11', 'name': 'My Music', 'value': 'file:///srv/My%20Music'},
             {'id': '12', 'name': 'NoPath'},
+            {'id': '13', 'name': 'A, B', 'value': 'file:///srv/A%2C%20B'},
         ]
 
     @patch('tasks.mediaserver.lyrion._jsonrpc_request')

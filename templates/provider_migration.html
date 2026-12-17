@@ -797,7 +797,8 @@
             let anyMatch = false;
             for (const lib of libraries) {
                 const n = (lib && lib.name) ? String(lib.name).toLowerCase() : '';
-                if (n && selectedLower.has(n)) { anyMatch = true; break; }
+                const v = (lib && lib.value) ? String(lib.value).toLowerCase() : '';
+                if ((n && selectedLower.has(n)) || (v && selectedLower.has(v))) { anyMatch = true; break; }
             }
             if (!anyMatch) noRestriction = true;
         }
@@ -821,6 +822,7 @@
         libraries.forEach(lib => {
             const name = (lib && lib.name) ? String(lib.name) : '';
             if (!name) return;
+            const value = lib.value && !(selectedLower && selectedLower.has(name.toLowerCase())) ? String(lib.value) : name;
             const row = document.createElement('label');
             row.style.display = 'flex';
             row.style.alignItems = 'center';
@@ -828,8 +830,8 @@
             row.style.fontWeight = '400';
             const cb = document.createElement('input');
             cb.type = 'checkbox';
-            cb.checked = noRestriction ? false : selectedLower.has(name.toLowerCase());
-            cb.dataset.libraryName = name;
+            cb.checked = noRestriction ? false : selectedLower.has(value.toLowerCase());
+            cb.dataset.libraryName = value;
             cb.addEventListener('change', onMigLibraryChange);
             row.appendChild(cb);
             row.appendChild(document.createTextNode(name));

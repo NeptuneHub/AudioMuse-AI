@@ -15,6 +15,11 @@ Main Features:
 * Fetches albums/tracks, downloads, and manages playlists over JSON-RPC.
 * Resolves file:// URIs to filesystem paths and raises LyrionAPIError on
   failures so callers can decide how to handle them.
+* Folder selection (MUSIC_LIBRARIES) is one rule, _song_in_target_paths, used
+  for the analysis album list, the analysed album tracks and the cleaning
+  catalogue, so analysis and cleaning always pick the same tracks. A folder is
+  saved as the url Lyrion returns, with ',' written as %2C since the list is
+  comma separated.
 * Fills playlists through the first connected player exactly as before; a
   server with no player connected uses the server-side playlists edit command,
   since the player method has nothing to load the playlist into there
@@ -34,6 +39,8 @@ logger = logging.getLogger(__name__)
 LYRION_PLAYLIST_URL_BATCH = 100
 
 REQUESTS_TIMEOUT = 300
+
+LYRION_URL_TAG = "tags:u"
 
 
 class LyrionAPIError(Exception):
@@ -170,6 +177,10 @@ def _lyrion_titles_response(response):
     return _lyrion_loop_response(response, 'titles_loop')
 
 
+def _selected_paths(selection):
+    return {path.strip().lower().replace('%2c', ',') for path in selection.split(',') if path.strip()}
+
+
 def _get_target_paths_for_filtering():
     folder_names_str = context.active_libraries(config.MUSIC_LIBRARIES)
     logger.info(f"DEBUG: MUSIC_LIBRARIES config value: '{folder_names_str}'")
@@ -178,14 +189,14 @@ def _get_target_paths_for_filtering():
         logger.info("DEBUG: MUSIC_LIBRARIES is empty, no path filtering")
         return None
 
-    target_paths = {path.strip().lower() for path in folder_names_str.split(',') if path.strip()}
+    target_paths = _selected_paths(folder_names_str)
     logger.info(f"DEBUG: Target paths for filtering: {list(target_paths)}")
     return target_paths
 
 
 def list_libraries(user_creds=None):
     user_creds = context.active_creds(user_creds)
-    response = _jsonrpc_request("musicfolder", [0, 999999], user_creds=user_creds)
+    response = _jsonrpc_request("musicfolder", [0, 999999, LYRION_URL_TAG], user_creds=user_creds)
     if not response:
         return []
 
@@ -212,8 +223,10 @@ def list_libraries(user_creds=None):
         folder_path = folder.get('path') or folder.get('url')
         if folder_id is None or not folder_name:
             continue
-        display_name = folder_path or folder_name
-        libraries.append({'id': str(folder_id), 'name': display_name})
+        library = {'id': str(folder_id), 'name': folder_name}
+        if folder_path:
+            library['value'] = folder_path.replace(',', '%2C')
+        libraries.append(library)
     return libraries
 
 
@@ -447,53 +460,15 @@ def _get_all_albums_simple(limit):
     return albums_accum
 
 
-def _album_has_tracks_in_target_path(album_id, target_paths):
-    attempts = 3
-    for attempt in range(attempts):
-        try:
-            response = _jsonrpc_request("titles", [0, 20, f"album_id:{album_id}", "tags:fFlpuoP"])
-
-            if not response or "titles_loop" not in response:
-                return False
-
-            tracks = response["titles_loop"]
-
-            path_fields = ['url', 'path', 'f', 'F', 'l', 'p', 'u', 'o', 'file', 'filename']
-
-            for track in tracks[:8]:
-                for field in path_fields:
-                    if field in track and track[field]:
-                        track_path = str(track[field]).lower()
-
-                        for target_path in target_paths:
-                            if target_path in track_path:
-                                return True
-
-                        for target_path in target_paths:
-                            target_parts = target_path.strip('/').split('/')
-                            if len(target_parts) >= 2:
-                                last_part = target_parts[-1].lower()
-                                if last_part in track_path:
-                                    return True
-
-            return False
-
-        except LyrionAPIError as e:
-            logger.warning(
-                f"Transient Lyrion API error checking album tracks (attempt {attempt + 1}/{attempts}): {e}"
-            )
-            import time
-
-            time.sleep(1)
-            continue
-        except Exception as e:
-            logger.debug(
-                f"Unexpected error while checking album tracks for {album_id}: {e}", exc_info=True
-            )
-            return False
-
-    logger.error(f"Failed to fetch tracks for album {album_id} after {attempts} attempts")
-    return False
+def _album_ids_in_target_paths(target_paths):
+    response = _jsonrpc_request("titles", [0, 999999, "tags:eu"])
+    album_ids = set()
+    for track in _lyrion_loop_response(response, "titles_loop"):
+        url = track.get('url')
+        song = {'url': url, 'FilePath': _decode_lyrion_url(url)}
+        if track.get('album_id') is not None and _song_in_target_paths(song, target_paths):
+            album_ids.add(str(track['album_id']))
+    return album_ids
 
 
 def get_recent_albums(limit):
@@ -506,6 +481,7 @@ def get_recent_albums(limit):
         f"Scanning Lyrion library for albums in configured folders (limit: {limit or 'all'})"
     )
 
+    selected_album_ids = _album_ids_in_target_paths(target_paths)
     filtered_albums = []
     page_size = 100
     offset = 0
@@ -549,13 +525,7 @@ def get_recent_albums(limit):
                 logger.debug(f"Skipping album without ID (page {pages_fetched}): {album}")
                 continue
 
-            try:
-                has_tracks = _album_has_tracks_in_target_path(album_id, target_paths)
-            except Exception as e:
-                logger.warning(f"Error checking album paths for album {album_id}: {e}")
-                has_tracks = False
-
-            if has_tracks:
+            if str(album_id) in selected_album_ids:
                 albums_matched += 1
                 mapped_album = {'Id': album_id, 'Name': album_name}
                 filtered_albums.append(mapped_album)
@@ -605,8 +575,9 @@ def _song_in_target_paths(song, target_paths):
         if not value:
             continue
         track_path = str(value).lower()
+        decoded_path = unquote(str(value)).lower()
         for target_path in target_paths:
-            if _path_is_under(track_path, target_path):
+            if _path_is_under(track_path, target_path) or _path_is_under(decoded_path, target_path):
                 return True
     return False
 
@@ -740,7 +711,7 @@ def _add_to_playlist_without_player(playlist_id, item_ids):
         for start in range(0, len(requested), LYRION_PLAYLIST_URL_BATCH):
             batch = requested[start : start + LYRION_PLAYLIST_URL_BATCH]
             response = _jsonrpc_request(
-                "titles", [0, len(batch), f"track_id:{','.join(batch)}", "tags:u"]
+                "titles", [0, len(batch), f"track_id:{','.join(batch)}", LYRION_URL_TAG]
             )
             urls = {
                 str(row.get("id")): row.get("url")
@@ -973,6 +944,8 @@ def delete_playlist(playlist_id):
 
 def get_tracks_from_album(album_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
+    selection = context.active_libraries(config.MUSIC_LIBRARIES) if user_creds == context.active_creds() else ''
+    target_paths = _selected_paths(selection)
     logger.info(f"Attempting to fetch tracks for album ID: {album_id}")
 
     try:
@@ -1047,6 +1020,14 @@ def get_tracks_from_album(album_id, user_creds=None):
             }
         )
 
+    if target_paths:
+        selected = [song for song in mapped if _song_in_target_paths(song, target_paths)]
+        if len(selected) < len(mapped):
+            logger.info(
+                f"Album {album_id}: {len(mapped) - len(selected)} of {len(mapped)} track(s) are outside the selected music folders and are skipped."
+            )
+        mapped = selected
+
     return mapped
 
 
@@ -1061,7 +1042,7 @@ def get_playlist_by_name(playlist_name):
 def get_playlist_track_ids(playlist_id):
     try:
         response = _jsonrpc_request(
-            "playlists", ["tracks", 0, 999999, f"playlist_id:{playlist_id}", "tags:u"]
+            "playlists", ["tracks", 0, 999999, f"playlist_id:{playlist_id}", LYRION_URL_TAG]
         )
     except Exception:
         logger.exception(f"Lyrion get_playlist_track_ids failed for {playlist_id}")
