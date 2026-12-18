@@ -276,6 +276,9 @@ def top_genre(mood_vector):
 
 
 def _axis_index():
+    if not config.LYRICS_ENABLED:
+        logger.info("Lyric themes are off (LYRICS_ENABLED=false); album sequencing runs on audio alone")
+        return {}
     try:
         from lyrics import axis_columns
 
