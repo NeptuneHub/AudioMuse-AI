@@ -235,6 +235,8 @@ legend {
     gap: 0.5rem 0.8rem;
     margin: 0.75rem 0;
     grid-column: 1 / -1;
+    min-width: 0;
+    max-width: 100%;
     font-size: 0.875rem;
     color: var(--text-muted);
 }
@@ -242,12 +244,16 @@ legend {
 
 .vocal-switch {
     display: inline-flex;
-    flex: none;
+    flex-wrap: wrap;
+    flex: 0 1 auto;
+    gap: 1px;
+    width: 22rem;
+    max-width: 100%;
+    min-width: 0;
     border-radius: 0.5rem;
     overflow: hidden;
-    background-color: #E5E7EB;
 }
-.vocal-switch input[type="radio"] {
+.vocal-filter .vocal-switch input[type="radio"] {
     position: absolute;
     opacity: 0;
     width: 0;
@@ -255,21 +261,27 @@ legend {
     margin: 0;
     pointer-events: none;
 }
-.vocal-switch label {
+.vocal-filter .vocal-switch label {
+    display: block;
+    flex: 1 1 0;
+    box-sizing: border-box;
+    min-width: 5rem;
     margin: 0;
-    padding: 0.5rem 1rem;
-    min-width: 5.25rem;
+    padding: 0.5rem 0.75rem;
+    border: 0;
     text-align: center;
+    white-space: nowrap;
     font-size: 0.875rem;
     font-weight: 600;
+    line-height: 1.25rem;
     color: #4B5563;
+    background-color: #E5E7EB;
     cursor: pointer;
     user-select: none;
     transition: background-color 0.2s, color 0.2s;
 }
-.vocal-switch label + input + label { border-left: 1px solid #D1D5DB; }
-.vocal-switch label:hover { background-color: #D1D5DB; }
-.vocal-switch input:checked + label {
+.vocal-filter .vocal-switch label:hover { background-color: #D1D5DB; }
+.vocal-filter .vocal-switch input:checked + label {
     background-color: var(--color-primary);
     color: #FFFFFF;
 }
@@ -277,16 +289,15 @@ legend {
     outline: 2px solid var(--color-primary);
     outline-offset: 2px;
 }
-body.dark-mode .vocal-switch,
-html.dark-mode body .vocal-switch { background-color: #374151; }
-body.dark-mode .vocal-switch label,
-html.dark-mode body .vocal-switch label { color: #D1D5DB; }
-body.dark-mode .vocal-switch label + input + label,
-html.dark-mode body .vocal-switch label + input + label { border-left-color: #4B5563; }
-body.dark-mode .vocal-switch label:hover,
-html.dark-mode body .vocal-switch label:hover { background-color: #4B5563; }
-body.dark-mode .vocal-switch input:checked + label,
-html.dark-mode body .vocal-switch input:checked + label {
+body.dark-mode .vocal-filter .vocal-switch label,
+html.dark-mode body .vocal-filter .vocal-switch label {
+    color: #D1D5DB;
+    background-color: #374151;
+}
+body.dark-mode .vocal-filter .vocal-switch label:hover,
+html.dark-mode body .vocal-filter .vocal-switch label:hover { background-color: #4B5563; }
+body.dark-mode .vocal-filter .vocal-switch input:checked + label,
+html.dark-mode body .vocal-filter .vocal-switch input:checked + label {
     background-color: var(--color-primary);
     color: #FFFFFF;
 }

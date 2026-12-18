@@ -47,8 +47,8 @@ def bind_vocal_mode():
         return json_error(ERR_INVALID_REQUEST, 'Conflicting vocal modes')
     try:
         instrumental.bind_request(mode)
-    except ValueError as exc:
-        return json_error(ERR_INVALID_REQUEST, str(exc))
+    except ValueError:
+        return json_error(ERR_INVALID_REQUEST, 'vocal_mode must be mixed, instrumental_only or vocals_only')
 
 
 @instrumental_bp.route('/api/instrumental', methods=['GET'])
