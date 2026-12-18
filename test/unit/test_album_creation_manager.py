@@ -38,8 +38,13 @@ Main Features:
 * The weekly task upserts ONE fixed playlist name per server and keeps the previous
   playlist when nothing could be built. No flag switches it off: only its row on the
   Scheduled Tasks page does
+* Lyric themes switched off by LYRICS_ENABLED leave an empty axis index with one INFO line
+  and never touch the lyrics package; switched on but failing to load, they still log an
+  ERROR with its traceback
 """
 
+import logging
+import types
 from datetime import date
 from unittest.mock import MagicMock, patch
 
@@ -1063,6 +1068,66 @@ class TestAlbumOfTheWeek:
                 acm.run_album_of_the_week_task(server_scope='all')
         save.assert_not_called()
         servers.assert_not_called()
+
+
+def _lyrics_module(axis_columns):
+    module = types.ModuleType('lyrics')
+    module.axis_columns = axis_columns
+    return module
+
+
+def _broken_axis_columns():
+    raise RuntimeError('Lyrics analysis is disabled (LYRICS_ENABLED=false) or its dependencies are not installed in this image.')
+
+
+def _levels(caplog):
+    return [record.levelno for record in caplog.records if record.name == acm.logger.name]
+
+
+class TestLyricThemes:
+    real_axis_index = staticmethod(acm._axis_index)
+
+    def test_switched_off_the_index_is_empty_with_one_info_line_and_lyrics_is_never_imported(self, monkeypatch, caplog):
+        monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+        with patch.dict('sys.modules', {'lyrics': None}), caplog.at_level(logging.INFO, logger=acm.logger.name):
+            assert self.real_axis_index() == {}
+        assert _levels(caplog) == [logging.INFO]
+        assert 'LYRICS_ENABLED=false' in caplog.records[-1].getMessage()
+
+    def test_switched_on_each_axis_label_maps_to_its_column(self, monkeypatch, caplog):
+        monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+        module = _lyrics_module(lambda: [('mood', 'calm'), ('theme', 'love'), ('theme', 'loss')])
+        with patch.dict('sys.modules', {'lyrics': module}), caplog.at_level(logging.INFO, logger=acm.logger.name):
+            assert self.real_axis_index() == {'calm': 0, 'love': 1, 'loss': 2}
+        assert _levels(caplog) == []
+
+    def test_switched_on_but_failing_to_load_still_logs_an_error_with_its_traceback(self, monkeypatch, caplog):
+        monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+        with patch.dict('sys.modules', {'lyrics': _lyrics_module(_broken_axis_columns)}), caplog.at_level(logging.INFO, logger=acm.logger.name):
+            assert self.real_axis_index() == {}
+        errors = [record for record in caplog.records if record.name == acm.logger.name and record.levelno == logging.ERROR]
+        assert len(errors) == 1 and errors[0].exc_info is not None
+
+    def test_the_scheduled_run_with_lyrics_off_builds_its_album_without_an_error(self, library, monkeypatch, caplog):
+        monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+        monkeypatch.setattr(acm, '_axis_index', self.real_axis_index)
+        with (
+            patch.dict('sys.modules', {'lyrics': None}),
+            patch.object(acm, 'weekly_seed_ids', return_value=['fp_000']),
+            caplog.at_level(logging.INFO, logger=acm.logger.name),
+        ):
+            album = acm.create_album_of_the_week()
+        assert len(album['tracks']) == 12 and album['tracks'][-1]['role'] == acm.ROLE_CLOSER
+        assert logging.ERROR not in _levels(caplog) and logging.WARNING not in _levels(caplog)
+
+    def test_an_album_asked_for_with_lyrics_on_reads_the_themes_without_an_error(self, library, monkeypatch, caplog):
+        monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+        monkeypatch.setattr(acm, '_axis_index', self.real_axis_index)
+        module = _lyrics_module(lambda: [('mood', label) for label in acm.INWARD_LYRIC_LABELS + acm.OUTWARD_LYRIC_LABELS])
+        with patch.dict('sys.modules', {'lyrics': module}), caplog.at_level(logging.INFO, logger=acm.logger.name):
+            album = acm.create_album(acm.SEED_SONG, item_id='fp_000', rng=np.random.default_rng(4), today=date(2026, 6, 1))
+        assert len(album['tracks']) == 12
+        assert logging.ERROR not in _levels(caplog)
 
 
 class TestTheDescriptionSeed:
