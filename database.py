@@ -2019,6 +2019,14 @@ def init_db():
                 "CREATE TABLE IF NOT EXISTS alchemy_radios (id SERIAL PRIMARY KEY, anchor_id INTEGER UNIQUE NOT NULL REFERENCES alchemy_anchors(id) ON DELETE CASCADE, temperature DOUBLE PRECISION NOT NULL, n_results INTEGER NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
             )
             cur.execute("""
+                ALTER TABLE alchemy_anchors ADD COLUMN IF NOT EXISTS suggested_vocal_mode
+                TEXT NOT NULL DEFAULT 'mixed' CHECK (suggested_vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))
+            """)
+            cur.execute("""
+                ALTER TABLE alchemy_radios ADD COLUMN IF NOT EXISTS vocal_mode
+                TEXT NOT NULL DEFAULT 'mixed' CHECK (vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))
+            """)
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS migration_session (
                     id           SERIAL PRIMARY KEY,
                     created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -3007,7 +3015,7 @@ def get_child_tasks_from_db(parent_task_id):
     return [dict(row) for row in tasks]
 
 
-def save_alchemy_anchor(name, centroid, exclusions=None, inclusions=None):
+def save_alchemy_anchor(name, centroid, exclusions=None, inclusions=None, vocal_mode='mixed'):
     if not name or not centroid or not isinstance(centroid, list):
         raise ValueError('Anchor name and centroid list are required.')
     conn = get_db()
@@ -3017,13 +3025,14 @@ def save_alchemy_anchor(name, centroid, exclusions=None, inclusions=None):
         exclusions_json = json.dumps(exclusions) if exclusions else None
         inclusions_json = json.dumps(inclusions) if inclusions else None
         cur.execute(
-            "INSERT INTO alchemy_anchors (name, centroid, exclusions, inclusions) "
-            "VALUES (%s, %s, %s, %s) "
+            "INSERT INTO alchemy_anchors (name, centroid, exclusions, inclusions, suggested_vocal_mode) "
+            "VALUES (%s, %s, %s, %s, %s) "
             "ON CONFLICT (name) DO UPDATE SET centroid = EXCLUDED.centroid, "
             "exclusions = EXCLUDED.exclusions, inclusions = EXCLUDED.inclusions, "
+            "suggested_vocal_mode = EXCLUDED.suggested_vocal_mode, "
             "created_at = NOW() "
             "RETURNING id, name, created_at",
-            (name, centroid_json, exclusions_json, inclusions_json),
+            (name, centroid_json, exclusions_json, inclusions_json, vocal_mode),
         )
         row = cur.fetchone()
         conn.commit()
@@ -3040,7 +3049,7 @@ def get_alchemy_anchors():
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
-        cur.execute("SELECT id, name, created_at FROM alchemy_anchors ORDER BY created_at DESC")
+        cur.execute("SELECT id, name, created_at, suggested_vocal_mode FROM alchemy_anchors ORDER BY created_at DESC")
         rows = cur.fetchall()
         return [dict(row) for row in rows]
     except Exception:
@@ -3120,7 +3129,7 @@ def get_alchemy_radios():
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled "
+            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled, r.vocal_mode "
             "FROM alchemy_radios r JOIN alchemy_anchors a ON a.id = r.anchor_id "
             "ORDER BY a.name"
         )
@@ -3133,14 +3142,14 @@ def get_alchemy_radios():
         cur.close()
 
 
-def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True):
+def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True, vocal_mode='mixed'):
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "INSERT INTO alchemy_radios (anchor_id, temperature, n_results, enabled) "
-            "VALUES (%s, %s, %s, %s) RETURNING id, anchor_id, temperature, n_results, enabled",
-            (anchor_id, temperature, n_results, bool(enabled)),
+            "INSERT INTO alchemy_radios (anchor_id, temperature, n_results, enabled, vocal_mode) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id, anchor_id, temperature, n_results, enabled, vocal_mode",
+            (anchor_id, temperature, n_results, bool(enabled), vocal_mode),
         )
         row = cur.fetchone()
         conn.commit()
@@ -3153,14 +3162,15 @@ def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True):
         cur.close()
 
 
-def update_alchemy_radio(radio_id, temperature, n_results, enabled):
+def update_alchemy_radio(radio_id, temperature, n_results, enabled, vocal_mode=None):
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "UPDATE alchemy_radios SET temperature = %s, n_results = %s, enabled = %s "
-            "WHERE id = %s RETURNING id, anchor_id, temperature, n_results, enabled",
-            (temperature, n_results, bool(enabled), radio_id),
+            "UPDATE alchemy_radios SET temperature = %s, n_results = %s, enabled = %s, "
+            "vocal_mode = COALESCE(%s, vocal_mode) "
+            "WHERE id = %s RETURNING id, anchor_id, temperature, n_results, enabled, vocal_mode",
+            (temperature, n_results, bool(enabled), vocal_mode, radio_id),
         )
         row = cur.fetchone()
         conn.commit()

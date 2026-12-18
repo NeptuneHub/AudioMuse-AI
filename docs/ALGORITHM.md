@@ -1459,6 +1459,63 @@ page.
 Song Alchemy defines a target sound by example: add the things you want, subtract
 the things you do not, and get back the tracks that match the blend.
 
+### Filtering by vocals
+
+The **Instrumental** button applies to song discovery tools, including Similar
+Songs and Song Alchemy. It has three parts, Mixed, Only and Exclude, above the
+search and playback checkboxes; the selected part turns blue. Lyrics Search has
+no button, because its tabs search by lyrics. You can use any song as a seed.
+Only matching results go into the player or playlist. The seed song leads the
+player queue and the saved playlist whenever it matches the mode too, as it
+always does in Mixed; a seed that does not match is left out. Changing the
+selection never clears the results on screen: the next search uses it, while
+saving a playlist or expanding an artist keeps the mode the shown results were
+searched with. Opening or reloading a page starts again at Mixed.
+
+Mixed sends no `vocal_mode` at all, so every API answers exactly as it did
+before the filter existed. `vocal_mode` is optional for API clients, as a query
+parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
+values returns one eligible flag per track for that mode.
+
+| Button part | API value | Tracks returned |
+| --- | --- | --- |
+| Mixed (default) | `mixed` | All eligible tracks, including songs with uncertain vocal content |
+| Only | `instrumental_only` | High-confidence instrumentals |
+| Exclude | `vocals_only` | Songs with detected lyrics where DCLAP also hears singing |
+
+The [instrumental manager](../tasks/instrumental_manager.py) checks existing
+database evidence at search time. Missing lyrics alone never qualify a song:
+DCLAP must also hear no singing. Instrumentals need a title and both no-lyrics
+markers. DCLAP compares each track with the text prompt *singing*, and the
+cosine must stay at or below the limit in the applicable row.
+
+| Evidence | Maximum *singing* cosine |
+| --- | ---: |
+| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.05 |
+| Other tracks | 0.00 |
+
+For vocals, the lyrics vectors must indicate actual text and the *singing*
+cosine must be above 0.05. Instrumental tags and instrumental or karaoke titles
+veto that mode.
+
+On a library of 214,000 tracks about 9% qualify as instrumental, while only 1%
+of the tracks with detected lyrics stay under the tagged limit. The prompts
+*instrumental*, *vocals*, *a song with vocals*, *male vocals* and *female
+vocals* separated sung tracks from instrumental editions worse than *singing*
+alone, and the MusiCNN female vocalist tags mostly marked horn and string
+instrumentals, so neither is used. Labels and audio features cannot rule out
+every backing voice. When evidence is missing or conflicting, use Mixed to find
+the track.
+
+The instrumental mask intersects the selected server's availability before
+ranking. The index searches cells containing eligible tracks, even when the
+closest unfiltered cells have no matches. Each search reuses earlier verdicts
+and rechecks only tracks whose metadata, lyrics or DCLAP row changed.
+No audio scan or index rebuild is needed. A saved anchor suggests its filter
+when creating a radio. Each radio keeps its own choice for manual and scheduled
+runs. Short playlists stay short. When no tracks qualify, the refresh reports
+the skipped radio and leaves any existing playlist unchanged.
+
 ### 8.1. Functional Analysis (High-Level)
 
 1. The user opens the **Song Alchemy** page and adds items. An item can be a

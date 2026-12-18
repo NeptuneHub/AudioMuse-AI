@@ -521,7 +521,10 @@ def hyperbolic_tree_api():
         else:
             wanted_ids = _payload_track_ids(node)
         if wanted_ids or is_leaf:
-            mapping = app_server_context.translate_ids_for_request(wanted_ids)
+            from tasks import instrumental_manager as instrumental
+
+            allowed = instrumental.current().eligible(wanted_ids)
+            mapping = app_server_context.translate_ids_for_request([i for i in wanted_ids if i in allowed])
             node = _translate_tree_ids(
                 node, mapping,
                 tree_nodes=tree_nodes, tree_flat_ids=tree_flat_ids,

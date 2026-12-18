@@ -206,11 +206,11 @@ def get_similar_artists_endpoint():
     if not query_artist:
         return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
 
-    # Overfetch only when the per-server availability filter can drop rows;
-    # single-server installs keep the exact requested n.
+    # Allow for artists removed by either server availability or vocal mode.
+    from tasks import instrumental_manager as instrumental
     from tasks.mediaserver import registry
 
-    if server_id is None and not registry.has_secondary_servers():
+    if server_id is None and not registry.has_secondary_servers() and instrumental.current().mode == instrumental.MIXED:
         fetch_n = n
     else:
         fetch_n = max(n * 10, 100)
@@ -247,7 +247,8 @@ def get_similar_artists_endpoint():
                 for song in match[key]
                 if song.get('item_id')
             ]
-            mapping = app_server_context.translate_ids_for_request(nested_ids)
+            allowed = instrumental.current().eligible(nested_ids)
+            mapping = app_server_context.translate_ids_for_request([i for i in nested_ids if i in allowed])
             for match, key in song_lists:
                 kept_songs = []
                 for song in match[key]:

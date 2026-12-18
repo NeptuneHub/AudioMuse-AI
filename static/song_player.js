@@ -1205,11 +1205,14 @@
             stopPlayback();
             shown += 1;
             resetPlanning();
-            const seed = options.seed && options.seed.item_id ? { item_id: String(options.seed.item_id), title: options.seed.title || 'Unknown' } : null;
+            const wanted = options.seed && options.seed.item_id ? { item_id: String(options.seed.item_id), title: options.seed.title || 'Unknown' } : null;
             const smart = NEURAL && (!!options.smartFade || (picked.smart && !picked.demo));
             const transitions = Array.isArray(options.transitions) ? options.transitions.join(',') : null;
-            const nextChoice = { smart, demo: NEURAL && !smart && picked.demo && !picked.smart, seed, fades: new Map(), note: '', transitions };
+            const nextChoice = { smart, demo: NEURAL && !smart && picked.demo && !picked.smart, seed: null, fades: new Map(), note: '', transitions };
             choice = nextChoice;
+            const vocals = window.AudioMuseVocals;
+            const seed = wanted && (!vocals || (await vocals.allowed([wanted.item_id])).has(wanted.item_id)) ? wanted : null;
+            nextChoice.seed = seed;
             if (!nextChoice.smart || !rows.length) return rows;
             try {
                 const ids = rows.map(row => String(row.item_id));

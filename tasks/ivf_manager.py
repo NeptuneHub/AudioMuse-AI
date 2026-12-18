@@ -1036,7 +1036,10 @@ def _find_nearest_neighbors_by_id_impl(
         active_availability_scope(), target_item_id, int(n), bool(eff_eliminate),
         bool(eff_mood), bool(eff_radius),
     )
-    _cached = _neighbor_result_cache.get(_result_key)
+    from . import instrumental_manager as instrumental
+
+    cacheable = instrumental.current().mode == instrumental.MIXED
+    _cached = _neighbor_result_cache.get(_result_key) if cacheable else None
     if _cached is not None:
         return [dict(r) for r in _cached]
 
@@ -1089,10 +1092,14 @@ def _find_nearest_neighbors_by_id_impl(
                 initial_results, target_item_id, db_conn, target_song_details,
                 mood_similarity, eliminate_duplicates, get_score_data_by_ids,
             )[:n]
-        if final_results:
+        if instrumental.current().mode == instrumental.INSTRUMENTAL:
+            if len(final_results) >= n or len(initial_results) < pool:
+                break
+        elif final_results:
             break
 
-    _neighbor_result_cache.put(_result_key, final_results)
+    if cacheable:
+        _neighbor_result_cache.put(_result_key, final_results)
     return [dict(r) for r in final_results]
 
 
@@ -1185,7 +1192,10 @@ def get_max_distance_for_id(target_item_id: str):
 
     from .paged_ivf import active_availability_scope
     cache_key = (active_availability_scope(), target_item_id)
-    _cached = _max_distance_cache.get(cache_key)
+    from . import instrumental_manager as instrumental
+
+    cacheable = instrumental.current().mode == instrumental.MIXED
+    _cached = _max_distance_cache.get(cache_key) if cacheable else None
     if _cached is not None:
         return dict(_cached)
 
@@ -1200,7 +1210,8 @@ def get_max_distance_for_id(target_item_id: str):
         return None
     far_item_id = id_map.get(far_vec_id) if far_vec_id is not None else None
     result = {'max_distance': float(max_d), 'farthest_item_id': far_item_id}
-    _max_distance_cache.put(cache_key, result)
+    if cacheable:
+        _max_distance_cache.put(cache_key, result)
     return dict(result)
 
 

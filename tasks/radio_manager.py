@@ -35,6 +35,7 @@ from app_logging import sanitize_log_value
 from error import error_manager
 from error.error_dictionary import ERR_INDEX_EMPTY
 
+from . import instrumental_manager as instrumental
 from .song_alchemy import song_alchemy
 from .mediaserver import create_or_replace_playlist, create_playlist
 
@@ -71,6 +72,7 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
     )
 
     failed = []
+    shortfalls = []
     created = 0
     total = max(1, len(servers) * len(radios))
     done = 0
@@ -88,11 +90,13 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                         done * 100.0 / total,
                     )
                     try:
-                        outcome = song_alchemy(
-                            add_items=[{'type': 'anchor', 'id': radio['anchor_id']}],
-                            n_results=int(radio['n_results']),
-                            temperature=float(radio['temperature']),
-                        )
+                        mode = radio.get('vocal_mode', instrumental.MIXED)
+                        with instrumental.use_mode(mode):
+                            outcome = song_alchemy(
+                                add_items=[{'type': 'anchor', 'id': radio['anchor_id']}],
+                                n_results=int(radio['n_results']),
+                                temperature=float(radio['temperature']),
+                            )
                         if cancel is not None:
                             cancel(force=True)
                         item_ids = [
@@ -100,6 +104,10 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                             for row in (outcome.get('results') or [])
                             if row.get('item_id')
                         ]
+                        if mode != instrumental.MIXED:
+                            item_ids = instrumental.playlist_ids(item_ids, mode)
+                            mapped = registry.translate_ids(item_ids, server.get('server_id') if server else None)
+                            item_ids = [i for i in item_ids if i in mapped]
                         if not item_ids:
                             ignored = outcome.get('ignored_anchors') or []
                             if ignored:
@@ -116,11 +124,15 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                                     f"radio playlist '{playlist_name}'"
                                 )
                         except NotImplementedError:
+                            if mode != instrumental.MIXED:
+                                raise RuntimeError("Filtered radio requires playlist replacement") from None
                             if create_playlist(playlist_name, item_ids) is None:
                                 raise RuntimeError(
                                     f"Media server reported failure creating "
                                     f"radio playlist '{playlist_name}'"
                                 ) from None
+                        if mode != instrumental.MIXED and len(item_ids) < int(radio['n_results']):
+                            shortfalls.append(f"{playlist_name} ({len(item_ids)}/{radio['n_results']})")
                         created += 1
                         logger.info(
                             "Radio playlist '%s' upserted on %s with %d tracks.",
@@ -150,5 +162,9 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         "playlists_created": created,
         "failed": failed,
     }
+    if shortfalls:
+        summary['message'] += " Fewer tracks qualified for " + ", ".join(shortfalls) + "."
+    if failed:
+        summary['message'] += " Skipped " + ", ".join(failed) + "."
     logger.info(f"Radio playlist run finished: {summary}")
     return summary

@@ -1070,6 +1070,12 @@ def _database_genre_query_sync(
             conditions = []
             params = []
 
+            from tasks import instrumental_manager as vocal_filter
+
+            selection = vocal_filter.current()
+            if selection.mode == vocal_filter.INSTRUMENTAL:
+                conditions.append("item_id = ANY(%s)")
+                params.append(list(selection.instrumentals))
             availability, availability_params = _server_availability_filter()
             if availability:
                 conditions.append(availability)

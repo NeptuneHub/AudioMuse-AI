@@ -57,6 +57,7 @@ import numpy as np
 
 import config
 from tasks import ivf_quant as quant
+from tasks import instrumental_manager as instrumental
 from tasks.index_availability import AvailabilityCache, single_server_mask_unneeded
 
 logger = logging.getLogger(__name__)
@@ -380,6 +381,18 @@ def _mask_unneeded(index, server):
 
 
 def _server_available(index, server_id):
+    available = _server_ids(index, server_id)
+    selection = instrumental.current()
+    if selection.mode == instrumental.INSTRUMENTAL:
+        return selection.instrumentals if available is None else selection.instrumentals & available
+    return available
+
+
+def _instrumental_cells(index, available):
+    return [cell for cell, meta in enumerate(index["cells"]) if not available.isdisjoint(meta["item_ids"])]
+
+
+def _server_ids(index, server_id):
     from tasks.index_availability import active_availability_scope, available_item_ids
 
     server = server_id or active_availability_scope()
@@ -562,7 +575,10 @@ def _probe_matrix(points, index):
 def _nearest(vector, k, index, exclude, available=None, radius_window=None):
     k = max(1, int(k))
     vec = np.asarray(vector, dtype=np.float32).reshape(-1)
-    probe = _probe_order(vec, index)
+    if instrumental.current().mode == instrumental.INSTRUMENTAL:
+        probe = _instrumental_cells(index, available)
+    else:
+        probe = _probe_order(vec, index)
     try:
         prefetched = _prefetch_cells(probe, index)
     except Exception:
@@ -632,7 +648,14 @@ def hyperbolic_nearest(vector, k, server_id=None, exclude=frozenset(), radius_wi
     k = max(1, int(k))
     code = index["code"]
     available = _server_available(index, server_id)
-    scanned = _nearest(vector, _scan_width(k, code), index, exclude, available, radius_window)
+    selection = instrumental.current()
+    width = _scan_width(k, code)
+    if selection.mode == instrumental.VOCALS:
+        width = max(width, k * 2)
+    scanned = _nearest(vector, width, index, exclude, available, radius_window)
+    if selection.mode == instrumental.VOCALS:
+        allowed = selection.eligible([item_id for item_id, _ in scanned])
+        scanned = [row for row in scanned if row[0] in allowed]
     return _rerank_exact(vector, scanned, k, code, radius_window)
 
 
@@ -650,8 +673,12 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
     available = _server_available(index, server_id)
     keep = _multi_scan_width(max(1, int(k)))
 
-    probed = _probe_matrix(points, index)
-    cells = np.nonzero(probed.any(axis=0))[0]
+    if instrumental.current().mode == instrumental.INSTRUMENTAL:
+        cells = np.asarray(_instrumental_cells(index, available), dtype=int)
+        probed = None
+    else:
+        probed = _probe_matrix(points, index)
+        cells = np.nonzero(probed.any(axis=0))[0]
     if cells.size == 0:
         return []
     try:
@@ -675,7 +702,7 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
                 continue
             stored = stored[keep_mask]
             item_ids = [iid for iid, ok in zip(item_ids, keep_mask) if ok]
-        rows = np.nonzero(probed[:, cell])[0]
+        rows = np.arange(len(points)) if probed is None else np.nonzero(probed[:, cell])[0]
         decoded = _decode_cell(stored, index["code"])
         distances = hyperbolic_distance_matrix(points[rows], decoded)
         ids = np.asarray(item_ids, dtype=object)
@@ -692,4 +719,8 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
         best = np.argpartition(pooled, take - 1)[:take]
         for item_id in pooled_ids[best[np.argsort(pooled[best])]]:
             seen.setdefault(item_id, None)
+    selection = instrumental.current()
+    if selection.mode == instrumental.VOCALS:
+        allowed = selection.eligible(seen)
+        return [i for i in seen if i in allowed]
     return list(seen)

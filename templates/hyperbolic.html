@@ -333,6 +333,7 @@
                 </div>
             </fieldset>
 
+            {{ vocal_filter() }}
             <div class="song-player-options"></div>
             <button type="submit" class="btn btn-primary btn-block">
                 Find Hyperbolic Neighbors
@@ -384,6 +385,7 @@
     <!-- Tab 2: Hierarchy Directory -->
     <div class="tab-pane" id="tab-tree">
         <p>Browse the library as a virtual directory tree. The root splits by main genre, then by subgenre, then into named k-means clusters; leaf folders list the actual tracks. Without genre data the tree falls back to a mood partition followed by the main-genre and named-cluster levels.</p>
+        {{ vocal_filter('-tree') }}
         <div id="hyper-tree" class="tree-root"></div>
     </div>
 
@@ -449,6 +451,7 @@
                 </div>
             </fieldset>
 
+            {{ vocal_filter('-journey') }}
             <div class="song-player-options"></div>
             <button type="submit" class="btn btn-primary btn-block">
                 Build the Path

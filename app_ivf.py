@@ -25,6 +25,7 @@ import threading
 import numpy as np
 
 import app_server_context
+from tasks import instrumental_manager as instrumental
 
 # Import the new config option
 from config import (
@@ -85,9 +86,9 @@ def _vector_neighbors_or_error(vector, num_neighbors, eliminate_duplicates, ctx,
         return None, _neighbor_search_error_response(ctx, e, is_runtime=True)
     except Exception as e:
         return None, _neighbor_search_error_response(ctx, e, is_runtime=False)
-    if not results:
+    if not results and instrumental.current().mode == instrumental.MIXED:
         return None, json_error(ERR_NOT_FOUND, empty_msg)
-    return results, None
+    return results or [], None
 
 
 # Build similar-tracks JSON list from neighbor results (shared serializer)
@@ -373,6 +374,13 @@ def get_similar_tracks_endpoint():
     tags:
       - Similarity
     parameters:
+      - name: vocal_mode
+        in: query
+        description: Restrict results while allowing any seed track.
+        schema:
+          type: string
+          enum: [mixed, instrumental_only, vocals_only]
+          default: mixed
       - name: item_id
         in: query
         description: The media server Item ID of the track. Use this OR title/artist.
@@ -568,6 +576,8 @@ def get_similar_tracks_endpoint():
             radius_similarity=radius_similarity,
         )
         if not neighbor_results:
+            if instrumental.current().mode != instrumental.MIXED:
+                return jsonify([])
             return json_error(
                 ERR_NOT_FOUND, "Target track not found in index or no similar tracks found."
             )

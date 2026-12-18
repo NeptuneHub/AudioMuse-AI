@@ -1,0 +1,95 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Shared vocal-mode selection and automatic eligibility for song discovery.
+
+Main Features:
+* Binds the ``vocal_mode`` of every discovery request (query or JSON) and
+  rejects unknown or conflicting values; seed lookups stay unrestricted.
+* ``/api/instrumental`` reports the modes and how many instrumentals the
+  selected music server can play, or whether given tracks (a search seed)
+  pass the bound vocal mode.
+"""
+
+from flask import Blueprint, jsonify, request
+
+import app_server_context
+from error.error_dictionary import ERR_INVALID_REQUEST
+from error.responses import json_error
+from tasks import instrumental_manager as instrumental
+
+instrumental_bp = Blueprint('instrumental_bp', __name__)
+
+# A seed is a query input. Keep autocomplete and track lookups unrestricted.
+_DISCOVERY = {
+    'ivf_bp', 'alchemy_bp', 'artist_similarity_bp', 'clap_search_bp',
+    'path_bp', 'hyperbolic_bp', 'map_bp',
+    'recording_search_bp', 'album_creation_bp', 'sonic_fingerprint_bp', 'chat_bp',
+    'instrumental_bp',
+}
+
+
+@instrumental_bp.before_app_request
+def bind_vocal_mode():
+    if request.blueprint not in _DISCOVERY:
+        return
+    if request.path in ('/api/search_tracks', '/api/track', '/api/search_artists'):
+        return
+    data = request.get_json(silent=True) if request.is_json else None
+    data = data if isinstance(data, dict) else {}
+    mode = request.args.get('vocal_mode', data.get('vocal_mode', instrumental.MIXED))
+    if mode != data.get('vocal_mode', mode) or len(request.args.getlist('vocal_mode')) > 1:
+        return json_error(ERR_INVALID_REQUEST, 'Conflicting vocal modes')
+    try:
+        instrumental.bind_request(mode)
+    except ValueError as exc:
+        return json_error(ERR_INVALID_REQUEST, str(exc))
+
+
+@instrumental_bp.route('/api/instrumental', methods=['GET'])
+def instrumental_status():
+    """Report eligible instrumental tracks, or whether given tracks pass a vocal mode.
+    ---
+    tags:
+      - Instrumental
+    parameters:
+      - name: item_id
+        in: query
+        type: array
+        items:
+          type: string
+        collectionFormat: multi
+        required: false
+        description: Tracks to check against vocal_mode, at most 50.
+      - name: vocal_mode
+        in: query
+        type: string
+        enum: [mixed, instrumental_only, vocals_only]
+        required: false
+    responses:
+      200:
+        description: >
+          Supported vocal modes and instrumental count; with item_id, the mode
+          and one eligible flag per requested track, in request order.
+    """
+    try:
+        server_id = app_server_context.resolve_request_server_id()
+    except ValueError:
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
+    requested = [i for i in request.args.getlist('item_id') if i]
+    if requested:
+        if len(requested) > 50:
+            return json_error(ERR_INVALID_REQUEST, 'At most 50 item_id values.')
+        canonical = app_server_context.resolve_input_item_ids(requested)
+        ids = [canonical.get(i, i) for i in requested]
+        allowed = set(instrumental.playlist_ids(ids))
+        return jsonify(mode=instrumental.current().mode, eligible=[i in allowed for i in ids])
+    from tasks.mediaserver import registry
+
+    ids = instrumental.VocalFilter(instrumental.INSTRUMENTAL).instrumentals
+    return jsonify(modes=instrumental.MODES, count=len(registry.translate_ids(ids, server_id)))

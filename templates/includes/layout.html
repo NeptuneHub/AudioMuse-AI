@@ -1,3 +1,16 @@
+{% macro vocal_filter(suffix='') -%}
+<div class="vocal-filter">
+    <span class="vocal-filter-title" id="vocal-title{{ suffix }}">Instrumental:</span>
+    <div class="vocal-switch" role="radiogroup" aria-labelledby="vocal-title{{ suffix }}">
+        <input type="radio" name="vocal-mode{{ suffix }}" id="vocal-mixed{{ suffix }}" value="mixed" autocomplete="off" checked>
+        <label for="vocal-mixed{{ suffix }}">Mixed</label>
+        <input type="radio" name="vocal-mode{{ suffix }}" id="vocal-instrumental{{ suffix }}" value="instrumental_only" autocomplete="off">
+        <label for="vocal-instrumental{{ suffix }}">Only</label>
+        <input type="radio" name="vocal-mode{{ suffix }}" id="vocal-vocals{{ suffix }}" value="vocals_only" autocomplete="off">
+        <label for="vocal-vocals{{ suffix }}">Exclude</label>
+    </div>
+</div>
+{%- endmacro %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -114,6 +127,10 @@
     {# The chip itself is rendered by static/server_selector.js: it already knows how
        many servers are configured, and the scope only means something once there are
        at least two. #}
+
+    {% if page_scopes.get(active) == 'server' and active != 'provider_migration' %}
+    <script src="{{ url_for('static', filename='vocal_filter.js') }}?v={{ app_version }}"></script>
+    {% endif %}
 
     {# Shared frontend modules, loaded once here rather than per page. Every page
        that polls a task needs the same five-value status vocabulary, and every

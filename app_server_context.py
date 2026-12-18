@@ -36,6 +36,8 @@ from contextlib import contextmanager
 
 from flask import request
 
+from tasks import instrumental_manager as instrumental
+
 logger = logging.getLogger(__name__)
 
 
@@ -162,7 +164,11 @@ def scope_artist_results(rows, requested_n=None):
 
     server_id = resolve_request_server_id() or registry.get_default_server_id()
     names = [row.get('artist') for row in rows if row.get('artist')]
-    counts = registry.artist_track_counts(names, server_id)
+    selection = instrumental.current()
+    if selection.mode == instrumental.MIXED:
+        counts = registry.artist_track_counts(names, server_id)
+    else:
+        counts = selection.artist_counts(names, server_id)
     ids = registry.artist_ids_for_names(names, server_id)
     scoped = []
     for source in rows:
@@ -202,6 +208,9 @@ def create_instant_playlist_for_server(playlist_name, item_ids, server_id, user_
     from tasks.mediaserver import registry
 
     requested = len(item_ids)
+    item_ids = instrumental.playlist_ids(item_ids)
+    if requested and not item_ids:
+        raise ValueError("No tracks match the selected vocal mode.")
     available = registry.translate_ids(item_ids, server_id)
     mapped = sum(1 for i in item_ids if str(i) in available)
     skipped = requested - mapped
@@ -264,6 +273,10 @@ def filter_rows_for_request_server(rows, id_key='item_id', translate=True):
             return row.get(id_key)
         return None
 
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        allowed = selection.eligible([_get(r) for r in rows if _get(r)])
+        rows = [r for r in rows if _get(r) in allowed]
     ids = [i for i in (_get(r) for r in rows) if i]
     if (
         server_id is None

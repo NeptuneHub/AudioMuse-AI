@@ -97,7 +97,7 @@
         #radio-manager tbody tr {
             display: grid;
             grid-template-columns: 2rem minmax(0, 1fr) minmax(0, 1fr) auto;
-            grid-template-areas: "on name name del" "temp temp results results";
+            grid-template-areas: "on name name del" "temp temp results results" "voice voice voice voice";
             align-items: center;
             gap: 0.5rem;
             padding: 0.6rem 0.5rem;
@@ -118,7 +118,8 @@
         #radio-manager tbody td:nth-child(2) { grid-area: name; font-weight: 600; font-size: 0.95rem; }
         #radio-manager tbody td:nth-child(3) { grid-area: temp; }
         #radio-manager tbody td:nth-child(4) { grid-area: results; }
-        #radio-manager tbody td:nth-child(5) { grid-area: del; justify-content: flex-end; }
+        #radio-manager tbody td:nth-child(5) { grid-area: voice; }
+        #radio-manager tbody td:nth-child(6) { grid-area: del; justify-content: flex-end; }
         #radio-manager tbody td:nth-child(3)::before,
         #radio-manager tbody td:nth-child(4)::before {
             flex: 0 0 auto;
@@ -225,6 +226,7 @@
             </div>
         </fieldset>
 
+        {{ vocal_filter() }}
         <div class="song-player-options"></div>
         <div class="alchemy-controls task-buttons">
             <button id="run-alchemy" type="submit" class="btn btn-primary btn-block">Run Alchemy</button>
@@ -285,10 +287,10 @@
         <h2>Radios</h2>
         <button type="button" id="radio-back-to-alchemy-btn" class="btn btn-ghost btn-sm">← Back to Alchemy</button>
     </div>
-    <p style="font-size:0.9rem; color:var(--text-muted); margin-top:0.3rem;">A radio is a saved anchor plus a temperature and a number of results. <strong>Create Radio Playlists</strong> builds them on the selected server only; the scheduled run in Cron covers every server.</p>
+    <p style="font-size:0.9rem; color:var(--text-muted); margin-top:0.3rem;">Each radio uses its saved instrumental filter, temperature and result count. <strong>Create Radio Playlists</strong> builds them on the selected server only; the scheduled run in Cron covers every server.</p>
     <div class="responsive-table-wrapper" style="margin-top: 0.7rem;">
         <table>
-            <thead><tr><th style="text-align:center;">Enabled</th><th>Name</th><th>Temp (τ)</th><th title="Number of results">Results</th><th></th></tr></thead>
+            <thead><tr><th style="text-align:center;">Enabled</th><th>Name</th><th>Temp (τ)</th><th title="Number of results">Results</th><th>Instrumental</th><th></th></tr></thead>
             <tbody id="radios-table-body"></tbody>
         </table>
     </div>
@@ -673,6 +675,22 @@
             subtractLabel.textContent = v.toFixed(2);
         });
 
+        let alchemyRun = 0;
+        const wrapper = document.getElementById('results-table-wrapper');
+        function clearAlchemyResults() {
+            alchemyRun++;
+            alchemyHasRun = false;
+            AudioMusePlayer.hide(wrapper);
+            wrapper.replaceChildren();
+            resultsSection.classList.add('hidden');
+            playlistSection.classList.add('hidden');
+            saveAnchorPanel.classList.add('hidden');
+            window.currentResultIds = [];
+            window.lastAddCentroidVector = null;
+            window.lastAlchemyExclusions = [];
+            window.lastAlchemyInclusions = [];
+            window.lastAlchemyInclusionsEmbedding = null;
+        }
         const form = document.getElementById('alchemy-form');
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -696,28 +714,28 @@
 
                 const payload = { items: valid, n, temperature };
                 payload.subtract_distance = parseFloat(subtractSlider.value);
-                window.lastAddCentroidVector = null;
-                window.lastAlchemyExclusions = [];
-                window.lastAlchemyInclusions = [];
-                window.lastAlchemyInclusionsEmbedding = null;
+                clearAlchemyResults();
+                const run = alchemyRun;
 
                 const resp = await fetch("{{ url_for('alchemy_bp.alchemy_api') }}", { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                 const data = await readJsonBody(resp);
+                if (run !== alchemyRun) return;
 
                 if (!resp.ok || data === null || data.error) { showMessageBox('API Error', apiErrorText(data, `Server returned an error (HTTP ${resp.status})`), true); return }
 
-                const wrapper = document.getElementById('results-table-wrapper');
-                wrapper.innerHTML = ''; // Clear previous results
-                AudioMusePlayer.hide(wrapper);
-                // Track current result IDs so playlist creation can use them
-                window.currentResultIds = [];
                 if (Array.isArray(data.ignored_anchors) && data.ignored_anchors.length > 0) {
                     showMessageBox('Anchor ignored', data.ignored_anchors.map(a => `'${a.name}' was ignored: ${a.problem}. Run the alchemy again and re-save it.`).join(' '), true);
                 }
                 if(data.results && data.results.length > 0) {
                     data.results = await AudioMusePlayer.arrange(wrapper, data.results, {});
+                    if (run !== alchemyRun) return;
                     window.currentResultIds = data.results.map(r => r.item_id).filter(Boolean);
                     wrapper.innerHTML = renderSongList(data.results, { metric: songDistanceBadge });
+                    if (data.shortfall > 0) {
+                        const note = document.createElement('p');
+                        note.textContent = data.results.length + ' of ' + data.requested + ' tracks qualified.';
+                        wrapper.prepend(note);
+                    }
                     AudioMusePlayer.show(wrapper);
                     // Save centroid + inclusions + exclusions from alchemy for potential anchor actions (not returned in anchors list)
                     window.lastAddCentroidVector = data.add_centroid_vector || null;
@@ -904,7 +922,7 @@
                         console.warn('Failed to draw alchemy plot', errPlot);
                     }
                 } else {
-                     wrapper.innerHTML = `<p style="text-align:center; padding:1rem;">No results found.</p>`;
+                     wrapper.innerHTML = `<p style="text-align:center; padding:1rem;">${AudioMuseVocals.filtered ? "No tracks matched this vocal filter." : "No results found."}</p>`;
                      document.getElementById('playlist-creator').classList.add('hidden');
 
                      // If there are no kept results but there are filtered_out/add/sub items,
@@ -1141,6 +1159,7 @@
                 <td><input type="number" class="radio-n-results" min="1" max="${maxN}" value="${radio.n_results}"></td>
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-danger btn-delete-radio" title="Delete radio">✕</button></td>
             `;
+            tr.insertCell(4).appendChild(AudioMuseVocals.radioSelect(radio.vocal_mode));
             tr.querySelector('.radio-name').textContent = radio.name;
             return tr;
         };
@@ -1180,6 +1199,13 @@
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-ghost btn-cancel-radio" title="Cancel">✕</button></td>
             `;
             const select = tr.querySelector('.radio-anchor-select');
+            const mode = AudioMuseVocals.radioSelect(AudioMuseVocals.mode);
+            tr.insertCell(4).appendChild(mode);
+            select.addEventListener('change', () => {
+                const anchor = availableAnchors.find(a => String(a.id) === select.value);
+                mode.value = anchor?.suggested_vocal_mode || AudioMuseVocals.mode;
+                updateSaveRadiosState();
+            });
             availableAnchors.forEach(anchor => {
                 const opt = document.createElement('option');
                 opt.value = anchor.id;
@@ -1195,7 +1221,7 @@
             const nResults = tr.querySelector('.radio-n-results').value;
             const enabled = tr.querySelector('.radio-enabled').checked;
             if (temperature === '' || nResults === '') return null;
-            return { temperature: Number.parseFloat(temperature), n_results: Number.parseInt(nResults, 10), enabled };
+            return { temperature: Number.parseFloat(temperature), n_results: Number.parseInt(nResults, 10), enabled, vocal_mode: tr.querySelector('.radio-vocal-mode').value };
         };
 
         const saveRadioRow = async (tr) => {
@@ -1254,6 +1280,7 @@
             if (!settings) return true;
             return settings.temperature !== Number(cached.temperature)
                 || settings.n_results !== Number(cached.n_results)
+                || settings.vocal_mode !== (cached.vocal_mode || 'mixed')
                 || settings.enabled !== Boolean(cached.enabled);
         };
 
@@ -1336,7 +1363,7 @@
                 const resp = await fetch('/api/anchors', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, centroid: window.lastAddCentroidVector, exclusions: window.lastAlchemyExclusions || [], inclusions: window.lastAlchemyInclusions || [], inclusions_embedding: window.lastAlchemyInclusionsEmbedding }),
+                    body: JSON.stringify({ name, vocal_mode: AudioMuseVocals.mode, centroid: window.lastAddCentroidVector, exclusions: window.lastAlchemyExclusions || [], inclusions: window.lastAlchemyInclusions || [], inclusions_embedding: window.lastAlchemyInclusionsEmbedding }),
                 });
                 const resData = await readJsonBody(resp);
                 if (!resp.ok || resData === null || resData.error) throw new Error(apiErrorText(resData, `Failed to save anchor (HTTP ${resp.status})`));

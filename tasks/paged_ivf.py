@@ -990,11 +990,20 @@ class PagedIvfIndex:
 
     def query(self, vector, k: int):
         q = np.nan_to_num(np.asarray(vector, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
-        order = self._rank_cells(q)
-        cache = self._cache()
-        probe = order[: max(1, self._nprobe)]
-        cells = self._read_cells(probe, cache)
+        from . import instrumental_manager as instrumental
+
+        selection = instrumental.current() if self._track_scoped else None
         allowed = self._availability_mask()
+        if selection and selection.mode == instrumental.INSTRUMENTAL:
+            allowed = selection.mask(self._item_ids, allowed, self._generation)
+            probe = np.unique(self._id2cell[allowed]).tolist()
+            if not probe:
+                return [], []
+        elif selection and selection.mode == instrumental.VOCALS and self._n_items <= 1024:
+            probe = np.unique(self._id2cell).tolist()
+        else:
+            probe = self._rank_cells(q)[: max(1, self._nprobe)]
+        cells = self._read_cells(probe, self._cache())
         cand_ids: List[np.ndarray] = []
         cand_vecs: List[np.ndarray] = []
         for cell_id in probe:
@@ -1020,8 +1029,12 @@ class PagedIvfIndex:
         kk = min(int(k), all_dist.shape[0])
         if kk <= 0:
             return [], []
-        part = np.argpartition(all_dist, kk - 1)[:kk]
-        part = part[np.argsort(all_dist[part])]
+        if selection and selection.mode == instrumental.VOCALS:
+            order = np.argsort(all_dist)
+            part = order[selection.ranked(self._item_ids, all_ids[order], kk)]
+        else:
+            part = np.argpartition(all_dist, kk - 1)[:kk]
+            part = part[np.argsort(all_dist[part])]
         return all_ids[part].astype(np.int64).tolist(), all_dist[part].astype(float).tolist()
 
     def distance_to_similarity(self, distance: float) -> float:
@@ -1120,6 +1133,12 @@ class PagedIvfIndex:
         state = {"max_d": float("-inf"), "far_id": None}
         qp = self._prep_query(q)
         allowed = self._availability_mask()
+        from . import instrumental_manager as instrumental
+
+        selection = instrumental.current() if self._track_scoped else None
+        if selection and selection.mode == instrumental.INSTRUMENTAL:
+            allowed = selection.mask(self._item_ids, allowed, self._generation)
+            cell_ids = np.unique(self._id2cell[allowed]).tolist()
 
         def _consume(ids: np.ndarray, vecs: np.ndarray) -> None:
             if vecs.shape[0] == 0:
@@ -1135,7 +1154,15 @@ class PagedIvfIndex:
             if not mask.any():
                 return
             masked = np.where(mask, dists, -np.inf)
-            midx = int(np.argmax(masked))
+            if selection and selection.mode == instrumental.VOCALS:
+                order = np.argsort(-masked)
+                order = order[mask[order]]
+                ranked = selection.ranked(self._item_ids, ids[order], 1)
+                if not ranked:
+                    return
+                midx = int(order[ranked[0]])
+            else:
+                midx = int(np.argmax(masked))
             cell_max = float(masked[midx])
             if cell_max > state["max_d"]:
                 state["max_d"] = cell_max

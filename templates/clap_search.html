@@ -516,6 +516,7 @@
                 </div>
             </fieldset>
 
+            {{ vocal_filter() }}
             <div class="song-player-options"></div>
             <button type="submit" class="btn btn-primary btn-block" {% if not cache_stats.loaded %}disabled{% endif %}>
                 🔍 Search
@@ -561,6 +562,7 @@
                     <input type="number" id="song-limit" name="limit" value="{{ clap_search_limit_default }}" min="{{ clap_search_limit_default|min_bound(1) }}" max="{{ clap_search_limit_default|max_bound(200) }}"
                            {% if not cache_stats.loaded %}disabled{% endif %}>
                 </div>
+                {{ vocal_filter('-song') }}
                 <div class="param-group">
                     <div class="checkbox-container">
                         <input type="checkbox" id="song-eliminate-duplicates" name="eliminate_duplicates" {% if eliminate_duplicates_default %}checked{% endif %}>

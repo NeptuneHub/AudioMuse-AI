@@ -28,6 +28,7 @@ import math
 import threading
 import time
 
+from tasks import instrumental_manager as instrumental
 from tasks.song_alchemy import anchor_embedding_tag, embedding_tags_match, song_alchemy
 from app_helper import attach_song_features, search_page_response, search_page_window, search_query_arg
 import app_server_context
@@ -185,6 +186,10 @@ def alchemy_api():
                 type: number
                 format: float
                 description: Softmax temperature for probabilistic sampling. Defaults to ALCHEMY_TEMPERATURE.
+              vocal_mode:
+                type: string
+                enum: [mixed, instrumental_only, vocals_only]
+                default: mixed
               subtract_distance:
                 type: number
                 format: float
@@ -259,7 +264,7 @@ def alchemy_api():
         # main results, the filtered_out set, and the song-type add/sub points all
         # resolve to the selected server's provider ids from a single mapping (the
         # rest of add/sub points are synthetic anchor/mood/artist/playlist markers).
-        result_rows = results.get('results') or []
+        result_rows = instrumental.filter_rows(results.get('results') or [])
         filtered_rows = results.get('filtered_out') or []
         song_points = [
             point
@@ -286,6 +291,9 @@ def alchemy_api():
 
         results['results'] = _translate_song_rows(result_rows)[:n]
         results['filtered_out'] = _translate_song_rows(filtered_rows)
+        mode = instrumental.current().mode
+        if mode != instrumental.MIXED:
+            results.update(vocal_mode=mode, requested=n, shortfall=n - len(results['results']))
         for key in ('add_points', 'sub_points'):
             kept_points = []
             for point in results.get(key) or []:
@@ -340,7 +348,10 @@ def list_anchors():
     try:
         anchors = get_alchemy_anchors()
         # no centroid returned here (name-only list)
-        return jsonify({'anchors': [{'id': a['id'], 'name': a['name']} for a in anchors]})
+        return jsonify({'anchors': [
+            {key: a[key] for key in ('id', 'name', 'suggested_vocal_mode') if key in a}
+            for a in anchors
+        ]})
     except Exception as exc:
         logger.exception('Failed to list anchors')
         return json_exception(
@@ -583,7 +594,9 @@ def create_anchor():
     inclusions, inclusions_error = _parse_anchor_inclusions(payload, limit)
     if inclusions_error:
         return json_error(ERR_INVALID_REQUEST, inclusions_error)
-    anchor = save_alchemy_anchor(name, centroid, exclusions, inclusions=inclusions)
+    mode = instrumental.current().mode
+    options = {'vocal_mode': mode} if mode != instrumental.MIXED else {}
+    anchor = save_alchemy_anchor(name, centroid, exclusions, inclusions=inclusions, **options)
     if not anchor:
         return json_error(ERR_DB_QUERY, 'Failed to save anchor', http_status=500)
     dropped = _dropped_anchor_points(payload, limit)
@@ -745,6 +758,7 @@ def list_radios():
                         'temperature': r['temperature'],
                         'n_results': r['n_results'],
                         'enabled': bool(r['enabled']),
+                        **({'vocal_mode': r['vocal_mode']} if 'vocal_mode' in r else {}),
                     }
                     for r in radios
                 ]
@@ -781,6 +795,9 @@ def create_radio():
                 format: float
               n_results:
                 type: integer
+              vocal_mode:
+                type: string
+                enum: [mixed, instrumental_only, vocals_only]
               enabled:
                 type: boolean
                 default: true
@@ -804,7 +821,9 @@ def create_radio():
     if error:
         return json_error(ERR_INVALID_REQUEST, error)
     enabled = bool(payload.get('enabled', True))
-    radio = create_alchemy_radio(anchor_id, temperature, n_results, enabled)
+    mode = instrumental.current().mode
+    options = {'vocal_mode': mode} if mode != instrumental.MIXED else {}
+    radio = create_alchemy_radio(anchor_id, temperature, n_results, enabled, **options)
     if not radio:
         return json_error(
             ERR_INVALID_REQUEST,
@@ -839,6 +858,9 @@ def update_radio(radio_id):
                 format: float
               n_results:
                 type: integer
+              vocal_mode:
+                type: string
+                enum: [mixed, instrumental_only, vocals_only]
               enabled:
                 type: boolean
     responses:
@@ -857,7 +879,10 @@ def update_radio(radio_id):
     if error:
         return json_error(ERR_INVALID_REQUEST, error)
     enabled = bool(payload.get('enabled', current['enabled'] if current else True))
-    radio = update_alchemy_radio(radio_id, temperature, n_results, enabled)
+    options = {}
+    if 'vocal_mode' in payload or 'vocal_mode' in request.args:
+        options['vocal_mode'] = instrumental.current().mode
+    radio = update_alchemy_radio(radio_id, temperature, n_results, enabled, **options)
     if not radio:
         return json_error(ERR_NOT_FOUND, 'Radio not found or update failed')
     return jsonify({'radio': radio})

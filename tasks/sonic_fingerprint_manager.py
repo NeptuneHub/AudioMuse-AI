@@ -160,7 +160,13 @@ def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
         f"Calculated average vector (sonic fingerprint) from {len(weighted_vectors)} songs."
     )
 
+    from . import instrumental_manager as instrumental
+
     contributing_seed_ids = list(embeddings_map.keys())
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        eligible = selection.eligible(contributing_seed_ids)
+        contributing_seed_ids = [i for i in contributing_seed_ids if i in eligible]
     num_seed_songs = len(contributing_seed_ids)
 
     neighbors_to_find = total_desired_size - num_seed_songs

@@ -228,6 +228,69 @@ legend {
     padding: 0 0.5rem;
 }
 
+.vocal-filter {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.8rem;
+    margin: 0.75rem 0;
+    grid-column: 1 / -1;
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+.vocal-filter-title { color: var(--text-title); font-weight: 600; }
+
+.vocal-switch {
+    display: inline-flex;
+    flex: none;
+    border-radius: 0.5rem;
+    overflow: hidden;
+    background-color: #E5E7EB;
+}
+.vocal-switch input[type="radio"] {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+    margin: 0;
+    pointer-events: none;
+}
+.vocal-switch label {
+    margin: 0;
+    padding: 0.5rem 1rem;
+    min-width: 5.25rem;
+    text-align: center;
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: #4B5563;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 0.2s, color 0.2s;
+}
+.vocal-switch label + input + label { border-left: 1px solid #D1D5DB; }
+.vocal-switch label:hover { background-color: #D1D5DB; }
+.vocal-switch input:checked + label {
+    background-color: var(--color-primary);
+    color: #FFFFFF;
+}
+.vocal-switch:has(input:focus-visible) {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+}
+body.dark-mode .vocal-switch,
+html.dark-mode body .vocal-switch { background-color: #374151; }
+body.dark-mode .vocal-switch label,
+html.dark-mode body .vocal-switch label { color: #D1D5DB; }
+body.dark-mode .vocal-switch label + input + label,
+html.dark-mode body .vocal-switch label + input + label { border-left-color: #4B5563; }
+body.dark-mode .vocal-switch label:hover,
+html.dark-mode body .vocal-switch label:hover { background-color: #4B5563; }
+body.dark-mode .vocal-switch input:checked + label,
+html.dark-mode body .vocal-switch input:checked + label {
+    background-color: var(--color-primary);
+    color: #FFFFFF;
+}
+
 .param-group {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
