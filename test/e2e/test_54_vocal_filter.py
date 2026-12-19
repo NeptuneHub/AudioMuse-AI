@@ -15,6 +15,8 @@ Main Features:
   when it saves a playlist after another tab searched with Only.
 * An older response cannot overwrite a newer search's playlist mode.
 * Switches start at the wizard's default; without them everything is Mixed.
+* A new mode reloads the Music Map at its current size, and the Song Path
+  drawn on it sends the mode the shown map was loaded with.
 """
 
 import re
@@ -27,13 +29,13 @@ ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.browser
 
 
-def _load(page, template, enabled=True, default='mixed'):
+def _load(page, template, enabled=True, default='mixed', extra=''):
     layout = (ROOT / 'templates/includes/layout.html').read_text(encoding='utf-8')
     source = (ROOT / 'templates' / template).read_text(encoding='utf-8')
     switches = re.findall(r'{{ vocal_filter\(.*?\) }}', source)
     panes = ''.join(f'<div class="tab-pane">{switch}<div id="list{i}"></div></div>'
                     for i, switch in enumerate(switches))
-    html = Template(layout.partition('<!DOCTYPE html>')[0] + panes).render(
+    html = Template(layout.partition('<!DOCTYPE html>')[0] + panes + extra).render(
         vocal_filter_enabled=enabled, vocal_filter_default=default,
     )
     page.route('http://audiomuse.test/', lambda route: route.fulfill(content_type='text/html', body=html))
@@ -110,6 +112,26 @@ def test_switches_start_at_the_wizard_default(page):
     page.check('#vocal-mixed')
     assert page.evaluate("modeFor('similar_tracks')") is None
     assert page.evaluate("AudioMuseVocals.defaultMode") == 'instrumental_only'
+
+
+def test_a_new_mode_reloads_the_map_and_its_song_path_follows_the_shown_map(page):
+    _load(page, 'map.html', extra='<div id="map_size"></div><button id="btn-pct-50" class="btn-primary"></button>')
+    source = (ROOT / 'templates/map.html').read_text(encoding='utf-8')
+    start = source.index('function activeMapPct()')
+    end = source.index("document.getElementById('btn-pct-25')", start)
+    page.evaluate("""(code) => {
+        window.loads = [];
+        window.loadAndPlot = async pct => loads.push([pct, (await fetch('/music/api/map?percent=' + pct)).mode]);
+        (0, eval)(code);
+    }""", source[start:end])
+    page.check('#vocal-instrumental')
+    page.wait_for_function('loads.length === 1')
+    assert page.evaluate('loads') == [['50', 'instrumental_only']]
+    assert page.evaluate("modeFor('find_path?start_song_id=a&end_song_id=b')") == 'instrumental_only'
+    page.check('#vocal-mixed')
+    page.wait_for_function('loads.length === 2')
+    assert page.evaluate('loads[1]') == ['50', None]
+    assert page.evaluate("modeFor('find_path?start_song_id=a&end_song_id=b')") is None
 
 
 def test_without_clap_and_lyrics_there_is_no_switch_and_everything_is_mixed(page):

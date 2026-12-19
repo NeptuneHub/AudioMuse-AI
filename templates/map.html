@@ -292,6 +292,7 @@ async function loadAndPlot(n_or_pct) {
     const run = ++mapRun;
     window._plotSelection = [];
     renderSelectionPanel();
+    updateSongPathButtonState();
     document.getElementById('map-status').textContent = 'Loading...';
     try {
         const pct = String(n_or_pct || '25');
@@ -562,6 +563,13 @@ function setActivePctButton(activeId) {
     });
 }
 
+function activeMapPct() {
+    return ['50', '75', '100'].find(pct => document.getElementById(`btn-pct-${pct}`)?.classList.contains('btn-primary')) || '25';
+}
+
+// The Instrumental switch filters the map itself, so a new mode reloads it at the current size.
+document.querySelector('.vocal-filter')?.addEventListener('change', () => loadAndPlot(activeMapPct()));
+
 document.getElementById('btn-pct-25').addEventListener('click', () => { setActivePctButton('btn-pct-25'); loadAndPlot('25'); });
 document.getElementById('btn-pct-50').addEventListener('click', () => { setActivePctButton('btn-pct-50'); loadAndPlot('50'); });
 document.getElementById('btn-pct-75').addEventListener('click', () => { setActivePctButton('btn-pct-75'); loadAndPlot('75'); });
@@ -647,20 +655,12 @@ document.getElementById('refresh-map').addEventListener('click', () => {
         window._am_shapes_saved = {};
         window._am_show_flags = {};
         
-        // Determine which percent button is active
-        let activePct = '25';
-        try {
-            if (document.getElementById('btn-pct-50')?.classList.contains('btn-primary')) activePct = '50';
-            else if (document.getElementById('btn-pct-75')?.classList.contains('btn-primary')) activePct = '75';
-            else if (document.getElementById('btn-pct-100')?.classList.contains('btn-primary')) activePct = '100';
-        } catch (e) { /* default to 25% */ }
-        
         // Update the selection panel to reflect the cleared state
         try { renderSelectionPanel(); } catch(e) { /* ignore */ }
         
         // Fully reload the map with fresh data
         document.getElementById('map-status').textContent = 'Refreshing map...';
-        loadAndPlot(activePct);
+        loadAndPlot(activeMapPct());
     } catch (e) { console.warn('refresh-map failed', e); }
 });
 
@@ -675,14 +675,7 @@ window.addEventListener('pageshow', (event) => {
             window._colorMap = null;
             window._genreList = null;
             window._hiddenGenres = new Set();
-            // re-fetch the active percent (derive from active button)
-            let pct = '25';
-            try {
-                if (document.getElementById('btn-pct-50')?.classList.contains('btn-primary')) pct = '50';
-                else if (document.getElementById('btn-pct-75')?.classList.contains('btn-primary')) pct = '75';
-                else if (document.getElementById('btn-pct-100')?.classList.contains('btn-primary')) pct = '100';
-            } catch (e) {}
-            loadAndPlot(pct);
+            loadAndPlot(activeMapPct());
         }
     } catch (e) { console.warn('pageshow handler failed', e); }
 });
