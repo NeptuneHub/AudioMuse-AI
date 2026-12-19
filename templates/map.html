@@ -10,6 +10,7 @@
     .map-search-row { display:flex; gap:8px; align-items:flex-end; margin-left:12px; flex-wrap:wrap; }
     .map-search-row .map-search-col { display:flex; flex-direction:column; min-width:0; }
     .map-search-row .map-search-col.button-col { align-items:flex-start; }
+    #map-size-label, .map-search-spacer { font-size:0.875rem; color:var(--text-muted); margin-bottom:0.5rem; font-weight:500; }
     .map-search-input { display:block; width:220px; padding:4px; border-radius:4px; border:1px solid var(--border-color-darker); box-sizing:border-box; background-color: var(--bg-input); color: var(--text-main); }
     @media (max-width:600px) {
         .map-search-row { gap:6px; }
@@ -26,7 +27,7 @@
     @media (max-width: 768px) {
         .map-controls { gap:8px; }
         .map-controls > * { margin-right:0; }
-        .map-controls > label,
+        #map-size-label,
         #map_size,
         #create-playlist,
         #map-status,
@@ -38,7 +39,7 @@
         .map-search-row { margin-left:0; flex-wrap:nowrap; align-items:flex-end; gap:8px; }
         .map-search-row .map-search-col { width:auto; flex:1 1 auto; }
         .map-search-row .map-search-col.button-col { flex:0 0 auto; }
-        .map-search-row .map-search-col.button-col label { display:none; }
+        .map-search-row .map-search-col.button-col .map-search-spacer { display:none; }
         .map-search-input { width:100%; min-width:0; font-size:16px; padding:0.5rem; }
         #map_search_btn { margin-top:0; min-height:40px; }
         #plot { height:min(700px, max(320px, 100vw)); }
@@ -59,14 +60,14 @@
     </header>
     {{ vocal_filter() }}
     <div class="map-controls" style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
-        <label for="map_size" class="label-with-tooltip">
+        <span id="map-size-label" class="label-with-tooltip">
             Map size:
             <span class="info-tooltip" tabindex="0">
                 <span class="info-icon"></span>
                 <span class="tooltip-text">Choose a smaller share of your library for a map that loads faster, or display the whole library to explore every track.</span>
             </span>
-        </label>
-        <div id="map_size" style="display:flex; gap:6px; align-items:center;">
+        </span>
+        <div id="map_size" role="group" aria-labelledby="map-size-label" style="display:flex; gap:6px; align-items:center;">
             <button id="btn-pct-25" type="button" class="btn btn-primary">25%</button>
             <button id="btn-pct-50" type="button" class="btn btn-ghost">50%</button>
             <button id="btn-pct-75" type="button" class="btn btn-ghost">75%</button>
@@ -88,7 +89,7 @@
                 </div>
             </div>
             <div class="map-search-col button-col">
-                <label style="font-size:12px;color:transparent">&nbsp;</label>
+                <span class="map-search-spacer" aria-hidden="true" style="font-size:12px;color:transparent">&nbsp;</span>
                 <button id="map_search_btn" class="btn btn-ghost btn-sm" type="button">Search</button>
             </div>
         </div>
