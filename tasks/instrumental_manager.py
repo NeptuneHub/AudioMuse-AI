@@ -389,7 +389,6 @@ class VocalFilter:
 
     @property
     def matching_ids(self):
-        """Catalogue IDs for filtering before ranking, or None for Mixed."""
         if self.mode == MIXED:
             return None
         return self.instrumentals if self.mode == INSTRUMENTAL else _vocal_map().vocals

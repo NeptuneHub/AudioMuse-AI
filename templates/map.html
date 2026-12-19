@@ -1266,7 +1266,6 @@ function clearMapOverlays() {
                     if (!sel || sel.length < 2) { document.getElementById('map-status').textContent = 'Select at least 2 songs (max 10)'; return; }
                     document.getElementById('map-status').textContent = 'Computing paths...';
                     // For each consecutive pair, call /api/find_path?start_song_id=A&end_song_id=B&max_steps=25
-                    // Autocomplete can select seeds outside the filtered map.
                     const playable = await AudioMuseVocals.allowed(sel);
                     if (run !== mapRun) return;
                     const orderedIds = playable.has(String(sel[0])) ? [String(sel[0])] : [];

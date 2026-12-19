@@ -88,7 +88,6 @@
         const mode = shownMode(list);
         const wanted = [...new Set(ids.filter(Boolean).map(String))];
         if (mode === 'mixed') return new Set(wanted);
-        // A rebuild can change the verdict for a seed while this page is open.
         const eligible = new Set();
         for (let start = 0; start < wanted.length; start += 50) {
             const part = wanted.slice(start, start + 50);
