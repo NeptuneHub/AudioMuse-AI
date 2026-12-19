@@ -32,6 +32,7 @@ from psycopg2.extras import DictCursor
 from rapidfuzz import fuzz
 
 from database import like_contains_pattern
+from tasks import instrumental_manager as vocal_filter
 from tasks.ai.calibration import energy_to_raw
 from tasks.ai.vocab import TAG_EXCLUDE_SCORE, female_voice_exclusions, parse_tag_score_pairs
 from tasks.index_availability import active_availability_scope
@@ -526,7 +527,10 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
             f"Searching songs from {len(all_artist_names)} artists (original + similar)"
         )
 
-        tracks_by_artist = [(name, get_artist_tracks(name) or []) for name in all_artist_names]
+        tracks_by_artist = [
+            (name, vocal_filter.filter_rows(get_artist_tracks(name) or []))
+            for name in all_artist_names
+        ]
         available = _available_on_server(
             db_conn, [t.get('item_id') for _name, tracks in tracks_by_artist for t in tracks if t.get('item_id')]
         )
@@ -1070,12 +1074,10 @@ def _database_genre_query_sync(
             conditions = []
             params = []
 
-            from tasks import instrumental_manager as vocal_filter
-
-            selection = vocal_filter.current()
-            if selection.mode == vocal_filter.INSTRUMENTAL:
+            matching = vocal_filter.current().matching_ids
+            if matching is not None:
                 conditions.append("item_id = ANY(%s)")
-                params.append(list(selection.instrumentals))
+                params.append(list(matching))
             availability, availability_params = _server_availability_filter()
             if availability:
                 conditions.append(availability)

@@ -1169,8 +1169,8 @@
 
                 const first = (data.results || [])[0];
                 const last = (data.results || [])[(data.results || []).length - 1];
-                if (first) parts.push(diskDirectLabel(Number(first.hyperbolic_radius), Number(first.plane_angle) + rot, "Start", false));
-                if (last && last !== first) parts.push(diskDirectLabel(Number(last.hyperbolic_radius), Number(last.plane_angle) + rot, "End", false));
+                if (first?.is_endpoint && first.t === 0) parts.push(diskDirectLabel(Number(first.hyperbolic_radius), Number(first.plane_angle) + rot, "Start", false));
+                if (last?.is_endpoint && last.t === 1) parts.push(diskDirectLabel(Number(last.hyperbolic_radius), Number(last.plane_angle) + rot, "End", false));
 
                 journeyDisk.innerHTML = parts.join('');
                 journeyDiskLegend.innerHTML = legendMarkup([
@@ -1320,7 +1320,7 @@
                 const tags = window.renderTrackTags || (() => '');
                 container.innerHTML = '<div class="song-result-list">' + rows.map((row, idx) => {
                     const region = regionLabel(row.region);
-                    const role = row.is_endpoint ? (idx === 0 ? 'start' : 'end') : '';
+                    const role = row.is_endpoint ? (row.t === 0 ? 'start' : 'end') : '';
                     const radius = Number(row.hyperbolic_radius);
                     return '<div class="result-item" data-item-id="' + esc(row.item_id || '') + '" data-title="' + esc(row.title || 'Unknown') + '">' +
                         '<div class="result-main">' +

@@ -84,25 +84,27 @@
     });
     render();
 
-    const verdicts = new Map();
     async function allowed(ids, list) {
         const mode = shownMode(list);
         const wanted = [...new Set(ids.filter(Boolean).map(String))];
         if (mode === 'mixed') return new Set(wanted);
-        const missing = wanted.filter(id => !verdicts.has(`${mode}|${id}`));
-        for (let start = 0; start < missing.length; start += 50) {
-            const part = missing.slice(start, start + 50);
+        // A rebuild can change the verdict for a seed while this page is open.
+        const eligible = new Set();
+        for (let start = 0; start < wanted.length; start += 50) {
+            const part = wanted.slice(start, start + 50);
             const params = new URLSearchParams({ vocal_mode: mode });
             part.forEach(id => params.append('item_id', id));
             try {
-                const response = await fetch(`/api/instrumental?${params}`);
+                const response = await fetch(`/api/instrumental?${params}`, { cache: 'no-store' });
                 const body = response.ok ? await response.json() : null;
-                if (Array.isArray(body?.eligible)) part.forEach((id, i) => verdicts.set(`${mode}|${id}`, body.eligible[i] === true));
+                if (Array.isArray(body?.eligible)) part.forEach((id, i) => {
+                    if (body.eligible[i] === true) eligible.add(id);
+                });
             } catch (error) {
                 console.error('Instrumental check failed:', error);
             }
         }
-        return new Set(wanted.filter(id => verdicts.get(`${mode}|${id}`)));
+        return eligible;
     }
 
     window.AudioMuseVocals = {

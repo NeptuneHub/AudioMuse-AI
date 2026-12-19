@@ -23,8 +23,7 @@ Main Features:
 * build_hyperbolic_journey resolves both endpoints, samples the geodesic,
   optionally deepens its inward bow by ancestry_dive (default 0.20), snaps
   each interior waypoint to the nearest unused real song by exact Poincare
-  distance, and returns the ordered walk with the endpoints pinned at both
-  ends
+  distance, and pins each endpoint that passes the vocal filter
 * Content de-duplication, the MAX_SONGS_PER_ARTIST cap and a Poincare-distance
   near-duplicate check at DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC (in arccosh
   units, an order of magnitude above the cosine thresholds elsewhere) are
@@ -47,6 +46,7 @@ import logging
 import numpy as np
 
 import config
+from tasks import instrumental_manager
 from tasks.search_shaping import name_key_for
 
 logger = logging.getLogger(__name__)
@@ -208,7 +208,7 @@ def _pick_steps(interior_points, candidate_ids, candidate_vecs, details, seed_de
 
 
 def _walk_endpoint_vectors(seed_vecs):
-    vectors = [np.asarray(v, dtype=np.float32) for v in (seed_vecs or []) if v is not None]
+    vectors = [np.asarray(v, dtype=np.float32) if v is not None else None for v in (seed_vecs or [])]
     start_vec = vectors[0] if vectors else None
     end_vec = vectors[1] if len(vectors) > 1 else None
     return start_vec, end_vec
@@ -329,7 +329,10 @@ def build_hyperbolic_journey(start_item_id, end_item_id, length=None, ancestry_d
 
     start_vec = np.asarray(start_vec, dtype=np.float32)
     end_vec = np.asarray(end_vec, dtype=np.float32)
-    ts = np.linspace(0.0, 1.0, length)
+    playable = instrumental_manager.current().eligible([start_item_id, end_item_id])
+    keep_start = start_item_id in playable
+    keep_end = end_item_id in playable
+    ts = np.linspace(0.0, 1.0, length + 2 - len(playable))
     waypoints = apply_radial_dive(poincare_geodesic(start_vec, end_vec, ts), ts, dive)
     interior = waypoints[1:-1]
     e1, e2 = geodesic_plane_basis(start_vec, end_vec)
@@ -338,35 +341,37 @@ def build_hyperbolic_journey(start_item_id, end_item_id, length=None, ancestry_d
     seed_details = {d["item_id"]: d for d in seed_rows}
     picks, candidate_vecs, candidate_radii = _snap_interior(
         interior, start_item_id, end_item_id,
-        [seed_details.get(start_item_id) or {}, seed_details.get(end_item_id) or {}],
+        [seed_details.get(i) for i in (start_item_id, end_item_id) if i in playable],
         server_id,
-        [start_vec, end_vec],
+        [start_vec if keep_start else None, end_vec if keep_end else None],
     )
 
     rows = [_journey_row(
         start_item_id, 0, 0.0, 0.0, start_radius,
         float(np.linalg.norm(waypoints[0])), True,
-    )]
-    picked_vectors = [start_vec]
+    )] if keep_start else []
+    picked_vectors = [start_vec] if keep_start else []
     for pick in picks:
         step = pick["step"]
         rows.append(_journey_row(
-            pick["item_id"], step, ts[step], pick["distance"],
+            pick["item_id"], step if keep_start else step - 1, ts[step], pick["distance"],
             candidate_radii[pick["column"]],
             float(np.linalg.norm(interior[step - 1])), False,
         ))
         picked_vectors.append(candidate_vecs[pick["column"]])
-    rows.append(_journey_row(
-        end_item_id, length - 1, 1.0, 0.0, end_radius,
-        float(np.linalg.norm(waypoints[-1])), True,
-    ))
-    picked_vectors.append(end_vec)
+    if keep_end:
+        rows.append(_journey_row(
+            end_item_id, length - 1, 1.0, 0.0, end_radius,
+            float(np.linalg.norm(waypoints[-1])), True,
+        ))
+        picked_vectors.append(end_vec)
 
-    stacked = np.stack(picked_vectors)
-    _, angles = geodesic_plane_coordinates(stacked, e1, e2)
-    for row, angle, region in zip(rows, angles, _region_for_points(stacked)):
-        row["plane_angle"] = float(angle)
-        row["region"] = region
+    if picked_vectors:
+        stacked = np.stack(picked_vectors)
+        _, angles = geodesic_plane_coordinates(stacked, e1, e2)
+        for row, angle, region in zip(rows, angles, _region_for_points(stacked)):
+            row["plane_angle"] = float(angle)
+            row["region"] = region
 
     if len(rows) < length:
         logger.info(

@@ -1469,7 +1469,9 @@ and the Hierarchy Directory tab of the Hyperbolic page have none either: a
 filter there would leave too few songs for a good result, so they always run
 as Mixed and their APIs (`/api/similar_artists`, `/api/artist_tracks`,
 `/api/album_creation/generate`, `/api/hyperbolic/tree`) ignore `vocal_mode`.
-You can use any song as a seed.
+You can use any song as a seed. In Song Path and Hyperbolic Path, both seeds
+guide the route. A seed that does not match leaves its slot free for another
+song along the route. Song Path measures the distance between the tracks it returns.
 Only matching results go into the player or playlist. The seed song leads the
 player queue and the saved playlist whenever it matches the mode too, as it
 always does in Mixed; a seed that does not match is left out. Changing the

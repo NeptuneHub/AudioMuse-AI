@@ -185,8 +185,9 @@ def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
         logger.info(
             f"Searching for {neighbors_to_find} new neighbors to supplement the {num_seed_songs} seed songs."
         )
+        query_size = total_desired_size if selection.mode != instrumental.MIXED else neighbors_to_find
         similar_songs_from_ivf = find_nearest_neighbors_by_vector(
-            query_vector=average_vector, n=neighbors_to_find, eliminate_duplicates=True
+            query_vector=average_vector, n=query_size, eliminate_duplicates=True
         )
         logger.info(f"Found {len(similar_songs_from_ivf)} similar songs for the sonic fingerprint.")
 

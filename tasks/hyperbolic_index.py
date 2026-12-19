@@ -42,8 +42,7 @@ Main Features:
   through tasks.index_availability, whose cache multiserver_sync drops when a
   sweep removes mappings. A rebuild also sweeps the retired radial layout's
   blobs and any legacy per-server index
-* Instrumental-only reads held cells nearest first, stops at k; vocals-only
-  checks up to 4096 neighbours
+* Vocal modes probe cells with playable matches, excluding journey seeds.
 """
 
 import gzip
@@ -384,14 +383,10 @@ def _mask_unneeded(index, server):
 
 def _server_available(index, server_id):
     available = _server_ids(index, server_id)
-    selection = instrumental.current()
-    if selection.mode == instrumental.INSTRUMENTAL:
-        return selection.instrumentals if available is None else selection.instrumentals & available
+    matching = instrumental.current().matching_ids
+    if matching is not None:
+        return matching if available is None else matching & available
     return available
-
-
-def _instrumental_cells(index, available):
-    return [cell for cell, meta in enumerate(index["cells"]) if not available.isdisjoint(meta["item_ids"])]
 
 
 def _server_ids(index, server_id):
@@ -580,9 +575,10 @@ def _probe_matrix(points, index, held=None):
 
 
 def _held_cells(index, available):
-    held = np.zeros(index["centroids"].shape[0], dtype=bool)
-    held[_instrumental_cells(index, available)] = True
-    return held
+    return np.fromiter(
+        (not available.isdisjoint(meta["item_ids"]) for meta in index["cells"]),
+        dtype=bool, count=len(index["cells"]),
+    )
 
 
 def _held_probe_order(vec, index, available):
@@ -595,7 +591,7 @@ def _held_probe_order(vec, index, available):
 def _nearest(vector, k, index, exclude, available=None, radius_window=None):
     k = max(1, int(k))
     vec = np.asarray(vector, dtype=np.float32).reshape(-1)
-    if instrumental.current().mode == instrumental.INSTRUMENTAL:
+    if instrumental.current().mode != instrumental.MIXED:
         probe = _held_probe_order(vec, index, available)
         step = _probe_count(index)
     else:
@@ -674,14 +670,8 @@ def hyperbolic_nearest(vector, k, server_id=None, exclude=frozenset(), radius_wi
     k = max(1, int(k))
     code = index["code"]
     available = _server_available(index, server_id)
-    selection = instrumental.current()
     width = _scan_width(k, code)
-    if selection.mode == instrumental.VOCALS:
-        scanned = _nearest(vector, max(width, _RERANK_SCAN_CAP), index, exclude, available, radius_window)
-        ids = [item_id for item_id, _ in scanned]
-        scanned = [scanned[i] for i in selection.ranked(ids, range(len(ids)), width)]
-    else:
-        scanned = _nearest(vector, width, index, exclude, available, radius_window)
+    scanned = _nearest(vector, width, index, exclude, available, radius_window)
     return _rerank_exact(vector, scanned, k, code, radius_window)
 
 
@@ -700,7 +690,9 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
     keep = _multi_scan_width(max(1, int(k)))
 
     held = None
-    if instrumental.current().mode == instrumental.INSTRUMENTAL:
+    if instrumental.current().mode != instrumental.MIXED:
+        if exclude and not available.isdisjoint(exclude):
+            available = available.difference(exclude)
         held = _held_cells(index, available)
     probed = _probe_matrix(points, index, held)
     cells = np.nonzero(probed.any(axis=0))[0]
@@ -744,8 +736,4 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
         best = np.argpartition(pooled, take - 1)[:take]
         for item_id in pooled_ids[best[np.argsort(pooled[best])]]:
             seen.setdefault(item_id, None)
-    selection = instrumental.current()
-    if selection.mode == instrumental.VOCALS:
-        allowed = selection.eligible(seen)
-        return [i for i in seen if i in allowed]
     return list(seen)

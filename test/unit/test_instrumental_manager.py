@@ -172,13 +172,15 @@ def test_sparse_filter_reads_the_right_cells_and_preserves_shared_server_mask():
     assert server.tolist() == [True, True, False]
 
 
-def test_vocals_fill_top_k_and_stop_once_full():
-    ids = [str(i) for i in range(90)]
+def test_catalogue_filter_distinguishes_empty_from_mixed_and_follows_map_reload(monkeypatch):
     selection = vocals.VocalFilter(vocals.VOCALS)
-    with patch.object(vocals, '_classify', side_effect=lambda batch, mode: set(batch) & {'40', '41'}) as check:
-        assert selection.ranked(ids, np.arange(90), 2) == [40, 41]
-        assert check.call_count == 2
-        assert selection.eligible(['1', '40', '41']) == {'40', '41'}
+    assert selection.matching_ids == frozenset()
+    assert vocals.VocalFilter(vocals.MIXED).matching_ids is None
+    ids = ['1', '40', '41']
+    loaded = vocals._VocalMap(ids, {i: p for p, i in enumerate(ids)}, np.array([0, 2, 2]))
+    monkeypatch.setattr(vocals, '_map', loaded)
+    assert selection.matching_ids == selection.eligible(ids) == {'40', '41'}
+    assert selection.matching_ids is vocals.VocalFilter(vocals.VOCALS).matching_ids
 
 
 @pytest.fixture
@@ -217,6 +219,66 @@ def test_filtered_alchemy_uses_canonical_ids_and_keeps_query_points(client):
     assert vocals.current().mode == vocals.MIXED
 
 
+@pytest.mark.parametrize("mode, wanted", [(vocals.VOCALS, "sung"), (vocals.INSTRUMENTAL, "edition")])
+def test_chat_genre_query_filters_before_limit(monkeypatch, mode, wanted):
+    from tasks.ai import tool_impl
+
+    ids = ["unknown", "edition", "sung"]
+    monkeypatch.setattr(vocals, "_map", vocals._VocalMap(
+        ids, {i: p for p, i in enumerate(ids)}, np.array([0, 1, 2], dtype=np.int8),
+    ))
+    db = MagicMock()
+    cur = db.cursor.return_value.__enter__.return_value
+    with patch.object(tool_impl, "get_db_connection", return_value=db), patch.object(
+        tool_impl, "_server_availability_filter", return_value=("", [])
+    ), vocals.use_mode(mode):
+        tool_impl._database_genre_query_sync(get_songs=1)
+    sql, params = cur.execute.call_args.args
+    assert "item_id = ANY(%s)" in sql.partition("LIMIT")[0]
+    assert params == [[wanted], 1]
+
+
+def test_filtered_fingerprint_leaves_room_for_overlapping_seeds():
+    from tasks import sonic_fingerprint_manager as sonic
+
+    seeds = ["sung", "edition"]
+    tracks = [{"item_id": i, "embedding_vector": np.ones(2)} for i in seeds]
+    neighbors = [{"item_id": i} for i in ("edition", "other")]
+    with vocals.use_mode(vocals.INSTRUMENTAL), patch.object(
+        sonic, "get_top_played_songs", return_value=[{"Id": i} for i in seeds]
+    ), patch.object(sonic, "get_last_played_time", return_value=None), patch(
+        "tasks.mediaserver.registry.canonical_input_ids", return_value={}
+    ), patch("database.get_tracks_by_ids", return_value=tracks), patch.object(
+        sonic, "find_nearest_neighbors_by_vector", side_effect=lambda n, **_: neighbors[:n]
+    ):
+        vocals.current().instrumentals = {"edition", "other"}
+        assert [r["item_id"] for r in sonic.generate_sonic_fingerprint(2)] == ["edition", "other"]
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_path_uses_excluded_endpoints_only_for_interpolation(monkeypatch, fixed):
+    from tasks import path_manager
+
+    ids = ["start", "a", "b", "end"]
+    vectors = {i: np.array([float(p), 0.0]) for p, i in enumerate(ids)}
+    details = {i: {"item_id": i, "title": i, "author": i} for i in ids}
+    details["start"]["author"] = "a"
+    monkeypatch.setattr(path_manager, "MAX_SONGS_PER_ARTIST", 1)
+    monkeypatch.setattr(path_manager, "DUPLICATE_DISTANCE_THRESHOLD_EUCLIDEAN", 0.01)
+    rows = [details["a"], details["b"]]
+    with vocals.use_mode(vocals.INSTRUMENTAL), patch(
+        "database.get_score_data_by_ids", side_effect=lambda keys: [details[i] for i in keys]
+    ), patch("database.get_tracks_by_ids", side_effect=lambda keys: [details[i] for i in keys]):
+        vocals.current().instrumentals = {"a", "b"}
+        path, distance = path_manager.find_path_between_songs(
+            "start", "end", 2, path_fix_size=fixed, get_vector_fn=vectors.get,
+            neighbors_fn=Mock(return_value=rows), neighbors_by_id_fn=Mock(return_value=rows),
+            metric="euclidean",
+        )
+    assert [row["item_id"] for row in path] == ["a", "b"]
+    assert distance == pytest.approx(1.0)
+
+
 def test_instant_save_filters_canonical_ids(client):
     with patch('app_server_context.resolve_input_item_ids', return_value={'p1': 'sung', 'p2': 'edition'}), patch(
         'tasks.mediaserver.registry.translate_ids', return_value={'edition': 'p2'}
@@ -234,6 +296,25 @@ def test_instant_save_filters_canonical_ids(client):
         classify.return_value = set()
         assert client.post('/api/create_playlist?vocal_mode=instrumental_only', json=request).status_code == 400
         assert provider.return_value.create_instant_playlist.call_count == 1
+
+
+def test_chat_playlist_reports_filtered_and_unavailable_tracks_separately():
+    from app_chat import chat_bp
+
+    app = Flask(__name__)
+    app.register_blueprint(instrumental_bp)
+    app.register_blueprint(chat_bp, url_prefix="/chat")
+    with patch("app_server_context.resolve_input_item_ids", return_value={}), patch(
+        "tasks.mediaserver.registry.translate_ids", return_value={"a": "a"}
+    ), patch("tasks.mediaserver.for_server") as provider, patch.object(
+        vocals, "_classify", return_value={"a", "missing"}
+    ):
+        provider.return_value.create_instant_playlist.return_value = {"Id": "created"}
+        response = app.test_client().post("/chat/api/create_playlist?vocal_mode=vocals_only", json={
+            "playlist_name": "Chat", "item_ids": ["a", "missing", "quiet"],
+        })
+    assert response.status_code == 200
+    assert (response.json["mapped"], response.json["skipped"], response.json["filtered"]) == (1, 1, 1)
 
 
 def test_seed_check_answers_per_requested_id_without_echoing_canonical_ids(client):
@@ -925,6 +1006,22 @@ def test_the_hierarchy_directory_ignores_vocal_mode_and_lists_every_song(monkeyp
     page = (root / 'templates' / 'hyperbolic.html').read_text(encoding='utf-8')
     assert "vocal_filter('-tree'" not in page and 'vocal_filter(' in page
     assert "'hyperbolic/tree'" not in (root / 'static' / 'vocal_filter.js').read_text(encoding='utf-8')
+
+
+def test_filtered_empty_path_is_distinct_from_a_missing_endpoint():
+    from app_path import path_bp
+
+    app = Flask(__name__)
+    app.register_blueprint(instrumental_bp)
+    app.register_blueprint(path_bp)
+    url = "/api/find_path?start_song_id=a&end_song_id=b&vocal_mode=vocals_only"
+    with patch("app_server_context.resolve_input_item_ids", return_value={}), patch(
+        "app_path.find_path_between_songs", side_effect=[([], 0.0), (None, 0.0)]
+    ):
+        client = app.test_client()
+        result = client.get(url)
+        assert result.status_code == 200 and result.json == {"path": [], "total_distance": 0.0}
+        assert client.get(url).status_code == 404
 
 
 def test_filtered_empty_answers_are_not_reported_as_missing():

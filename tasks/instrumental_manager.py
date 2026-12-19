@@ -263,9 +263,14 @@ def store_map(db_conn, item_ids):
 class _VocalMap:
     def __init__(self, id_map, reverse_id_map, kinds, generation=None):
         self.generation = generation
+        self._ids = id_map
         self._positions = reverse_id_map
         self._kinds = kinds
         self.instrumentals = frozenset(id_map[int(p)] for p in np.flatnonzero(kinds == _SILENT))
+
+    @cached_property
+    def vocals(self):
+        return frozenset(self._ids[int(p)] for p in np.flatnonzero(self._kinds == _SUNG))
 
     def kind(self, item_id):
         position = self._positions.get(item_id)
@@ -382,6 +387,13 @@ class VocalFilter:
     def instrumentals(self):
         return _vocal_map().instrumentals
 
+    @property
+    def matching_ids(self):
+        """Catalogue IDs for filtering before ranking, or None for Mixed."""
+        if self.mode == MIXED:
+            return None
+        return self.instrumentals if self.mode == INSTRUMENTAL else _vocal_map().vocals
+
     def eligible(self, ids):
         if self.mode == INSTRUMENTAL:
             return self.instrumentals.intersection(ids)
@@ -410,17 +422,6 @@ class VocalFilter:
                 self._masks[generation] = np.fromiter(self._mask_values(ids), dtype=bool, count=len(ids))
         mask = self._masks[generation]
         return mask if server_mask is None else mask & server_mask
-
-    def ranked(self, ids, positions, count):
-        selected = []
-        batch = min(_BATCH, max(32, count * 2))
-        for start in range(0, len(positions), batch):
-            block = positions[start:start + batch]
-            allowed = self.eligible([ids[pos] for pos in block])
-            selected.extend(start + j for j, pos in enumerate(block) if ids[pos] in allowed)
-            if len(selected) >= count:
-                break
-        return selected[:count]
 
 
 _MIXED_FILTER = VocalFilter(MIXED)

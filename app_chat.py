@@ -1073,11 +1073,14 @@ def create_media_server_playlist_api():
         if not created_playlist_info:
             raise Exception("Media server did not return playlist information after creation.")
 
-        return jsonify(
-            {
-                "message": f"Successfully created playlist '{user_playlist_name}' on the media server with ID: {created_playlist_info.get('Id')}"
-            }
-        ), 200
+        playlist_id = created_playlist_info.get('Id') if isinstance(created_playlist_info, dict) else created_playlist_info
+        payload = {
+            "message": f"Successfully created playlist '{user_playlist_name}' on the media server with ID: {playlist_id}"
+        }
+        if info.get('filtered'):
+            payload.update(mapped=info['mapped'], skipped=info['skipped'], filtered=info['filtered'])
+            payload['message'] += f". {info['filtered']} left out by the instrumental filter."
+        return jsonify(payload), 200
 
     except Exception as e:
         # Log detailed error on the server

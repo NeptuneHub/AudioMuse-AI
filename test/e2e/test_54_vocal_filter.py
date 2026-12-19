@@ -134,6 +134,41 @@ def test_a_new_mode_reloads_the_map_and_its_song_path_follows_the_shown_map(page
     assert page.evaluate("modeFor('find_path?start_song_id=a&end_song_id=b')") is None
 
 
+def test_map_path_does_not_restore_a_filtered_out_seed(page):
+    _load(page, 'map.html', default='instrumental_only', extra=(
+        '<div id="map_size"></div><button id="song-path-btn"></button><span id="map-status"></span>'
+    ))
+    source = (ROOT / 'templates/map.html').read_text(encoding='utf-8')
+    start = source.index("document.getElementById('song-path-btn').onclick")
+    end = source.index("</script>", start)
+    page.evaluate("""(code) => {
+        window.mapRun = 1;
+        window._plotSelection = ['excluded', 'end'];
+        window.registerSongMetadata = window.drawPathOnMap = window.renderSelectionPanel =
+            window.updateSongPathButtonState = () => {};
+        window.fetch = url => url.startsWith('/api/instrumental?')
+            ? Promise.resolve({ok: true, json: async () => ({eligible: [false, true]})})
+            : Promise.resolve({ok: true, json: async () => ({path: [{item_id: 'middle'}, {item_id: 'end'}]})});
+        (0, eval)(code);
+    }""", source[start:end].replace("{{ url_for('path_bp.find_path_endpoint') }}", "/api/find_path"))
+    page.evaluate("document.getElementById('song-path-btn').onclick()")
+    assert page.evaluate('window._plotSelection') == ['middle', 'end']
+
+
+def test_repeated_search_rechecks_the_seed_after_a_map_rebuild(page):
+    _load(page, 'similarity.html', default='instrumental_only')
+    assert page.evaluate("modeFor('similar_tracks')") == 'instrumental_only'
+    assert page.evaluate("async () => (await AudioMuseVocals.allowed(['seed'])).has('seed')") is False
+    page.evaluate("""() => {
+        const previous = window.fetch;
+        window.fetch = url => url.startsWith('/api/instrumental?')
+            ? Promise.resolve({ok: true, json: async () => ({eligible: [true]})})
+            : previous(url);
+    }""")
+    assert page.evaluate("modeFor('similar_tracks')") == 'instrumental_only'
+    assert page.evaluate("async () => (await AudioMuseVocals.allowed(['seed'])).has('seed')") is True
+
+
 def test_without_clap_and_lyrics_there_is_no_switch_and_everything_is_mixed(page):
     _load(page, 'similarity.html', enabled=False, default='instrumental_only')
     assert page.evaluate("document.querySelectorAll('.vocal-switch').length") == 0

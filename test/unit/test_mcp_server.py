@@ -1085,6 +1085,16 @@ class TestArtistSimilarityApiSync:
         assert {s["artist"] for s in result["songs"]} == {"Artist M", "Artist O"}
         assert len(result["songs"]) == 7
 
+    def test_chat_artist_search_applies_the_vocal_mode_before_interleaving(self):
+        from tasks import instrumental_manager as vocals
+
+        with vocals.use_mode(vocals.INSTRUMENTAL):
+            vocals.current().instrumentals = {"Artist B-0", "Artist B-1"}
+            result = self._run_with_track_source(
+                _import_mcp_impl(), "Artist A", ["Artist B"], {"Artist A": 2, "Artist B": 2}, 2,
+            )
+        assert {s["item_id"] for s in result["songs"]} == {"Artist B-0", "Artist B-1"}
+
     def test_a_selected_server_fills_the_count_from_its_own_tracks_only(self):
         mod = _import_mcp_impl()
         available = {f'Artist B-{i}' for i in range(10)} | {'Artist A-0'}

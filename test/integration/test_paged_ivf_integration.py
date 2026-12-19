@@ -16,6 +16,7 @@ Main Features:
 * Build/load/query recall, RAM bound, and int8 storage roundtrip.
 * Cross-request cell reuse, global-cache invalidation, and disk mmap paging.
 * Cell segmentation, oversized-cell splitting, and Euclidean metric.
+* Vocal map build from real bytea evidence and filtered queries after reload.
 * The item count the setup wizard shows as a coverage band comes from the
   directory header alone, for a single-row and a segmented directory, without
   loading the directory.
@@ -138,6 +139,48 @@ class _CountingConn:
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
+
+
+def test_vocal_map_round_trip_with_audio_index(ivf_db, monkeypatch):
+    import config
+    from tasks import instrumental_manager as vocals, paged_ivf
+
+    monkeypatch.setattr(config, "CLAP_ENABLED", True)
+    monkeypatch.setattr(config, "LYRICS_ENABLED", True)
+    monkeypatch.setattr(config, "INDEX_NAME", "audio_vocal_test")
+    monkeypatch.setattr(vocals, "_map", None)
+    ids = ["unknown", "sung", "quiet"]
+    vectors = np.eye(3, dtype=np.float32)
+    ivf_db.autocommit = False
+    with ivf_db.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE score (item_id text, title text, mood_vector text)")
+        cur.execute("CREATE TEMP TABLE lyrics_embedding (item_id text, embedding bytea, axis_vector bytea)")
+        cur.execute("CREATE TEMP TABLE clap_embedding (item_id text, embedding bytea)")
+        prompt = vocals._text_vectors()[0]
+        for item_id in ("quiet", "sung"):
+            quiet = item_id == "quiet"
+            lyrics = config.LYRICS_INSTRUMENTAL_EMBEDDING.copy()
+            axes = np.full(vocals.LYRICS_AXES, config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32)
+            if not quiet:
+                lyrics[1] = axes[1] = 0.1
+            cur.execute("INSERT INTO score VALUES (%s, %s, 'jazz:0.6')", (item_id, item_id))
+            cur.execute("INSERT INTO lyrics_embedding VALUES (%s, %s, %s)",
+                        (item_id, lyrics.tobytes(), axes.tobytes()))
+            cur.execute("INSERT INTO clap_embedding VALUES (%s, %s)",
+                        (item_id, (-prompt if quiet else prompt).tobytes()))
+    assert paged_ivf.build_and_store_paged_ivf(ivf_db, config.INDEX_NAME, vectors, ids, 3, "angular")
+    vocals.store_map(ivf_db, ids)
+    ivf_db.commit()
+    index, id_map, reverse = paged_ivf.load_paged_ivf_index(
+        ivf_db, config.INDEX_NAME, 3, "angular", conn_factory=lambda: ivf_db,
+    )
+    vocals.load_map(ivf_db, id_map, reverse, generation=index.generation)
+    for mode, expected in [(vocals.INSTRUMENTAL, "quiet"), (vocals.VOCALS, "sung")]:
+        with vocals.use_mode(mode):
+            matches, _ = index.query(vectors[0], k=3)
+            assert [id_map[i] for i in matches] == [expected]
+            assert vocals.playlist_ids(ids) == [expected]
+    assert index.query(vectors[0], k=1)[0] == [0]
 
 
 def test_ivf_build_load_query_recall_and_ram_bound(ivf_db, monkeypatch):

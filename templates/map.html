@@ -1266,7 +1266,10 @@ function clearMapOverlays() {
                     if (!sel || sel.length < 2) { document.getElementById('map-status').textContent = 'Select at least 2 songs (max 10)'; return; }
                     document.getElementById('map-status').textContent = 'Computing paths...';
                     // For each consecutive pair, call /api/find_path?start_song_id=A&end_song_id=B&max_steps=25
-                    const orderedIds = [String(sel[0])];
+                    // Autocomplete can select seeds outside the filtered map.
+                    const playable = await AudioMuseVocals.allowed(sel);
+                    if (run !== mapRun) return;
+                    const orderedIds = playable.has(String(sel[0])) ? [String(sel[0])] : [];
                     const seenIds = new Set(orderedIds);
                     let failedSegments = 0;
                     let lastSegmentError = '';
@@ -1296,14 +1299,14 @@ function clearMapOverlays() {
                             registerSongMetadata(segment);
                             const color = `rgba(${(i*50)%255}, ${(150 + i*30)%255}, ${(200 - i*20 + 255)%255}, 0.85)`;
                             drawPathOnMap(segment, color);
-                            // segment is ordered a..b (both endpoints included); splice in only new ids
+                            // The server omits endpoints that do not match the mode.
                             for (const song of segment) {
                                 if (!song || !song.item_id) continue;
                                 const sid = String(song.item_id);
                                 if (!seenIds.has(sid)) { orderedIds.push(sid); seenIds.add(sid); }
                             }
-                        } else {
-                            // no path found for this pair: still keep the waypoint itself
+                        } else if (playable.has(String(b))) {
+                            // Keep a playable waypoint even when this segment failed.
                             const sid = String(b);
                             if (!seenIds.has(sid)) { orderedIds.push(sid); seenIds.add(sid); }
                         }
