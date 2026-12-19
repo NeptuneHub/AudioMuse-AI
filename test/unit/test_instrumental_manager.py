@@ -12,9 +12,15 @@ Main Features:
 * DCLAP "singing" limits for instrumental and vocals modes, bad vectors and
   lyric markers that disagree.
 * Sparse index masks, request-local modes, radios, maps and playlist writes.
+* The instrumental map: built in the audio index transaction only with CLAP
+  and lyrics on, dropped on failure, loaded with the index, and Only/Exclude
+  refused with the reason while it is missing.
+* Instrumental probes stop at k, Exclude max distance checks songs once, a
+  missing seed stays 404 and filter drops are counted apart.
+* Each radio keeps its own mode; anchors store none.
 """
 
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -39,12 +45,38 @@ def audio(singing):
 
 def evidence(item_id='edition', title='Song A (Instrumental)', moods='instrumental:0.537',
              lyrics=False, singing=-0.05):
-    vector = config.LYRICS_INSTRUMENTAL_EMBEDDING.copy()
-    axes = np.full(vocals._axis_dimension(), config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32)
+    axes = np.full(vocals.LYRICS_AXES, config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32)
     if lyrics:
-        vector = np.roll(vector, 1)
         axes[0] = 0.1
-    return [item_id, title, moods, vector.tobytes(), axes.tobytes(), audio(singing).tobytes()]
+    size = config.LYRICS_EMBEDDING_DIMENSION * 4
+    return [item_id, title, moods, not lyrics, size, axes.tobytes(), audio(singing).tobytes()]
+
+
+def judged(rows, mode):
+    kinds = vocals._judge(rows)
+    return [row[0] for row in rows if kinds.get(row[0]) == vocals._KIND[mode]]
+
+
+@pytest.fixture(autouse=True)
+def ready_map(monkeypatch):
+    monkeypatch.setattr(config, 'CLAP_ENABLED', True)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+    monkeypatch.setattr(vocals, '_map', vocals._VocalMap({}, {}, np.zeros(0, dtype=np.int8)))
+
+
+def entered(target):
+    manager = MagicMock()
+    manager.__enter__.return_value = target
+    return manager
+
+
+def library_conn(rows):
+    plain, named = MagicMock(), MagicMock()
+    batches = [rows, []]
+    named.fetchmany.side_effect = lambda size: batches.pop(0)
+    conn = Mock()
+    conn.cursor.side_effect = lambda name=None: entered(named if name else plain)
+    return conn, plain, named
 
 
 def test_dclap_singing_decides_both_modes_and_tags_only_relax_the_limit():
@@ -62,28 +94,43 @@ def test_dclap_singing_decides_both_modes_and_tags_only_relax_the_limit():
         evidence('karaoke', 'Song J (Karaoke)', 'pop:0.6', True, 0.3),
         evidence('untitled', '  ', singing=-0.1),
     ]
-    assert list(vocals._eligible_rows(rows, vocals.INSTRUMENTAL)) == [
+    assert judged(rows, vocals.INSTRUMENTAL) == [
         'edition', 'jazz horns', 'untagged quiet', 'edition faint',
     ]
-    assert list(vocals._eligible_rows(rows, vocals.VOCALS)) == ['sung']
+    assert judged(rows, vocals.VOCALS) == ['sung']
 
 
-@pytest.mark.parametrize('column', [3, 4, 5])
+@pytest.mark.parametrize('column', [5, 6])
 @pytest.mark.parametrize('bad', [None, b'', b'abc', 0., np.nan, np.inf])
 def test_bad_vectors_never_pass(column, bad):
     for mode in (vocals.INSTRUMENTAL, vocals.VOCALS):
         row = evidence() if mode == vocals.INSTRUMENTAL else evidence('v', 'Song', 'rock:0.6', True, 0.3)
         row[column] = (np.full(len(row[column]) // 4, bad, dtype=np.float32).tobytes()
                        if isinstance(bad, float) else bad)
-        assert not list(vocals._eligible_rows([row], mode))
+        assert not judged([row], mode)
+
+
+@pytest.mark.parametrize('size', [None, 0, 12, config.LYRICS_EMBEDDING_DIMENSION * 4 - 4])
+def test_missing_or_short_lyrics_vectors_never_pass(size):
+    for mode in (vocals.INSTRUMENTAL, vocals.VOCALS):
+        row = evidence() if mode == vocals.INSTRUMENTAL else evidence('v', 'Song', 'rock:0.6', True, 0.3)
+        row[4] = size
+        assert not judged([row], mode)
 
 
 def test_lyrics_and_axis_must_agree():
     instrumental = evidence()
     sung = evidence('v', 'Song', 'rock:0.6', True, 0.3)
-    instrumental[4], sung[4] = sung[4], instrumental[4]
+    instrumental[5], sung[5] = sung[5], instrumental[5]
     for mode in (vocals.INSTRUMENTAL, vocals.VOCALS):
-        assert not list(vocals._eligible_rows([instrumental, sung], mode))
+        assert not judged([instrumental, sung], mode)
+
+
+def test_lyrics_axis_count_matches_the_lyrics_analysis():
+    from lyrics.lyrics_transcriber import axis_columns
+
+    assert len(axis_columns()) == vocals.LYRICS_AXES
+    assert np.isclose(config.LYRICS_INSTRUMENTAL_AXIS_FILL, -1 / np.sqrt(vocals.LYRICS_AXES))
 
 
 def test_sparse_filter_reads_the_right_cells_and_preserves_shared_server_mask():
@@ -105,22 +152,22 @@ def test_sparse_filter_reads_the_right_cells_and_preserves_shared_server_mask():
         assert index.get_vector(0) is not None
     with vocals.use_mode(vocals.VOCALS), patch.object(vocals, '_classify', return_value={'edition'}):
         assert index.query([1, 0], 1)[0] == [1]
-    with vocals.use_mode(vocals.MIXED), patch('tasks.instrumental_manager._classify') as classify:
+    with vocals.use_mode(vocals.MIXED), patch.object(vocals, '_classify') as check:
         assert index.query([1, 0], 1)[0] == [0]
-        classify.assert_not_called()
+        check.assert_not_called()
     with vocals.use_mode(vocals.INSTRUMENTAL):
         vocals.current().instrumentals = frozenset()
         assert index.query([1, 0], 10) == ([], [])
     assert server.tolist() == [True, True, False]
 
 
-def test_vocals_fill_top_k_and_check_each_id_once_per_search():
+def test_vocals_fill_top_k_and_stop_once_full():
     ids = [str(i) for i in range(90)]
     selection = vocals.VocalFilter(vocals.VOCALS)
     with patch.object(vocals, '_classify', side_effect=lambda batch, mode: set(batch) & {'40', '41'}) as check:
         assert selection.ranked(ids, np.arange(90), 2) == [40, 41]
-        assert selection.eligible(['1', '40', '41']) == {'40', '41'}
         assert check.call_count == 2
+        assert selection.eligible(['1', '40', '41']) == {'40', '41'}
 
 
 @pytest.fixture
@@ -159,7 +206,7 @@ def test_filtered_alchemy_uses_canonical_ids_and_keeps_query_points(client):
     assert vocals.current().mode == vocals.MIXED
 
 
-def test_instant_save_rechecks_evidence_on_canonical_ids(client):
+def test_instant_save_filters_canonical_ids(client):
     with patch('app_server_context.resolve_input_item_ids', return_value={'p1': 'sung', 'p2': 'edition'}), patch(
         'tasks.mediaserver.registry.translate_ids', return_value={'edition': 'p2'}
     ), patch('tasks.mediaserver.for_server') as provider, patch.object(
@@ -169,6 +216,8 @@ def test_instant_save_rechecks_evidence_on_canonical_ids(client):
         provider.return_value.create_instant_playlist.return_value = {'Id': 'created'}
         result = client.post('/api/create_playlist?vocal_mode=instrumental_only', json=request)
         assert result.status_code == 201
+        assert (result.json['mapped'], result.json['skipped'], result.json['filtered']) == (1, 0, 1)
+        assert 'left out by the instrumental filter' in result.json['message']
         classify.assert_called_once_with(['sung', 'edition'], vocals.INSTRUMENTAL)
         provider.return_value.create_instant_playlist.assert_called_once_with('Happy', ['edition'], None)
         classify.return_value = set()
@@ -234,20 +283,34 @@ def test_conflicting_parameters_cannot_disable_the_filter(client):
     assert client.get('/api/similar_tracks?vocal_mode=mixed&vocal_mode=instrumental_only').status_code == 400
 
 
-def test_no_eligible_neighbors_is_an_empty_list(client):
+def test_no_eligible_neighbors_is_an_empty_list_but_a_missing_seed_stays_404(client):
     with patch('app_server_context.resolve_request_server_id', return_value=None), patch(
         'app_server_context.resolve_input_item_id', return_value='seed'
-    ), patch('app_ivf.find_nearest_neighbors_by_id', return_value=[]):
+    ), patch('app_ivf.find_nearest_neighbors_by_id', return_value=[]), patch(
+        'app_ivf.is_item_indexed', return_value=True
+    ) as indexed:
         response = client.get('/api/similar_tracks?item_id=p1&vocal_mode=instrumental_only')
         assert response.status_code == 200 and response.json == []
+        indexed.assert_called_once_with('seed')
+        indexed.return_value = False
+        assert client.get('/api/similar_tracks?item_id=p1&vocal_mode=vocals_only').status_code == 404
+        assert client.get('/api/similar_tracks?item_id=p1').status_code == 404
 
 
-def test_radio_api_passes_mode_and_preserves_omitted_update(client):
-    settings = {'id': 42, 'anchor_id': 3, 'temperature': 0.1, 'n_results': 10,
+def test_radio_keeps_its_own_mode_and_the_anchor_stores_none(client):
+    with patch('database.save_alchemy_anchor', return_value={'id': 3, 'name': 'Calm'}) as save, patch(
+        'database.get_alchemy_anchors', return_value=[{'id': 3, 'name': 'Calm', 'created_at': None}]
+    ):
+        payload = {'name': 'Calm', 'centroid': [0.1] * config.EMBEDDING_DIMENSION, 'vocal_mode': vocals.INSTRUMENTAL}
+        assert client.post('/api/anchors', json=payload).status_code == 200
+        assert 'vocal_mode' not in save.call_args.kwargs
+        assert client.get('/api/anchors').json['anchors'] == [{'id': 3, 'name': 'Calm'}]
+    settings = {'id': 42, 'anchor_id': 3, 'name': 'Calm', 'temperature': 0.1, 'n_results': 10,
                 'enabled': True, 'vocal_mode': vocals.INSTRUMENTAL}
     with patch('database.create_alchemy_radio', return_value=settings) as create, patch(
         'database.get_alchemy_radios', return_value=[settings]
     ), patch('database.update_alchemy_radio', return_value=settings) as update:
+        assert client.get('/api/radios').json['radios'][0]['vocal_mode'] == vocals.INSTRUMENTAL
         assert client.post('/api/radios', json=settings).json['radio'] == settings
         create.assert_called_once_with(3, 0.1, 10, True, vocal_mode=vocals.INSTRUMENTAL)
         assert client.put('/api/radios/42', json={'temperature': 0.2}).status_code == 200
@@ -283,28 +346,115 @@ def test_filtered_map_does_not_modify_shared_bucket():
 ])
 def test_instrumental_singing_limits(title, moods, singing, expected):
     row = evidence('id', title, moods, singing=singing)
-    assert (list(vocals._eligible_rows([row], vocals.INSTRUMENTAL)) == ['id']) == expected
+    assert (judged([row], vocals.INSTRUMENTAL) == ['id']) == expected
 
 
-def test_verdicts_are_reused_until_a_source_row_changes(monkeypatch):
-    monkeypatch.setattr(vocals, '_verdicts', {})
-    rows = [('positive', '1', '1', '1'), ('rejected', '1', '1', '1')]
-    with patch('database.get_db') as db, patch.object(vocals, '_classify') as classify:
-        cursor = db.return_value.cursor.return_value.__enter__.return_value
-        cursor.fetchall.return_value = rows
-        classify.return_value = {'positive'}
-        assert vocals.VocalFilter(vocals.INSTRUMENTAL).instrumentals == {'positive'}
-        classify.assert_called_once_with(['positive', 'rejected'], vocals.INSTRUMENTAL)
-        assert cursor.execute.call_args.args[1] == (vocals._no_lyrics_axes(),)
-        classify.return_value = set()
-        assert vocals.VocalFilter(vocals.INSTRUMENTAL).instrumentals == {'positive'}
-        assert classify.call_count == 1
-        for column in (1, 2, 3):
-            revised = list(rows[0])
-            revised[column] = f'changed {column}'
-            rows[0] = tuple(revised)
-            assert not vocals.VocalFilter(vocals.INSTRUMENTAL).instrumentals
-            classify.assert_called_with(['positive'], vocals.INSTRUMENTAL)
+def test_map_build_reads_the_lyrics_marker_in_sql_and_keeps_index_order():
+    rows = [evidence('sung', 'Song B', 'rock:0.6', True, 0.3), evidence('edition'), evidence('gone')]
+    conn, plain, named = library_conn(rows)
+    with patch('tasks.index_build_helpers.store_segmented_blob') as store:
+        vocals.store_map(conn, ['edition', 'unsure', 'sung'])
+    sql, params = named.execute.call_args.args
+    assert 'l.embedding = %s' in sql and 'octet_length(l.embedding)' in sql
+    assert params == (np.asarray(config.LYRICS_INSTRUMENTAL_EMBEDDING, dtype=np.float32).tobytes(),)
+    assert store.call_args.args[2] == f'{config.INDEX_NAME}__vocal_map'
+    stored = np.frombuffer(store.call_args.args[3], dtype=np.int8).tolist()
+    assert stored == [vocals._SILENT, vocals._NEITHER, vocals._SUNG]
+    assert [call.args[0] for call in plain.execute.call_args_list] == [
+        'SAVEPOINT instrumental_map', 'RELEASE SAVEPOINT instrumental_map',
+    ]
+
+
+@pytest.mark.parametrize('switch', ['CLAP_ENABLED', 'LYRICS_ENABLED', None])
+def test_map_needs_clap_lyrics_and_musicnn_evidence(monkeypatch, switch):
+    if switch:
+        monkeypatch.setattr(config, switch, False)
+    conn, plain, named = library_conn([evidence(moods=None), evidence('quiet', 'Song', '', singing=-0.1)])
+    with patch('tasks.index_build_helpers.store_segmented_blob') as store:
+        vocals.store_map(conn, ['edition', 'quiet'])
+    store.assert_not_called()
+    assert named.execute.called is (switch is None)
+    assert plain.execute.call_args_list[1].args[0] == vocals._DELETE_MAP
+    reason = vocals.unavailable_reason()
+    assert (reason.startswith('Enable ') and 'run an analysis' in reason) if switch else reason is None
+
+
+def test_failed_map_build_keeps_the_index_and_drops_the_old_map():
+    conn, plain, named = library_conn([])
+    named.execute.side_effect = RuntimeError('connection lost')
+    with patch('tasks.index_build_helpers.store_segmented_blob') as store:
+        vocals.store_map(conn, ['edition'])
+    store.assert_not_called()
+    assert [call.args[0] for call in plain.execute.call_args_list] == [
+        'SAVEPOINT instrumental_map', 'ROLLBACK TO SAVEPOINT instrumental_map', vocals._DELETE_MAP,
+    ]
+
+
+def test_map_loads_with_the_index_and_answers_both_modes(monkeypatch):
+    id_map = {0: 'edition', 1: 'unsure', 2: 'sung'}
+    reverse = {item_id: position for position, item_id in id_map.items()}
+    blob = np.array([vocals._SILENT, vocals._NEITHER, vocals._SUNG], dtype=np.int8).tobytes()
+    with patch('tasks.index_build_helpers.load_segmented_blob', return_value=blob) as load:
+        vocals.load_map(Mock(), id_map, reverse)
+    assert load.call_args.args[2] == f'{config.INDEX_NAME}__vocal_map'
+    assert vocals.unavailable_reason() is None
+    wanted = ['edition', 'unsure', 'sung', 'new']
+    assert vocals.VocalFilter(vocals.INSTRUMENTAL).eligible(wanted) == {'edition'}
+    assert vocals.VocalFilter(vocals.VOCALS).eligible(wanted) == {'sung'}
+    assert vocals.playlist_ids(['sung', 'edition'], vocals.INSTRUMENTAL) == ['edition']
+    with patch('tasks.index_build_helpers.load_segmented_blob', return_value=blob[:2]):
+        vocals.load_map(Mock(), id_map, reverse)
+    assert vocals._map is None
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+    with patch('tasks.index_build_helpers.load_segmented_blob', return_value=blob) as load:
+        vocals.load_map(Mock(), id_map, reverse)
+    load.assert_not_called()
+    assert vocals._map is None
+
+
+def test_filtered_requests_name_the_missing_map(client, monkeypatch):
+    monkeypatch.setattr(vocals, '_map', None)
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True) as ensure, patch(
+        'app_server_context.resolve_input_item_ids', return_value={}
+    ):
+        result = client.get('/api/similar_tracks?item_id=p1&vocal_mode=instrumental_only')
+        assert result.status_code == 503 and result.json['error_code'] == 3006
+        assert result.json['error'] == 'Run an analysis to build the instrumental map.'
+        assert result.json['error_message'].startswith('The instrumental filter is not available.')
+        assert client.get('/api/instrumental').status_code == 503
+        assert client.get('/api/instrumental?item_id=p1').json == {'mode': vocals.MIXED, 'eligible': [True]}
+        assert ensure.called
+        monkeypatch.setattr(config, 'CLAP_ENABLED', False)
+        assert 'CLAP' in client.get('/api/similar_tracks?item_id=p1&vocal_mode=vocals_only').json['error']
+        with vocals.use_mode(vocals.INSTRUMENTAL), pytest.raises(RuntimeError, match='CLAP'):
+            vocals.playlist_ids(['edition'])
+
+
+def test_audio_index_build_and_load_carry_the_map(monkeypatch):
+    from tasks import ivf_manager
+
+    for name in ('ivf_index', 'id_map', 'reverse_id_map'):
+        monkeypatch.setattr(ivf_manager, name, None)
+    conn = Mock()
+    steps = []
+    conn.commit.side_effect = lambda: steps.append('commit')
+    with patch('tasks.index_build_helpers.stream_embeddings_to_buffer',
+               return_value=(np.ones((2, 4), dtype=np.float32), ['a', 'b'])), patch(
+        'tasks.paged_ivf.build_and_store_paged_ivf', return_value=True
+    ), patch.object(vocals, 'store_map', side_effect=lambda db, ids: steps.append(('map', db, list(ids)))):
+        ivf_manager.build_and_store_ivf_index(conn)
+    assert steps == [('map', conn, ['a', 'b']), 'commit']
+    loaded = (Mock(), {0: 'a'}, {'a': 0})
+    with patch('database.get_db', return_value=conn), patch(
+        'tasks.paged_ivf.load_paged_ivf_index', return_value=loaded
+    ), patch.object(vocals, 'load_map') as load:
+        ivf_manager.load_ivf_index_for_querying(force_reload=True)
+    load.assert_called_once_with(conn, {0: 'a'}, {'a': 0})
+    with patch('database.get_db', return_value=conn), patch(
+        'tasks.paged_ivf.load_paged_ivf_index', return_value=None
+    ), patch.object(vocals, 'drop_map') as drop:
+        ivf_manager.load_ivf_index_for_querying(force_reload=True)
+    drop.assert_called_once_with()
 
 
 def test_mask_finds_fifty_sparse_neighbors_outside_the_closest_cells():
@@ -322,3 +472,95 @@ def test_mask_finds_fifty_sparse_neighbors_outside_the_closest_cells():
         assert len(set(matches)) == 50
         assert all(ids[pos] in eligible for pos in matches)
         assert list(index._read_cells.call_args.args[0]) == [1]
+
+
+def test_instrumental_probe_reads_nearest_held_cells_and_stops_once_full():
+    ids = ['a', 'b', 'c', 'd']
+    centroids = np.array([[1., 0.], [0.8, 0.6], [0., 1.], [-1., 0.]], dtype=np.float32)
+    index = PagedIvfIndex(centroids, np.arange(4), ids, 2, 'angular', 'test', Mock(), nprobe=1)
+    index._availability_mask = Mock(return_value=None)
+    cells = {c: (np.array([c]), centroids[c:c + 1]) for c in range(4)}
+    index._read_cells = Mock(side_effect=lambda chunk, cache: {c: cells[c] for c in chunk})
+    with vocals.use_mode(vocals.INSTRUMENTAL):
+        vocals.current().instrumentals = frozenset(['b', 'c', 'd'])
+        assert index.query([1, 0], 1)[0] == [1]
+        assert [list(call.args[0]) for call in index._read_cells.call_args_list] == [[1]]
+        index._read_cells.reset_mock()
+        assert index.query([1, 0], 2)[0] == [1, 2]
+        assert [list(call.args[0]) for call in index._read_cells.call_args_list] == [[1], [2]]
+
+
+def test_vocals_max_distance_checks_the_farthest_songs_in_one_pass():
+    ids = [str(i) for i in range(6)]
+    vectors = np.array([[1, 0], [0.9, 0.1], [0.6, 0.4], [0, 1], [0.1, 0.9], [-1, 0]], dtype=np.float32)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    index = PagedIvfIndex(np.eye(2), np.array([0, 0, 0, 1, 1, 1]), ids, 2, 'angular', 'test', Mock(), nprobe=1)
+    index._availability_mask = Mock(return_value=None)
+    index.get_vector = Mock(return_value=vectors[0])
+    index._max_distance_cell_ids = Mock(return_value=[0, 1])
+    cells = {0: (np.arange(3), vectors[:3]), 1: (np.arange(3, 6), vectors[3:])}
+    index._scan_cells_db = lambda cell_ids, consume: [consume(*cells[c]) for c in cell_ids]
+    with vocals.use_mode(vocals.VOCALS), patch.object(
+        vocals, '_classify', side_effect=lambda batch, mode: set(batch) & {'2', '3'}
+    ) as check:
+        distance, far = index.get_max_distance(0)
+        assert far == 3 and np.isclose(distance, 1.0)
+        assert check.call_count == 1
+
+
+def test_tree_folders_without_a_passing_song_are_pruned():
+    import app_hyperbolic
+
+    nodes = {'root': {'items': [{'id': 'calm'}, {'id': 'loud'}]}, 'calm': {}, 'loud': {}}
+    flat = {'calm': ['edition'], 'loud': ['sung']}
+    root = {'id': 'root', 'type': 'folder', 'items': [
+        {'id': 'calm', 'type': 'folder', 'items': []},
+        {'id': 'loud', 'type': 'folder', 'items': []},
+    ]}
+    with vocals.use_mode(vocals.INSTRUMENTAL):
+        selection = vocals.current()
+        selection.instrumentals = frozenset(['edition'])
+        present = app_hyperbolic._eligible_folder_ids(app_hyperbolic._lazy_folders(root), selection, nodes, flat)
+        pruned = app_hyperbolic._translate_tree_ids(root, {}, nodes, flat, present)
+    assert [item['id'] for item in pruned['items']] == ['calm']
+
+
+def test_filtered_empty_answers_are_not_reported_as_missing():
+    from app_album_creation import album_creation_bp
+    from app_artist_similarity import artist_similarity_bp
+    from app_clap_search import clap_search_bp
+    from tasks import album_creation_manager
+
+    app = Flask(__name__)
+    app.testing = True
+    for bp in (instrumental_bp, artist_similarity_bp, clap_search_bp, album_creation_bp):
+        app.register_blueprint(bp)
+    client = app.test_client()
+    with patch('app_server_context.resolve_request_server_id', return_value=None), patch(
+        'app_artist_similarity.find_similar_artists', return_value=[{'artist': 'Band B'}]
+    ), patch('app_server_context.scope_artist_results', return_value=[]), patch(
+        'tasks.mediaserver.registry.has_secondary_servers', return_value=False
+    ):
+        assert client.get('/api/similar_artists?artist=Band A&vocal_mode=instrumental_only').json == []
+        assert client.get('/api/similar_artists?artist=Band A').status_code == 404
+    with patch('config.CLAP_ENABLED', True), patch(
+        'tasks.clap_text_search.is_clap_cache_loaded', return_value=True
+    ), patch('app_server_context.resolve_request_server_id', return_value=None), patch(
+        'app_server_context.resolve_input_item_id', return_value='seed'
+    ), patch('tasks.clap_text_search.search_by_song', return_value=[]), patch(
+        'app_helper.attach_song_features'
+    ):
+        result = client.post('/api/clap/search_by_song?vocal_mode=vocals_only', json={'item_id': 'p1'})
+        assert result.status_code == 200 and result.json == {'results': [], 'count': 0}
+        assert client.post('/api/clap/search_by_song', json={'item_id': 'p1'}).status_code == 404
+    short = album_creation_manager.AlbumTooFewSongs('few')
+    with patch('app_album_creation._seed_arguments', return_value={'item_id': 'seed'}), patch(
+        'app_server_context.resolve_request_server_id', return_value=None
+    ), patch('app_album_creation.album_manager.create_album', side_effect=short), patch(
+        'app_album_creation.album_manager.is_enabled', return_value=True
+    ):
+        filtered = client.post('/api/album_creation/generate?vocal_mode=instrumental_only',
+                               json={'seed_type': 'song', 'item_id': 'p1'})
+        mixed = client.post('/api/album_creation/generate', json={'seed_type': 'song', 'item_id': 'p1'})
+    assert filtered.status_code == 404 and 'instrumental filter' in filtered.json['error']
+    assert mixed.status_code == 404 and 'instrumental filter' not in mixed.json['error']

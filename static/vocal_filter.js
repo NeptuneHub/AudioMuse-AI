@@ -5,9 +5,12 @@
 // Every page load starts at Mixed, which sends no vocal_mode at all. A new search
 // uses the switch; results on screen keep the mode they were searched with until
 // the next one, so a playlist save or an artist expansion never re-filters them.
+// Each switch keeps the mode of its own results: a page with several tabs (a
+// switch with data-searches owns those endpoints) never lets one tab's search
+// change another tab's saves, and a failed search changes nothing.
 // Radios carry their own mode and must not inherit the open page's.
 (function () {
-    const groups = document.querySelectorAll('.vocal-filter .vocal-switch');
+    const groups = Array.from(document.querySelectorAll('.vocal-filter .vocal-switch'));
     if (!groups.length) return;
     const searches = new Set([
         'similar_tracks', 'alchemy', 'find_path', 'similar_artists', 'album_creation/generate',
@@ -19,12 +22,24 @@
     // Song Path preloads the entire coordinate map for its chart, including
     // unfiltered seed positions. Only find_path produces playable results.
     if (document.getElementById('path-form')) searches.delete('map');
+    const owners = new Map();
+    groups.forEach(group => (group.dataset.searches || '').split(/\s+/).filter(Boolean)
+        .forEach(endpoint => owners.set(endpoint, group)));
     const modes = Array.from(groups[0].querySelectorAll('input'), input => ({
         value: input.value,
         label: groups[0].querySelector(`label[for="${input.id}"]`).textContent
     }));
     let selected = 'mixed';
-    let shown = null;
+    const shown = new Map();
+    let lastGroup = groups[0];
+
+    function activeGroup() {
+        return groups.find(group => group.offsetParent !== null) || lastGroup;
+    }
+
+    function shownMode() {
+        return shown.get(activeGroup()) ?? selected;
+    }
 
     function render() {
         groups.forEach(group => {
@@ -44,7 +59,7 @@
 
     const verdicts = new Map();
     async function allowed(ids) {
-        const mode = shown ?? selected;
+        const mode = shownMode();
         const wanted = [...new Set(ids.filter(Boolean).map(String))];
         if (mode === 'mixed') return new Set(wanted);
         const missing = wanted.filter(id => !verdicts.has(`${mode}|${id}`));
@@ -64,8 +79,8 @@
     }
 
     window.AudioMuseVocals = {
-        get mode() { return shown ?? selected; },
-        get filtered() { return (shown ?? selected) !== 'mixed'; },
+        get mode() { return shownMode(); },
+        get filtered() { return shownMode() !== 'mixed'; },
         allowed,
         radioSelect(mode) {
             const field = document.createElement('select');
@@ -83,14 +98,21 @@
         const url = new URL(isRequest ? input.url : input, window.location.href);
         const api = url.pathname.lastIndexOf('/api/');
         const endpoint = api >= 0 ? url.pathname.slice(api + 5) : '';
-        if (url.origin === window.location.origin && (searches.has(endpoint) || followUps.has(endpoint))) {
-            if (searches.has(endpoint)) shown = selected;
-            const mode = shown ?? selected;
-            if (mode !== 'mixed' && !url.searchParams.has('vocal_mode')) {
-                url.searchParams.set('vocal_mode', mode);
-                input = isRequest ? new Request(url, input) : url.pathname + url.search + url.hash;
-            }
+        if (url.origin !== window.location.origin || !(searches.has(endpoint) || followUps.has(endpoint))) {
+            return chainedFetch.call(this, input, init);
         }
-        return chainedFetch.call(this, input, init);
+        const search = searches.has(endpoint);
+        const group = search ? (owners.get(endpoint) || activeGroup()) : activeGroup();
+        const mode = search ? selected : (shown.get(group) ?? selected);
+        if (mode !== 'mixed' && !url.searchParams.has('vocal_mode')) {
+            url.searchParams.set('vocal_mode', mode);
+            input = isRequest ? new Request(url, input) : url.pathname + url.search + url.hash;
+        }
+        if (!search) return chainedFetch.call(this, input, init);
+        lastGroup = group;
+        return chainedFetch.call(this, input, init).then(response => {
+            if (response.ok) shown.set(group, mode);
+            return response;
+        });
     };
 })();

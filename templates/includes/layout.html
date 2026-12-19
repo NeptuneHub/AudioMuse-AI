@@ -1,7 +1,7 @@
-{% macro vocal_filter(suffix='') -%}
+{% macro vocal_filter(suffix='', searches='') -%}
 <div class="vocal-filter">
     <span class="vocal-filter-title" id="vocal-title{{ suffix }}">Instrumental:</span>
-    <div class="vocal-switch" role="radiogroup" aria-labelledby="vocal-title{{ suffix }}">
+    <div class="vocal-switch" role="radiogroup" aria-labelledby="vocal-title{{ suffix }}"{% if searches %} data-searches="{{ searches }}"{% endif %}>
         <input type="radio" name="vocal-mode{{ suffix }}" id="vocal-mixed{{ suffix }}" value="mixed" autocomplete="off" checked>
         <label for="vocal-mixed{{ suffix }}">Mixed</label>
         <input type="radio" name="vocal-mode{{ suffix }}" id="vocal-instrumental{{ suffix }}" value="instrumental_only" autocomplete="off">

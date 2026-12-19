@@ -2018,10 +2018,8 @@ def init_db():
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS alchemy_radios (id SERIAL PRIMARY KEY, anchor_id INTEGER UNIQUE NOT NULL REFERENCES alchemy_anchors(id) ON DELETE CASCADE, temperature DOUBLE PRECISION NOT NULL, n_results INTEGER NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
             )
-            cur.execute("""
-                ALTER TABLE alchemy_anchors ADD COLUMN IF NOT EXISTS suggested_vocal_mode
-                TEXT NOT NULL DEFAULT 'mixed' CHECK (suggested_vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))
-            """)
+            cur.execute("ALTER TABLE alchemy_anchors DROP COLUMN IF EXISTS suggested_vocal_mode")
+            cur.execute("ALTER TABLE alchemy_anchors DROP COLUMN IF EXISTS vocal_mode")
             cur.execute("""
                 ALTER TABLE alchemy_radios ADD COLUMN IF NOT EXISTS vocal_mode
                 TEXT NOT NULL DEFAULT 'mixed' CHECK (vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))
@@ -3015,7 +3013,7 @@ def get_child_tasks_from_db(parent_task_id):
     return [dict(row) for row in tasks]
 
 
-def save_alchemy_anchor(name, centroid, exclusions=None, inclusions=None, vocal_mode='mixed'):
+def save_alchemy_anchor(name, centroid, exclusions=None, inclusions=None):
     if not name or not centroid or not isinstance(centroid, list):
         raise ValueError('Anchor name and centroid list are required.')
     conn = get_db()
@@ -3025,14 +3023,13 @@ def save_alchemy_anchor(name, centroid, exclusions=None, inclusions=None, vocal_
         exclusions_json = json.dumps(exclusions) if exclusions else None
         inclusions_json = json.dumps(inclusions) if inclusions else None
         cur.execute(
-            "INSERT INTO alchemy_anchors (name, centroid, exclusions, inclusions, suggested_vocal_mode) "
-            "VALUES (%s, %s, %s, %s, %s) "
+            "INSERT INTO alchemy_anchors (name, centroid, exclusions, inclusions) "
+            "VALUES (%s, %s, %s, %s) "
             "ON CONFLICT (name) DO UPDATE SET centroid = EXCLUDED.centroid, "
             "exclusions = EXCLUDED.exclusions, inclusions = EXCLUDED.inclusions, "
-            "suggested_vocal_mode = EXCLUDED.suggested_vocal_mode, "
             "created_at = NOW() "
             "RETURNING id, name, created_at",
-            (name, centroid_json, exclusions_json, inclusions_json, vocal_mode),
+            (name, centroid_json, exclusions_json, inclusions_json),
         )
         row = cur.fetchone()
         conn.commit()
@@ -3049,7 +3046,7 @@ def get_alchemy_anchors():
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
-        cur.execute("SELECT id, name, created_at, suggested_vocal_mode FROM alchemy_anchors ORDER BY created_at DESC")
+        cur.execute("SELECT id, name, created_at FROM alchemy_anchors ORDER BY created_at DESC")
         rows = cur.fetchall()
         return [dict(row) for row in rows]
     except Exception:

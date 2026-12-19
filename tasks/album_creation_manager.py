@@ -201,6 +201,10 @@ class AlbumSeedNotFound(AlbumSeedError):
     pass
 
 
+class AlbumTooFewSongs(AlbumSeedNotFound):
+    pass
+
+
 def song_key(title, author):
     base = _BRACKETED.sub(' ', (title or '').lower())
     base = _DASH_SUFFIX.sub(' ', base)
@@ -1357,7 +1361,7 @@ def create_album(seed_type, item_id=None, query=None, steering=None, rng=None, t
         needed,
     )
     if len(tracks) < MIN_ALBUM_TRACKS:
-        raise AlbumSeedNotFound("Not enough analysed songs around this seed to build an album.")
+        raise AlbumTooFewSongs("Not enough analysed songs around this seed to build an album.")
 
     tracks, clap_vectors = with_clap(tracks, len(required), config.ALBUM_CREATION_TRACKS)
     units = mixed_rows([track['vector'] for track in tracks], clap_vectors)

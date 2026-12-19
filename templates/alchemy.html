@@ -121,16 +121,19 @@
         #radio-manager tbody td:nth-child(5) { grid-area: voice; }
         #radio-manager tbody td:nth-child(6) { grid-area: del; justify-content: flex-end; }
         #radio-manager tbody td:nth-child(3)::before,
-        #radio-manager tbody td:nth-child(4)::before {
+        #radio-manager tbody td:nth-child(4)::before,
+        #radio-manager tbody td:nth-child(5)::before {
             flex: 0 0 auto;
             font-size: 0.8rem;
             color: var(--text-muted);
         }
         #radio-manager tbody td:nth-child(3)::before { content: "Temp (\03C4)"; }
         #radio-manager tbody td:nth-child(4)::before { content: "Results"; }
+        #radio-manager tbody td:nth-child(5)::before { content: "Instrumental"; }
         #radio-manager tbody .radio-enabled { width: 1.25rem; height: 1.25rem; margin: 0; }
         #radio-manager tbody .radio-temperature,
-        #radio-manager tbody .radio-n-results { flex: 1 1 auto; width: 100%; min-width: 0; font-size: 16px; }
+        #radio-manager tbody .radio-n-results,
+        #radio-manager tbody .radio-vocal-mode { flex: 1 1 auto; width: 100%; min-width: 0; font-size: 16px; }
         #radio-manager tbody .radio-anchor-select { min-width: 0; font-size: 16px; }
         #radio-manager tbody .btn-sm { min-width: 36px; min-height: 36px; }
         #radio-manager .add-radio-row { padding: 0.25rem 0 0.5rem; border-bottom: 0; }
@@ -1199,13 +1202,7 @@
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-ghost btn-cancel-radio" title="Cancel">✕</button></td>
             `;
             const select = tr.querySelector('.radio-anchor-select');
-            const mode = AudioMuseVocals.radioSelect(AudioMuseVocals.mode);
-            tr.insertCell(4).appendChild(mode);
-            select.addEventListener('change', () => {
-                const anchor = availableAnchors.find(a => String(a.id) === select.value);
-                mode.value = anchor?.suggested_vocal_mode || AudioMuseVocals.mode;
-                updateSaveRadiosState();
-            });
+            tr.insertCell(4).appendChild(AudioMuseVocals.radioSelect('mixed'));
             availableAnchors.forEach(anchor => {
                 const opt = document.createElement('option');
                 opt.value = anchor.id;
@@ -1363,7 +1360,7 @@
                 const resp = await fetch('/api/anchors', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, vocal_mode: AudioMuseVocals.mode, centroid: window.lastAddCentroidVector, exclusions: window.lastAlchemyExclusions || [], inclusions: window.lastAlchemyInclusions || [], inclusions_embedding: window.lastAlchemyInclusionsEmbedding }),
+                    body: JSON.stringify({ name, centroid: window.lastAddCentroidVector, exclusions: window.lastAlchemyExclusions || [], inclusions: window.lastAlchemyInclusions || [], inclusions_embedding: window.lastAlchemyInclusionsEmbedding }),
                 });
                 const resData = await readJsonBody(resp);
                 if (!resp.ok || resData === null || resData.error) throw new Error(apiErrorText(resData, `Failed to save anchor (HTTP ${resp.status})`));

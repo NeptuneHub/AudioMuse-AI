@@ -11,6 +11,9 @@
 Main Features:
 * Binds the ``vocal_mode`` of every discovery request (query or JSON) and
   rejects unknown or conflicting values; seed lookups stay unrestricted.
+* Only and Exclude answer 503 with the reason while the instrumental map is
+  missing (CLAP or lyrics analysis off, or no index build since); Mixed never
+  needs it.
 * ``/api/instrumental`` reports the modes and how many instrumentals the
   selected music server can play, or whether given tracks (a search seed)
   pass the bound vocal mode.
@@ -19,7 +22,7 @@ Main Features:
 from flask import Blueprint, jsonify, request
 
 import app_server_context
-from error.error_dictionary import ERR_INVALID_REQUEST
+from error.error_dictionary import ERR_INSTRUMENTAL_FILTER_UNAVAILABLE, ERR_INVALID_REQUEST
 from error.responses import json_error
 from tasks import instrumental_manager as instrumental
 
@@ -49,6 +52,10 @@ def bind_vocal_mode():
         instrumental.bind_request(mode)
     except ValueError:
         return json_error(ERR_INVALID_REQUEST, 'vocal_mode must be mixed, instrumental_only or vocals_only')
+    if mode != instrumental.MIXED:
+        reason = instrumental.unavailable_reason()
+        if reason:
+            return json_error(ERR_INSTRUMENTAL_FILTER_UNAVAILABLE, reason)
 
 
 @instrumental_bp.route('/api/instrumental', methods=['GET'])
@@ -76,6 +83,10 @@ def instrumental_status():
         description: >
           Supported vocal modes and instrumental count; with item_id, the mode
           and one eligible flag per requested track, in request order.
+      503:
+        description: >
+          The instrumental map is missing: CLAP or lyrics analysis is off, or no
+          index build has run since. Mixed checks still answer.
     """
     try:
         server_id = app_server_context.resolve_request_server_id()
@@ -91,5 +102,8 @@ def instrumental_status():
         return jsonify(mode=instrumental.current().mode, eligible=[i in allowed for i in ids])
     from tasks.mediaserver import registry
 
+    reason = instrumental.unavailable_reason()
+    if reason:
+        return json_error(ERR_INSTRUMENTAL_FILTER_UNAVAILABLE, reason)
     ids = instrumental.VocalFilter(instrumental.INSTRUMENTAL).instrumentals
     return jsonify(modes=instrumental.MODES, count=len(registry.translate_ids(ids, server_id)))

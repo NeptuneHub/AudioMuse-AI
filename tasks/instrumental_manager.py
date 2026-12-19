@@ -12,10 +12,20 @@ Main Features:
 * Instrumental: no lyrics found and the DCLAP "singing" cosine at most 0.05
   for MusiCNN-tagged or instrumental-titled tracks, at most 0.0 otherwise.
 * Vocals: lyrics found, no instrumental tag or title, "singing" above 0.05.
+  A verdict needs the MusiCNN tags, the lyrics rows and the DCLAP vector.
 * The fixed DCLAP text vector ships with the app, so a filter never loads an
-  encoder, reads audio or changes an index. Verdicts are reused per row revision.
+  encoder or reads audio.
+* The instrumental map holds one verdict byte per song of the audio index, in
+  the index's own order. The audio index build writes it in the same
+  transaction, only when CLAP and lyrics analysis are enabled, and stores it
+  next to the index in Postgres; every load of the audio index loads it too,
+  so the two never drift apart. A failed map build keeps the new index and
+  drops the old map.
+* Only and Exclude read the loaded map and are refused, with the reason, while
+  there is none; Mixed never reads it.
 """
 
+import logging
 import re
 from collections import Counter
 from contextlib import contextmanager
@@ -28,6 +38,8 @@ from flask import has_request_context, request
 
 import config
 
+logger = logging.getLogger(__name__)
+
 MIXED = 'mixed'
 INSTRUMENTAL = 'instrumental_only'
 VOCALS = 'vocals_only'
@@ -35,10 +47,14 @@ MODES = (MIXED, INSTRUMENTAL, VOCALS)
 PROMPTS = ('singing',)
 SILENT_SINGING = 0.05
 UNLABELLED_SILENT_SINGING = 0.0
+LYRICS_AXES = 27
 _EDITION = re.compile(r'(\(instrumental\)|\[instrumental\]| - instrumental)$', re.I)
 _CONFLICT = re.compile(r'\b(instrumentals?|karaoke)\b', re.I)
 _BATCH = 512
+_NEITHER, _SILENT, _SUNG = 0, 1, 2
+_KIND = {INSTRUMENTAL: _SILENT, VOCALS: _SUNG}
 _job_filter = ContextVar('vocal_filter', default=None)
+_map = None
 
 
 def validate_mode(mode):
@@ -67,23 +83,14 @@ def _vector(blob, dim):
 
 
 @lru_cache(maxsize=1)
-def _axis_dimension():
-    from lyrics.lyrics_transcriber import axis_columns
-
-    return len(axis_columns())
+def _no_lyrics_embedding():
+    return np.asarray(config.LYRICS_INSTRUMENTAL_EMBEDDING, dtype=np.float32).tobytes()
 
 
-@lru_cache(maxsize=1)
-def _no_lyrics_axes():
-    return np.full(_axis_dimension(), config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32).tobytes()
-
-
-def _lyrics_state(embedding, axis):
-    vector = _vector(embedding, config.LYRICS_EMBEDDING_DIMENSION)
-    axes = _vector(axis, _axis_dimension())
-    if vector is None or axes is None:
+def _lyrics_state(sentinel, size, axis):
+    axes = _vector(axis, LYRICS_AXES)
+    if size != config.LYRICS_EMBEDDING_DIMENSION * 4 or axes is None:
         return None
-    sentinel = np.array_equal(vector, config.LYRICS_INSTRUMENTAL_EMBEDDING)
     if sentinel and np.all(axes == np.float32(config.LYRICS_INSTRUMENTAL_AXIS_FILL)):
         return False
     if not sentinel and np.ptp(axes) > 1e-6:
@@ -109,101 +116,212 @@ def _singing_limit(tagged, title):
     return UNLABELLED_SILENT_SINGING
 
 
-def _eligible_rows(rows, mode):
+def _judge(rows):
     candidates = []
-    limits = []
     vectors = []
-    for item_id, title, moods, embedding, axis, audio in rows:
-        lyrics = _lyrics_state(embedding, axis)
+    for item_id, title, moods, sentinel, size, axis, audio in rows:
+        lyrics = _lyrics_state(sentinel, size, axis)
         title = (title or '').strip()
-        if lyrics is None or not title:
+        tags = _tags(moods)
+        if lyrics is None or not title or not tags:
             continue
-        tagged = 'instrumental' in _tags(moods)
-        if mode == INSTRUMENTAL:
-            if lyrics:
-                continue
-            limit = _singing_limit(tagged, title)
-        elif lyrics and not tagged and not _CONFLICT.search(title):
-            limit = SILENT_SINGING
+        tagged = 'instrumental' in tags
+        if not lyrics:
+            kind, limit = _SILENT, _singing_limit(tagged, title)
+        elif not tagged and not _CONFLICT.search(title):
+            kind, limit = _SUNG, SILENT_SINGING
         else:
             continue
         vector = _vector(audio, config.CLAP_EMBEDDING_DIMENSION)
         if vector is not None:
-            candidates.append(item_id)
-            limits.append(limit)
+            candidates.append((item_id, kind, limit))
             vectors.append(vector)
     if not vectors:
-        return
+        return {}
     matrix = np.stack(vectors)
     singing = (matrix / np.linalg.norm(matrix, axis=1, keepdims=True)) @ _text_vectors()[0]
-    keep = singing <= np.asarray(limits) if mode == INSTRUMENTAL else singing > np.asarray(limits)
-    yield from (item_id for item_id, ok in zip(candidates, keep) if ok)
+    return {
+        item_id: kind
+        for (item_id, kind, limit), value in zip(candidates, singing)
+        if (value <= limit if kind == _SILENT else value > limit)
+    }
 
 
-_CANDIDATE_REVISIONS = """
-    SELECT s.item_id, s.xmin, l.xmin, c.xmin
-    FROM score s JOIN lyrics_embedding l USING (item_id)
-    JOIN clap_embedding c USING (item_id)
-    WHERE l.axis_vector = %s
-"""
 _EVIDENCE = """
-    SELECT s.item_id, s.title, s.mood_vector,
-           l.embedding, l.axis_vector, c.embedding
+    SELECT s.item_id, s.title, s.mood_vector, l.embedding = %s,
+           octet_length(l.embedding), l.axis_vector, c.embedding
     FROM score s JOIN lyrics_embedding l USING (item_id)
     JOIN clap_embedding c USING (item_id)
-    WHERE s.item_id = ANY(%s)
 """
+_DELETE_MAP = "DELETE FROM ivf_dir WHERE name = %s OR name LIKE %s ESCAPE E'\\\\'"
+
+
+def _map_name():
+    return f'{config.INDEX_NAME}__vocal_map'
+
+
+def missing_inputs():
+    switches = (('CLAP', config.CLAP_ENABLED), ('lyrics', config.LYRICS_ENABLED))
+    return [name for name, enabled in switches if not enabled]
+
+
+def _judge_library(db_conn, item_ids):
+    positions = {item_id: position for position, item_id in enumerate(item_ids)}
+    kinds = np.zeros(len(item_ids), dtype=np.int8)
+    _text_vectors()
+    with db_conn.cursor(name='instrumental_map_evidence') as cur:
+        cur.itersize = _BATCH
+        cur.execute(_EVIDENCE, (_no_lyrics_embedding(),))
+        while True:
+            rows = cur.fetchmany(_BATCH)
+            if not rows:
+                break
+            for item_id, kind in _judge(rows).items():
+                position = positions.get(item_id)
+                if position is not None:
+                    kinds[position] = kind
+    return kinds
+
+
+def _delete_map(cur):
+    from .index_build_helpers import segment_like_pattern
+
+    name = _map_name()
+    cur.execute(_DELETE_MAP, (name, segment_like_pattern(name)))
+
+
+def store_map(db_conn, item_ids):
+    from error import error_manager
+    from error.error_dictionary import ERR_INDEX_BUILD
+
+    from .index_build_helpers import store_segmented_blob
+    from .paged_ivf import IVF_DIR_TABLE
+
+    with db_conn.cursor() as cur:
+        cur.execute("SAVEPOINT instrumental_map")
+        try:
+            missing = missing_inputs()
+            kinds = None if missing else _judge_library(db_conn, item_ids)
+            if kinds is None or not kinds.any():
+                _delete_map(cur)
+                logger.warning(
+                    "Instrumental map not built, so the instrumental filter stays off: %s.",
+                    f"{' and '.join(missing)} analysis is disabled" if missing
+                    else "no song has MusiCNN tags, lyrics and a DCLAP vector yet",
+                )
+            else:
+                store_segmented_blob(db_conn, IVF_DIR_TABLE, _map_name(), kinds.tobytes())
+                logger.info(
+                    "Instrumental map stored with the audio index: %d instrumental and %d vocal songs of %d.",
+                    int(np.count_nonzero(kinds == _SILENT)), int(np.count_nonzero(kinds == _SUNG)), kinds.size,
+                )
+            cur.execute("RELEASE SAVEPOINT instrumental_map")
+        except Exception as exc:
+            cur.execute("ROLLBACK TO SAVEPOINT instrumental_map")
+            _delete_map(cur)
+            error_manager.record(
+                error_manager.classify(exc, ERR_INDEX_BUILD),
+                f"Instrumental map build failed, the filter stays off until the next index build: {exc}",
+                exc=exc, logger=logger,
+            )
+
+
+class _VocalMap:
+    def __init__(self, id_map, reverse_id_map, kinds):
+        self._positions = reverse_id_map
+        self._kinds = kinds
+        self.instrumentals = frozenset(id_map[int(p)] for p in np.flatnonzero(kinds == _SILENT))
+
+    def kind(self, item_id):
+        position = self._positions.get(item_id)
+        return _NEITHER if position is None else int(self._kinds[position])
+
+
+def load_map(db_conn, id_map, reverse_id_map):
+    global _map
+    from .index_build_helpers import load_segmented_blob
+    from .paged_ivf import IVF_DIR_TABLE
+
+    loaded = None
+    missing = missing_inputs()
+    if missing:
+        logger.info("Instrumental filter off: %s analysis is disabled.", ' and '.join(missing))
+    else:
+        try:
+            blob = load_segmented_blob(db_conn, IVF_DIR_TABLE, _map_name())
+        except Exception:
+            blob = None
+            logger.exception("Could not read the instrumental map; the instrumental filter stays off.")
+        if not blob:
+            logger.warning("No instrumental map next to the audio index; the next analysis builds it.")
+        elif len(blob) != len(id_map):
+            logger.error(
+                "The instrumental map covers %d songs but the audio index %d; it stays off until the next index build.",
+                len(blob), len(id_map),
+            )
+        else:
+            loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(blob, dtype=np.int8))
+            logger.info(
+                "Instrumental map loaded: %d instrumental songs of %d.", len(loaded.instrumentals), len(blob),
+            )
+    _map = loaded
+
+
+def drop_map():
+    global _map
+    _map = None
+
+
+def _loaded_map():
+    if _map is None:
+        from .ivf_manager import ensure_ivf_index_loaded
+
+        ensure_ivf_index_loaded()
+    return _map
+
+
+def _reason(loaded):
+    missing = missing_inputs()
+    if missing:
+        return f"Enable {' and '.join(missing)} analysis, then run an analysis to build the instrumental map."
+    if loaded is None:
+        return "Run an analysis to build the instrumental map."
+    return None
+
+
+def unavailable_reason():
+    return _reason(_loaded_map())
+
+
+def _vocal_map():
+    loaded = _loaded_map()
+    reason = _reason(loaded)
+    if reason:
+        raise RuntimeError(reason)
+    return loaded
 
 
 def _classify(ids, mode):
-    from database import get_db
-
-    accepted = set()
-    with get_db().cursor() as cur:
-        for start in range(0, len(ids), _BATCH):
-            cur.execute(_EVIDENCE, (ids[start:start + _BATCH],))
-            accepted.update(_eligible_rows(cur.fetchall(), mode))
-    return accepted
-
-
-_verdicts = {}
-
-
-def _instrumental_ids():
-    global _verdicts
-    from database import get_db
-
-    with get_db().cursor() as cur:
-        cur.execute(_CANDIDATE_REVISIONS, (_no_lyrics_axes(),))
-        revisions = cur.fetchall()
-    previous = _verdicts
-    pending = [row[0] for row in revisions if row not in previous]
-    accepted = _classify(pending, INSTRUMENTAL) if pending else set()
-    verdicts = {row: previous[row] if row in previous else row[0] in accepted for row in revisions}
-    _verdicts = verdicts
-    return frozenset(row[0] for row, ok in verdicts.items() if ok)
+    loaded = _vocal_map()
+    wanted = _KIND[mode]
+    return {item_id for item_id in ids if loaded.kind(item_id) == wanted}
 
 
 class VocalFilter:
     def __init__(self, mode):
         self.mode = validate_mode(mode)
-        self._checked = {}
         self._masks = {}
 
     @cached_property
     def instrumentals(self):
-        return _instrumental_ids()
+        return _vocal_map().instrumentals
 
     def eligible(self, ids):
         if self.mode == INSTRUMENTAL:
             return self.instrumentals.intersection(ids)
         if self.mode == MIXED:
             return set(ids)
-        missing = list(set(ids).difference(self._checked))
-        if missing:
-            accepted = _classify(missing, VOCALS)
-            self._checked.update((i, i in accepted) for i in missing)
-        return {i for i in ids if self._checked.get(i)}
+        return _classify(ids, VOCALS)
 
     def artist_counts(self, names, server_id):
         from database import get_db

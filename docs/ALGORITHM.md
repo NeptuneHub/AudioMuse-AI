@@ -1470,12 +1470,19 @@ player queue and the saved playlist whenever it matches the mode too, as it
 always does in Mixed; a seed that does not match is left out. Changing the
 selection never clears the results on screen: the next search uses it, while
 saving a playlist or expanding an artist keeps the mode the shown results were
-searched with. Opening or reloading a page starts again at Mixed.
+searched with. On pages with tabs, each tab keeps the mode of its own results,
+and a failed search keeps the previous one. Opening or reloading a page starts
+again at Mixed.
 
 Mixed sends no `vocal_mode` at all, so every API answers exactly as it did
 before the filter existed. `vocal_mode` is optional for API clients, as a query
 parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
-values returns one eligible flag per track for that mode.
+values returns one eligible flag per track for that mode. With Only or Exclude,
+a seed that exists but has no matching neighbour returns an empty list rather
+than "not found", while a seed missing from the index still returns 404. Album
+Creation says when too few songs pass the filter. A saved playlist reports the
+songs the filter left out as `filtered`, separate from the `skipped` songs the
+server lacks.
 
 | Button part | API value | Tracks returned |
 | --- | --- | --- |
@@ -1483,11 +1490,13 @@ values returns one eligible flag per track for that mode.
 | Only | `instrumental_only` | High-confidence instrumentals |
 | Exclude | `vocals_only` | Songs with detected lyrics where DCLAP also hears singing |
 
-The [instrumental manager](../tasks/instrumental_manager.py) checks existing
-database evidence at search time. Missing lyrics alone never qualify a song:
-DCLAP must also hear no singing. Instrumentals need a title and both no-lyrics
-markers. DCLAP compares each track with the text prompt *singing*, and the
-cosine must stay at or below the limit in the applicable row.
+The [instrumental manager](../tasks/instrumental_manager.py) judges every song
+once per index build from the evidence already in the database. A verdict needs
+the MusiCNN tags, the lyrics rows and the DCLAP vector, so the filter exists
+only when CLAP and lyrics analysis are enabled. Missing lyrics alone never
+qualify a song: DCLAP must also hear no singing. Instrumentals need a title and
+both no-lyrics markers. DCLAP compares each track with the text prompt
+*singing*, and the cosine must stay at or below the limit in the applicable row.
 
 | Evidence | Maximum *singing* cosine |
 | --- | ---: |
@@ -1508,13 +1517,26 @@ every backing voice. When evidence is missing or conflicting, use Mixed to find
 the track.
 
 The instrumental mask intersects the selected server's availability before
-ranking. The index searches cells containing eligible tracks, even when the
-closest unfiltered cells have no matches. Each search reuses earlier verdicts
-and rechecks only tracks whose metadata, lyrics or DCLAP row changed.
-No audio scan or index rebuild is needed. A saved anchor suggests its filter
-when creating a radio. Each radio keeps its own choice for manual and scheduled
-runs. Short playlists stay short. When no tracks qualify, the refresh reports
-the skipped radio and leaves any existing playlist unchanged.
+ranking. The index reads only the cells that hold an eligible track, nearest
+first, the usual number of cells at a time, and stops once it has enough
+matches, so a sparse mode still fills the list without scanning every cell.
+Exclude walks the nearest songs in order until enough of them pass.
+
+The verdicts form the instrumental map: one byte per song of the audio index,
+in the index's own order. The worker builds it inside the audio index build, in
+the same transaction, at the end of every analysis and index rebuild, and stores
+it in Postgres next to the index. Every load of the audio index (Flask at
+startup and after each rebuild, a worker on demand) loads the map with it, so
+the two never drift apart. If the map cannot be built, the new index is kept and
+the old map is dropped. Without a map, Only and Exclude answer 503 with the
+reason, while Mixed works as usual. Every search, map page, playlist save and
+radio reads the same verdicts, and no audio is scanned.
+
+An anchor stores no filter. Each radio has its own, chosen in its row of the
+Radio table (Mixed for a new radio), and uses it both from **Create Radio
+Playlists** and from the scheduled task. Short playlists stay short. When no
+tracks qualify, the refresh reports the skipped radio and leaves any existing
+playlist unchanged.
 
 ### 8.1. Functional Analysis (High-Level)
 

@@ -497,6 +497,7 @@ def hyperbolic_tree_api():
     import app_server_context
     from tasks.hyperbolic_manager import (
         build_hyperbolic_tree,
+        full_tree_for_server,
         tree_for_server,
         warmup_hyperbolic_tree_cache,
     )
@@ -520,15 +521,24 @@ def hyperbolic_tree_api():
             wanted_ids = _tree_subtree_ids(node["id"], tree_nodes, tree_flat_ids)
         else:
             wanted_ids = _payload_track_ids(node)
-        if wanted_ids or is_leaf:
-            from tasks import instrumental_manager as instrumental
+        from tasks import instrumental_manager as instrumental
 
-            allowed = instrumental.current().eligible(wanted_ids)
+        selection = instrumental.current()
+        present_ids = None
+        if not is_leaf and selection.mode != instrumental.MIXED:
+            # Only/Exclude: a folder survives only if one song beneath it passes.
+            # The warm-up skeleton has no track ids, so read the full tree first.
+            tree = full_tree_for_server(server_id)
+            tree_nodes = tree.get("nodes") or {}
+            tree_flat_ids = tree.get("flat_ids") or {}
+            present_ids = _eligible_folder_ids(_lazy_folders(node), selection, tree_nodes, tree_flat_ids)
+        if wanted_ids or is_leaf or present_ids is not None:
+            allowed = selection.eligible(wanted_ids)
             mapping = app_server_context.translate_ids_for_request([i for i in wanted_ids if i in allowed])
             node = _translate_tree_ids(
                 node, mapping,
                 tree_nodes=tree_nodes, tree_flat_ids=tree_flat_ids,
-                present_ids=set(mapping) if is_leaf else None,
+                present_ids=set(mapping) if is_leaf else present_ids,
             )
         if node is None:
             node = {
@@ -678,6 +688,30 @@ def _payload_track_ids(node):
             ids.add(current["id"])
         stack.extend(current.get("items") or [])
     return ids
+
+
+def _lazy_folders(node):
+    found = []
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if not isinstance(current, dict) or current.get("type") == "track":
+            continue
+        items = current.get("items") or []
+        if items:
+            stack.extend(items)
+        elif current.get("id"):
+            found.append(current["id"])
+    return found
+
+
+def _eligible_folder_ids(folder_ids, selection, tree_nodes, tree_flat_ids):
+    subtrees = [list(_tree_subtree_ids(f, tree_nodes, tree_flat_ids)) for f in folder_ids]
+    selection.eligible([i for ids in subtrees for i in ids[:32]])
+    present = set()
+    for ids in subtrees:
+        present.update(ids[i] for i in selection.ranked(ids, range(len(ids)), 1))
+    return present
 
 
 def _subtree_has_present_track(n, present_ids, tree_nodes, tree_flat_ids):

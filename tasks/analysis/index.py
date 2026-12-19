@@ -9,13 +9,12 @@
 """Similarity index rebuilds: the visible queue task and the nine build steps.
 
 Main Features:
-* _run_all_index_builds: audio IVF (fatal), CLAP text, lyrics, lyrics axes,
-  SemGrove, artist similarity, song map, artist map and the Hyperbolic Explorer
-  projection backfill + tree build (computed and persisted here, worker-side,
-  exactly like the map's UMAP fit - the Flask process only ever loads the
-  persisted result via the index-reload NOTIFY, never reclusters); non-fatal
-  failures are recorded through the central error registry at WARNING and the
-  run continues.
+* _run_all_index_builds: audio IVF (fatal) and its instrumental map (never
+  fatal), CLAP text, lyrics, lyrics axes, SemGrove, artist similarity, song
+  map, artist map and the Hyperbolic Explorer projection backfill + tree build
+  (computed and persisted here, worker-side, like the map's UMAP fit - Flask
+  only loads the persisted result via the index-reload NOTIFY); other failures
+  are recorded in the central error registry at WARNING and the run continues.
 * rebuild_all_indexes_task: the queue entry point, reporting into task_status
   and re-raising so its enqueue-time Retry policy fires.
 * The shared g.db connection is CLOSED between build steps. A Postgres backend

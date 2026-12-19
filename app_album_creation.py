@@ -45,6 +45,7 @@ from error.error_dictionary import (
 )
 from error.responses import json_error, json_exception
 from tasks import album_creation_manager as album_manager
+from tasks import instrumental_manager as instrumental
 
 logger = logging.getLogger(__name__)
 
@@ -169,10 +170,10 @@ def generate_album_endpoint():
         album['stats']['tracks'] = len(tracks)
         return jsonify(album)
     except album_manager.AlbumSeedNotFound as exc:
-        return json_exception(
-            exc, ERR_NOT_FOUND,
-            "This seed has no analysed songs, or too few songs surround it to build an album.",
-        )
+        message = "This seed has no analysed songs, or too few songs surround it to build an album."
+        if isinstance(exc, album_manager.AlbumTooFewSongs) and instrumental.current().mode != instrumental.MIXED:
+            message = "Too few songs around this seed pass the instrumental filter to build an album."
+        return json_exception(exc, ERR_NOT_FOUND, message)
     except album_manager.AlbumSeedError as exc:
         return json_exception(exc, ERR_INVALID_REQUEST, "The album seed is missing or invalid.")
     except RuntimeError as exc:

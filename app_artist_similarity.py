@@ -216,15 +216,18 @@ def get_similar_artists_endpoint():
         fetch_n = max(n * 10, 100)
 
     try:
-        similar_artists = find_similar_artists(
+        found_artists = find_similar_artists(
             query_artist,
             n=fetch_n,
             ef_search=ef_search,
             include_component_matches=include_component_matches,
         )
 
-        similar_artists = app_server_context.scope_artist_results(similar_artists, n)
+        similar_artists = app_server_context.scope_artist_results(found_artists, n)
         if not similar_artists:
+            # The artist exists; Only/Exclude simply left no match.
+            if found_artists and instrumental.current().mode != instrumental.MIXED:
+                return jsonify([])
             return json_error(
                 ERR_NOT_FOUND,
                 f"Artist '{query_artist}' not found in index or no similar artists found.",

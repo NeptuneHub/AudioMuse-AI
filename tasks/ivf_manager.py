@@ -21,6 +21,8 @@ Main Features:
   use, so the one queued task that still queries this index (the sonic
   fingerprint cron, which runs on a queue worker) finds it instead of finding none.
   Online features query it from Flask, which preloads it at startup.
+* The instrumental map rides on this index: the build stores it in the same
+  transaction and every load reads it back (tasks.instrumental_manager).
 * find_nearest_neighbors_by_id / _by_vector, search_tracks_unified, radius walk:
   neighbor queries with f32 re-rank overfetch, artist capping, content
   de-duplication and optional mood-similarity filtering. A by-id search that
@@ -61,6 +63,7 @@ from config import (
 )
 from database import like_contains_pattern
 
+from . import instrumental_manager as instrumental
 from .search_shaping import apply_artist_cap, dedup_by_content
 
 logger = logging.getLogger(__name__)
@@ -301,15 +304,18 @@ def load_ivf_index_for_querying(force_reload=False):
     except Exception:
         logger.exception("Failed to load audio IVF index")
         ivf_index, id_map, reverse_id_map = None, None, None
+        instrumental.drop_map()
         return
     if loaded is None:
         logger.warning(
             "Audio IVF index not found in the database. Cache will be empty (run analysis to build it)."
         )
         ivf_index, id_map, reverse_id_map = None, None, None
+        instrumental.drop_map()
         return
     ivf_index, id_map, reverse_id_map = loaded
     logger.info("Audio IVF index with %d items loaded successfully into memory.", len(id_map))
+    instrumental.load_map(conn, id_map, reverse_id_map)
 
 
 _lazy_load_lock = threading.Lock()
@@ -363,6 +369,8 @@ def build_and_store_ivf_index(db_conn=None):
             db_conn, INDEX_NAME, buf, item_ids, EMBEDDING_DIMENSION, IVF_METRIC,
             consume_vectors=True,
         ):
+            del buf
+            instrumental.store_map(db_conn, item_ids)
             db_conn.commit()
             logger.info("Audio IVF index build and database storage complete.")
     except Exception:
@@ -376,6 +384,12 @@ def build_and_store_ivf_index(db_conn=None):
 def get_vector_by_id(item_id: str) -> np.ndarray | None:
     ensure_ivf_index_loaded()
     return _get_cached_vector(item_id)
+
+
+def is_item_indexed(item_id: str) -> bool:
+    ensure_ivf_index_loaded()
+    index_map = reverse_id_map
+    return index_map is not None and item_id in index_map
 
 
 def get_cell_groups_for_items(item_ids):

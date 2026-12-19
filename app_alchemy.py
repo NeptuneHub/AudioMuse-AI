@@ -349,7 +349,7 @@ def list_anchors():
         anchors = get_alchemy_anchors()
         # no centroid returned here (name-only list)
         return jsonify({'anchors': [
-            {key: a[key] for key in ('id', 'name', 'suggested_vocal_mode') if key in a}
+            {key: a[key] for key in ('id', 'name') if key in a}
             for a in anchors
         ]})
     except Exception as exc:
@@ -594,9 +594,7 @@ def create_anchor():
     inclusions, inclusions_error = _parse_anchor_inclusions(payload, limit)
     if inclusions_error:
         return json_error(ERR_INVALID_REQUEST, inclusions_error)
-    mode = instrumental.current().mode
-    options = {'vocal_mode': mode} if mode != instrumental.MIXED else {}
-    anchor = save_alchemy_anchor(name, centroid, exclusions, inclusions=inclusions, **options)
+    anchor = save_alchemy_anchor(name, centroid, exclusions, inclusions=inclusions)
     if not anchor:
         return json_error(ERR_DB_QUERY, 'Failed to save anchor', http_status=500)
     dropped = _dropped_anchor_points(payload, limit)
@@ -741,6 +739,10 @@ def list_radios():
                         type: integer
                       enabled:
                         type: boolean
+                      vocal_mode:
+                        type: string
+                        enum: [mixed, instrumental_only, vocals_only]
+                        description: The radio's own instrumental filter, used by its manual and scheduled runs.
       500:
         description: Database error.
     """
@@ -798,6 +800,8 @@ def create_radio():
               vocal_mode:
                 type: string
                 enum: [mixed, instrumental_only, vocals_only]
+                default: mixed
+                description: The radio's own instrumental filter.
               enabled:
                 type: boolean
                 default: true
@@ -861,6 +865,7 @@ def update_radio(radio_id):
               vocal_mode:
                 type: string
                 enum: [mixed, instrumental_only, vocals_only]
+                description: The radio's own instrumental filter; left unchanged when omitted.
               enabled:
                 type: boolean
     responses:

@@ -56,6 +56,7 @@ from tasks.ivf_manager import (
     get_max_distance_for_id,
     search_tracks_unified,
     get_item_id_by_title_and_artist,
+    is_item_indexed,
 )
 from error.responses import json_error, json_exception
 
@@ -576,7 +577,7 @@ def get_similar_tracks_endpoint():
             radius_similarity=radius_similarity,
         )
         if not neighbor_results:
-            if instrumental.current().mode != instrumental.MIXED:
+            if instrumental.current().mode != instrumental.MIXED and is_item_indexed(target_item_id):
                 return jsonify([])
             return json_error(
                 ERR_NOT_FOUND, "Target track not found in index or no similar tracks found."
@@ -839,23 +840,29 @@ def create_media_server_playlist():
                 ERR_MEDIASERVER_PLAYLIST,
                 "The media server did not create the playlist; check container logs.",
             )
+        filtered = info.get('filtered', 0)
         logger.info(
             f"Created playlist '{playlist_name}' on server {server_id} "
-            f"({info['mapped']} mapped, {info['skipped']} unavailable)."
+            f"({info['mapped']} mapped, {info['skipped']} unavailable, {filtered} filtered)."
         )
-        return jsonify(
-            {
-                # The name is deliberately NOT quoted here: every provider saves
-                # an instant playlist under its own suffixed name, so naming the
-                # requested one told the caller a playlist existed that did not,
-                # and a client looking it up by that name found nothing. The id
-                # below is what resolves.
-                "message": f"Playlist created on the selected server ({info['mapped']} tracks, {info['skipped']} unavailable).",
-                "playlist_id": new_playlist_id,
-                "mapped": info['mapped'],
-                "skipped": info['skipped'],
-            }
-        ), 201
+        # The name is deliberately NOT quoted here: every provider saves
+        # an instant playlist under its own suffixed name, so naming the
+        # requested one told the caller a playlist existed that did not,
+        # and a client looking it up by that name found nothing. The id
+        # below is what resolves. "filtered" appears only when the
+        # instrumental filter left tracks out, so Mixed answers are unchanged.
+        message = f"Playlist created on the selected server ({info['mapped']} tracks, {info['skipped']} unavailable)."
+        if filtered:
+            message += f" {filtered} left out by the instrumental filter."
+        payload = {
+            "message": message,
+            "playlist_id": new_playlist_id,
+            "mapped": info['mapped'],
+            "skipped": info['skipped'],
+        }
+        if filtered:
+            payload["filtered"] = filtered
+        return jsonify(payload), 201
 
     except Exception as exc:
         logger.exception(
