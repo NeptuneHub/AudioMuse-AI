@@ -851,16 +851,14 @@ def create_media_server_playlist():
         # and a client looking it up by that name found nothing. The id
         # below is what resolves. "filtered" appears only when the
         # instrumental filter left tracks out, so Mixed answers are unchanged.
-        message = f"Playlist created on the selected server ({info['mapped']} tracks, {info['skipped']} unavailable)."
-        if filtered:
-            message += f" {filtered} left out by the instrumental filter."
         payload = {
-            "message": message,
+            "message": f"Playlist created on the selected server ({info['mapped']} tracks, {info['skipped']} unavailable).",
             "playlist_id": new_playlist_id,
             "mapped": info['mapped'],
             "skipped": info['skipped'],
         }
         if filtered:
+            payload["message"] += f" {filtered} left out by the instrumental filter."
             payload["filtered"] = filtered
         return jsonify(payload), 201
 

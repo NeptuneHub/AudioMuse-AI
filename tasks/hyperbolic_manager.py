@@ -883,11 +883,6 @@ def _ensure_full_tree_loaded():
             load_hyperbolic_tree_cache()
 
 
-def full_tree_for_server(server_id=None):
-    _ensure_full_tree_loaded()
-    return tree_for_server(server_id)
-
-
 def warmup_hyperbolic_tree_cache():
     with _TREE_TIMER.lock():
         if not is_hyperbolic_tree_cache_loaded():

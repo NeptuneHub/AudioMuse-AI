@@ -28,6 +28,7 @@ Main Features:
   their next occurrence
 * Empty fingerprint results skip both playlist upsert and the legacy fallback
 * Non-empty results upsert under the constant cron playlist name via item_ids
+* Scheduled playlists build under the wizard's default instrumental mode
 * NotImplementedError from the backend falls back to a timestamped legacy playlist
 * A live main task blocks a cron analysis/clustering start, as the manual endpoints do
 * A failed enqueue leaves no row at all, never a PENDING row that would 409 every later start
@@ -202,6 +203,34 @@ def test_sonic_fingerprint_task_skips_on_empty_results():
     upsert.assert_not_called()
     legacy.assert_not_called()
     assert summary['playlists_created'] == 0
+
+
+@pytest.mark.parametrize('lyrics,mode,saved', [
+    (True, 'instrumental_only', ['b']),
+    (False, 'mixed', ['a', 'b', 'c']),
+])
+def test_scheduled_playlists_use_the_wizard_default_instrumental_mode(monkeypatch, lyrics, mode, saved):
+    from tasks import instrumental_manager as instrumental
+
+    monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', 'instrumental_only')
+    monkeypatch.setattr(config, 'CLAP_ENABLED', True)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', lyrics)
+    seen = []
+
+    def generate(**kwargs):
+        seen.append(instrumental.current().mode)
+        return [{'item_id': 'a'}, {'item_id': 'b'}, {'item_id': 'c'}]
+
+    with (
+        patch('tasks.sonic_fingerprint_manager.generate_sonic_fingerprint', side_effect=generate),
+        patch('tasks.mediaserver.create_or_replace_playlist', return_value={'Id': 'pl-x'}) as upsert,
+        patch.object(instrumental, '_classify', side_effect=lambda ids, wanted: {'b'} & set(ids)),
+    ):
+        _run_fingerprint_task()
+
+    assert seen == [mode]
+    upsert.assert_called_once_with(config.SONIC_FINGERPRINT_CRON_PLAYLIST_NAME, saved)
+    assert instrumental.current().mode == instrumental.MIXED
 
 
 def test_dequeued_sonic_task_with_wiped_claim_does_no_work():

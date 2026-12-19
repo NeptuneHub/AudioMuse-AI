@@ -315,7 +315,7 @@ def load_ivf_index_for_querying(force_reload=False):
         return
     ivf_index, id_map, reverse_id_map = loaded
     logger.info("Audio IVF index with %d items loaded successfully into memory.", len(id_map))
-    instrumental.load_map(conn, id_map, reverse_id_map)
+    instrumental.load_map(conn, id_map, reverse_id_map, generation=ivf_index.generation)
 
 
 _lazy_load_lock = threading.Lock()
@@ -1050,8 +1050,6 @@ def _find_nearest_neighbors_by_id_impl(
         active_availability_scope(), target_item_id, int(n), bool(eff_eliminate),
         bool(eff_mood), bool(eff_radius),
     )
-    from . import instrumental_manager as instrumental
-
     cacheable = instrumental.current().mode == instrumental.MIXED
     _cached = _neighbor_result_cache.get(_result_key) if cacheable else None
     if _cached is not None:
@@ -1206,8 +1204,6 @@ def get_max_distance_for_id(target_item_id: str):
 
     from .paged_ivf import active_availability_scope
     cache_key = (active_availability_scope(), target_item_id)
-    from . import instrumental_manager as instrumental
-
     cacheable = instrumental.current().mode == instrumental.MIXED
     _cached = _max_distance_cache.get(cache_key) if cacheable else None
     if _cached is not None:

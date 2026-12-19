@@ -1464,15 +1464,20 @@ the things you do not, and get back the tracks that match the blend.
 The **Instrumental** button applies to song discovery tools, including Similar
 Songs and Song Alchemy. It has three parts, Mixed, Only and Exclude, above the
 search and playback checkboxes; the selected part turns blue. Lyrics Search has
-no button, because its tabs search by lyrics. You can use any song as a seed.
+no button, because its tabs search by lyrics, and neither has the Hierarchy
+Directory tab of the Hyperbolic page, which always lists every song, as Mixed:
+`/api/hyperbolic/tree` ignores `vocal_mode`. You can use any song as a seed.
 Only matching results go into the player or playlist. The seed song leads the
 player queue and the saved playlist whenever it matches the mode too, as it
 always does in Mixed; a seed that does not match is left out. Changing the
 selection never clears the results on screen: the next search uses it, while
 saving a playlist or expanding an artist keeps the mode the shown results were
-searched with. On pages with tabs, each tab keeps the mode of its own results,
-and a failed search keeps the previous one. Opening or reloading a page starts
-again at Mixed.
+searched with. Each result list keeps its own mode, including the list shared
+by the two DCLAP tabs. A failed search keeps the previous mode. Opening or
+reloading a page starts again at the default chosen in the setup wizard
+(`INSTRUMENTAL_FILTER_DEFAULT`, Mixed unless changed), and a new radio row starts
+there too. The scheduled Sonic Fingerprint and Album of the Week use that
+default; a radio uses its own saved mode.
 
 Mixed sends no `vocal_mode` at all, so every API answers exactly as it did
 before the filter existed. `vocal_mode` is optional for API clients, as a query
@@ -1516,11 +1521,10 @@ instrumentals, so neither is used. Labels and audio features cannot rule out
 every backing voice. When evidence is missing or conflicting, use Mixed to find
 the track.
 
-The instrumental mask intersects the selected server's availability before
-ranking. The index reads only the cells that hold an eligible track, nearest
+Both vocal filters intersect the selected server's availability before
+ranking. The audio index reads only cells that hold an eligible track, nearest
 first, the usual number of cells at a time, and stops once it has enough
 matches, so a sparse mode still fills the list without scanning every cell.
-Exclude walks the nearest songs in order until enough of them pass.
 
 The verdicts form the instrumental map: one byte per song of the audio index,
 in the index's own order. The worker builds it inside the audio index build, in
@@ -1532,8 +1536,13 @@ the old map is dropped. Without a map, Only and Exclude answer 503 with the
 reason, while Mixed works as usual. Every search, map page, playlist save and
 radio reads the same verdicts, and no audio is scanned.
 
+The switch appears only while CLAP and lyrics analysis are both on. With
+either off, no page shows it, the Radio table hides its Instrumental column,
+the API accepts only Mixed (or no `vocal_mode`), and a radio saved with Only
+or Exclude, like the scheduled tasks, runs as Mixed until both are on again.
+
 An anchor stores no filter. Each radio has its own, chosen in its row of the
-Radio table (Mixed for a new radio), and uses it both from **Create Radio
+Radio table (a new row starts at the wizard default), and uses it both from **Create Radio
 Playlists** and from the scheduled task. Short playlists stay short. When no
 tracks qualify, the refresh reports the skipped radio and leaves any existing
 playlist unchanged.

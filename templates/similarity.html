@@ -444,7 +444,7 @@
 
                     // Fetch max distance only in song mode
                     if (!isVectorMode && !AudioMuseVocals.filtered) {
-                        const itemId = selectedItemIdInput.value;
+                        const itemId = params.get('item_id');
                         try {
                             const mdResp = await fetch(`{{ url_for('ivf_bp.get_max_distance_endpoint') }}?item_id=` + encodeURIComponent(itemId));
                             if (mdResp.ok) {
@@ -471,8 +471,10 @@
                                             text += ' - Farthest track ID: ' + farId;
                                         }
                                     }
+                                    if (run !== similarityRun) return;
                                     maxDistDiv.textContent = text;
                                 } else {
+                                    if (run !== similarityRun) return;
                                     maxDistDiv.textContent = '';
                                 }
                             }
@@ -482,15 +484,11 @@
                     }
 
                     if (run !== similarityRun) return;
-                    const seed = isVectorMode ? null : { item_id: selectedItemIdInput.value, title: playlistLabel };
+                    const seed = isVectorMode ? null : { item_id: params.get('item_id'), title: playlistLabel };
                     const songs = await AudioMusePlayer.arrange(resultsTableWrapper, data, { seed });
                     if (run !== similarityRun) return;
-                    if (!isVectorMode) {
-                        const itemId = selectedItemIdInput.value;
-                        currentTrackIds = [itemId, ...songs.map(track => track.item_id)];
-                    } else {
-                        currentTrackIds = songs.map(track => track.item_id);
-                    }
+                    currentTrackIds = songs.map(track => track.item_id);
+                    if (seed) currentTrackIds.unshift(seed.item_id);
 
                     statusDiv.textContent = 'Found ' + songs.length + ' similar tracks.';
                     resultsTableWrapper.innerHTML = renderSongList(songs, { metric: songDistanceBadge });
@@ -508,6 +506,7 @@
                     document.getElementById('playlist_name').value = defaultPlaylistName;
 
                 } catch (error) {
+                    if (run !== similarityRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     console.error('Fetch error:', error);

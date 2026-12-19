@@ -2,26 +2,42 @@
 // Copyright (C) 2025 NeptuneHub
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Every page load starts at Mixed, which sends no vocal_mode at all. A new search
+// Every page load starts at the setup wizard's default (Mixed unless changed);
+// Mixed sends no vocal_mode at all. A new search
 // uses the switch; results on screen keep the mode they were searched with until
 // the next one, so a playlist save or an artist expansion never re-filters them.
-// Each switch keeps the mode of its own results: a page with several tabs (a
-// switch with data-searches owns those endpoints) never lets one tab's search
-// change another tab's saves, and a failed search changes nothing.
-// Radios carry their own mode and must not inherit the open page's.
+// Tabs with the same data-searches share a result list. Separate lists
+// keep their own modes, and a failed or superseded search changes nothing.
+// Radios carry their own mode and must not inherit the open page's. A tab
+// without a switch (the Hierarchy Directory) is always Mixed, saves included.
+// Without CLAP and lyrics analysis no switch is rendered: everything is Mixed.
 (function () {
     const groups = Array.from(document.querySelectorAll('.vocal-filter .vocal-switch'));
-    if (!groups.length) return;
+    if (!groups.length) {
+        window.AudioMuseVocals = {
+            mode: 'mixed',
+            defaultMode: 'mixed',
+            filtered: false,
+            allowed: async ids => new Set(ids.filter(Boolean).map(String)),
+            radioSelect: () => null
+        };
+        return;
+    }
     const searches = new Set([
         'similar_tracks', 'alchemy', 'find_path', 'similar_artists', 'album_creation/generate',
         'clap/search', 'clap/search_by_song', 'map', 'recording_search/search', 'recording_search/by_track',
-        'sonic_fingerprint/generate', 'hyperbolic/similar', 'hyperbolic/journey', 'hyperbolic/tree',
+        'sonic_fingerprint/generate', 'hyperbolic/similar', 'hyperbolic/journey',
         'chatPlaylist', 'chatPlaylistStream'
     ]);
     const followUps = new Set(['max_distance', 'artist_tracks', 'create_playlist']);
     // Song Path preloads the entire coordinate map for its chart, including
     // unfiltered seed positions. Only find_path produces playable results.
     if (document.getElementById('path-form')) searches.delete('map');
+    // On the map, paths are built from the currently displayed selection.
+    if (document.getElementById('map_size')) {
+        searches.delete('find_path');
+        followUps.add('find_path');
+    }
     const owners = new Map();
     groups.forEach(group => (group.dataset.searches || '').split(/\s+/).filter(Boolean)
         .forEach(endpoint => owners.set(endpoint, group)));
@@ -29,16 +45,27 @@
         value: input.value,
         label: groups[0].querySelector(`label[for="${input.id}"]`).textContent
     }));
-    let selected = 'mixed';
+    const initial = groups[0].dataset.default || 'mixed';
+    let selected = initial;
     const shown = new Map();
+    const pending = new Map();
     let lastGroup = groups[0];
 
-    function activeGroup() {
-        return groups.find(group => group.offsetParent !== null) || lastGroup;
+    function resultKey(group) {
+        return group.dataset.searches || group;
     }
 
-    function shownMode() {
-        return shown.get(activeGroup()) ?? selected;
+    function activeGroup() {
+        const visible = groups.find(group => group.offsetParent !== null);
+        if (visible) return visible;
+        const pane = Array.from(document.querySelectorAll('.tab-pane')).find(el => el.offsetParent !== null);
+        return pane && !pane.querySelector('.vocal-switch') ? null : lastGroup;
+    }
+
+    function shownMode(list) {
+        const owner = list?.closest('.tab-pane')?.querySelector('.vocal-switch') || activeGroup();
+        if (!owner) return 'mixed';
+        return shown.get(resultKey(owner)) ?? selected;
     }
 
     function render() {
@@ -52,14 +79,14 @@
     }));
     window.addEventListener('pageshow', event => {
         if (!event.persisted) return;
-        selected = 'mixed';
+        selected = initial;
         render();
     });
     render();
 
     const verdicts = new Map();
-    async function allowed(ids) {
-        const mode = shownMode();
+    async function allowed(ids, list) {
+        const mode = shownMode(list);
         const wanted = [...new Set(ids.filter(Boolean).map(String))];
         if (mode === 'mixed') return new Set(wanted);
         const missing = wanted.filter(id => !verdicts.has(`${mode}|${id}`));
@@ -80,6 +107,7 @@
 
     window.AudioMuseVocals = {
         get mode() { return shownMode(); },
+        defaultMode: initial,
         get filtered() { return shownMode() !== 'mixed'; },
         allowed,
         radioSelect(mode) {
@@ -103,15 +131,19 @@
         }
         const search = searches.has(endpoint);
         const group = search ? (owners.get(endpoint) || activeGroup()) : activeGroup();
-        const mode = search ? selected : (shown.get(group) ?? selected);
+        if (!group) return chainedFetch.call(this, input, init);
+        const key = resultKey(group);
+        const mode = url.searchParams.get('vocal_mode') ?? (search ? selected : (shown.get(key) ?? selected));
         if (mode !== 'mixed' && !url.searchParams.has('vocal_mode')) {
             url.searchParams.set('vocal_mode', mode);
             input = isRequest ? new Request(url, input) : url.pathname + url.search + url.hash;
         }
         if (!search) return chainedFetch.call(this, input, init);
         lastGroup = group;
+        const token = Symbol();
+        pending.set(key, token);
         return chainedFetch.call(this, input, init).then(response => {
-            if (response.ok) shown.set(group, mode);
+            if (response.ok && pending.get(key) === token) shown.set(key, mode);
             return response;
         });
     };

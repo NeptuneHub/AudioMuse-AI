@@ -18,6 +18,9 @@ Main Features:
 * Instrumental probes stop at k, Exclude max distance checks songs once, a
   missing seed stays 404 and filter drops are counted apart.
 * Each radio keeps its own mode; anchors store none.
+* With CLAP or lyrics off: no switch, only Mixed accepted, radios run Mixed.
+* The wizard's default mode starts every switch; invalid or switched off is Mixed.
+* The Hierarchy Directory has no switch and ignores vocal_mode: always Mixed.
 """
 
 from unittest.mock import MagicMock, Mock, patch
@@ -319,6 +322,140 @@ def test_radio_keeps_its_own_mode_and_the_anchor_stores_none(client):
         update.assert_called_with(42, 0.1, 10, True, vocal_mode=vocals.MIXED)
 
 
+def test_saving_a_radio_mode_never_waits_for_the_map(client, monkeypatch):
+    monkeypatch.setattr(vocals, '_map', None)
+    settings = {'id': 42, 'anchor_id': 3, 'name': 'Calm', 'temperature': 0.1, 'n_results': 10,
+                'enabled': True, 'vocal_mode': vocals.VOCALS}
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True), patch(
+        'database.create_alchemy_radio', return_value=settings
+    ) as create, patch('database.get_alchemy_radios', return_value=[settings]), patch(
+        'database.update_alchemy_radio', return_value=settings
+    ) as update:
+        assert client.post('/api/radios', json=settings).status_code == 200
+        create.assert_called_once_with(3, 0.1, 10, True, vocal_mode=vocals.VOCALS)
+        assert client.put('/api/radios/42', json={'vocal_mode': vocals.INSTRUMENTAL}).status_code == 200
+        update.assert_called_with(42, 0.1, 10, True, vocal_mode=vocals.INSTRUMENTAL)
+        assert client.post('/api/alchemy', json={'vocal_mode': vocals.VOCALS}).status_code == 503
+
+
+def test_with_clap_or_lyrics_off_only_mixed_is_accepted_saves_included(client, monkeypatch):
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+    settings = {'id': 42, 'anchor_id': 3, 'name': 'Calm', 'temperature': 0.1, 'n_results': 10,
+                'enabled': True, 'vocal_mode': vocals.MIXED}
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True), patch(
+        'database.create_alchemy_radio', return_value=settings
+    ) as create, patch('database.get_alchemy_radios', return_value=[settings]), patch(
+        'database.update_alchemy_radio', return_value=settings
+    ) as update:
+        refused = client.post('/api/radios', json={**settings, 'vocal_mode': vocals.INSTRUMENTAL})
+        assert refused.status_code == 503 and refused.json['error_code'] == 3006
+        assert 'lyrics' in refused.json['error']
+        assert client.put('/api/radios/42', json={'vocal_mode': vocals.VOCALS}).status_code == 503
+        create.assert_not_called()
+        update.assert_not_called()
+        assert client.post('/api/radios', json=settings).status_code == 200
+        assert client.put('/api/radios/42', json={'n_results': 12}).status_code == 200
+
+
+def test_mixed_never_needs_the_map_even_with_clap_and_lyrics_off(client, monkeypatch):
+    monkeypatch.setattr(vocals, '_map', None)
+    monkeypatch.setattr(config, 'CLAP_ENABLED', False)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+    index = PagedIvfIndex(np.eye(2), np.array([0, 1]), ['a', 'b'], 2, 'angular', 'test', Mock(), nprobe=2)
+    index._availability_mask = Mock(return_value=None)
+    cells = {c: (np.array([c]), np.eye(2, dtype=np.float32)[c:c + 1]) for c in (0, 1)}
+    index._read_cells = Mock(side_effect=lambda chunk, cache: {c: cells[c] for c in chunk})
+    index.get_vector = Mock(return_value=np.array([1., 0.], dtype=np.float32))
+    index._max_distance_cell_ids = Mock(return_value=[0, 1])
+    index._scan_cells_db = lambda cell_ids, consume: [consume(*cells[c]) for c in cell_ids]
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', side_effect=AssertionError('Mixed loads no map')):
+        assert index.query([1, 0], 2)[0] == [0, 1]
+        assert index.get_max_distance(0)[1] == 1
+        assert vocals.filter_rows([{'item_id': 'a'}]) == [{'item_id': 'a'}]
+        assert vocals.playlist_ids(['b', 'a']) == ['b', 'a']
+        with patch('app_server_context.resolve_input_item_ids', return_value={}):
+            assert client.get('/api/instrumental?item_id=p1&vocal_mode=mixed').json == {
+                'mode': vocals.MIXED, 'eligible': [True],
+            }
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True):
+        assert 'CLAP and lyrics' in client.get('/api/similar_tracks?item_id=p1&vocal_mode=vocals_only').json['error']
+
+
+def test_a_stored_radio_filter_runs_as_mixed_while_clap_or_lyrics_is_off(monkeypatch):
+    from tasks import radio_manager
+
+    monkeypatch.setattr(config, 'CLAP_ENABLED', False)
+    radio = {'name': 'Happy', 'anchor_id': 3, 'temperature': 0, 'n_results': 10,
+             'enabled': True, 'vocal_mode': vocals.INSTRUMENTAL}
+
+    def generate(**kwargs):
+        assert vocals.current().mode == vocals.MIXED
+        return {'results': [{'item_id': 'vocal'}, {'item_id': 'edition'}]}
+
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True), patch(
+        'database.get_alchemy_radios', return_value=[radio]
+    ), patch('tasks.mediaserver.registry.servers_for_scope', return_value=[None]), patch.object(
+        radio_manager, 'song_alchemy', side_effect=generate
+    ), patch.object(vocals, '_classify', side_effect=AssertionError('Mixed reads no map')), patch.object(
+        radio_manager, 'create_or_replace_playlist'
+    ) as save, patch.object(radio_manager.logger, 'warning') as warn:
+        assert radio_manager.run_radio_playlists()['playlists_created'] == 1
+    save.assert_called_once_with('Happy', ['vocal', 'edition'])
+    assert warn.call_args.args[1:] == ('Happy', vocals.INSTRUMENTAL, 'CLAP')
+
+
+@pytest.mark.parametrize('value,clap,expected', [
+    ('instrumental_only', True, vocals.INSTRUMENTAL),
+    (' Vocals_Only ', True, vocals.VOCALS),
+    ('mixed', True, vocals.MIXED),
+    ('loud', True, vocals.MIXED),
+    ('instrumental_only', False, vocals.MIXED),
+])
+def test_the_default_mode_comes_from_the_wizard_and_falls_back_to_mixed(monkeypatch, value, clap, expected):
+    from pathlib import Path
+
+    import app_setup
+
+    monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', value)
+    monkeypatch.setattr(config, 'CLAP_ENABLED', clap)
+    with patch.object(vocals.logger, 'error') as error:
+        assert vocals.default_mode() == expected
+    assert error.called == (value == 'loud')
+    assert app_setup.ENUM_FIELD_OPTIONS['INSTRUMENTAL_FILTER_DEFAULT'] == list(vocals.MODES)
+    assert "'INSTRUMENTAL_FILTER_DEFAULT'" in (Path(__file__).resolve().parents[2] / 'static' / 'setup.js').read_text(
+        encoding='utf-8'
+    )
+
+
+@pytest.mark.parametrize('clap,lyrics', [(True, True), (False, True), (True, False)])
+def test_the_switch_and_the_radio_column_render_only_with_clap_and_lyrics_on(monkeypatch, clap, lyrics):
+    from pathlib import Path
+
+    from jinja2 import Environment
+
+    root = Path(__file__).resolve().parents[2]
+    layout = (root / 'templates' / 'includes' / 'layout.html').read_text(encoding='utf-8')
+    macro = layout[:layout.index('{%- endmacro %}') + len('{%- endmacro %}')]
+    monkeypatch.setattr(config, 'CLAP_ENABLED', clap)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', lyrics)
+    enabled = not vocals.missing_inputs()
+    html = Environment().from_string(macro + "{{ vocal_filter('-tab', 'clap/search') }}").render(
+        vocal_filter_enabled=enabled, vocal_filter_default='vocals_only'
+    )
+    assert enabled == (clap and lyrics)
+    assert ('data-searches="clap/search"' in html) == enabled
+    assert enabled or not html.strip()
+    assert html.count(' checked') == int(enabled)
+    assert ('value="vocals_only" autocomplete="off" checked' in html) == enabled
+    assert ('data-default="vocals_only"' in html) == enabled
+    assert 'vocal_filter_enabled=not instrumental_manager.missing_inputs(),' in (root / 'app.py').read_text(
+        encoding='utf-8'
+    )
+    alchemy = (root / 'templates' / 'alchemy.html').read_text(encoding='utf-8')
+    assert '{% if vocal_filter_enabled %}<th>Instrumental</th>{% endif %}' in alchemy
+    assert '#radio-manager tbody td:last-child { grid-area: del;' in alchemy
+
+
 def test_filtered_map_does_not_modify_shared_bucket():
     import gzip
     import json
@@ -449,7 +586,7 @@ def test_audio_index_build_and_load_carry_the_map(monkeypatch):
         'tasks.paged_ivf.load_paged_ivf_index', return_value=loaded
     ), patch.object(vocals, 'load_map') as load:
         ivf_manager.load_ivf_index_for_querying(force_reload=True)
-    load.assert_called_once_with(conn, {0: 'a'}, {'a': 0})
+    load.assert_called_once_with(conn, {0: 'a'}, {'a': 0}, generation=loaded[0].generation)
     with patch('database.get_db', return_value=conn), patch(
         'tasks.paged_ivf.load_paged_ivf_index', return_value=None
     ), patch.object(vocals, 'drop_map') as drop:
@@ -472,6 +609,28 @@ def test_mask_finds_fifty_sparse_neighbors_outside_the_closest_cells():
         assert len(set(matches)) == 50
         assert all(ids[pos] in eligible for pos in matches)
         assert list(index._read_cells.call_args.args[0]) == [1]
+
+
+def test_sparse_vocals_across_batches_use_the_correct_index_order(monkeypatch):
+    from tasks.neural_fingerprint_index import _allowed_tracks
+
+    ids = [str(i) for i in range(1500)]
+    kinds = np.zeros(len(ids), dtype=np.int8)
+    kinds[-2:] = vocals._SUNG
+    reverse = {item_id: i for i, item_id in enumerate(ids)}
+    cells = np.zeros(len(ids), dtype=int)
+    cells[-2:] = 1
+    index = PagedIvfIndex(np.eye(2), cells, ids, 2, 'angular', 'test', Mock(), nprobe=1)
+    monkeypatch.setattr(vocals, '_map', vocals._VocalMap(ids, reverse, kinds, index.generation))
+    index._availability_mask = Mock(return_value=None)
+    index._read_cells = Mock(return_value={1: (np.array([1498, 1499]), np.eye(2, dtype=np.float32))})
+    pack = Mock(ids=np.array(ids[::-1]), build_id='recording')
+    with vocals.use_mode(vocals.VOCALS), patch('tasks.neural_fingerprint_index._availability_mask', return_value=None):
+        with patch.object(vocals, '_classify', side_effect=AssertionError('audio map already in index order')):
+            assert index.query([1, 0], 2)[0] == [1498, 1499]
+        assert list(index._read_cells.call_args.args[0]) == [1]
+        assert np.flatnonzero(_allowed_tracks(pack, ['1499'])).tolist() == [1]
+        assert np.flatnonzero(_allowed_tracks(pack, [])).tolist() == [0, 1]
 
 
 def test_instrumental_probe_reads_nearest_held_cells_and_stops_once_full():
@@ -508,21 +667,64 @@ def test_vocals_max_distance_checks_the_farthest_songs_in_one_pass():
         assert check.call_count == 1
 
 
-def test_tree_folders_without_a_passing_song_are_pruned():
-    import app_hyperbolic
+def test_vocals_max_distance_finds_match_beyond_first_64_and_excludes_seed():
+    ids = ['seed', 'sung'] + [str(i) for i in range(65)]
+    vectors = np.array([[1., 0.], [0., 1.]] + [[-1., 0.]] * 65, dtype=np.float32)
+    index = PagedIvfIndex(np.eye(2), np.zeros(len(ids)), ids, 2, 'angular', 'test', Mock(), nprobe=1)
+    server = np.ones(len(ids), dtype=bool)
+    server[-1] = False
+    index._availability_mask = Mock(return_value=server)
+    index.get_vector = Mock(return_value=vectors[0])
+    index._scan_cells_db = lambda cells, consume: consume(np.arange(len(ids)), vectors)
+    with vocals.use_mode(vocals.VOCALS), patch.object(
+        vocals, '_classify', return_value={'seed', 'sung', ids[-1]}
+    ):
+        assert index.get_max_distance(0, nprobe=0) == (1.0, 1)
+        server[1] = False
+        assert index.get_max_distance(0, nprobe=0) == (0.0, None)
 
-    nodes = {'root': {'items': [{'id': 'calm'}, {'id': 'loud'}]}, 'calm': {}, 'loud': {}}
-    flat = {'calm': ['edition'], 'loud': ['sung']}
-    root = {'id': 'root', 'type': 'folder', 'items': [
-        {'id': 'calm', 'type': 'folder', 'items': []},
-        {'id': 'loud', 'type': 'folder', 'items': []},
-    ]}
-    with vocals.use_mode(vocals.INSTRUMENTAL):
-        selection = vocals.current()
-        selection.instrumentals = frozenset(['edition'])
-        present = app_hyperbolic._eligible_folder_ids(app_hyperbolic._lazy_folders(root), selection, nodes, flat)
-        pruned = app_hyperbolic._translate_tree_ids(root, {}, nodes, flat, present)
-    assert [item['id'] for item in pruned['items']] == ['calm']
+
+@pytest.mark.parametrize('map_ready', [True, False])
+def test_the_hierarchy_directory_ignores_vocal_mode_and_lists_every_song(monkeypatch, map_ready):
+    from pathlib import Path
+
+    from app_hyperbolic import hyperbolic_bp
+
+    if not map_ready:
+        monkeypatch.setattr(vocals, '_map', None)
+        monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+    app = Flask(__name__)
+    app.testing = True
+    for bp in (instrumental_bp, hyperbolic_bp):
+        app.register_blueprint(bp)
+    client = app.test_client()
+    nodes = {'calm': {'leaf': True, 'items': []}}
+    flat = {'calm': ['edition', 'sung']}
+    seen = []
+
+    def build(node_id, server_id=None):
+        seen.append(vocals.current().mode)
+        tracks = [{'id': i, 'type': 'track', 'name': i} for i in flat['calm']]
+        return {'id': 'calm', 'type': 'folder', 'leaf': True, 'children_count': 2, 'items': tracks}, {}
+
+    with patch('tasks.hyperbolic_manager.warmup_hyperbolic_tree_cache'), patch(
+        'tasks.hyperbolic_manager.build_hyperbolic_tree', side_effect=build
+    ), patch('tasks.hyperbolic_manager.tree_for_server', return_value={'nodes': nodes, 'flat_ids': flat}), patch(
+        'app_server_context.resolve_request_server_id', return_value=None
+    ), patch('app_server_context.translate_ids_for_request', side_effect=lambda ids: {i: i for i in ids}), patch.object(
+        vocals, '_classify', side_effect=AssertionError('the tree never filters')
+    ):
+        answers = [client.get('/api/hyperbolic/tree?node_id=calm' + suffix) for suffix in (
+            '', '&vocal_mode=mixed', '&vocal_mode=instrumental_only', '&vocal_mode=vocals_only',
+        )]
+    assert {answer.status_code for answer in answers} == {200}
+    assert all(answer.json == answers[0].json for answer in answers)
+    assert [item['id'] for item in answers[0].json['node']['items']] == ['edition', 'sung']
+    assert seen == [vocals.MIXED] * 4
+    root = Path(__file__).resolve().parents[2]
+    page = (root / 'templates' / 'hyperbolic.html').read_text(encoding='utf-8')
+    assert "vocal_filter('-tree'" not in page and 'vocal_filter(' in page
+    assert "'hyperbolic/tree'" not in (root / 'static' / 'vocal_filter.js').read_text(encoding='utf-8')
 
 
 def test_filtered_empty_answers_are_not_reported_as_missing():

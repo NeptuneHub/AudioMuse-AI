@@ -10,10 +10,11 @@
 
 Main Features:
 * Binds the ``vocal_mode`` of every discovery request (query or JSON) and
-  rejects unknown or conflicting values; seed lookups stay unrestricted.
+  rejects unknown or conflicting values; seed lookups and the Hierarchy
+  Directory tree ignore it and stay Mixed.
 * Only and Exclude answer 503 with the reason while the instrumental map is
   missing (CLAP or lyrics analysis off, or no index build since); Mixed never
-  needs it.
+  needs it. Saving a radio's mode waits only for CLAP and lyrics to be on.
 * ``/api/instrumental`` reports the modes and how many instrumentals the
   selected music server can play, or whether given tracks (a search seed)
   pass the bound vocal mode.
@@ -35,13 +36,17 @@ _DISCOVERY = {
     'recording_search_bp', 'album_creation_bp', 'sonic_fingerprint_bp', 'chat_bp',
     'instrumental_bp',
 }
+# Saving a radio stores its mode for later runs; it filters nothing now.
+_STORES_A_MODE = {'alchemy_bp.create_radio', 'alchemy_bp.update_radio'}
+# Seed lookups, and the Hierarchy Directory browse, which always lists every song.
+_ALWAYS_MIXED = {'/api/search_tracks', '/api/track', '/api/search_artists', '/api/hyperbolic/tree'}
 
 
 @instrumental_bp.before_app_request
 def bind_vocal_mode():
     if request.blueprint not in _DISCOVERY:
         return
-    if request.path in ('/api/search_tracks', '/api/track', '/api/search_artists'):
+    if request.path in _ALWAYS_MIXED:
         return
     data = request.get_json(silent=True) if request.is_json else None
     data = data if isinstance(data, dict) else {}
@@ -52,7 +57,8 @@ def bind_vocal_mode():
         instrumental.bind_request(mode)
     except ValueError:
         return json_error(ERR_INVALID_REQUEST, 'vocal_mode must be mixed, instrumental_only or vocals_only')
-    if mode != instrumental.MIXED:
+    # Without CLAP or lyrics analysis only Mixed is accepted, saves included.
+    if mode != instrumental.MIXED and (instrumental.missing_inputs() or request.endpoint not in _STORES_A_MODE):
         reason = instrumental.unavailable_reason()
         if reason:
             return json_error(ERR_INSTRUMENTAL_FILTER_UNAVAILABLE, reason)

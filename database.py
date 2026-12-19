@@ -2018,12 +2018,11 @@ def init_db():
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS alchemy_radios (id SERIAL PRIMARY KEY, anchor_id INTEGER UNIQUE NOT NULL REFERENCES alchemy_anchors(id) ON DELETE CASCADE, temperature DOUBLE PRECISION NOT NULL, n_results INTEGER NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
             )
-            cur.execute("ALTER TABLE alchemy_anchors DROP COLUMN IF EXISTS suggested_vocal_mode")
-            cur.execute("ALTER TABLE alchemy_anchors DROP COLUMN IF EXISTS vocal_mode")
-            cur.execute("""
-                ALTER TABLE alchemy_radios ADD COLUMN IF NOT EXISTS vocal_mode
-                TEXT NOT NULL DEFAULT 'mixed' CHECK (vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))
-            """)
+            _ensure_column(
+                cur, 'alchemy_radios', 'vocal_mode',
+                "vocal_mode TEXT NOT NULL DEFAULT 'mixed' "
+                "CHECK (vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))",
+            )
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS migration_session (
                     id           SERIAL PRIMARY KEY,

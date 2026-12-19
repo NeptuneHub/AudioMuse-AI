@@ -533,6 +533,17 @@ class TestCreateAlbum:
         assert album['seed'] == {'type': 'song', 'label': 'Song fp_000 - Artist fp_000'}
         assert album['suggested_name'] == 'Song fp_000 - The Album'
 
+    def test_ineligible_seed_guides_a_full_album_without_taking_a_slot(self, library):
+        from tasks import instrumental_manager as vocals
+
+        with vocals.use_mode(vocals.INSTRUMENTAL):
+            eligible = frozenset(track['item_id'] for track in library[1::2])
+            vocals.current().instrumentals = eligible
+            album = self._create(item_id='fp_000')
+        ids = [track['item_id'] for track in album['tracks']]
+        assert album['seed']['label'] == 'Song fp_000 - Artist fp_000'
+        assert len(ids) == 12 and set(ids) <= eligible
+
     def test_the_rows_are_json_ready_and_numbered_in_running_order(self, library):
         album = self._create(item_id='fp_000')
         assert [track['slot'] for track in album['tracks']] == list(range(1, 13))

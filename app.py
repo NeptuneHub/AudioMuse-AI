@@ -33,6 +33,7 @@ import config
 from sanitization import sanitize_for_log
 
 from tasks.setup_manager import setup_manager
+from tasks import instrumental_manager
 
 # Swagger imports
 from flasgger import Swagger
@@ -219,6 +220,9 @@ def inject_globals():
         clap_enabled=CLAP_ENABLED,
         lyrics_enabled=LYRICS_ENABLED,
         neural_enabled=NEURAL_FINGERPRINT_ENABLED,
+        # The Instrumental switch needs the inputs of the instrumental map.
+        vocal_filter_enabled=not instrumental_manager.missing_inputs(),
+        vocal_filter_default=instrumental_manager.default_mode(),
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),

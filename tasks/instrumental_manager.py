@@ -23,6 +23,8 @@ Main Features:
   drops the old map.
 * Only and Exclude read the loaded map and are refused, with the reason, while
   there is none; Mixed never reads it.
+* default_mode is INSTRUMENTAL_FILTER_DEFAULT, or Mixed while CLAP or lyrics
+  analysis is off: the switch's start on every page and the scheduled mode.
 """
 
 import logging
@@ -165,6 +167,18 @@ def missing_inputs():
     return [name for name, enabled in switches if not enabled]
 
 
+def default_mode():
+    if missing_inputs():
+        return MIXED
+    mode = str(config.INSTRUMENTAL_FILTER_DEFAULT or '').strip().lower()
+    if mode not in MODES:
+        logger.error(
+            "INSTRUMENTAL_FILTER_DEFAULT %r is not mixed, instrumental_only or vocals_only; Mixed is used.", mode,
+        )
+        return MIXED
+    return mode
+
+
 def _judge_library(db_conn, item_ids):
     positions = {item_id: position for position, item_id in enumerate(item_ids)}
     kinds = np.zeros(len(item_ids), dtype=np.int8)
@@ -192,7 +206,7 @@ def _delete_map(cur):
 
 def store_map(db_conn, item_ids):
     from error import error_manager
-    from error.error_dictionary import ERR_INDEX_BUILD
+    from error.error_dictionary import ERR_INSTRUMENTAL_FILTER_UNAVAILABLE
 
     from .index_build_helpers import store_segmented_blob
     from .paged_ivf import IVF_DIR_TABLE
@@ -220,14 +234,15 @@ def store_map(db_conn, item_ids):
             cur.execute("ROLLBACK TO SAVEPOINT instrumental_map")
             _delete_map(cur)
             error_manager.record(
-                error_manager.classify(exc, ERR_INDEX_BUILD),
+                error_manager.classify(exc, ERR_INSTRUMENTAL_FILTER_UNAVAILABLE),
                 f"Instrumental map build failed, the filter stays off until the next index build: {exc}",
                 exc=exc, logger=logger,
             )
 
 
 class _VocalMap:
-    def __init__(self, id_map, reverse_id_map, kinds):
+    def __init__(self, id_map, reverse_id_map, kinds, generation=None):
+        self.generation = generation
         self._positions = reverse_id_map
         self._kinds = kinds
         self.instrumentals = frozenset(id_map[int(p)] for p in np.flatnonzero(kinds == _SILENT))
@@ -236,8 +251,11 @@ class _VocalMap:
         position = self._positions.get(item_id)
         return _NEITHER if position is None else int(self._kinds[position])
 
+    def audio_mask(self, mode):
+        return self._kinds == _KIND[mode]
 
-def load_map(db_conn, id_map, reverse_id_map):
+
+def load_map(db_conn, id_map, reverse_id_map, *, generation=None):
     global _map
     from .index_build_helpers import load_segmented_blob
     from .paged_ivf import IVF_DIR_TABLE
@@ -260,7 +278,7 @@ def load_map(db_conn, id_map, reverse_id_map):
                 len(blob), len(id_map),
             )
         else:
-            loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(blob, dtype=np.int8))
+            loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(blob, dtype=np.int8), generation)
             logger.info(
                 "Instrumental map loaded: %d instrumental songs of %d.", len(loaded.instrumentals), len(blob),
             )
@@ -341,14 +359,25 @@ class VocalFilter:
         allowed = self.eligible([i for i, _ in rows])
         return Counter(name for i, name in rows if i in allowed)
 
+    def _mask_values(self, ids):
+        if self.mode == INSTRUMENTAL:
+            allowed = self.instrumentals
+            yield from (i in allowed for i in ids)
+            return
+        for start in range(0, len(ids), _BATCH):
+            block = ids[start:start + _BATCH]
+            allowed = self.eligible(block)
+            yield from (i in allowed for i in block)
+
     def mask(self, ids, server_mask, generation):
-        if self.mode != INSTRUMENTAL:
+        if self.mode == MIXED:
             return server_mask
         if generation not in self._masks:
-            allowed = self.instrumentals
-            self._masks[generation] = np.fromiter(
-                (i in allowed for i in ids), dtype=bool, count=len(ids)
-            )
+            loaded = _vocal_map()
+            if generation is not None and generation == loaded.generation:
+                self._masks[generation] = loaded.audio_mask(self.mode)
+            else:
+                self._masks[generation] = np.fromiter(self._mask_values(ids), dtype=bool, count=len(ids))
         mask = self._masks[generation]
         return mask if server_mask is None else mask & server_mask
 

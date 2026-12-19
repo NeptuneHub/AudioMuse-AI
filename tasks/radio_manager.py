@@ -27,6 +27,8 @@ Main Features:
 * Reports progress through an optional ``report`` callback: the cron tick passes
   one that heartbeats its task_status row, so a run that outlives the queue
   maintenance grace period is not mistaken for a row with nothing behind it.
+* A radio's Only or Exclude filter runs as Mixed while CLAP or lyrics analysis
+  is off, with a warning; the stored mode applies again once both are on.
 """
 
 import logging
@@ -65,6 +67,14 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         )
 
     radios = [r for r in get_alchemy_radios() if r.get('enabled')]
+    missing = instrumental.missing_inputs()
+    for radio in radios:
+        if missing and radio.get('vocal_mode', instrumental.MIXED) != instrumental.MIXED:
+            logger.warning(
+                "Radio '%s' stores the %s filter, which needs %s analysis; it runs as Mixed.",
+                sanitize_log_value(str(radio.get('name'))), radio['vocal_mode'], ' and '.join(missing),
+            )
+            radio['vocal_mode'] = instrumental.MIXED
     servers = registry.servers_for_scope(server_scope)
     logger.info(
         "Radio playlist run started for %d radio(s) across %d server(s).",

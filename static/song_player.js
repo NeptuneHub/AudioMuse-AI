@@ -1211,7 +1211,7 @@
             const nextChoice = { smart, demo: NEURAL && !smart && picked.demo && !picked.smart, seed: null, fades: new Map(), note: '', transitions };
             choice = nextChoice;
             const vocals = window.AudioMuseVocals;
-            const seed = wanted && (!vocals || (await vocals.allowed([wanted.item_id])).has(wanted.item_id)) ? wanted : null;
+            const seed = wanted && (!vocals || (await vocals.allowed([wanted.item_id], list)).has(wanted.item_id)) ? wanted : null;
             nextChoice.seed = seed;
             if (!nextChoice.smart || !rows.length) return rows;
             try {

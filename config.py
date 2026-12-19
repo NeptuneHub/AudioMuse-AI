@@ -344,6 +344,10 @@ MAX_SONGS_PER_ARTIST = int(os.getenv("MAX_SONGS_PER_ARTIST", "3")) # Max songs p
 SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT = os.environ.get("SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT", "True").lower() == 'true'
 # Default behavior for radius similarity mode. Can be toggled via environment variable.
 SIMILARITY_RADIUS_DEFAULT = os.environ.get("SIMILARITY_RADIUS_DEFAULT", "True").lower() == 'true'
+# Where every page's Instrumental switch starts, and the mode of the scheduled
+# Sonic Fingerprint and Album of the Week: mixed, instrumental_only or vocals_only.
+# API calls without vocal_mode stay Mixed and each radio keeps its own mode.
+INSTRUMENTAL_FILTER_DEFAULT = os.environ.get("INSTRUMENTAL_FILTER_DEFAULT", "mixed").strip().lower()
 # Default result count when the similarity APIs are called without an explicit
 # count. Each mirrors the value its page ships in its own input box.
 SIMILARITY_DEFAULT_N_RESULTS = int(os.environ.get("SIMILARITY_DEFAULT_N_RESULTS", "50"))

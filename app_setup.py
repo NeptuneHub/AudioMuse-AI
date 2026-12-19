@@ -135,6 +135,7 @@ ENUM_FIELD_OPTIONS = {
     'AI_MODEL_PROVIDER': ['NONE', 'OLLAMA', 'OPENAI', 'GEMINI', 'MISTRAL'],
     'CLUSTER_ALGORITHM': ['kmeans', 'dbscan', 'gmm', 'spectral'],
     'AI_NAMING_PROMPT_MODE': ['concept', 'title'],
+    'INSTRUMENTAL_FILTER_DEFAULT': ['mixed', 'instrumental_only', 'vocals_only'],
     'PATH_DISTANCE_METRIC': ['angular', 'euclidean'],
     'IVF_METRIC': ['angular', 'euclidean', 'dot'],
 }

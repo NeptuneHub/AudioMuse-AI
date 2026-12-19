@@ -1154,12 +1154,6 @@ def identify_vectors(query_vectors, n_results, exclude_ids=()):
         for track, (votes, offset) in ranked
         if track < len(pack.ids)
     ]
-    from . import instrumental_manager as instrumental
-
-    selection = instrumental.current()
-    if selection.mode == instrumental.VOCALS:
-        allowed = selection.eligible([row[0] for row in candidates])
-        candidates = [row for row in candidates if row[0] in allowed]
     fetched = _candidate_codes([item_id for item_id, _votes, _offset in candidates])
     scored = []
     for item_id, votes, offset in candidates:
