@@ -333,6 +333,7 @@
                 </div>
             </fieldset>
 
+            {{ vocal_filter('', 'hyperbolic/similar') }}
             <div class="song-player-options"></div>
             <button type="submit" class="btn btn-primary btn-block">
                 Find Hyperbolic Neighbors
@@ -449,6 +450,7 @@
                 </div>
             </fieldset>
 
+            {{ vocal_filter('-journey', 'hyperbolic/journey') }}
             <div class="song-player-options"></div>
             <button type="submit" class="btn btn-primary btn-block">
                 Build the Path
@@ -795,6 +797,7 @@
                     ' \u00b7 distance ' + (r.distance ?? 0).toFixed(3);
             });
 
+            let similarRun = 0;
             similarForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 statusDiv.textContent = '';
@@ -804,6 +807,9 @@
                     statusDiv.className = 'status-error';
                     return;
                 }
+                const run = ++similarRun;
+                currentTrackIds = [];
+                const seed = selectedSong;
                 const mode = document.getElementById('hyper-mode').value;
                 const limit = Number.parseInt(document.getElementById('hyper-limit').value, 10) || {{ hyperbolic_limit_default }};
                 const radialSpread = clampSpread(Number.parseFloat(spreadInput.value));
@@ -815,13 +821,14 @@
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
-                            item_id: selectedSong.item_id,
+                            item_id: seed.item_id,
                             mode: mode,
                             limit: limit,
                             radial_spread: radialSpread
                         })
                     });
                     const data = await readJsonBody(response);
+                    if (run !== similarRun) return;
                     if (!response.ok || data === null) {
                         statusDiv.textContent = apiErrorText(data, `Search failed (HTTP ${response.status})`);
                         statusDiv.className = 'status-error';
@@ -836,14 +843,16 @@
                     if (typeof data.radial_spread === 'number' && Number.isFinite(data.radial_spread)) {
                         applySpread(data.radial_spread);
                     }
-                    ballState.seedLabel = formatSeedLabel(selectedSong);
+                    ballState.seedLabel = formatSeedLabel(seed);
                     ballState.results = data.results || [];
                     renderBall();
-                    const songs = await AudioMusePlayer.arrange(resultsWrapper, data.results || [], { seed: { item_id: selectedSong.item_id, title: selectedSong.title } });
-                    renderResults(songs, selectedSong.item_id);
+                    const songs = await AudioMusePlayer.arrange(resultsWrapper, data.results || [], { seed });
+                    if (run !== similarRun) return;
+                    renderResults(songs, seed.item_id);
                     document.getElementById('hyper-playlist-creator').classList.remove('hidden');
                     similarSection.classList.remove('hidden');
                 } catch (err) {
+                    if (run !== similarRun) return;
                     statusDiv.textContent = 'An unexpected error occurred.';
                     statusDiv.className = 'status-error';
                     console.error('Hyperbolic search error:', err);
@@ -1333,6 +1342,7 @@
             const journeyStatus = document.getElementById('journey-status');
             const journeySection = document.getElementById('journey-results');
 
+            let journeyRun = 0;
             journeyForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 journeyStatus.className = '';
@@ -1346,6 +1356,7 @@
                     journeyStatus.className = 'status-error';
                     return;
                 }
+                const run = ++journeyRun;
                 journeyStatus.textContent = 'Building the path...';
                 AudioMusePlayer.hide(document.getElementById('journey-list'));
                 try {
@@ -1361,6 +1372,7 @@
                         })
                     });
                     const data = await readJsonBody(response);
+                    if (run !== journeyRun) return;
                     if (!response.ok || data === null) {
                         journeyStatus.textContent = apiErrorText(data, `The path could not be built (HTTP ${response.status})`);
                         journeyStatus.className = 'status-error';
@@ -1376,10 +1388,12 @@
                     renderJourneyDisk();
                     renderJourneyProfile();
                     await AudioMusePlayer.arrange(document.getElementById('journey-list'), data.results || [], { keepOrder: true });
+                    if (run !== journeyRun) return;
                     renderJourneyList();
                     AudioMusePlayer.show(document.getElementById('journey-list'));
                     journeySection.classList.remove('hidden');
                 } catch (err) {
+                    if (run !== journeyRun) return;
                     journeyStatus.textContent = 'An unexpected error occurred.';
                     journeyStatus.className = 'status-error';
                     console.error('Hyperbolic path error:', err);

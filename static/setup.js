@@ -488,7 +488,7 @@ var ADVANCED_SECTIONS = [
     {
         title: 'Similarity & IVF Index',
         items: [
-            'SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT', 'SIMILARITY_RADIUS_DEFAULT', 'IVF_METRIC',
+            'SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT', 'SIMILARITY_RADIUS_DEFAULT', 'INSTRUMENTAL_FILTER_DEFAULT', 'IVF_METRIC',
             'IVF_NPROBE', 'IVF_RERANK_OVERFETCH', 'IVF_NLIST_MAX', 'IVF_STORAGE_DTYPE',
             'IVF_TRAIN_POINTS_PER_CELL', 'IVF_MAX_CELL_MB',
             'IVF_MAX_PART_SIZE_MB', 'IVF_QUERY_CACHE_MB', 'IVF_READ_BATCH_CELLS', 'IVF_GLOBAL_CACHE_MB',
@@ -656,8 +656,19 @@ function updateSmartFadeAvailability() {
     }
 }
 
+function updateInstrumentalDefaultAvailability() {
+    var select = document.getElementById('INSTRUMENTAL_FILTER_DEFAULT');
+    if (!select) {
+        return;
+    }
+    var clap = modelSwitchFor('CLAP_ENABLED');
+    var lyrics = modelSwitchFor('LYRICS_ENABLED');
+    select.disabled = !(clap && clap.checked && lyrics && lyrics.checked);
+}
+
 function updateModelSwitchDependencies() {
     updateSmartFadeAvailability();
+    updateInstrumentalDefaultAvailability();
     var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
     var advanced = modelSwitchFor('SMART_FADE_ADVANCED');
     if (neural && advanced) {

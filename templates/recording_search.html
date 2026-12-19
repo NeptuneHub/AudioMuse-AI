@@ -224,6 +224,7 @@
             <input type="number" id="n-results" name="n_results" value="{{ n_results_default }}" min="{{ n_results_default|min_bound(1) }}" max="{{ n_results_default|max_bound(200) }}">
         </div>
 
+        {{ vocal_filter() }}
         <div class="song-player-options"></div>
         <button type="button" class="btn btn-primary btn-block" id="search-btn" disabled>Search</button>
     </div>
@@ -497,35 +498,43 @@ document.addEventListener('DOMContentLoaded', function () {
         return { data, seedId: null, summary: `${(data.results || []).length} songs for a ${data.clip_seconds}s clip` };
     }
 
-    async function searchBySong(limit) {
+    async function searchBySong(song, limit) {
         const response = await fetch("{{ url_for('recording_search_bp.recording_search_by_track_api') }}", {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ item_id: selectedSong.item_id, n_results: limit })
+            body: JSON.stringify({ item_id: song.item_id, n_results: limit })
         });
         const data = await readJsonBody(response);
         if (!response.ok || data === null) throw new Error(apiErrorText(data, `Search failed (HTTP ${response.status})`));
-        const title = selectedSong.title || 'this song';
-        return { data, seedId: selectedSong.item_id, summary: `${(data.results || []).length} songs for "${title}"` };
+        const title = song.title || 'this song';
+        return { data, seedId: song.item_id, summary: `${(data.results || []).length} songs for "${title}"` };
     }
 
+    let searchRun = 0;
     searchBtn.addEventListener('click', async () => {
         if (mode === 'recording' ? !currentClip : !selectedSong) return;
+        const run = ++searchRun;
+        const song = selectedSong;
         const limit = Math.max(1, parseInt(nResults.value, 10) || DEFAULT_RESULTS);
         resultsContainer.classList.remove('hidden');
         resultsList.innerHTML = `<div class="loading-spinner">${mode === 'recording' ? 'Listening to the clip...' : 'Comparing the song...'}</div>`;
         resetResults();
+        currentResults = [];
         searchBtn.disabled = true;
         try {
-            const { data, seedId, summary } = await (mode === 'recording' ? searchByClip(limit) : searchBySong(limit));
-            const seed = seedId ? { item_id: seedId, title: selectedSong.title || 'Unknown' } : null;
-            currentResults = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed });
+            const { data, seedId, summary } = await (mode === 'recording' ? searchByClip(limit) : searchBySong(song, limit));
+            if (run !== searchRun) return;
+            const seed = seedId ? { item_id: seedId, title: song.title || 'Unknown' } : null;
+            const songs = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed });
+            if (run !== searchRun) return;
+            currentResults = songs;
             currentSeedId = seedId;
             displayResults(currentResults, summary);
         } catch (error) {
+            if (run !== searchRun) return;
             showError(error.message);
         } finally {
-            refreshSearchButton();
+            if (run === searchRun) refreshSearchButton();
         }
     });
 

@@ -1459,6 +1459,96 @@ page.
 Song Alchemy defines a target sound by example: add the things you want, subtract
 the things you do not, and get back the tracks that match the blend.
 
+### Filtering by vocals
+
+The **Instrumental** button applies to song discovery tools, including Similar
+Songs and Song Alchemy. It has three parts, Mixed, Only and Exclude, above the
+search and playback checkboxes; the selected part turns blue. Lyrics Search has
+no button, because its tabs search by lyrics. Artist Similarity, Album Creation
+and the Hierarchy Directory tab of the Hyperbolic page have none either: a
+filter there would leave too few songs for a good result, so they always run
+as Mixed and their APIs (`/api/similar_artists`, `/api/artist_tracks`,
+`/api/album_creation/generate`, `/api/hyperbolic/tree`) ignore `vocal_mode`.
+You can use any song as a seed.
+Only matching results go into the player or playlist. The seed song leads the
+player queue and the saved playlist whenever it matches the mode too, as it
+always does in Mixed; a seed that does not match is left out. Changing the
+selection never clears the results on screen: the next search uses it, while
+saving a playlist keeps the mode the shown results were searched with. Each result list keeps its own mode, including the list shared
+by the two DCLAP tabs. A failed search keeps the previous mode. Opening or
+reloading a page starts again at the default chosen in the setup wizard
+(`INSTRUMENTAL_FILTER_DEFAULT`, Mixed unless changed), and a new radio row starts
+there too. The scheduled Sonic Fingerprint uses that default; Album of the Week,
+like Album Creation, stays Mixed, and a radio uses its own saved mode.
+
+Mixed sends no `vocal_mode` at all, so every search API answers exactly as it
+did before the filter existed; the radio list and radio saves add each radio's
+own `vocal_mode`, which is `mixed` for radios created before. `vocal_mode` is optional for API clients, as a query
+parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
+values returns one eligible flag per track for that mode. With Only or Exclude,
+a seed that exists but has no matching neighbour returns an empty list rather
+than "not found", while a seed missing from the index still returns 404. A saved playlist reports the
+songs the filter left out as `filtered`, separate from the `skipped` songs the
+server lacks.
+
+| Button part | API value | Tracks returned |
+| --- | --- | --- |
+| Mixed (default) | `mixed` | All eligible tracks, including songs with uncertain vocal content |
+| Only | `instrumental_only` | High-confidence instrumentals |
+| Exclude | `vocals_only` | Songs with detected lyrics where DCLAP also hears singing |
+
+The [instrumental manager](../tasks/instrumental_manager.py) judges every song
+once per index build from the evidence already in the database. A verdict needs
+the MusiCNN tags, the lyrics rows and the DCLAP vector, so the filter exists
+only when CLAP and lyrics analysis are enabled. Missing lyrics alone never
+qualify a song: DCLAP must also hear no singing. Instrumentals need a title and
+both no-lyrics markers. DCLAP compares each track with the text prompt
+*singing*, and the cosine must stay at or below the limit in the applicable row.
+
+| Evidence | Maximum *singing* cosine |
+| --- | ---: |
+| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.05 |
+| Other tracks | 0.00 |
+
+For vocals, the lyrics vectors must indicate actual text and the *singing*
+cosine must be above 0.05. Instrumental tags and instrumental or karaoke titles
+veto that mode.
+
+On a library of 214,000 tracks about 9% qualify as instrumental, while only 1%
+of the tracks with detected lyrics stay under the tagged limit. The prompts
+*instrumental*, *vocals*, *a song with vocals*, *male vocals* and *female
+vocals* separated sung tracks from instrumental editions worse than *singing*
+alone, and the MusiCNN female vocalist tags mostly marked horn and string
+instrumentals, so neither is used. Labels and audio features cannot rule out
+every backing voice. When evidence is missing or conflicting, use Mixed to find
+the track.
+
+Both vocal filters intersect the selected server's availability before
+ranking. The audio index reads only cells that hold an eligible track, nearest
+first, the usual number of cells at a time, and stops once it has enough
+matches, so a sparse mode still fills the list without scanning every cell.
+
+The verdicts form the instrumental map: one byte per song of the audio index,
+in the index's own order. The worker builds it inside the audio index build, in
+the same transaction, at the end of every analysis and index rebuild, and stores
+it in Postgres next to the index. Every load of the audio index (Flask at
+startup and after each rebuild, a worker on demand) loads the map with it, so
+the two never drift apart. If the map cannot be built, the new index is kept and
+the old map is dropped. Without a map, Only and Exclude answer 503 with the
+reason, while Mixed works as usual. Every search, map page, playlist save and
+radio reads the same verdicts, and no audio is scanned.
+
+The switch appears only while CLAP and lyrics analysis are both on. With
+either off, no page shows it, the Radio table hides its Instrumental column,
+the API accepts only Mixed (or no `vocal_mode`), and a radio saved with Only
+or Exclude, like the scheduled tasks, runs as Mixed until both are on again.
+
+An anchor stores no filter. Each radio has its own, chosen in its row of the
+Radio table (a new row starts at the wizard default), and uses it both from **Create Radio
+Playlists** and from the scheduled task. Short playlists stay short. When no
+tracks qualify, the refresh reports the skipped radio and leaves any existing
+playlist unchanged.
+
 ### 8.1. Functional Analysis (High-Level)
 
 1. The user opens the **Song Alchemy** page and adds items. An item can be a

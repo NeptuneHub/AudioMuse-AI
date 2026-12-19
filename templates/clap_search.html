@@ -516,6 +516,7 @@
                 </div>
             </fieldset>
 
+            {{ vocal_filter('', 'clap/search clap/search_by_song') }}
             <div class="song-player-options"></div>
             <button type="submit" class="btn btn-primary btn-block" {% if not cache_stats.loaded %}disabled{% endif %}>
                 🔍 Search
@@ -561,6 +562,7 @@
                     <input type="number" id="song-limit" name="limit" value="{{ clap_search_limit_default }}" min="{{ clap_search_limit_default|min_bound(1) }}" max="{{ clap_search_limit_default|max_bound(200) }}"
                            {% if not cache_stats.loaded %}disabled{% endif %}>
                 </div>
+                {{ vocal_filter('-song', 'clap/search clap/search_by_song') }}
                 <div class="param-group">
                     <div class="checkbox-container">
                         <input type="checkbox" id="song-eliminate-duplicates" name="eliminate_duplicates" {% if eliminate_duplicates_default %}checked{% endif %}>
@@ -621,6 +623,7 @@ document.addEventListener('DOMContentLoaded', function() {
     
     let currentResults = [];
     let currentSeedId = null;
+    let searchRun = 0;
     
     // Warmup model on page load for instant searches
     warmupModel();
@@ -889,6 +892,8 @@ document.addEventListener('DOMContentLoaded', function() {
             }
             const limit = parseInt(document.getElementById('song-limit').value, 10) || {{ clap_search_limit_default }};
             const eliminateDuplicates = document.getElementById('song-eliminate-duplicates').checked;
+            const run = ++searchRun;
+            const label = songLabel;
 
             resultsContainer.classList.remove('hidden');
             resultsList.innerHTML = '<div class="loading-spinner">Searching...</div>';
@@ -904,14 +909,18 @@ document.addEventListener('DOMContentLoaded', function() {
                     body: JSON.stringify({ item_id: itemId, limit, eliminate_duplicates: eliminateDuplicates })
                 });
                 const data = await readJsonBody(response);
+                if (run !== searchRun) return;
                 if (!response.ok || data === null) {
                     throw new Error(apiErrorText(data, `Search failed (HTTP ${response.status})`));
                 }
+                const songs = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed: { item_id: itemId, title: label } });
+                if (run !== searchRun) return;
                 currentSeedId = itemId;
-                currentResults = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed: { item_id: itemId, title: songLabel } });
-                displayResults(currentResults, songLabel, null);
-                document.getElementById('playlist_name').value = 'Similar to ' + songLabel;
+                currentResults = songs;
+                displayResults(songs, label, null);
+                document.getElementById('playlist_name').value = 'Similar to ' + label;
             } catch (error) {
+                if (run !== searchRun) return;
                 currentSeedId = null;
                 currentResults = [];
                 resultsList.innerHTML = `<div class="error-message">${escapeHtml(error.message)}</div>`;
@@ -937,6 +946,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         
         // Show loading
+        const run = ++searchRun;
         currentSeedId = null;
         resultsContainer.classList.remove('hidden');
         resultsList.innerHTML = '<div class="loading-spinner">🔍 Searching...</div>';
@@ -953,12 +963,15 @@ document.addEventListener('DOMContentLoaded', function() {
             });
             
             const data = await readJsonBody(response);
+            if (run !== searchRun) return;
 
             if (!response.ok || data === null) {
                 throw new Error(apiErrorText(data, `Search failed (HTTP ${response.status})`));
             }
             
-            currentResults = await AudioMusePlayer.arrange(resultsList, data.results || [], {});
+            const songs = await AudioMusePlayer.arrange(resultsList, data.results || [], {});
+            if (run !== searchRun) return;
+            currentResults = songs;
             displayResults(currentResults, query, data.steering);
             renderLatentPanel(data.steering_explain);
             if (data.steering_warnings && data.steering_warnings.length) {
@@ -966,6 +979,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
             
         } catch (error) {
+            if (run !== searchRun) return;
             resultsList.innerHTML = `<div class="error-message">❌ ${escapeHtml(error.message)}</div>`;
         }
     });

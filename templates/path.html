@@ -198,6 +198,7 @@
                 </label>
                 <input type="number" id="max_steps" name="max_steps" value="{{ path_length_default }}" min="{{ path_length_default|min_bound(1) }}" max="{{ path_length_default|max_bound(200) }}">
             </div>
+            {{ vocal_filter() }}
             <div>
                 <label for="path_fix_size_checkbox" class="label-with-tooltip" style="display:flex;align-items:center;gap:8px;">
                     <input type="checkbox" id="path_fix_size_checkbox" name="path_fix_size" {% if path_fix_size %}checked{% endif %} style="margin-right:6px"> Keep path size exact
@@ -905,8 +906,10 @@
             viewDiffBtn.addEventListener('click', () => updateChartView('difference'));
             document.getElementById('view-2d-btn').addEventListener('click', () => updateChartView('2d'));
 
+            let pathRun = 0;
             pathForm.addEventListener('submit', async function (event) {
                 event.preventDefault();
+                const run = ++pathRun;
                 currentPathData = [];
 
                 const startSongId = startSongIdInput.value;
@@ -975,6 +978,7 @@
                         .catch(() => null);
 
                     const response = await fetch(`{{ url_for('path_bp.find_path_endpoint') }}?${params}`);
+                    if (run !== pathRun) return;
                     if (!response.ok) {
                         let errorData;
                         try { errorData = await response.json(); }
@@ -982,6 +986,7 @@
                         throw new Error(apiErrorText(errorData, `An unknown server error occurred.`));
                     }
                     const data = await response.json();
+                    if (run !== pathRun) return;
                     if (!data.path || data.path.length <= 1) {
                         throw new Error("Could not find a valid path between the two songs.");
                     }
@@ -992,6 +997,7 @@
                     // Await the parallel map fetch (it may have started earlier). If it failed, we continue without map coords.
                     try {
                         const mapData = await mapPromise;
+                        if (run !== pathRun) return;
                         if (mapData && Array.isArray(mapData.items)) {
                             mapIdToCoord = {};
                             mapData.items.forEach(it => {
@@ -1031,6 +1037,7 @@
                     statusDiv.textContent = summaryText;
 
                     await AudioMusePlayer.arrange(resultsTableWrapper, currentPathData, { keepOrder: true });
+                    if (run !== pathRun) return;
                     resultsTableWrapper.innerHTML = renderSongList(currentPathData, {});
                     AudioMusePlayer.show(resultsTableWrapper);
 
@@ -1048,6 +1055,7 @@
                         : (endAnchorSelect.options[endAnchorSelect.selectedIndex]?.text || 'Anchor');
                     document.getElementById('playlist_name').value = `Path: ${startLabel} to ${endLabel}`;
                 } catch (error) {
+                    if (run !== pathRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     console.error('Fetch error:', error);

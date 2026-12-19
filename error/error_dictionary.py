@@ -60,6 +60,7 @@ ERR_INDEX_EMPTY = 3002
 ERR_SEARCH_FAILED = 3003
 ERR_CACHE_REFRESH_FAILED = 3004
 ERR_RECORDING_INDEX_UNAVAILABLE = 3005
+ERR_INSTRUMENTAL_FILTER_UNAVAILABLE = 3006
 
 ERR_DB_CONNECTION = 4001
 ERR_DB_QUERY = 4002
@@ -287,6 +288,11 @@ ERROR_REGISTRY = {
             "The recording index is not ready: it is not built yet, is being prepared, or was "
             "built with another codebook. Run the analysis, or try again in a minute."
         ),
+        "http_status": 503,
+    },
+    ERR_INSTRUMENTAL_FILTER_UNAVAILABLE: {
+        "error_class": "Instrumental Filter Unavailable",
+        "default_message": "The instrumental filter is not available.",
         "http_status": 503,
     },
     ERR_DB_CONNECTION: {
