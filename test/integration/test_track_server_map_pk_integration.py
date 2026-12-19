@@ -17,6 +17,8 @@ Main Features:
 * Migration is idempotent and never accumulates a duplicate unique index.
 * Two provider files for one item_id on one server can coexist after migration.
 * translate_ids picks one provider id deterministically (strongest tier wins).
+* Vocal checks and searches respect each server's track mappings, including
+  overlapping provider IDs, aliases and songs missing on one server.
 * The real provider-migration transaction collapses the duplicate default-server
   rows of one item before it stamps the new provider id, so the relaxed PK is
   never violated, and it leaves every non-default server untouched.
@@ -180,6 +182,101 @@ def _prepare_migration_session(conn):
         session_id = cur.fetchone()[0]
     conn.commit()
     return session_id
+
+
+@pytest.fixture
+def vocal_client(old_schema_db, monkeypatch):
+    import numpy as np
+    from flask import Flask
+
+    import config
+    import database
+    from app_instrumental import instrumental_bp
+    from app_ivf import ivf_bp
+    from tasks import instrumental_manager as vocals
+    from tasks.mediaserver import registry
+
+    ids = ['fp_shared', 'fp_default', 'fp_sung', 'fp_unknown']
+    with old_schema_db.cursor() as cur:
+        database.relax_track_server_map_pk(cur)
+        cur.execute("INSERT INTO music_servers (server_id, name, server_type) VALUES ('nd', 'Navidrome', 'navidrome')")
+        cur.executemany("INSERT INTO score (item_id) VALUES (%s)", [(i,) for i in ids])
+        cur.execute(
+            "INSERT INTO track_server_map (item_id, server_id, provider_track_id, match_tier) VALUES "
+            "('fp_shared', 'srv', 'main', 'fingerprint'), ('fp_default', 'srv', 'collision', 'fingerprint'), "
+            "('fp_shared', 'nd', 'nav', 'fingerprint'), ('fp_shared', 'nd', 'alias', 'analysis'), "
+            "('fp_sung', 'nd', 'collision', 'fingerprint'), ('fp_unknown', 'nd', 'no-tags', 'analysis')"
+        )
+    old_schema_db.commit()
+    monkeypatch.setattr(registry, 'get_db', lambda: old_schema_db)
+    monkeypatch.setattr(config, 'CLAP_ENABLED', True)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+    monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', vocals.INSTRUMENTAL)
+    monkeypatch.setattr(vocals, '_map', vocals._VocalMap(
+        ids, {i: p for p, i in enumerate(ids)}, np.array([1, 1, 2, 0], dtype=np.int8),
+    ))
+    app = Flask(__name__)
+    app.testing = True
+    app.register_blueprint(instrumental_bp)
+    app.register_blueprint(ivf_bp)
+    registry.invalidate_server_cache()
+    try:
+        yield app.test_client()
+    finally:
+        registry.invalidate_server_cache()
+
+
+def test_vocal_eligibility_respects_server_and_request_order(vocal_client):
+    url = '/api/instrumental'
+    assert vocal_client.get(url).json['count'] == 2
+    assert vocal_client.get(url + '?server=Navidrome').json['count'] == 1
+    assert vocal_client.get(url + '?server=missing').status_code == 400
+    query = {'item_id': ['collision', 'fp_default', 'alias', 'nav', 'alias', 'no-tags', 'missing'],
+             'server': 'nd', 'vocal_mode': 'instrumental_only'}
+    assert vocal_client.get(url, query_string=query).json['eligible'] == [
+        False, False, True, True, True, False, False,
+    ]
+    query['vocal_mode'] = 'vocals_only'
+    assert vocal_client.get(url, query_string=query).json['eligible'] == [
+        True, False, False, False, False, False, False,
+    ]
+    query = {'item_id': ['collision', 'fp_sung'], 'vocal_mode': 'vocals_only'}
+    assert vocal_client.get(url, query_string=query).json['eligible'] == [False, False]
+
+
+def test_legacy_search_and_save_stay_mixed_without_map(vocal_client, monkeypatch):
+    from unittest.mock import Mock
+
+    import app_ivf
+    from tasks import instrumental_manager as vocals, mediaserver
+
+    monkeypatch.setattr(vocals, '_map', None)
+    monkeypatch.setattr(vocals, '_loaded_map', Mock(side_effect=AssertionError('Mixed read the map')))
+    rows = [{'item_id': i} for i in ('fp_default', 'fp_shared', 'fp_sung', 'fp_unknown')]
+    search = Mock(return_value=rows)
+    monkeypatch.setattr(app_ivf, 'find_nearest_neighbors_by_id', search)
+    monkeypatch.setattr(app_ivf, 'serialize_neighbor_results', lambda results: [dict(row) for row in results])
+    provider = Mock()
+    provider.return_value.create_instant_playlist.return_value = {'Id': 'created'}
+    monkeypatch.setattr(mediaserver, '_provider', provider)
+    for mode in ({}, {'vocal_mode': 'mixed'}):
+        response = vocal_client.get('/api/similar_tracks', query_string={
+            'server': 'Navidrome', 'item_id': 'collision', **mode,
+        })
+        assert search.call_args.args == ('fp_sung',)
+        assert response.json == [{'item_id': i} for i in ('nav', 'collision', 'no-tags')]
+        saved = vocal_client.post('/api/create_playlist', json={
+            'server': 'nd', 'playlist_name': 'Legacy', 'track_ids': response.json, **mode,
+        })
+        assert saved.status_code == 201
+        assert saved.json['mapped'] == 3 and saved.json['skipped'] == 0 and 'filtered' not in saved.json
+        assert provider.return_value.create_instant_playlist.call_args.args[:2] == (
+            'Legacy', ['nav', 'collision', 'no-tags'],
+        )
+    assert vocal_client.get('/api/similar_tracks?item_id=collision').json == [
+        {'item_id': 'collision'}, {'item_id': 'main'},
+    ]
+    assert search.call_args.args == ('fp_default',)
 
 
 class TestRelaxTrackServerMapPk:

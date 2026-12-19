@@ -20,6 +20,7 @@ Main Features:
   a wrong password; /api/servers/libraries lists the Navidrome folder
 * adding the second instance enqueues a real sweep that binds every catalogue
   row to its ids
+* legacy and filtered similarity requests and playlist writes use the selected Navidrome
 * align and per-server sweep run as queue tasks and succeed
 * the default swap round-trips with an acknowledged worker restart
 * delete cascades track_server_map, artist_server_map, chromaprint and playlist
@@ -27,7 +28,7 @@ Main Features:
 
 import pytest
 
-from test.e2e.e2e_helpers import assert_no_fp_ids, item_id_of, provider_ids_for, rows, scalar
+from test.e2e.e2e_helpers import assert_no_fp_ids, item_id_of, provider_ids_for, rows, scalar, unique_name
 from test.e2e.stack.env import NAVIDROME_ADMIN_PASSWORD, NAVIDROME_ADMIN_USER
 
 pytestmark = pytest.mark.e2e
@@ -64,6 +65,31 @@ def test_probe_endpoints(stack, api, analyzed_library):
     assert isinstance(libraries.get('libraries'), list)
     unsupported = api.post('/api/servers/test', json={'server_type': 'nope', 'creds': {}})
     assert unsupported.status_code == 400
+
+
+def _check_vocal_modes(stack, api, server_id, seed, songs, legacy):
+    params = {'item_id': seed, 'n': 3, 'server': server_id}
+    mixed = api.json('GET', '/api/similar_tracks', params={**params, 'vocal_mode': 'mixed'})
+    assert mixed == legacy
+    ids = [row['item_id'] for row in legacy]
+    saved = api.json('POST', '/api/create_playlist', expect=201, json={
+        'playlist_name': unique_name('legacy-secondary'), 'track_ids': ids, 'server': server_id,
+    })
+    try:
+        assert 'filtered' not in saved
+        assert stack.subsonic2.playlist_entry_ids(saved['playlist_id']) == ids
+        assert all(p['id'] != saved['playlist_id'] for p in stack.subsonic.playlists())
+    finally:
+        stack.subsonic2.delete_playlist(saved['playlist_id'])
+    for mode in ('instrumental_only', 'vocals_only'):
+        selected = {'server': server_id, 'vocal_mode': mode}
+        results = api.json('GET', '/api/similar_tracks', params={**params, **selected})
+        assert_no_fp_ids(results)
+        matches = [row['item_id'] for row in results]
+        assert set(matches) <= songs
+        probe = api.json('GET', '/api/instrumental', params={**selected, 'item_id': matches + ['missing']})
+        assert probe == {'mode': mode, 'eligible': [True] * len(matches) + [False]}
+    assert api.json('GET', '/api/similar_tracks', params=params) == legacy
 
 
 def test_second_instance_lifecycle(stack, api, db, library, analyzed_library):
@@ -109,6 +135,7 @@ def test_second_instance_lifecycle(stack, api, db, library, analyzed_library):
         assert_no_fp_ids(similar)
         assert similar, similar
         assert all(r['item_id'] in second_songs for r in similar), similar
+        _check_vocal_modes(stack, api, server_id, second_ids[0], second_songs, similar)
         playlists = api.json('GET', '/api/playlists')
         assert playlists.get('multi_server') is True
         assert len(playlists['servers']) <= 2

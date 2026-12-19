@@ -320,7 +320,7 @@ def test_chat_playlist_reports_filtered_and_unavailable_tracks_separately():
 def test_seed_check_answers_per_requested_id_without_echoing_canonical_ids(client):
     with patch('app_server_context.resolve_input_item_ids', return_value={'p1': 'fp_sung', 'p2': 'fp_edition'}), patch.object(
         vocals, '_classify', return_value={'fp_edition'}
-    ) as classify:
+    ) as classify, patch('tasks.mediaserver.registry.translate_ids', side_effect=lambda ids, _: dict.fromkeys(ids)):
         result = client.get('/api/instrumental?item_id=p1&item_id=p2&vocal_mode=instrumental_only')
         assert result.status_code == 200
         assert result.json == {'mode': vocals.INSTRUMENTAL, 'eligible': [False, True]}
@@ -462,7 +462,9 @@ def test_mixed_never_needs_the_map_even_with_clap_and_lyrics_off(client, monkeyp
         assert index.get_max_distance(0)[1] == 1
         assert vocals.filter_rows([{'item_id': 'a'}]) == [{'item_id': 'a'}]
         assert vocals.playlist_ids(['b', 'a']) == ['b', 'a']
-        with patch('app_server_context.resolve_input_item_ids', return_value={}):
+        with patch('app_server_context.resolve_input_item_ids', return_value={}), patch(
+            'tasks.mediaserver.registry.translate_ids', return_value={'p1': 'p1'}
+        ):
             assert client.get('/api/instrumental?item_id=p1&vocal_mode=mixed').json == {
                 'mode': vocals.MIXED, 'eligible': [True],
             }
@@ -834,7 +836,7 @@ def test_filtered_requests_name_the_missing_map(client, monkeypatch):
     monkeypatch.setattr(vocals, '_map', None)
     with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True) as ensure, patch(
         'app_server_context.resolve_input_item_ids', return_value={}
-    ):
+    ), patch('tasks.mediaserver.registry.translate_ids', return_value={'p1': 'p1'}):
         result = client.get('/api/similar_tracks?item_id=p1&vocal_mode=instrumental_only')
         assert result.status_code == 503 and result.json['error_code'] == 3006
         assert result.json['error'] == 'Run an analysis to build the instrumental map.'

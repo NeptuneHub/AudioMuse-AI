@@ -1487,7 +1487,9 @@ Mixed sends no `vocal_mode` at all, so every search API answers exactly as it
 did before the filter existed; the radio list and radio saves add each radio's
 own `vocal_mode`, which is `mixed` for radios created before. `vocal_mode` is optional for API clients, as a query
 parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
-values returns one eligible flag per track for that mode. With Only or Exclude,
+values returns one eligible flag per track for that mode on the selected server.
+Omitting the mode always means Mixed for searches, even if the wizard starts the UI
+in a different mode. With Only or Exclude,
 a seed that exists but has no matching neighbour returns an empty list rather
 than "not found", while a seed missing from the index still returns 404. A saved playlist reports the
 songs the filter left out as `filtered`, separate from the `skipped` songs the

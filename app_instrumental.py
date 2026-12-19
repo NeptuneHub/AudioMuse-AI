@@ -90,12 +90,14 @@ def instrumental_status():
       200:
         description: >
           Supported vocal modes and instrumental count; with item_id, the mode
-          and one eligible flag per requested track, in request order.
+          and one eligible flag per requested track on the selected server, in request order.
       503:
         description: >
           The instrumental map is missing: CLAP or lyrics analysis is off, or no
           index build has run since. Mixed checks still answer.
     """
+    from tasks.mediaserver import registry
+
     try:
         server_id = app_server_context.resolve_request_server_id()
     except ValueError:
@@ -106,9 +108,10 @@ def instrumental_status():
             return json_error(ERR_INVALID_REQUEST, 'At most 50 item_id values.')
         canonical = app_server_context.resolve_input_item_ids(requested)
         ids = [canonical.get(i, i) for i in requested]
-        allowed = set(instrumental.playlist_ids(ids))
+        # A canonical ID can pass through input resolution even if only a
+        # different server has it. Use the same availability rule as the count.
+        allowed = registry.translate_ids(instrumental.playlist_ids(ids), server_id)
         return jsonify(mode=instrumental.current().mode, eligible=[i in allowed for i in ids])
-    from tasks.mediaserver import registry
 
     reason = instrumental.unavailable_reason()
     if reason:
