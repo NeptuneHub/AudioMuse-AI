@@ -134,7 +134,11 @@
         wrap.style.flexDirection = 'column';
         wrap.style.gap = '0.25rem';
         wrap.id = 'ms-navidrome-auth-mode';
-        var title = document.createElement('label');
+        wrap.setAttribute('role', 'radiogroup');
+        wrap.setAttribute('aria-labelledby', 'ms-navidrome-auth-mode-label');
+        var title = document.createElement('span');
+        title.id = 'ms-navidrome-auth-mode-label';
+        title.className = 'field-label';
         title.textContent = 'Authentication method';
         wrap.appendChild(title);
 
@@ -183,6 +187,7 @@
             label.textContent = f.label;
             var input = document.createElement('input');
             input.id = 'ms-cred-' + f.key;
+            label.htmlFor = input.id;
             input.setAttribute('data-cred', f.key);
             input.type = f.secret ? 'password' : 'text';
             input.style.width = '100%';
@@ -256,8 +261,12 @@
             clearLibraryBoxes();
             return;
         }
-        var title = document.createElement('label');
+        var title = document.createElement('span');
+        title.id = 'ms-libraries-boxes-label';
+        title.className = 'field-label';
         title.textContent = 'Music libraries to use';
+        boxes.setAttribute('role', 'group');
+        boxes.setAttribute('aria-labelledby', title.id);
         boxes.appendChild(title);
         var selected = el('ms-libraries').value.split(',')
             .map(function (s) { return s.trim().toLowerCase(); })
@@ -274,11 +283,11 @@
             label.appendChild(document.createTextNode(labelText));
             return label;
         }
-        boxes.appendChild(row('No restriction (use all libraries)', { 'data-lib-all': '1' }, selected.length === 0));
-        libraries.forEach(function (lib) {
+        boxes.appendChild(row('No restriction (use all libraries)', { 'data-lib-all': '1', id: 'ms-library-all' }, selected.length === 0));
+        libraries.forEach(function (lib, index) {
             var name = lib.name || lib;
             var value = lib.value && !selected.includes(String(name).toLowerCase()) ? lib.value : name;
-            boxes.appendChild(row(name, { 'data-lib-name': value }, selected.includes(String(value).toLowerCase())));
+            boxes.appendChild(row(name, { 'data-lib-name': value, id: 'ms-library-' + index }, selected.includes(String(value).toLowerCase())));
         });
         boxes.style.display = 'flex';
         syncLibraryBoxesToInput();

@@ -1291,7 +1291,7 @@
         box.dataset.ready = 'true';
         warmSmartFade();
         box.innerHTML = Object.entries(OPTIONS).map(([name, option]) => '<span class="song-player-option-group">'
-            + `<label class="song-player-option"><input type="checkbox" data-option="${name}"> ${option.label}</label>`
+            + `<label class="song-player-option"><input type="checkbox" name="song_player_${name}" data-option="${name}"> ${option.label}</label>`
             + `<span class="info-tooltip" tabindex="0"><span class="info-icon"></span><span class="tooltip-text">${option.help}</span></span>`
             + '</span>').join('');
         box.querySelectorAll('input[data-option]').forEach(input => {

@@ -308,12 +308,14 @@ html.dark-mode body .vocal-filter .vocal-switch input:checked + label {
     gap: 1.5rem;
 }
 
-label {
+label,
+.field-label {
     display: block;
     font-size: 0.875rem;
     color: var(--text-muted);
     margin-bottom: 0.5rem;
     font-weight: 500;
+    cursor: default;
 }
 
 input[type="text"],

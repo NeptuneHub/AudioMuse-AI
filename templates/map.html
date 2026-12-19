@@ -10,7 +10,6 @@
     .map-search-row { display:flex; gap:8px; align-items:flex-end; margin-left:12px; flex-wrap:wrap; }
     .map-search-row .map-search-col { display:flex; flex-direction:column; min-width:0; }
     .map-search-row .map-search-col.button-col { align-items:flex-start; }
-    #map-size-label, .map-search-spacer { font-size:0.875rem; color:var(--text-muted); margin-bottom:0.5rem; font-weight:500; }
     .map-search-input { display:block; width:220px; padding:4px; border-radius:4px; border:1px solid var(--border-color-darker); box-sizing:border-box; background-color: var(--bg-input); color: var(--text-main); }
     @media (max-width:600px) {
         .map-search-row { gap:6px; }
@@ -60,7 +59,7 @@
     </header>
     {{ vocal_filter() }}
     <div class="map-controls" style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
-        <span id="map-size-label" class="label-with-tooltip">
+        <span id="map-size-label" class="field-label label-with-tooltip">
             Map size:
             <span class="info-tooltip" tabindex="0">
                 <span class="info-icon"></span>
@@ -89,7 +88,7 @@
                 </div>
             </div>
             <div class="map-search-col button-col">
-                <span class="map-search-spacer" aria-hidden="true" style="font-size:12px;color:transparent">&nbsp;</span>
+                <span class="field-label map-search-spacer" aria-hidden="true" style="font-size:12px;color:transparent">&nbsp;</span>
                 <button id="map_search_btn" class="btn btn-ghost btn-sm" type="button">Search</button>
             </div>
         </div>

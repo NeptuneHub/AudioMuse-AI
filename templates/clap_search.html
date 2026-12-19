@@ -746,6 +746,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const strength = document.createElement('div');
             strength.className = 'refine-strength';
             const slider = document.createElement('input');
+            slider.name = 'refine_strength';
             slider.type = 'range';
             slider.min = '0';
             slider.max = String(alphaSteps.length - 1);

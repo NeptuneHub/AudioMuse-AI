@@ -415,32 +415,32 @@
             <!-- Jellyfin creds -->
             <div class="mig-cred-field" data-for="jellyfin">
                 <div class="mig-row">
-                    <label>Server URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://jellyfin.local:8096">
+                    <label for="mig-jf-url">Server URL:</label>
+                    <input id="mig-jf-url" type="text" data-cred="url" placeholder="http://jellyfin.local:8096">
                 </div>
                 <div class="mig-row">
-                    <label>User ID:</label>
-                    <input type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
+                    <label for="mig-jf-user-id">User ID:</label>
+                    <input id="mig-jf-user-id" type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
                 </div>
                 <div class="mig-row">
-                    <label>API Token:</label>
-                    <input type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
+                    <label for="mig-jf-token">API Token:</label>
+                    <input id="mig-jf-token" type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
                 </div>
             </div>
 
             <!-- Emby creds -->
             <div class="mig-cred-field" data-for="emby">
                 <div class="mig-row">
-                    <label>Server URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://emby.local:8096">
+                    <label for="mig-emby-url">Server URL:</label>
+                    <input id="mig-emby-url" type="text" data-cred="url" placeholder="http://emby.local:8096">
                 </div>
                 <div class="mig-row">
-                    <label>User ID:</label>
-                    <input type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
+                    <label for="mig-emby-user-id">User ID:</label>
+                    <input id="mig-emby-user-id" type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
                 </div>
                 <div class="mig-row">
-                    <label>API Token:</label>
-                    <input type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
+                    <label for="mig-emby-token">API Token:</label>
+                    <input id="mig-emby-token" type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
                 </div>
             </div>
 
@@ -478,28 +478,28 @@
 
             <div class="mig-cred-field" data-for="lyrion">
                 <div class="mig-row">
-                    <label>LMS URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://lms.local:9000">
+                    <label for="mig-lms-url">LMS URL:</label>
+                    <input id="mig-lms-url" type="text" data-cred="url" placeholder="http://lms.local:9000">
                 </div>
                 <div class="mig-row">
-                    <label>Username:</label>
-                    <input type="text" data-cred="user" placeholder="(leave blank if no auth)">
+                    <label for="mig-lms-user">Username:</label>
+                    <input id="mig-lms-user" type="text" data-cred="user" placeholder="(leave blank if no auth)">
                 </div>
                 <div class="mig-row">
-                    <label>Password:</label>
-                    <input type="password" data-cred="password" placeholder="(leave blank if no auth)">
+                    <label for="mig-lms-password">Password:</label>
+                    <input id="mig-lms-password" type="password" data-cred="password" placeholder="(leave blank if no auth)">
                 </div>
             </div>
 
             <!-- Plex creds -->
             <div class="mig-cred-field" data-for="plex">
                 <div class="mig-row">
-                    <label>Server URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://plex.local:32400">
+                    <label for="mig-plex-url">Server URL:</label>
+                    <input id="mig-plex-url" type="text" data-cred="url" placeholder="http://plex.local:32400">
                 </div>
                 <div class="mig-row">
-                    <label>API Token:</label>
-                    <input type="password" data-cred="token" placeholder="your-plex-token">
+                    <label for="mig-plex-token">API Token:</label>
+                    <input id="mig-plex-token" type="password" data-cred="token" placeholder="your-plex-token">
                 </div>
                 <div class="mig-row" id="mig-plex-pin" style="flex-direction:column; align-items:flex-start;"></div>
             </div>
@@ -617,7 +617,7 @@
                     </label>
                 </div>
                 <div class="mig-row">
-                    <label style="min-width:auto;">Type exactly:</label>
+                    <label for="mig-confirm-phrase" style="min-width:auto;">Type exactly:</label>
                     <span id="mig-expected-phrase" class="mig-confirm-phrase"></span>
                 </div>
                 <div class="mig-row">
@@ -819,7 +819,7 @@
             'No restriction (scan all libraries, including ones added later)'));
         list.appendChild(noRow);
 
-        libraries.forEach(lib => {
+        libraries.forEach((lib, index) => {
             const name = (lib && lib.name) ? String(lib.name) : '';
             if (!name) return;
             const value = lib.value && !(selectedLower && selectedLower.has(name.toLowerCase())) ? String(lib.value) : name;
@@ -829,6 +829,7 @@
             row.style.gap = '0.5rem';
             row.style.fontWeight = '400';
             const cb = document.createElement('input');
+            cb.id = `mig-library-${index}`;
             cb.type = 'checkbox';
             cb.checked = noRestriction ? false : selectedLower.has(value.toLowerCase());
             cb.dataset.libraryName = value;

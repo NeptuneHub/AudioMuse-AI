@@ -100,6 +100,7 @@ window.PlexLink = (function () {
         step1.appendChild(document.createTextNode('1. Copy this code: '));
 
         var codeInput = document.createElement('input');
+        codeInput.name = 'plex_link_code';
         codeInput.type = 'text';
         codeInput.readOnly = true;
         codeInput.value = code;

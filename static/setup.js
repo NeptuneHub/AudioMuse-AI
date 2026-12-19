@@ -1217,6 +1217,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     noRow.style.gap = '0.5rem';
     noRow.style.fontWeight = '500';
     var noCb = document.createElement('input');
+    noCb.id = 'music-libraries-all';
     noCb.type = 'checkbox';
     noCb.checked = noRestriction;
     noCb.style.width = 'auto';
@@ -1231,7 +1232,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     musicLibrariesList.appendChild(noRow);
     currentNoRestrictionCheckbox = noCb;
 
-    libraries.forEach(function(lib) {
+    libraries.forEach(function(lib, index) {
         var name = lib && lib.name ? String(lib.name) : '';
         if (!name) return;
         var value = lib.value && !selectedLower[name.toLowerCase()] ? String(lib.value) : name;
@@ -1241,6 +1242,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
         row.style.gap = '0.5rem';
         row.style.fontWeight = '400';
         var cb = document.createElement('input');
+        cb.id = 'music-library-' + index;
         cb.type = 'checkbox';
         cb.dataset.libraryName = value;
         // When "No restriction" is on, individual rows are visually checked
@@ -1922,6 +1924,7 @@ function renderLyricsApiAnalysis(slot) {
             valEl.textContent = val.length > 45 ? val.substring(0, 45) + '\u2026' : val;
             valEl.style.cssText = 'color:var(--text-muted,#666); font-size:0.9rem; min-width:0; overflow:hidden;';
             var sel = document.createElement('select');
+            sel.name = 'lyrics_param_role';
             sel.style.cssText = 'width:auto; margin-bottom:0; padding:0.35rem 0.55rem; font-size:0.88rem;';
             [['none','\u2014 ignore \u2014'],['artist','Artist'],['title','Title'],['apikey','API key']].forEach(function(r) {
                 var opt = document.createElement('option');
@@ -1957,6 +1960,7 @@ function renderLyricsApiAnalysis(slot) {
             nameEl.style.cssText = 'background:var(--bg-card,#f0f0f0); padding:0.15rem 0.45rem; border-radius:4px; white-space:nowrap;';
             var emptyEl = document.createElement('span');
             var sel = document.createElement('select');
+            sel.name = 'lyrics_path_role';
             sel.style.cssText = 'width:auto; margin-bottom:0; padding:0.35rem 0.55rem; font-size:0.88rem;';
             [['none','\u2014 ignore \u2014'],['artist','Artist'],['title','Title']].forEach(function(r) {
                 var opt = document.createElement('option');

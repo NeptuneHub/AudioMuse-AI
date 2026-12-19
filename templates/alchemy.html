@@ -389,8 +389,11 @@
         const songRows = document.getElementById('song-rows');
         const addRowBtn = document.getElementById('add-row');
 
+        let cardFieldSeq = 0;
+
         function makeRow() {
             const rowCount = document.querySelectorAll('.alchemy-card').length;
+            const fieldSeq = ++cardFieldSeq;
             const card = document.createElement('div');
             card.className = 'alchemy-card op-add-active item-type-song'; // Default to ADD and Song
             card.innerHTML = `
@@ -409,17 +412,17 @@
                     <button type="button" class="card-close" aria-label="Remove item">&times;</button>
                 </div>
                 <div class="field-row song-field-row">
-                    <label>Song, Artist or Album name</label>
+                    <label for="alchemy-song-${fieldSeq}">Song, Artist or Album name</label>
                     <div class="autocomplete-container">
-                        <input type="text" placeholder="Start typing..." class="song" />
+                        <input type="text" id="alchemy-song-${fieldSeq}" placeholder="Start typing..." class="song" />
                         <div class="autocomplete-results autocomplete-results-artist hidden"></div>
                         <div class="autocomplete-results autocomplete-results-playlist hidden"></div>
                         <div class="autocomplete-results autocomplete-results-song hidden"></div>
                     </div>
                 </div>
                 <div class="field-row anchor-field-row hidden">
-                    <label>Select Anchor</label>
-                    <select class="anchor-select" style="width:100%;padding:0.5rem;border-radius:0.35rem;border:1px solid #ccc;">
+                    <label for="alchemy-anchor-${fieldSeq}">Select Anchor</label>
+                    <select id="alchemy-anchor-${fieldSeq}" class="anchor-select" style="width:100%;padding:0.5rem;border-radius:0.35rem;border:1px solid #ccc;">
                         <option value="">-- Select anchor --</option>
                     </select>
                 </div>
@@ -429,8 +432,8 @@
                     </div>
                     <div class="sunburst-selection" style="text-align:center;margin-top:0.5rem;font-size:0.95rem;font-weight:500;color:var(--text-title);min-height:1.4em;"></div>
                     <div class="sunburst-breadcrumb" style="text-align:center;margin-top:0.25rem;font-size:0.8rem;color:var(--text-muted);cursor:pointer;" title="Click to go back"></div>
-                    <select class="mood-select" style="display:none;"><option value="">--</option></select>
-                    <select class="centroid-select" style="display:none;"><option value="">--</option></select>
+                    <select class="mood-select" name="mood" style="display:none;"><option value="">--</option></select>
+                    <select class="centroid-select" name="centroid" style="display:none;"><option value="">--</option></select>
                 </div>
                 <input type="hidden" class="song-id" />
                 <input type="hidden" class="item-type" value="song" />
@@ -1162,10 +1165,10 @@
             const tr = document.createElement('tr');
             tr.dataset.id = radio.id;
             tr.innerHTML = `
-                <td style="text-align:center;"><input type="checkbox" class="radio-enabled" ${radio.enabled ? 'checked' : ''}></td>
+                <td style="text-align:center;"><input type="checkbox" name="radio_enabled" class="radio-enabled" ${radio.enabled ? 'checked' : ''}></td>
                 <td class="radio-name"></td>
-                <td><input type="number" class="radio-temperature" step="0.1" min="0" max="10" value="${radio.temperature}"></td>
-                <td><input type="number" class="radio-n-results" min="1" max="${maxN}" value="${radio.n_results}"></td>
+                <td><input type="number" name="radio_temperature" class="radio-temperature" step="0.1" min="0" max="10" value="${radio.temperature}"></td>
+                <td><input type="number" name="radio_n_results" class="radio-n-results" min="1" max="${maxN}" value="${radio.n_results}"></td>
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-danger btn-delete-radio" title="Delete radio">✕</button></td>
             `;
             addRadioVocalCell(tr, radio.vocal_mode);
@@ -1201,10 +1204,10 @@
             const tr = document.createElement('tr');
             tr.className = 'radio-new-row';
             tr.innerHTML = `
-                <td style="text-align:center;"><input type="checkbox" class="radio-enabled" checked></td>
-                <td><select class="radio-anchor-select"><option value="">-- Select anchor --</option></select></td>
-                <td><input type="number" class="radio-temperature" step="0.1" min="0" max="10" value="${defaultTemp}"></td>
-                <td><input type="number" class="radio-n-results" min="1" max="${maxN}" value="${defaultN}"></td>
+                <td style="text-align:center;"><input type="checkbox" name="radio_enabled" class="radio-enabled" checked></td>
+                <td><select name="radio_anchor" class="radio-anchor-select"><option value="">-- Select anchor --</option></select></td>
+                <td><input type="number" name="radio_temperature" class="radio-temperature" step="0.1" min="0" max="10" value="${defaultTemp}"></td>
+                <td><input type="number" name="radio_n_results" class="radio-n-results" min="1" max="${maxN}" value="${defaultN}"></td>
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-ghost btn-cancel-radio" title="Cancel">✕</button></td>
             `;
             const select = tr.querySelector('.radio-anchor-select');

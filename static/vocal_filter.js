@@ -114,6 +114,7 @@
             const field = document.createElement('select');
             field.setAttribute('aria-label', 'Radio instrumental filter');
             field.className = 'radio-vocal-mode';
+            field.name = 'radio_vocal_mode';
             modes.forEach(option => field.add(new Option(option.label, option.value)));
             field.value = modes.some(option => option.value === mode) ? mode : 'mixed';
             return field;

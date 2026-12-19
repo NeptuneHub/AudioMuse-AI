@@ -903,7 +903,7 @@
                 wrap.className = 'tree-leaf-playlist';
                 const form = document.createElement('form');
                 form.innerHTML = `
-                    <input type="text" class="tree-leaf-name" value="${esc(name || '')}" placeholder="Playlist name..." required>
+                    <input type="text" name="playlist_name" class="tree-leaf-name" value="${esc(name || '')}" placeholder="Playlist name..." required>
                     <button type="submit" class="btn btn-primary">Create Playlist (${trackItems.length} tracks)</button>
                     <span class="tree-leaf-status"></span>`;
                 form.addEventListener('submit', async (e) => {
