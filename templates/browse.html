@@ -210,6 +210,7 @@
         <button type="button" class="btn btn-ghost btn-sm" data-kind="artists">Artists</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="albums">Albums</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="unanalyzable">Unanalyzable</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-kind="novoice">No voice</button>
       </fieldset>
     </div>
     <div class="browse-field">
@@ -239,11 +240,11 @@
 <section id="browse-results">
   {% if is_admin %}
   <div id="browse-clean" class="browse-clean" hidden>
-    <button type="button" id="clean-open-btn" class="browse-clean-btn">Clean the unanalyzable list</button>
+    <button type="button" id="clean-open-btn" class="browse-clean-btn"></button>
     <div id="clean-confirm" class="browse-clean-confirm" hidden>
-      <p class="inline-feedback status-failure">Warning: this permanently deletes every unanalyzable mark from the database and it CANNOT be restored. The next analysis will try all these tracks again, and a file that is still broken is marked again.</p>
+      <p id="clean-warning" class="inline-feedback status-failure"></p>
       <label for="clean-confirm-input">To confirm, type the following phrase exactly:</label>
-      <p class="browse-clean-phrase">{{ clean_phrase }}</p>
+      <p id="clean-phrase" class="browse-clean-phrase"></p>
       <input type="text" id="clean-confirm-input" placeholder="Type the phrase above..." autocomplete="off"
              autocapitalize="off" autocorrect="off" spellcheck="false">
       <button type="button" id="clean-btn" class="browse-clean-btn" disabled>Clean</button>
@@ -270,10 +271,24 @@
 <script>
 (() => {
   const API = "{{ url_for('dashboard_bp.browse_api') }}";
-  const CLEAN_API = "{{ url_for('analysis_bp.clear_analysis_exclusions_endpoint') }}";
-  const CLEAN_PHRASE = {{ clean_phrase|tojson }};
+  const CLEANS = {
+    unanalyzable: {
+      api: "{{ url_for('analysis_bp.clear_analysis_exclusions_endpoint') }}",
+      phrase: {{ clean_phrase|tojson }},
+      button: 'Clean the unanalyzable list',
+      warning: 'Warning: this permanently deletes every unanalyzable mark from the database and it CANNOT be restored. The next analysis will try all these tracks again, and a file that is still broken is marked again.',
+      done: ' unanalyzable marks removed. The next analysis will try these tracks again.'
+    },
+    novoice: {
+      api: "{{ url_for('analysis_bp.clear_no_voice_endpoint') }}",
+      phrase: {{ no_voice_phrase|tojson }},
+      button: 'Clean the no voice list',
+      warning: 'Warning: this permanently deletes every no voice mark from the database and it CANNOT be restored. The next analysis will look for the lyrics of all these songs again, and a song that still has none is marked again.',
+      done: ' no voice marks removed. The next analysis will look for their lyrics again.'
+    }
+  };
   let cleaning = false;
-  const KINDS = ['songs', 'artists', 'albums', 'unanalyzable'];
+  const KINDS = ['songs', 'artists', 'albums', 'unanalyzable', 'novoice'];
   const FILTERS = ['all', 'unique', 'duplicates', 'orphan'];
   const $ = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
@@ -350,7 +365,7 @@
     }
     $('browse-q').value = state.q;
 
-    const label = state.kind.charAt(0).toUpperCase() + state.kind.slice(1);
+    const label = document.querySelector('.browse-tabs button[data-kind="' + state.kind + '"]').textContent;
     $('browse-title').textContent = 'Browse ' + label;
     const perServer = !!(state.server && state.server !== 'all');
     const chip = $('browse-scope-chip');
@@ -362,13 +377,18 @@
 
   function syncClean() {
     if (!$('browse-clean')) return;
-    const show = state.kind === 'unanalyzable';
-    $('browse-clean').hidden = !show;
-    if (show) return;
+    const clean = CLEANS[state.kind];
+    $('browse-clean').hidden = !clean;
+    if (clean && $('browse-clean').dataset.kind === state.kind) return;
     $('clean-confirm').hidden = true;
     $('clean-confirm-input').value = '';
     $('clean-btn').disabled = true;
     $('clean-status').style.display = 'none';
+    if (!clean) return;
+    $('browse-clean').dataset.kind = state.kind;
+    $('clean-open-btn').textContent = clean.button;
+    $('clean-warning').textContent = clean.warning;
+    $('clean-phrase').textContent = clean.phrase;
   }
 
   function colCount() {
@@ -452,6 +472,7 @@
       let noun = state.kind;
       if (state.kind === 'songs' && state.filter === 'orphan') noun = 'orphan songs';
       if (state.kind === 'unanalyzable') noun = 'unanalyzable songs';
+      if (state.kind === 'novoice') noun = 'no voice songs';
       st.textContent = fmt(total) + ' ' + noun;
     } else {
       st.textContent = count ? ('Showing ' + fmt(count) + ' result' + (count === 1 ? '' : 's')) : '';
@@ -567,12 +588,13 @@
       box.hidden = !box.hidden;
       if (!box.hidden) $('clean-confirm-input').focus();
     });
-    const phraseTyped = () => $('clean-confirm-input').value.trim() === CLEAN_PHRASE;
+    const phraseTyped = () => $('clean-confirm-input').value.trim() === CLEANS[$('browse-clean').dataset.kind].phrase;
     $('clean-confirm-input').addEventListener('input', () => {
       $('clean-btn').disabled = cleaning || !phraseTyped();
     });
     $('clean-btn').addEventListener('click', async () => {
       if (cleaning || !phraseTyped()) return;
+      const kind = $('browse-clean').dataset.kind;
       const typed = $('clean-confirm-input').value;
       const st = $('clean-status');
       cleaning = true;
@@ -581,7 +603,7 @@
       st.className = 'inline-feedback status-pending';
       st.textContent = 'Cleaning...';
       try {
-        const resp = await fetch(CLEAN_API, {
+        const resp = await fetch(CLEANS[kind].api, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ confirmation: typed })
@@ -591,8 +613,8 @@
         $('clean-confirm-input').value = '';
         $('clean-confirm').hidden = true;
         st.className = 'inline-feedback status-success';
-        st.textContent = fmt(data.deleted) + ' unanalyzable marks removed. The next analysis will try these tracks again.';
-        if (state.kind === 'unanalyzable') { state.page = 1; load(); }
+        st.textContent = fmt(data.deleted) + CLEANS[kind].done;
+        if (state.kind === kind) { state.page = 1; load(); }
       } catch (err) {
         st.className = 'inline-feedback status-failure';
         st.textContent = 'Error: ' + err.message;

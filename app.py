@@ -1531,6 +1531,7 @@ if not _is_worker:
             from app_dashboard import (
                 refresh_dashboard_stats,
                 refresh_dashboard_charts_stats,
+                refresh_dashboard_no_voice_stats,
                 dashboard_refresh_interval,
             )
 
@@ -1546,6 +1547,7 @@ if not _is_worker:
                     # keep at most one scan an hour (app_dashboard gates both).
                     refresh_dashboard_stats(app)
                     refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_no_voice_stats(app)
                 except Exception:
                     app.logger.exception('dashboard stats refresh failed')
                 sleep(fast_interval)
