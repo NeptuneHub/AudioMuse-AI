@@ -1104,7 +1104,7 @@ def _find_nearest_neighbors_by_id_impl(
                 initial_results, target_item_id, db_conn, target_song_details,
                 mood_similarity, eliminate_duplicates, get_score_data_by_ids,
             )[:n]
-        if instrumental.current().mode == instrumental.INSTRUMENTAL:
+        if instrumental.current().mode != instrumental.MIXED:
             if len(final_results) >= n or len(initial_results) < pool:
                 break
         elif final_results:

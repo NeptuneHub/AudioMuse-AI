@@ -24,12 +24,12 @@
         return;
     }
     const searches = new Set([
-        'similar_tracks', 'alchemy', 'find_path', 'similar_artists', 'album_creation/generate',
+        'similar_tracks', 'alchemy', 'find_path',
         'clap/search', 'clap/search_by_song', 'map', 'recording_search/search', 'recording_search/by_track',
         'sonic_fingerprint/generate', 'hyperbolic/similar', 'hyperbolic/journey',
         'chatPlaylist', 'chatPlaylistStream'
     ]);
-    const followUps = new Set(['max_distance', 'artist_tracks', 'create_playlist']);
+    const followUps = new Set(['max_distance', 'create_playlist']);
     // Song Path preloads the entire coordinate map for its chart, including
     // unfiltered seed positions. Only find_path produces playable results.
     if (document.getElementById('path-form')) searches.delete('map');

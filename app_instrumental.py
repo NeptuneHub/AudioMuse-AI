@@ -10,8 +10,8 @@
 
 Main Features:
 * Binds the ``vocal_mode`` of every discovery request (query or JSON) and
-  rejects unknown or conflicting values; seed lookups and the Hierarchy
-  Directory tree ignore it and stay Mixed.
+  rejects unknown or conflicting values; seed lookups, the Hierarchy
+  Directory tree, Artist Similarity and Album Creation ignore it (Mixed).
 * Only and Exclude answer 503 with the reason while the instrumental map is
   missing (CLAP or lyrics analysis off, or no index build since); Mixed never
   needs it. Saving a radio's mode waits only for CLAP and lyrics to be on.
@@ -30,16 +30,18 @@ from tasks import instrumental_manager as instrumental
 instrumental_bp = Blueprint('instrumental_bp', __name__)
 
 # A seed is a query input. Keep autocomplete and track lookups unrestricted.
+# Artist Similarity and Album Creation always run as Mixed: a filter there leaves
+# too few songs for a good result, so their blueprints never bind a mode.
 _DISCOVERY = {
-    'ivf_bp', 'alchemy_bp', 'artist_similarity_bp', 'clap_search_bp',
+    'ivf_bp', 'alchemy_bp', 'clap_search_bp',
     'path_bp', 'hyperbolic_bp', 'map_bp',
-    'recording_search_bp', 'album_creation_bp', 'sonic_fingerprint_bp', 'chat_bp',
+    'recording_search_bp', 'sonic_fingerprint_bp', 'chat_bp',
     'instrumental_bp',
 }
 # Saving a radio stores its mode for later runs; it filters nothing now.
 _STORES_A_MODE = {'alchemy_bp.create_radio', 'alchemy_bp.update_radio'}
 # Seed lookups, and the Hierarchy Directory browse, which always lists every song.
-_ALWAYS_MIXED = {'/api/search_tracks', '/api/track', '/api/search_artists', '/api/hyperbolic/tree'}
+_ALWAYS_MIXED = {'/api/search_tracks', '/api/track', '/api/hyperbolic/tree'}
 
 
 @instrumental_bp.before_app_request

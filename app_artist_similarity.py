@@ -206,28 +206,25 @@ def get_similar_artists_endpoint():
     if not query_artist:
         return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
 
-    # Allow for artists removed by either server availability or vocal mode.
-    from tasks import instrumental_manager as instrumental
+    # Overfetch only when the per-server availability filter can drop rows;
+    # single-server installs keep the exact requested n.
     from tasks.mediaserver import registry
 
-    if server_id is None and not registry.has_secondary_servers() and instrumental.current().mode == instrumental.MIXED:
+    if server_id is None and not registry.has_secondary_servers():
         fetch_n = n
     else:
         fetch_n = max(n * 10, 100)
 
     try:
-        found_artists = find_similar_artists(
+        similar_artists = find_similar_artists(
             query_artist,
             n=fetch_n,
             ef_search=ef_search,
             include_component_matches=include_component_matches,
         )
 
-        similar_artists = app_server_context.scope_artist_results(found_artists, n)
+        similar_artists = app_server_context.scope_artist_results(similar_artists, n)
         if not similar_artists:
-            # The artist exists; Only/Exclude simply left no match.
-            if found_artists and instrumental.current().mode != instrumental.MIXED:
-                return jsonify([])
             return json_error(
                 ERR_NOT_FOUND,
                 f"Artist '{query_artist}' not found in index or no similar artists found.",
@@ -250,8 +247,7 @@ def get_similar_artists_endpoint():
                 for song in match[key]
                 if song.get('item_id')
             ]
-            allowed = instrumental.current().eligible(nested_ids)
-            mapping = app_server_context.translate_ids_for_request([i for i in nested_ids if i in allowed])
+            mapping = app_server_context.translate_ids_for_request(nested_ids)
             for match, key in song_lists:
                 kept_songs = []
                 for song in match[key]:

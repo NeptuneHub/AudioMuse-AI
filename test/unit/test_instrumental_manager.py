@@ -17,10 +17,14 @@ Main Features:
   refused with the reason while it is missing.
 * Instrumental probes stop at k, Exclude max distance checks songs once, a
   missing seed stays 404 and filter drops are counted apart.
-* Each radio keeps its own mode; anchors store none.
-* With CLAP or lyrics off: no switch, only Mixed accepted, radios run Mixed.
+* Each radio keeps its own mode; anchors store none. Without the map the
+  filtered radios keep their playlists and say why; Mixed ones still run.
+* A map saved for another index order is refused.
+* With CLAP or lyrics off: no switch, only Mixed accepted, radios run Mixed
+  and the summary names them.
 * The wizard's default mode starts every switch; invalid or switched off is Mixed.
-* The Hierarchy Directory has no switch and ignores vocal_mode: always Mixed.
+* The Hierarchy Directory, Artist Similarity and Album Creation have no switch
+  and ignore vocal_mode: always Mixed.
 """
 
 from unittest.mock import MagicMock, Mock, patch
@@ -399,9 +403,43 @@ def test_a_stored_radio_filter_runs_as_mixed_while_clap_or_lyrics_is_off(monkeyp
     ), patch.object(vocals, '_classify', side_effect=AssertionError('Mixed reads no map')), patch.object(
         radio_manager, 'create_or_replace_playlist'
     ) as save, patch.object(radio_manager.logger, 'warning') as warn:
-        assert radio_manager.run_radio_playlists()['playlists_created'] == 1
+        summary = radio_manager.run_radio_playlists()
+    assert summary['playlists_created'] == 1
+    assert summary['ran_as_mixed'] == ['Happy']
+    assert 'Ran as Mixed while CLAP analysis is off: Happy.' in summary['message']
     save.assert_called_once_with('Happy', ['vocal', 'edition'])
     assert warn.call_args.args[1:] == ('Happy', vocals.INSTRUMENTAL, 'CLAP')
+
+
+def test_without_the_map_filtered_radios_keep_their_playlists_and_mixed_ones_still_run(monkeypatch):
+    from tasks import radio_manager
+
+    monkeypatch.setattr(vocals, '_map', None)
+    radios = [
+        {'name': 'Happy', 'anchor_id': 3, 'temperature': 0, 'n_results': 10,
+         'enabled': True, 'vocal_mode': vocals.INSTRUMENTAL},
+        {'name': 'Calm', 'anchor_id': 4, 'temperature': 0, 'n_results': 10,
+         'enabled': True, 'vocal_mode': vocals.MIXED},
+    ]
+    anchors = []
+
+    def generate(add_items, **kwargs):
+        anchors.append(add_items[0]['id'])
+        return {'results': [{'item_id': 'vocal'}, {'item_id': 'edition'}]}
+
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True), patch(
+        'database.get_alchemy_radios', return_value=radios
+    ), patch('tasks.mediaserver.registry.servers_for_scope', return_value=[None]), patch.object(
+        radio_manager, 'song_alchemy', side_effect=generate
+    ), patch.object(radio_manager, 'create_or_replace_playlist') as save:
+        summary = radio_manager.run_radio_playlists()
+    assert anchors == [4]
+    save.assert_called_once_with('Calm', ['vocal', 'edition'])
+    assert summary['playlists_created'] == 1 and summary['failed'] == ['Happy']
+    assert summary['message'].endswith(
+        'Filtered radios keep their playlists until the filter is back: Run an analysis to build the instrumental map.'
+    )
+    assert 'ran_as_mixed' not in summary
 
 
 @pytest.mark.parametrize('value,clap,expected', [
@@ -425,6 +463,47 @@ def test_the_default_mode_comes_from_the_wizard_and_falls_back_to_mixed(monkeypa
     assert "'INSTRUMENTAL_FILTER_DEFAULT'" in (Path(__file__).resolve().parents[2] / 'static' / 'setup.js').read_text(
         encoding='utf-8'
     )
+
+
+@pytest.mark.parametrize('sent,saved', [
+    ('  Vocals_Only ', 'vocals_only'),
+    ('MIXED', 'mixed'),
+    ('only', None),
+    (5, None),
+    (['mixed'], None),
+])
+def test_the_setup_save_stores_only_one_of_the_three_default_modes(monkeypatch, sent, saved):
+    import app_helper
+    import app_setup
+    from tasks.mediaserver import registry
+
+    monkeypatch.setattr(app_setup, '_get_allowed_setup_keys', lambda: {'MEDIASERVER_TYPE', 'INSTRUMENTAL_FILTER_DEFAULT'})
+    monkeypatch.setattr(app_setup, '_has_admin_user', lambda: True)
+    monkeypatch.setattr(app_setup.config, 'AUTH_ENABLED', False)
+    monkeypatch.setattr(app_setup.config, 'MEDIASERVER_TYPE', 'jellyfin')
+    monkeypatch.setattr(app_setup.config, 'MEDIASERVER_OBSOLETE_FIELDS_BY_TYPE', {'jellyfin': []})
+    monkeypatch.setattr(app_setup.config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
+    monkeypatch.setattr(app_setup.config, 'MEDIASERVER_CONFIG_KEYS', set())
+    monkeypatch.setattr(app_setup.config, 'MUSIC_LIBRARIES', '')
+    monkeypatch.setattr(app_setup.setup_manager, '_is_valid_server_config', lambda _cfg: True)
+    monkeypatch.setattr(app_setup.setup_manager, 'delete_config_values', MagicMock())
+    save = MagicMock()
+    monkeypatch.setattr(app_setup.setup_manager, 'save_config_values', save)
+    monkeypatch.setattr(app_setup.config, 'refresh_config', MagicMock())
+    monkeypatch.setattr(registry, 'save_default_server_settings', MagicMock())
+    monkeypatch.setattr(app_setup.restart_manager, 'publish_restart_request', MagicMock(return_value=True))
+    monkeypatch.setattr(app_setup.restart_manager, 'schedule_flask_restart', MagicMock(return_value=True))
+    monkeypatch.setattr(app_helper, 'stop_plugin_tasks_before_restart', MagicMock())
+    payload = {'config': {'MEDIASERVER_TYPE': 'jellyfin', 'INSTRUMENTAL_FILTER_DEFAULT': sent}}
+    with app_setup.app.test_request_context('/api/setup', method='POST', json=payload):
+        result = app_setup.setup_api()
+    response, status = result if isinstance(result, tuple) else (result, result.status_code)
+    if saved is None:
+        assert status == 400 and 'INSTRUMENTAL_FILTER_DEFAULT' in response.get_json()['error']
+        save.assert_not_called()
+    else:
+        assert status == 200
+        assert save.call_args.args[0]['INSTRUMENTAL_FILTER_DEFAULT'] == saved
 
 
 @pytest.mark.parametrize('clap,lyrics', [(True, True), (False, True), (True, False)])
@@ -495,7 +574,10 @@ def test_map_build_reads_the_lyrics_marker_in_sql_and_keeps_index_order():
     assert 'l.embedding = %s' in sql and 'octet_length(l.embedding)' in sql
     assert params == (np.asarray(config.LYRICS_INSTRUMENTAL_EMBEDDING, dtype=np.float32).tobytes(),)
     assert store.call_args.args[2] == f'{config.INDEX_NAME}__vocal_map'
-    stored = np.frombuffer(store.call_args.args[3], dtype=np.int8).tolist()
+    blob = store.call_args.args[3]
+    head = len(vocals._MAP_HEADER) + vocals._DIGEST_SIZE
+    assert blob[:head] == vocals._MAP_HEADER + vocals._order_digest(['edition', 'unsure', 'sung'])
+    stored = np.frombuffer(blob[head:], dtype=np.int8).tolist()
     assert stored == [vocals._SILENT, vocals._NEITHER, vocals._SUNG]
     assert [call.args[0] for call in plain.execute.call_args_list] == [
         'SAVEPOINT instrumental_map', 'RELEASE SAVEPOINT instrumental_map',
@@ -516,15 +598,51 @@ def test_map_needs_clap_lyrics_and_musicnn_evidence(monkeypatch, switch):
     assert (reason.startswith('Enable ') and 'run an analysis' in reason) if switch else reason is None
 
 
-def test_failed_map_build_keeps_the_index_and_drops_the_old_map():
+@pytest.mark.parametrize('failure,code', [
+    (RuntimeError('evidence row malformed'), 3006),
+    (type('DatabaseError', (Exception,), {'__module__': 'psycopg2'})('relation missing'), 4002),
+])
+def test_failed_map_build_keeps_the_index_and_drops_the_old_map(failure, code):
     conn, plain, named = library_conn([])
-    named.execute.side_effect = RuntimeError('connection lost')
-    with patch('tasks.index_build_helpers.store_segmented_blob') as store:
+    named.execute.side_effect = failure
+    with patch('tasks.index_build_helpers.store_segmented_blob') as store, patch(
+        'error.error_manager.record'
+    ) as record:
         vocals.store_map(conn, ['edition'])
     store.assert_not_called()
     assert [call.args[0] for call in plain.execute.call_args_list] == [
         'SAVEPOINT instrumental_map', 'ROLLBACK TO SAVEPOINT instrumental_map', vocals._DELETE_MAP,
     ]
+    assert record.call_args.args[0] == code
+
+
+def test_a_map_from_another_build_of_the_index_is_refused_and_mixed_still_works(monkeypatch):
+    ids = ['edition', 'unsure', 'sung']
+    kinds = np.array([vocals._SILENT, vocals._NEITHER, vocals._SUNG], dtype=np.int8)
+    with patch.object(vocals, '_judge_library', return_value=kinds), patch(
+        'tasks.index_build_helpers.store_segmented_blob'
+    ) as store:
+        vocals.store_map(MagicMock(), ids)
+    blob = store.call_args.args[3]
+    assert blob.startswith(vocals._MAP_HEADER) and blob.endswith(kinds.tobytes())
+
+    def load(order, stored=blob):
+        id_map = dict(enumerate(order))
+        with patch('tasks.index_build_helpers.load_segmented_blob', return_value=stored):
+            vocals.load_map(Mock(), id_map, {item_id: pos for pos, item_id in id_map.items()}, generation='new')
+
+    load(ids)
+    assert vocals.VocalFilter(vocals.INSTRUMENTAL).eligible(ids) == {'edition'}
+    old_ids = ['sung', 'edition', 'unsure']
+    assert vocals.VocalFilter(vocals.INSTRUMENTAL).mask(old_ids, None, 'old').tolist() == [False, True, False]
+    load(list(reversed(ids)))
+    assert vocals._map is None
+    load(ids, kinds.tobytes())
+    assert vocals.VocalFilter(vocals.VOCALS).eligible(ids) == {'sung'}
+    load(list(reversed(ids)))
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True):
+        assert vocals.unavailable_reason() == 'Run an analysis to build the instrumental map.'
+    assert vocals.filter_rows([{'item_id': 'sung'}]) == [{'item_id': 'sung'}]
 
 
 def test_map_loads_with_the_index_and_answers_both_modes(monkeypatch):
@@ -728,23 +846,13 @@ def test_the_hierarchy_directory_ignores_vocal_mode_and_lists_every_song(monkeyp
 
 
 def test_filtered_empty_answers_are_not_reported_as_missing():
-    from app_album_creation import album_creation_bp
-    from app_artist_similarity import artist_similarity_bp
     from app_clap_search import clap_search_bp
-    from tasks import album_creation_manager
 
     app = Flask(__name__)
     app.testing = True
-    for bp in (instrumental_bp, artist_similarity_bp, clap_search_bp, album_creation_bp):
+    for bp in (instrumental_bp, clap_search_bp):
         app.register_blueprint(bp)
     client = app.test_client()
-    with patch('app_server_context.resolve_request_server_id', return_value=None), patch(
-        'app_artist_similarity.find_similar_artists', return_value=[{'artist': 'Band B'}]
-    ), patch('app_server_context.scope_artist_results', return_value=[]), patch(
-        'tasks.mediaserver.registry.has_secondary_servers', return_value=False
-    ):
-        assert client.get('/api/similar_artists?artist=Band A&vocal_mode=instrumental_only').json == []
-        assert client.get('/api/similar_artists?artist=Band A').status_code == 404
     with patch('config.CLAP_ENABLED', True), patch(
         'tasks.clap_text_search.is_clap_cache_loaded', return_value=True
     ), patch('app_server_context.resolve_request_server_id', return_value=None), patch(
@@ -755,14 +863,48 @@ def test_filtered_empty_answers_are_not_reported_as_missing():
         result = client.post('/api/clap/search_by_song?vocal_mode=vocals_only', json={'item_id': 'p1'})
         assert result.status_code == 200 and result.json == {'results': [], 'count': 0}
         assert client.post('/api/clap/search_by_song', json={'item_id': 'p1'}).status_code == 404
-    short = album_creation_manager.AlbumTooFewSongs('few')
-    with patch('app_album_creation._seed_arguments', return_value={'item_id': 'seed'}), patch(
-        'app_server_context.resolve_request_server_id', return_value=None
-    ), patch('app_album_creation.album_manager.create_album', side_effect=short), patch(
-        'app_album_creation.album_manager.is_enabled', return_value=True
-    ):
-        filtered = client.post('/api/album_creation/generate?vocal_mode=instrumental_only',
+
+
+def test_artist_similarity_and_album_creation_ignore_vocal_mode(monkeypatch):
+    from pathlib import Path
+
+    from app_album_creation import album_creation_bp
+    from app_artist_similarity import artist_similarity_bp
+    from tasks import album_creation_manager
+
+    monkeypatch.setattr(vocals, '_map', None)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', False)
+    app = Flask(__name__)
+    app.testing = True
+    for bp in (instrumental_bp, artist_similarity_bp, album_creation_bp):
+        app.register_blueprint(bp)
+    client = app.test_client()
+    seen = []
+
+    def similar(*args, **kwargs):
+        seen.append(vocals.current().mode)
+        return [{'artist': 'Band B'}]
+
+    def album(*args, **kwargs):
+        seen.append(vocals.current().mode)
+        raise album_creation_manager.AlbumSeedNotFound('few')
+
+    with patch('app_server_context.resolve_request_server_id', return_value=None), patch(
+        'app_artist_similarity.find_similar_artists', side_effect=similar
+    ), patch('app_server_context.scope_artist_results', return_value=[{'artist': 'Band B'}]), patch(
+        'tasks.mediaserver.registry.has_secondary_servers', return_value=False
+    ), patch('app_album_creation._seed_arguments', return_value={'item_id': 'seed'}), patch(
+        'app_album_creation.album_manager.create_album', side_effect=album
+    ), patch('app_album_creation.album_manager.is_enabled', return_value=True):
+        for suffix in ('', '&vocal_mode=instrumental_only', '&vocal_mode=vocals_only', '&vocal_mode=garbage'):
+            artists = client.get('/api/similar_artists?artist=Band A' + suffix)
+            assert artists.status_code == 200 and artists.json[0]['artist'] == 'Band B'
+            made = client.post('/api/album_creation/generate?seed_type=song' + suffix,
                                json={'seed_type': 'song', 'item_id': 'p1'})
-        mixed = client.post('/api/album_creation/generate', json={'seed_type': 'song', 'item_id': 'p1'})
-    assert filtered.status_code == 404 and 'instrumental filter' in filtered.json['error']
-    assert mixed.status_code == 404 and 'instrumental filter' not in mixed.json['error']
+            assert made.status_code == 404 and 'instrumental' not in made.json['error']
+    assert seen == [vocals.MIXED] * 8
+    script = (Path(__file__).resolve().parents[2] / 'static' / 'vocal_filter.js').read_text(encoding='utf-8')
+    assert "'similar_artists'" not in script and "'album_creation/generate'" not in script
+    assert "'artist_tracks'" not in script
+    for page in ('artist_similarity.html', 'album_creation.html'):
+        assert 'vocal_filter(' not in (Path(__file__).resolve().parents[2] / 'templates' / page).read_text(encoding='utf-8')

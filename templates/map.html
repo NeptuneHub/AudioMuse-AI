@@ -287,11 +287,14 @@ function applyPlotlyTheme() {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 })();
 
+let mapRun = 0;
 async function loadAndPlot(n_or_pct) {
+    const run = ++mapRun;
     document.getElementById('map-status').textContent = 'Loading...';
     try {
         const pct = String(n_or_pct || '25');
         const data = await fetchMapParam(pct);
+        if (run !== mapRun) return;
     const items = data.items || [];
     // Do NOT store items or last requested percent in page memory - always re-fetch when needed.
         document.getElementById('map-projection-label').textContent = data.projection || '';
@@ -394,6 +397,7 @@ async function loadAndPlot(n_or_pct) {
         }
 
         plotPromise.then(() => {
+            if (run !== mapRun) return;
             const gd = document.getElementById('plot');
             console.debug('Plotly.react finished. traces:', traces.length, 'points:', pts.length);
             try {
@@ -423,6 +427,7 @@ async function loadAndPlot(n_or_pct) {
         // expose current count
         document.getElementById('map-status').textContent = `Showing ${items.length} songs`;
     } catch (e) {
+        if (run !== mapRun) return;
         console.error(e);
         document.getElementById('map-status').textContent = 'Failed to load map: ' + ((e && e.message) || 'check the container logs');
     }
@@ -1260,6 +1265,7 @@ function clearMapOverlays() {
             // so waypoints stay in place (A,1,2,3,B,4,5,6,C) instead of all trailing
             // after the original selection (A,B,C,1,2,3,4,5,6).
             document.getElementById('song-path-btn').onclick = async () => {
+                const run = mapRun;
                 try {
                     const sel = (window._plotSelection || []).slice(0, 10); // cap at 10
                     if (!sel || sel.length < 2) { document.getElementById('map-status').textContent = 'Select at least 2 songs (max 10)'; return; }
@@ -1290,6 +1296,7 @@ function clearMapOverlays() {
                             failedSegments++;
                             lastSegmentError = (e && e.message) || 'request failed';
                         }
+                        if (run !== mapRun) return;
                         if (segment) {
                             registerSongMetadata(segment);
                             const color = `rgba(${(i*50)%255}, ${(150 + i*30)%255}, ${(200 - i*20 + 255)%255}, 0.85)`;

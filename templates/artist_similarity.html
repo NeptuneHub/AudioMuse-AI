@@ -278,7 +278,6 @@
                 </label>
                 <input type="number" id="n" name="n" value="{{ artist_similarity_n_default }}" min="{{ artist_similarity_n_default|min_bound(1) }}" max="{{ artist_similarity_n_default|max_bound(200) }}">
             </div>
-            {{ vocal_filter() }}
             <div>
                 <label for="show_component_matches" class="label-with-tooltip">
                     <input type="checkbox" id="show_component_matches" name="show_component_matches" checked>

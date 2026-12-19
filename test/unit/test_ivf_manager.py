@@ -456,6 +456,34 @@ class TestFindNearestNeighborsById:
             assert [call.args[0] for call in filter_pool.call_args_list] == [first, second]
             assert all(call.args[4:6] == (False, True) for call in filter_pool.call_args_list)
 
+    @pytest.mark.parametrize('mode,exhausted,retries', [
+        ('mixed', False, False),
+        ('instrumental_only', False, True),
+        ('vocals_only', False, True),
+        ('vocals_only', True, False),
+    ])
+    def test_a_short_filtered_list_from_a_full_pool_retries_once(self, monkeypatch, mode, exhausted, retries):
+        import database
+        import tasks.ivf_manager as im
+        from tasks import instrumental_manager as instrumental
+
+        vector = np.array([0.6, 0.8], dtype=np.float32)
+        monkeypatch.setattr(im, 'ivf_index', MagicMock(__len__=lambda self: 200))
+        monkeypatch.setattr(im, 'id_map', {0: 'seed'})
+        monkeypatch.setattr(im, 'reverse_id_map', {'seed': 0})
+        monkeypatch.setattr(im, '_neighbor_result_cache', im._ResultCache(0, 1))
+        monkeypatch.setattr(database, 'get_db', Mock())
+        monkeypatch.setattr(im, '_load_target_for_neighbor_search', Mock(return_value=({}, 0)))
+        monkeypatch.setattr(im, '_resolve_neighbor_query_vector', Mock(return_value=(vector, vector)))
+        query = Mock(side_effect=lambda *args: [{'item_id': f'c{i}'} for i in range(args[2] - exhausted)])
+        monkeypatch.setattr(im, '_query_and_rerank_neighbors', query)
+        short, full = [{'item_id': 'one'}], [{'item_id': f'n{i}'} for i in range(5)]
+        monkeypatch.setattr(im, '_finalize_nonradius_neighbors', Mock(side_effect=[short, full]))
+        with instrumental.use_mode(mode):
+            found = im.find_nearest_neighbors_by_id('seed', 5, True, False, False)
+        assert found == (full if retries else short)
+        assert query.call_count == (2 if retries else 1)
+
     @patch('tasks.ivf_manager.ivf_index', None)
     def test_raises_when_index_not_loaded(self):
         from tasks.ivf_manager import find_nearest_neighbors_by_id

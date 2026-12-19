@@ -28,7 +28,8 @@ Main Features:
   their next occurrence
 * Empty fingerprint results skip both playlist upsert and the legacy fallback
 * Non-empty results upsert under the constant cron playlist name via item_ids
-* Scheduled playlists build under the wizard's default instrumental mode
+* Sonic Fingerprint builds under the wizard's default instrumental mode and fails
+  once, with the reason, without a map; Album of the Week always stays Mixed
 * NotImplementedError from the backend falls back to a timestamped legacy playlist
 * A live main task blocks a cron analysis/clustering start, as the manual endpoints do
 * A failed enqueue leaves no row at all, never a PENDING row that would 409 every later start
@@ -210,8 +211,11 @@ def test_sonic_fingerprint_task_skips_on_empty_results():
     (False, 'mixed', ['a', 'b', 'c']),
 ])
 def test_scheduled_playlists_use_the_wizard_default_instrumental_mode(monkeypatch, lyrics, mode, saved):
+    import numpy as np
+
     from tasks import instrumental_manager as instrumental
 
+    monkeypatch.setattr(instrumental, '_map', instrumental._VocalMap({}, {}, np.zeros(0, dtype=np.int8)))
     monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', 'instrumental_only')
     monkeypatch.setattr(config, 'CLAP_ENABLED', True)
     monkeypatch.setattr(config, 'LYRICS_ENABLED', lyrics)
@@ -231,6 +235,51 @@ def test_scheduled_playlists_use_the_wizard_default_instrumental_mode(monkeypatc
     assert seen == [mode]
     upsert.assert_called_once_with(config.SONIC_FINGERPRINT_CRON_PLAYLIST_NAME, saved)
     assert instrumental.current().mode == instrumental.MIXED
+
+
+def test_a_filtered_sonic_fingerprint_without_the_map_fails_once_with_the_reason(monkeypatch):
+    from tasks import instrumental_manager as instrumental
+
+    monkeypatch.setattr(instrumental, '_map', None)
+    monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', 'vocals_only')
+    monkeypatch.setattr(config, 'CLAP_ENABLED', True)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+    with (
+        patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True),
+        patch('tasks.sonic_fingerprint_manager.generate_sonic_fingerprint') as generate,
+        patch('tasks.mediaserver.create_or_replace_playlist') as upsert,
+        pytest.raises(error_manager.AudioMuseError) as failure,
+    ):
+        _run_fingerprint_task()
+    assert failure.value.code == 3006
+    assert 'Run an analysis to build the instrumental map.' in str(failure.value)
+    generate.assert_not_called()
+    upsert.assert_not_called()
+
+
+def test_the_album_of_the_week_stays_mixed_whatever_the_wizard_default(monkeypatch):
+    from tasks import instrumental_manager as instrumental
+    from tasks.album_creation_manager import run_album_of_the_week_task
+
+    monkeypatch.setattr(instrumental, '_map', None)
+    monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', 'instrumental_only')
+    monkeypatch.setattr(config, 'CLAP_ENABLED', True)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+    seen = []
+
+    def weekly():
+        seen.append(instrumental.current().mode)
+        return {'seed': {'label': 'Seed'}, 'tracks': [{'item_id': 'a'}, {'item_id': 'b'}]}
+
+    with (
+        patch('tasks.album_creation_manager.create_album_of_the_week', side_effect=weekly),
+        patch('tasks.mediaserver.create_or_replace_playlist', return_value={'Id': 'pl-w'}) as upsert,
+        patch.object(instrumental, '_classify', side_effect=AssertionError('the album is never filtered')),
+        patch('tasks.mediaserver.registry.servers_for_scope', return_value=[None]),
+    ):
+        run_album_of_the_week_task(server_scope='all')
+    assert seen == [instrumental.MIXED]
+    upsert.assert_called_once_with(config.ALBUM_OF_THE_WEEK_PLAYLIST_NAME, ['a', 'b'])
 
 
 def test_dequeued_sonic_task_with_wiped_claim_does_no_work():

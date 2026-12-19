@@ -29,6 +29,8 @@ Main Features:
   maintenance grace period is not mistaken for a row with nothing behind it.
 * A radio's Only or Exclude filter runs as Mixed while CLAP or lyrics analysis
   is off, with a warning; the stored mode applies again once both are on.
+  Without the instrumental map a filtered radio is skipped and keeps its
+  playlist; the summary names both cases and the reason.
 """
 
 import logging
@@ -68,6 +70,7 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
 
     radios = [r for r in get_alchemy_radios() if r.get('enabled')]
     missing = instrumental.missing_inputs()
+    ran_mixed = []
     for radio in radios:
         if missing and radio.get('vocal_mode', instrumental.MIXED) != instrumental.MIXED:
             logger.warning(
@@ -75,6 +78,10 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                 sanitize_log_value(str(radio.get('name'))), radio['vocal_mode'], ' and '.join(missing),
             )
             radio['vocal_mode'] = instrumental.MIXED
+            ran_mixed.append(str(radio.get('name')))
+    blocked = None
+    if any(radio.get('vocal_mode', instrumental.MIXED) != instrumental.MIXED for radio in radios):
+        blocked = instrumental.unavailable_reason()
     servers = registry.servers_for_scope(server_scope)
     logger.info(
         "Radio playlist run started for %d radio(s) across %d server(s).",
@@ -101,6 +108,8 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                     )
                     try:
                         mode = radio.get('vocal_mode', instrumental.MIXED)
+                        if blocked and mode != instrumental.MIXED:
+                            raise ValueError(f"its {mode} filter is not available: {blocked}")
                         with instrumental.use_mode(mode):
                             outcome = song_alchemy(
                                 add_items=[{'type': 'anchor', 'id': radio['anchor_id']}],
@@ -172,9 +181,16 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         "playlists_created": created,
         "failed": failed,
     }
+    if ran_mixed:
+        summary['ran_as_mixed'] = ran_mixed
+        summary['message'] += (
+            f" Ran as Mixed while {' and '.join(missing)} analysis is off: " + ", ".join(ran_mixed) + "."
+        )
     if shortfalls:
         summary['message'] += " Fewer tracks qualified for " + ", ".join(shortfalls) + "."
     if failed:
         summary['message'] += " Skipped " + ", ".join(failed) + "."
+    if blocked:
+        summary['message'] += f" Filtered radios keep their playlists until the filter is back: {blocked}"
     logger.info(f"Radio playlist run finished: {summary}")
     return summary

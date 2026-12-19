@@ -1341,6 +1341,7 @@
             const journeyStatus = document.getElementById('journey-status');
             const journeySection = document.getElementById('journey-results');
 
+            let journeyRun = 0;
             journeyForm.addEventListener('submit', async (e) => {
                 e.preventDefault();
                 journeyStatus.className = '';
@@ -1354,6 +1355,7 @@
                     journeyStatus.className = 'status-error';
                     return;
                 }
+                const run = ++journeyRun;
                 journeyStatus.textContent = 'Building the path...';
                 AudioMusePlayer.hide(document.getElementById('journey-list'));
                 try {
@@ -1369,6 +1371,7 @@
                         })
                     });
                     const data = await readJsonBody(response);
+                    if (run !== journeyRun) return;
                     if (!response.ok || data === null) {
                         journeyStatus.textContent = apiErrorText(data, `The path could not be built (HTTP ${response.status})`);
                         journeyStatus.className = 'status-error';
@@ -1384,10 +1387,12 @@
                     renderJourneyDisk();
                     renderJourneyProfile();
                     await AudioMusePlayer.arrange(document.getElementById('journey-list'), data.results || [], { keepOrder: true });
+                    if (run !== journeyRun) return;
                     renderJourneyList();
                     AudioMusePlayer.show(document.getElementById('journey-list'));
                     journeySection.classList.remove('hidden');
                 } catch (err) {
+                    if (run !== journeyRun) return;
                     journeyStatus.textContent = 'An unexpected error occurred.';
                     journeyStatus.className = 'status-error';
                     console.error('Hyperbolic path error:', err);

@@ -1464,28 +1464,29 @@ the things you do not, and get back the tracks that match the blend.
 The **Instrumental** button applies to song discovery tools, including Similar
 Songs and Song Alchemy. It has three parts, Mixed, Only and Exclude, above the
 search and playback checkboxes; the selected part turns blue. Lyrics Search has
-no button, because its tabs search by lyrics, and neither has the Hierarchy
-Directory tab of the Hyperbolic page, which always lists every song, as Mixed:
-`/api/hyperbolic/tree` ignores `vocal_mode`. You can use any song as a seed.
+no button, because its tabs search by lyrics. Artist Similarity, Album Creation
+and the Hierarchy Directory tab of the Hyperbolic page have none either: a
+filter there would leave too few songs for a good result, so they always run
+as Mixed and their APIs (`/api/similar_artists`, `/api/artist_tracks`,
+`/api/album_creation/generate`, `/api/hyperbolic/tree`) ignore `vocal_mode`.
+You can use any song as a seed.
 Only matching results go into the player or playlist. The seed song leads the
 player queue and the saved playlist whenever it matches the mode too, as it
 always does in Mixed; a seed that does not match is left out. Changing the
 selection never clears the results on screen: the next search uses it, while
-saving a playlist or expanding an artist keeps the mode the shown results were
-searched with. Each result list keeps its own mode, including the list shared
+saving a playlist keeps the mode the shown results were searched with. Each result list keeps its own mode, including the list shared
 by the two DCLAP tabs. A failed search keeps the previous mode. Opening or
 reloading a page starts again at the default chosen in the setup wizard
 (`INSTRUMENTAL_FILTER_DEFAULT`, Mixed unless changed), and a new radio row starts
-there too. The scheduled Sonic Fingerprint and Album of the Week use that
-default; a radio uses its own saved mode.
+there too. The scheduled Sonic Fingerprint uses that default; Album of the Week,
+like Album Creation, stays Mixed, and a radio uses its own saved mode.
 
 Mixed sends no `vocal_mode` at all, so every API answers exactly as it did
 before the filter existed. `vocal_mode` is optional for API clients, as a query
 parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
 values returns one eligible flag per track for that mode. With Only or Exclude,
 a seed that exists but has no matching neighbour returns an empty list rather
-than "not found", while a seed missing from the index still returns 404. Album
-Creation says when too few songs pass the filter. A saved playlist reports the
+than "not found", while a seed missing from the index still returns 404. A saved playlist reports the
 songs the filter left out as `filtered`, separate from the `skipped` songs the
 server lacks.
 

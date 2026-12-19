@@ -19,17 +19,17 @@ Main Features:
   the index's own order. The audio index build writes it in the same
   transaction, only when CLAP and lyrics analysis are enabled, and stores it
   next to the index in Postgres; every load of the audio index loads it too,
-  so the two never drift apart. A failed map build keeps the new index and
-  drops the old map.
+  so the two never drift apart: a digest of the song order must match the
+  loaded index. A failed map build keeps the new index and drops the old map.
 * Only and Exclude read the loaded map and are refused, with the reason, while
   there is none; Mixed never reads it.
 * default_mode is INSTRUMENTAL_FILTER_DEFAULT, or Mixed while CLAP or lyrics
   analysis is off: the switch's start on every page and the scheduled mode.
 """
 
+import hashlib
 import logging
 import re
-from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cached_property, lru_cache
@@ -54,6 +54,8 @@ _EDITION = re.compile(r'(\(instrumental\)|\[instrumental\]| - instrumental)$', r
 _CONFLICT = re.compile(r'\b(instrumentals?|karaoke)\b', re.I)
 _BATCH = 512
 _NEITHER, _SILENT, _SUNG = 0, 1, 2
+_MAP_HEADER = b'AMV1'
+_DIGEST_SIZE = 32
 _KIND = {INSTRUMENTAL: _SILENT, VOCALS: _SUNG}
 _job_filter = ContextVar('vocal_filter', default=None)
 _map = None
@@ -197,6 +199,10 @@ def _judge_library(db_conn, item_ids):
     return kinds
 
 
+def _order_digest(item_ids):
+    return hashlib.sha256('\n'.join(map(str, item_ids)).encode('utf-8')).digest()
+
+
 def _delete_map(cur):
     from .index_build_helpers import segment_like_pattern
 
@@ -224,7 +230,9 @@ def store_map(db_conn, item_ids):
                     else "no song has MusiCNN tags, lyrics and a DCLAP vector yet",
                 )
             else:
-                store_segmented_blob(db_conn, IVF_DIR_TABLE, _map_name(), kinds.tobytes())
+                store_segmented_blob(
+                    db_conn, IVF_DIR_TABLE, _map_name(), _MAP_HEADER + _order_digest(item_ids) + kinds.tobytes(),
+                )
                 logger.info(
                     "Instrumental map stored with the audio index: %d instrumental and %d vocal songs of %d.",
                     int(np.count_nonzero(kinds == _SILENT)), int(np.count_nonzero(kinds == _SUNG)), kinds.size,
@@ -270,17 +278,26 @@ def load_map(db_conn, id_map, reverse_id_map, *, generation=None):
         except Exception:
             blob = None
             logger.exception("Could not read the instrumental map; the instrumental filter stays off.")
+        kinds, digest = blob, None
+        if blob and bytes(blob[:len(_MAP_HEADER)]) == _MAP_HEADER:
+            start = len(_MAP_HEADER) + _DIGEST_SIZE
+            digest, kinds = bytes(blob[len(_MAP_HEADER):start]), blob[start:]
         if not blob:
             logger.warning("No instrumental map next to the audio index; the next analysis builds it.")
-        elif len(blob) != len(id_map):
+        elif len(kinds) != len(id_map):
             logger.error(
                 "The instrumental map covers %d songs but the audio index %d; it stays off until the next index build.",
-                len(blob), len(id_map),
+                len(kinds), len(id_map),
+            )
+        elif digest is not None and digest != _order_digest(id_map[i] for i in range(len(id_map))):
+            logger.error(
+                "The instrumental map belongs to another build of the audio index; "
+                "it stays off until the index and its map are loaded together again."
             )
         else:
-            loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(blob, dtype=np.int8), generation)
+            loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(kinds, dtype=np.int8), generation)
             logger.info(
-                "Instrumental map loaded: %d instrumental songs of %d.", len(loaded.instrumentals), len(blob),
+                "Instrumental map loaded: %d instrumental songs of %d.", len(loaded.instrumentals), len(kinds),
             )
     _map = loaded
 
@@ -340,24 +357,6 @@ class VocalFilter:
         if self.mode == MIXED:
             return set(ids)
         return _classify(ids, VOCALS)
-
-    def artist_counts(self, names, server_id):
-        from database import get_db
-        from .mediaserver import registry
-
-        if not names or not server_id:
-            return {}
-        sql = "SELECT s.item_id, s.author FROM score s WHERE s.author = ANY(%s) AND "
-        sql += registry.availability_sql('s')
-        params = [names, server_id, server_id == registry.get_default_server_id()]
-        if self.mode == INSTRUMENTAL:
-            sql += " AND s.item_id = ANY(%s)"
-            params.append(list(self.instrumentals))
-        with get_db().cursor() as cur:
-            cur.execute(sql, params)
-            rows = cur.fetchall()
-        allowed = self.eligible([i for i, _ in rows])
-        return Counter(name for i, name in rows if i in allowed)
 
     def _mask_values(self, ids):
         if self.mode == INSTRUMENTAL:

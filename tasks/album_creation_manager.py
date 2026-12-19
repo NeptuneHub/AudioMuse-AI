@@ -14,8 +14,8 @@ API need LYRICS_ENABLED and CLAP_ENABLED; the schedule needs neither, being
 switched only from the Scheduled Tasks page.
 
 Main Features:
-* A song guides the search and takes a slot only if it passes the vocal filter.
-  A description uses a DCLAP point refinable with the search page's concepts.
+* The seed is a SONG kept in the album, or a DESCRIPTION turned into a DCLAP
+  point, refinable with the search page's concepts and refused without an index.
 * A description narrows its pool by DCLAP DISTANCE to itself, steering included,
   down to ATTRIBUTE_KEEP, widening while too few artists remain. Per-word SAE
   latents were measured and REJECTED: 31 of 720 kept against 511.
@@ -54,7 +54,6 @@ from datetime import date
 import numpy as np
 
 import config
-from . import instrumental_manager as instrumental
 from .ivf_manager import ensure_ivf_index_loaded, find_nearest_neighbors_by_vector
 from .provider_migration_matcher import normalize_meta
 
@@ -199,10 +198,6 @@ class AlbumSeedError(ValueError):
 
 
 class AlbumSeedNotFound(AlbumSeedError):
-    pass
-
-
-class AlbumTooFewSongs(AlbumSeedNotFound):
     pass
 
 
@@ -1317,7 +1312,7 @@ def gather_candidates(seed, axis_index, holiday_allowed, needed):
                 seed['query'], axis_index, seed['clap_query'], first, carried
             )
         clean = [
-            track for track in instrumental.filter_rows(found)
+            track for track in found
             if track['item_id'] not in skipped and has_clean_title(track, holiday_allowed)
         ]
         varied = len(clean) >= needed and enough_artists(clean, range(len(clean)))
@@ -1337,7 +1332,7 @@ def create_album(seed_type, item_id=None, query=None, steering=None, rng=None, t
     axis_index = _axis_index()
     seed = resolve_seed(seed_type, item_id, query, axis_index, steering)
     holiday_allowed = seed['holiday'] or (today or date.today()).month == 12
-    required = instrumental.filter_rows(seed['required'])
+    required = seed['required']
     needed = config.ALBUM_CREATION_TRACKS * PREFERENCE_HEADROOM
     clean = gather_candidates(seed, axis_index, holiday_allowed, needed)
     if seed['type'] == SEED_TEXT:
@@ -1362,7 +1357,7 @@ def create_album(seed_type, item_id=None, query=None, steering=None, rng=None, t
         needed,
     )
     if len(tracks) < MIN_ALBUM_TRACKS:
-        raise AlbumTooFewSongs("Not enough analysed songs around this seed to build an album.")
+        raise AlbumSeedNotFound("Not enough analysed songs around this seed to build an album.")
 
     tracks, clap_vectors = with_clap(tracks, len(required), config.ALBUM_CREATION_TRACKS)
     units = mixed_rows([track['vector'] for track in tracks], clap_vectors)

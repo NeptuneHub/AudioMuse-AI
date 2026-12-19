@@ -164,11 +164,7 @@ def scope_artist_results(rows, requested_n=None):
 
     server_id = resolve_request_server_id() or registry.get_default_server_id()
     names = [row.get('artist') for row in rows if row.get('artist')]
-    selection = instrumental.current()
-    if selection.mode == instrumental.MIXED:
-        counts = registry.artist_track_counts(names, server_id)
-    else:
-        counts = selection.artist_counts(names, server_id)
+    counts = registry.artist_track_counts(names, server_id)
     ids = registry.artist_ids_for_names(names, server_id)
     scoped = []
     for source in rows:

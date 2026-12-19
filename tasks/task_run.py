@@ -41,8 +41,8 @@ Main Features:
   result that PRESERVES the previous playlist, the dated-playlist fallback and the rule that
   only a failure on EVERY server fails the task live here once. Inline in Flask
   (inline_task_id) app_cron writes the terminal row and the heartbeat beats
-  inside QUEUE_INLINE_STALE_SECONDS. The ids are built and checked under the
-  wizard's INSTRUMENTAL_FILTER_DEFAULT (Mixed while CLAP or lyrics is off).
+  inside QUEUE_INLINE_STALE_SECONDS. With vocal_default (Sonic Fingerprint) the
+  ids follow the INSTRUMENTAL_FILTER_DEFAULT, failing once without a map.
 """
 
 import logging
@@ -66,7 +66,7 @@ from database import (
 from psycopg2 import InterfaceError, OperationalError
 
 from error import error_manager
-from error.error_dictionary import ERR_DB_CONNECTION
+from error.error_dictionary import ERR_DB_CONNECTION, ERR_INSTRUMENTAL_FILTER_UNAVAILABLE
 
 from . import instrumental_manager as instrumental
 
@@ -293,7 +293,8 @@ def _playlist_heartbeat_cadence(inline):
 
 
 def run_playlist_task_per_server(task_type, label, playlist_name, fallback_name,
-                                 build_ids, server_scope="all", inline_task_id=None):
+                                 build_ids, server_scope="all", inline_task_id=None,
+                                 vocal_default=False):
     from flask_app import app
 
     from .mediaserver import create_or_replace_playlist
@@ -309,9 +310,16 @@ def run_playlist_task_per_server(task_type, label, playlist_name, fallback_name,
         )
         created = [0]
         current = ['resolving the server scope']
-        mode = instrumental.default_mode()
+        mode = instrumental.default_mode() if vocal_default else instrumental.MIXED
         if mode != instrumental.MIXED:
             logger.info("The %s uses the %s instrumental filter (INSTRUMENTAL_FILTER_DEFAULT).", label, mode)
+            reason = instrumental.unavailable_reason()
+            if reason:
+                raise error_manager.AudioMuseError(
+                    ERR_INSTRUMENTAL_FILTER_UNAVAILABLE,
+                    f"The {label} uses the {mode} filter (INSTRUMENTAL_FILTER_DEFAULT), "
+                    f"which is not available: {reason}",
+                )
 
         def build(_server, server_name):
             current[0] = f"the {label} for {server_name}"

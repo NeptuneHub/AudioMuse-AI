@@ -429,6 +429,11 @@
                     });
                     playlistLabel = (document.getElementById('selected_item_title') && document.getElementById('selected_item_title').value) ? document.getElementById('selected_item_title').value : 'Unknown';
                 }
+                const defaultPlaylistName = _currentMode === 'mood'
+                    ? 'Similar to Mood: ' + selectedMoodLabelForPlaylist
+                    : _currentMode === 'anchor'
+                        ? 'Similar to Anchor: ' + playlistLabel
+                        : 'Similar to ' + playlistLabel;
 
                 try {
                     const response = await fetch(`{{ url_for('ivf_bp.get_similar_tracks_endpoint') }}?${params}`);
@@ -495,14 +500,6 @@
                     AudioMusePlayer.show(resultsTableWrapper);
                     playlistCreator.classList.remove('hidden');
                     playlistStatusDiv.textContent = '';
-                    let defaultPlaylistName;
-                    if (_currentMode === 'mood') {
-                        defaultPlaylistName = 'Similar to Mood: ' + selectedMoodLabelForPlaylist;
-                    } else if (_currentMode === 'anchor') {
-                        defaultPlaylistName = 'Similar to Anchor: ' + playlistLabel;
-                    } else {
-                        defaultPlaylistName = 'Similar to ' + playlistLabel;
-                    }
                     document.getElementById('playlist_name').value = defaultPlaylistName;
 
                 } catch (error) {

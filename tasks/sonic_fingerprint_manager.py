@@ -48,7 +48,7 @@ def run_sonic_fingerprint_task(server_scope="all", inline_task_id=None):
     return run_playlist_task_per_server(
         'sonic_fingerprint', 'sonic fingerprint',
         SONIC_FINGERPRINT_CRON_PLAYLIST_NAME, 'Sonic Fingerprint',
-        build_ids, server_scope, inline_task_id,
+        build_ids, server_scope, inline_task_id, vocal_default=True,
     )
 
 
