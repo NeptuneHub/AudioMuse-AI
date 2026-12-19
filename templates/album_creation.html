@@ -348,6 +348,7 @@
                     name.textContent = entry.term;
                     row.appendChild(name);
                     const direction = document.createElement('select');
+                    direction.name = 'refine_direction';
                     [['more', 'More'], ['less', 'Less']].forEach(([value, label]) => {
                         const option = document.createElement('option');
                         option.value = value;
@@ -358,6 +359,7 @@
                     direction.addEventListener('change', () => { chosen[index].direction = direction.value; });
                     row.appendChild(direction);
                     const strength = document.createElement('select');
+                    strength.name = 'refine_strength';
                     alphaSteps.forEach(step => {
                         const option = document.createElement('option');
                         option.value = step;

@@ -32,12 +32,12 @@ Main Features:
   a background app context and a request rejected before our before_request ran
   both leave a live request's count alone, and wiring it either of the two wrong
   ways is shown to steal that live request's count
-* No armed timer outlives a test in this file: the autouse teardown clears the
-  timer's expiry, which its worker loop breaks on, and joins the thread. Other
-  modules' idle timers (recording search, hyperbolic tree, indexes) can still
-  run release_memory_to_os mid-test, so the unresolvable-symbol case counts only
-  its own thread's ctypes.CDLL calls; a shared counter failed full-suite runs
-  and passed on its own
+* No idle timer runs during the idle trim tests: no_idle_timer_running stops
+  every live IdleUnloadTimer worker before and after each one, the test's own
+  and the ones other modules left armed. A 30 s index availability timer from
+  an earlier file fired inside them in CI and hit the patched
+  release_memory_to_os; the unresolvable-symbol case still counts only its own
+  thread's ctypes.CDLL calls
 """
 
 import gc
@@ -367,26 +367,8 @@ class TestAnalyzeAlbumMemoryCleanup:
         assert mock_cuda_cleanup.called
 
 
+@pytest.mark.usefixtures('no_idle_timer_running')
 class TestIdleHeapTrim:
-    @staticmethod
-    def _stop_the_idle_timer():
-        from tasks import memory_utils
-
-        timer = getattr(memory_utils, '_IDLE_TRIM_TIMER', None)
-        if timer is None or not hasattr(timer, 'lock'):
-            return
-        with timer.lock():
-            timer._expiry_time = None
-        thread = getattr(timer, '_timer_thread', None)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-
-    @pytest.fixture(autouse=True)
-    def _no_timer_thread_outlives_the_test(self):
-        self._stop_the_idle_timer()
-        yield
-        self._stop_the_idle_timer()
-
     def _armed(self, monkeypatch, window):
         import config
         from tasks import memory_utils
@@ -732,26 +714,8 @@ class TestBackgroundContextsNeverStarveTheIdleTrim:
             )
 
 
+@pytest.mark.usefixtures('no_idle_timer_running')
 class TestStatusPollsNeverStarveTheIdleTrim:
-    @staticmethod
-    def _stop_the_idle_timer():
-        from tasks import memory_utils
-
-        timer = getattr(memory_utils, '_IDLE_TRIM_TIMER', None)
-        if timer is None or not hasattr(timer, 'lock'):
-            return
-        with timer.lock():
-            timer._expiry_time = None
-        thread = getattr(timer, '_timer_thread', None)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-
-    @pytest.fixture(autouse=True)
-    def _no_timer_thread_outlives_the_test(self):
-        self._stop_the_idle_timer()
-        yield
-        self._stop_the_idle_timer()
-
     def _counting(self, monkeypatch, window=60.0):
         import config
         from tasks import memory_utils

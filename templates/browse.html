@@ -10,7 +10,8 @@
     margin-top: 1rem;
   }
   .browse-field { display: flex; flex-direction: column; gap: 0.25rem; }
-  .browse-field > label {
+  .browse-field > label,
+  .browse-field > .field-label {
     font-size: 0.72rem;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -182,6 +183,7 @@
     .browse-tabs .btn-sm,
     .browse-pager .btn-sm { min-height: 40px; }
     .browse-field > label,
+    .browse-field > .field-label,
     table.browse-table th,
     .browse-copies,
     .browse-chip { font-size: 0.75rem; }
@@ -202,13 +204,13 @@
   </p>
   <div class="browse-controls">
     <div class="browse-field">
-      <label>View</label>
-      <div class="browse-tabs">
+      <span id="browse-view-label" class="field-label">View</span>
+      <fieldset class="browse-tabs field-group" aria-labelledby="browse-view-label">
         <button type="button" class="btn btn-ghost btn-sm" data-kind="songs">Songs</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="artists">Artists</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="albums">Albums</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="unanalyzable">Unanalyzable</button>
-      </div>
+      </fieldset>
     </div>
     <div class="browse-field">
       <label for="browse-server">Server</label>

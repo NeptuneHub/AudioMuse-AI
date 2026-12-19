@@ -27,6 +27,7 @@ from error.error_dictionary import (
     ERR_NOT_FOUND,
     ERR_SEARCH_FAILED,
 )
+from tasks import instrumental_manager
 from tasks.path_manager import find_path_between_songs, get_distance
 from tasks.ivf_manager import get_vector_by_id, find_nearest_neighbors_by_vector
 from config import (
@@ -418,6 +419,8 @@ def find_path_endpoint():
             )
 
         if not path:
+            if path is not None and instrumental_manager.current().mode != instrumental_manager.MIXED:
+                return jsonify({"path": [], "total_distance": 0.0})
             return json_error(
                 ERR_NOT_FOUND,
                 f"No path found between the selected songs within {max_steps} steps.",

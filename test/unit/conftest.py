@@ -20,6 +20,8 @@ Main Features:
   fourth click from the first when none is louder.
 * same_as_lfilter: bit for bit on x86-64; within rounding on arm64, where
   scipy's lfilter wheel fuses multiply-adds
+* no_idle_timer_running stops every live IdleUnloadTimer worker before and
+  after a test, so a timer an earlier test left armed cannot fire inside it
 """
 
 import sys as _sys
@@ -32,6 +34,7 @@ if _sys.platform == 'win32':
 
 import os
 import sys
+import threading
 import importlib.util
 import pytest
 from unittest.mock import Mock, MagicMock
@@ -142,6 +145,29 @@ def config_restore():
     yield
     for attr, val in saved.items():
         setattr(cfg, attr, val)
+
+
+def stop_idle_unload_timers():
+    from tasks.idle_unload import IdleUnloadTimer
+
+    workers = [
+        (thread, timer)
+        for thread in threading.enumerate()
+        for timer in [getattr(getattr(thread, '_target', None), '__self__', None)]
+        if isinstance(timer, IdleUnloadTimer)
+    ]
+    for _, timer in workers:
+        with timer.lock():
+            timer._expiry_time = None
+    for thread, _ in workers:
+        thread.join(timeout=3.0)
+
+
+@pytest.fixture
+def no_idle_timer_running():
+    stop_idle_unload_timers()
+    yield
+    stop_idle_unload_timers()
 
 
 @pytest.fixture(autouse=True, scope='module')

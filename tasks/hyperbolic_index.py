@@ -42,6 +42,7 @@ Main Features:
   through tasks.index_availability, whose cache multiserver_sync drops when a
   sweep removes mappings. A rebuild also sweeps the retired radial layout's
   blobs and any legacy per-server index
+* Vocal modes probe cells with playable matches, excluding journey seeds.
 """
 
 import gzip
@@ -57,6 +58,7 @@ import numpy as np
 
 import config
 from tasks import ivf_quant as quant
+from tasks import instrumental_manager as instrumental
 from tasks.index_availability import AvailabilityCache, single_server_mask_unneeded
 
 logger = logging.getLogger(__name__)
@@ -380,6 +382,14 @@ def _mask_unneeded(index, server):
 
 
 def _server_available(index, server_id):
+    available = _server_ids(index, server_id)
+    matching = instrumental.current().matching_ids
+    if matching is not None:
+        return matching if available is None else matching & available
+    return available
+
+
+def _server_ids(index, server_id):
     from tasks.index_availability import active_availability_scope, available_item_ids
 
     server = server_id or active_availability_scope()
@@ -544,49 +554,77 @@ def _probe_order(vec, index):
     return picked[np.argsort(distances[picked])]
 
 
-def _probe_matrix(points, index):
+def _probe_matrix(points, index, held=None):
     from tasks.hyperbolic_geometry import hyperbolic_distance_matrix
 
     n_cells = index["centroids"].shape[0]
     nprobe = _probe_count(index)
     probed = np.zeros((points.shape[0], n_cells), dtype=bool)
-    if nprobe >= n_cells:
+    if held is not None and int(held.sum()) <= nprobe:
+        probed[:, held] = True
+        return probed
+    if held is None and nprobe >= n_cells:
         probed[:] = True
         return probed
     distances = hyperbolic_distance_matrix(points, index["centroids"])
+    if held is not None:
+        distances[:, ~held] = np.inf
     picked = np.argpartition(distances, nprobe - 1, axis=1)[:, :nprobe]
     np.put_along_axis(probed, picked, True, axis=1)
     return probed
 
 
+def _held_cells(index, available):
+    return np.fromiter(
+        (not available.isdisjoint(meta["item_ids"]) for meta in index["cells"]),
+        dtype=bool, count=len(index["cells"]),
+    )
+
+
+def _held_probe_order(vec, index, available):
+    from tasks.hyperbolic_geometry import hyperbolic_distances_to
+
+    order = np.argsort(hyperbolic_distances_to(vec, index["centroids"]))
+    return order[_held_cells(index, available)[order]]
+
+
 def _nearest(vector, k, index, exclude, available=None, radius_window=None):
     k = max(1, int(k))
     vec = np.asarray(vector, dtype=np.float32).reshape(-1)
-    probe = _probe_order(vec, index)
-    try:
-        prefetched = _prefetch_cells(probe, index)
-    except Exception:
-        logger.exception("Hyperbolic Poincare cell prefetch failed; falling back to per-cell reads")
-        prefetched = {}
+    if instrumental.current().mode != instrumental.MIXED:
+        probe = _held_probe_order(vec, index, available)
+        step = _probe_count(index)
+    else:
+        probe = _probe_order(vec, index)
+        step = len(probe)
     heap = []
-    for cell in probe:
-        cell = int(cell)
-        vectors, item_ids = prefetched.get(cell) or _load_cell(cell, index)
-        if vectors.shape[0] == 0:
-            continue
-        distances = _cell_distances(vec, vectors, index["code"], radius_window)
-        for item_id, distance in zip(item_ids, distances):
-            if item_id in exclude:
+    for start in range(0, len(probe), max(1, step)):
+        chunk = probe[start:start + step]
+        try:
+            prefetched = _prefetch_cells(chunk, index)
+        except Exception:
+            logger.exception("Hyperbolic Poincare cell prefetch failed; falling back to per-cell reads")
+            prefetched = {}
+        for cell in chunk:
+            cell = int(cell)
+            vectors, item_ids = prefetched.get(cell) or _load_cell(cell, index)
+            if vectors.shape[0] == 0:
                 continue
-            if available is not None and item_id not in available:
-                continue
-            dist = float(distance)
-            if dist == np.inf:
-                continue
-            if len(heap) < k:
-                heapq.heappush(heap, (-dist, item_id))
-            elif dist < -heap[0][0]:
-                heapq.heapreplace(heap, (-dist, item_id))
+            distances = _cell_distances(vec, vectors, index["code"], radius_window)
+            for item_id, distance in zip(item_ids, distances):
+                if item_id in exclude:
+                    continue
+                if available is not None and item_id not in available:
+                    continue
+                dist = float(distance)
+                if dist == np.inf:
+                    continue
+                if len(heap) < k:
+                    heapq.heappush(heap, (-dist, item_id))
+                elif dist < -heap[0][0]:
+                    heapq.heapreplace(heap, (-dist, item_id))
+        if len(heap) >= k:
+            break
     ranked = sorted(((-neg, item_id) for neg, item_id in heap), key=lambda pair: pair[0])
     return [(item_id, dist) for dist, item_id in ranked]
 
@@ -632,7 +670,8 @@ def hyperbolic_nearest(vector, k, server_id=None, exclude=frozenset(), radius_wi
     k = max(1, int(k))
     code = index["code"]
     available = _server_available(index, server_id)
-    scanned = _nearest(vector, _scan_width(k, code), index, exclude, available, radius_window)
+    width = _scan_width(k, code)
+    scanned = _nearest(vector, width, index, exclude, available, radius_window)
     return _rerank_exact(vector, scanned, k, code, radius_window)
 
 
@@ -650,7 +689,12 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
     available = _server_available(index, server_id)
     keep = _multi_scan_width(max(1, int(k)))
 
-    probed = _probe_matrix(points, index)
+    held = None
+    if instrumental.current().mode != instrumental.MIXED:
+        if exclude and not available.isdisjoint(exclude):
+            available = available.difference(exclude)
+        held = _held_cells(index, available)
+    probed = _probe_matrix(points, index, held)
     cells = np.nonzero(probed.any(axis=0))[0]
     if cells.size == 0:
         return []

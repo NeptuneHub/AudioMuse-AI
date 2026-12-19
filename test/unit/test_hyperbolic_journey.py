@@ -199,6 +199,32 @@ def test_journey_pins_the_chosen_tracks_at_both_ends(journey_world):
     assert result["results"][-1]["is_endpoint"] is True
 
 
+@pytest.mark.parametrize("eligible_ends", [set(), {"end"}, {"start"}, {"start", "end"}])
+def test_filtered_journey_reserves_slots_only_for_playable_endpoints(journey_world, eligible_ends):
+    from tasks import instrumental_manager as vocals
+
+    with vocals.use_mode(vocals.INSTRUMENTAL):
+        vocals.current().instrumentals = eligible_ends | {"near_start", "middle", "near_end"}
+        result = hjm.build_hyperbolic_journey("start", "end", length=3)
+    rows = result["results"]
+    assert result["count"] == result["requested_length"] == len(rows) == 3
+    assert {r["item_id"] for r in rows if r["is_endpoint"]} == eligible_ends
+    assert [r["step"] for r in rows] == [0, 1, 2]
+    assert (rows[0]["t"] == 0) == ("start" in eligible_ends)
+    assert (rows[-1]["t"] == 1) == ("end" in eligible_ends)
+
+
+def test_filtered_journey_with_no_playable_tracks_keeps_the_curve(journey_world, monkeypatch):
+    from tasks import instrumental_manager as vocals
+
+    monkeypatch.setattr("tasks.hyperbolic_index.hyperbolic_nearest_multi", lambda *args, **kwargs: [])
+    with vocals.use_mode(vocals.INSTRUMENTAL):
+        vocals.current().instrumentals = frozenset()
+        result = hjm.build_hyperbolic_journey("start", "end", length=3)
+    assert result["count"] == 0 and result["results"] == []
+    assert result["path"] and result["geodesic_length"] > 0
+
+
 def test_journey_orders_interior_picks_by_their_waypoint(journey_world):
     result = hjm.build_hyperbolic_journey("start", "end", length=5)
     steps = [row["step"] for row in result["results"]]

@@ -16,7 +16,8 @@ to resolve candidates and shares the audio metric with the IVF index.
 Main Features:
 * find_path_between_songs: orchestrates centroid interpolation (linear or
   angular slerp), per-step candidate search, and either a variable- or
-  fixed-size result via merge/refill passes.
+  fixed-size result via merge/refill passes. Both endpoints guide the path,
+  but only playable ones count towards its length, artist caps and distance.
 * Candidate evaluation with per-artist caps, content de-duplication, and a
   proximity gate that rejects picks too close to recently chosen songs.
 * Governed by config: PATH_DISTANCE_METRIC ('angular'), PATH_DEFAULT_LENGTH (25),
@@ -26,6 +27,7 @@ Main Features:
 import logging
 import numpy as np
 
+from . import instrumental_manager
 from .ivf_manager import (
     get_vector_by_id,
     find_nearest_neighbors_by_vector,
@@ -640,7 +642,8 @@ def find_path_between_songs(
     if metric is None:
         metric = PATH_DISTANCE_METRIC
 
-    if lreq < 2:
+    playable = instrumental_manager.current().eligible([start_item_id, end_item_id])
+    if lreq < 2 and start_item_id in playable and end_item_id in playable:
         return _short_path_result(start_item_id, end_item_id, lreq, get_vector_fn, metric)
 
     start_vector = get_vector_fn(start_item_id)
@@ -658,23 +661,24 @@ def find_path_between_songs(
     end_details = end_details_list[0]
 
     used_song_ids = {start_item_id, end_item_id}
+    endpoints = [
+        start_details if start_item_id in playable else {},
+        end_details if end_item_id in playable else {},
+    ]
     used_signatures = {
-        _normalize_signature(start_details.get('author'), start_details.get('title')),
-        _normalize_signature(end_details.get('author'), end_details.get('title')),
+        _normalize_signature(row.get('author'), row.get('title')) for row in endpoints if row
     }
+    artist_counts = _seed_artist_counts(*endpoints)
+    path_songs_details = [{**start_details, 'vector': start_vector}] if endpoints[0] else []
 
-    artist_counts = _seed_artist_counts(start_details, end_details)
-
-    path_songs_details = [{**start_details, 'vector': start_vector}]
-
-    num_intermediate = lreq - 2
+    num_intermediate = lreq - sum(bool(row) for row in endpoints)
     if num_intermediate > 0:
         _find_intermediate_songs(
             start_item_id,
             end_item_id,
             start_vector,
             end_vector,
-            lreq,
+            num_intermediate + 2,
             num_intermediate,
             path_fix_size,
             path_songs_details,
@@ -688,7 +692,8 @@ def find_path_between_songs(
             dup_threshold_cosine,
         )
 
-    path_songs_details.append({**end_details, 'vector': end_vector})
+    if endpoints[1]:
+        path_songs_details.append({**end_details, 'vector': end_vector})
 
     path_ids = [song['item_id'] for song in path_songs_details]
 

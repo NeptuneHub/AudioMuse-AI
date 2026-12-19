@@ -533,6 +533,23 @@ class TestCreateAlbum:
         assert album['seed'] == {'type': 'song', 'label': 'Song fp_000 - Artist fp_000'}
         assert album['suggested_name'] == 'Song fp_000 - The Album'
 
+    @pytest.mark.parametrize('mode', ['instrumental_only', 'vocals_only'])
+    def test_album_creation_ignores_the_vocal_mode(self, library, monkeypatch, mode):
+        from tasks import instrumental_manager as vocals
+
+        monkeypatch.setattr(config, 'ALBUM_CREATION_MUSICNN_SHARE', 0.5)
+        library[0]['clap'] = None
+        monkeypatch.setattr(acm, 'weekly_seed_ids', lambda today=None: ['fp_000'])
+        mixed = [track['item_id'] for track in self._create(item_id='fp_000')['tracks']]
+        with vocals.use_mode(mode), patch.object(
+            vocals, '_classify', side_effect=AssertionError('album creation never filters')
+        ), patch.object(vocals, '_vocal_map', side_effect=AssertionError('album creation never filters')):
+            albums = [self._create(item_id='fp_000'), acm.create_album_of_the_week()]
+        for album in albums:
+            ids = [track['item_id'] for track in album['tracks']]
+            assert 'fp_000' in ids and len(ids) == 12
+        assert [track['item_id'] for track in albums[0]['tracks']] == mixed
+
     def test_the_rows_are_json_ready_and_numbered_in_running_order(self, library):
         album = self._create(item_id='fp_000')
         assert [track['slot'] for track in album['tracks']] == list(range(1, 13))

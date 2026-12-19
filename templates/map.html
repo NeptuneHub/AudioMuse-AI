@@ -26,7 +26,7 @@
     @media (max-width: 768px) {
         .map-controls { gap:8px; }
         .map-controls > * { margin-right:0; }
-        .map-controls > label,
+        #map-size-label,
         #map_size,
         #create-playlist,
         #map-status,
@@ -38,7 +38,7 @@
         .map-search-row { margin-left:0; flex-wrap:nowrap; align-items:flex-end; gap:8px; }
         .map-search-row .map-search-col { width:auto; flex:1 1 auto; }
         .map-search-row .map-search-col.button-col { flex:0 0 auto; }
-        .map-search-row .map-search-col.button-col label { display:none; }
+        .map-search-row .map-search-col.button-col .map-search-spacer { display:none; }
         .map-search-input { width:100%; min-width:0; font-size:16px; padding:0.5rem; }
         #map_search_btn { margin-top:0; min-height:40px; }
         #plot { height:min(700px, max(320px, 100vw)); }
@@ -57,20 +57,21 @@
         <h1>AudioMuse-AI - Music Map</h1>
         <p>Precompute your music map with a song analysis, then explore it interactively and create your playlist</p>
     </header>
+    {{ vocal_filter() }}
     <div class="map-controls" style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
-        <label for="map_size" class="label-with-tooltip">
+        <span id="map-size-label" class="field-label label-with-tooltip">
             Map size:
             <span class="info-tooltip" tabindex="0">
                 <span class="info-icon"></span>
                 <span class="tooltip-text">Choose a smaller share of your library for a map that loads faster, or display the whole library to explore every track.</span>
             </span>
-        </label>
-        <div id="map_size" style="display:flex; gap:6px; align-items:center;">
+        </span>
+        <fieldset id="map_size" class="field-group" aria-labelledby="map-size-label" style="display:flex; gap:6px; align-items:center;">
             <button id="btn-pct-25" type="button" class="btn btn-primary">25%</button>
             <button id="btn-pct-50" type="button" class="btn btn-ghost">50%</button>
             <button id="btn-pct-75" type="button" class="btn btn-ghost">75%</button>
             <button id="btn-pct-100" type="button" class="btn btn-ghost">100%</button>
-        </div>
+        </fieldset>
         <button id="create-playlist" class="btn btn-primary">Create playlist</button>
         <button id="song-path-btn" class="btn btn-primary" disabled>Song Path</button>
         <button id="refresh-map" type="button" class="btn btn-ghost" title="Refresh map (clear overlays)">Refresh</button>
@@ -87,7 +88,7 @@
                 </div>
             </div>
             <div class="map-search-col button-col">
-                <label style="font-size:12px;color:transparent">&nbsp;</label>
+                <span class="field-label map-search-spacer" aria-hidden="true" style="font-size:12px;color:transparent">&nbsp;</span>
                 <button id="map_search_btn" class="btn btn-ghost btn-sm" type="button">Search</button>
             </div>
         </div>
@@ -286,11 +287,17 @@ function applyPlotlyTheme() {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
 })();
 
+let mapRun = 0;
 async function loadAndPlot(n_or_pct) {
+    const run = ++mapRun;
+    window._plotSelection = [];
+    renderSelectionPanel();
+    updateSongPathButtonState();
     document.getElementById('map-status').textContent = 'Loading...';
     try {
         const pct = String(n_or_pct || '25');
         const data = await fetchMapParam(pct);
+        if (run !== mapRun) return;
     const items = data.items || [];
     // Do NOT store items or last requested percent in page memory - always re-fetch when needed.
         document.getElementById('map-projection-label').textContent = data.projection || '';
@@ -393,6 +400,7 @@ async function loadAndPlot(n_or_pct) {
         }
 
         plotPromise.then(() => {
+            if (run !== mapRun) return;
             const gd = document.getElementById('plot');
             console.debug('Plotly.react finished. traces:', traces.length, 'points:', pts.length);
             try {
@@ -422,6 +430,7 @@ async function loadAndPlot(n_or_pct) {
         // expose current count
         document.getElementById('map-status').textContent = `Showing ${items.length} songs`;
     } catch (e) {
+        if (run !== mapRun) return;
         console.error(e);
         document.getElementById('map-status').textContent = 'Failed to load map: ' + ((e && e.message) || 'check the container logs');
     }
@@ -554,6 +563,13 @@ function setActivePctButton(activeId) {
     });
 }
 
+function activeMapPct() {
+    return ['50', '75', '100'].find(pct => document.getElementById(`btn-pct-${pct}`)?.classList.contains('btn-primary')) || '25';
+}
+
+// The Instrumental switch filters the map itself, so a new mode reloads it at the current size.
+document.querySelector('.vocal-filter')?.addEventListener('change', () => loadAndPlot(activeMapPct()));
+
 document.getElementById('btn-pct-25').addEventListener('click', () => { setActivePctButton('btn-pct-25'); loadAndPlot('25'); });
 document.getElementById('btn-pct-50').addEventListener('click', () => { setActivePctButton('btn-pct-50'); loadAndPlot('50'); });
 document.getElementById('btn-pct-75').addEventListener('click', () => { setActivePctButton('btn-pct-75'); loadAndPlot('75'); });
@@ -639,20 +655,12 @@ document.getElementById('refresh-map').addEventListener('click', () => {
         window._am_shapes_saved = {};
         window._am_show_flags = {};
         
-        // Determine which percent button is active
-        let activePct = '25';
-        try {
-            if (document.getElementById('btn-pct-50')?.classList.contains('btn-primary')) activePct = '50';
-            else if (document.getElementById('btn-pct-75')?.classList.contains('btn-primary')) activePct = '75';
-            else if (document.getElementById('btn-pct-100')?.classList.contains('btn-primary')) activePct = '100';
-        } catch (e) { /* default to 25% */ }
-        
         // Update the selection panel to reflect the cleared state
         try { renderSelectionPanel(); } catch(e) { /* ignore */ }
         
         // Fully reload the map with fresh data
         document.getElementById('map-status').textContent = 'Refreshing map...';
-        loadAndPlot(activePct);
+        loadAndPlot(activeMapPct());
     } catch (e) { console.warn('refresh-map failed', e); }
 });
 
@@ -667,14 +675,7 @@ window.addEventListener('pageshow', (event) => {
             window._colorMap = null;
             window._genreList = null;
             window._hiddenGenres = new Set();
-            // re-fetch the active percent (derive from active button)
-            let pct = '25';
-            try {
-                if (document.getElementById('btn-pct-50')?.classList.contains('btn-primary')) pct = '50';
-                else if (document.getElementById('btn-pct-75')?.classList.contains('btn-primary')) pct = '75';
-                else if (document.getElementById('btn-pct-100')?.classList.contains('btn-primary')) pct = '100';
-            } catch (e) {}
-            loadAndPlot(pct);
+            loadAndPlot(activeMapPct());
         }
     } catch (e) { console.warn('pageshow handler failed', e); }
 });
@@ -1259,12 +1260,15 @@ function clearMapOverlays() {
             // so waypoints stay in place (A,1,2,3,B,4,5,6,C) instead of all trailing
             // after the original selection (A,B,C,1,2,3,4,5,6).
             document.getElementById('song-path-btn').onclick = async () => {
+                const run = mapRun;
                 try {
                     const sel = (window._plotSelection || []).slice(0, 10); // cap at 10
                     if (!sel || sel.length < 2) { document.getElementById('map-status').textContent = 'Select at least 2 songs (max 10)'; return; }
                     document.getElementById('map-status').textContent = 'Computing paths...';
                     // For each consecutive pair, call /api/find_path?start_song_id=A&end_song_id=B&max_steps=25
-                    const orderedIds = [String(sel[0])];
+                    const playable = await AudioMuseVocals.allowed(sel);
+                    if (run !== mapRun) return;
+                    const orderedIds = playable.has(String(sel[0])) ? [String(sel[0])] : [];
                     const seenIds = new Set(orderedIds);
                     let failedSegments = 0;
                     let lastSegmentError = '';
@@ -1289,18 +1293,19 @@ function clearMapOverlays() {
                             failedSegments++;
                             lastSegmentError = (e && e.message) || 'request failed';
                         }
+                        if (run !== mapRun) return;
                         if (segment) {
                             registerSongMetadata(segment);
                             const color = `rgba(${(i*50)%255}, ${(150 + i*30)%255}, ${(200 - i*20 + 255)%255}, 0.85)`;
                             drawPathOnMap(segment, color);
-                            // segment is ordered a..b (both endpoints included); splice in only new ids
+                            // The server omits endpoints that do not match the mode.
                             for (const song of segment) {
                                 if (!song || !song.item_id) continue;
                                 const sid = String(song.item_id);
                                 if (!seenIds.has(sid)) { orderedIds.push(sid); seenIds.add(sid); }
                             }
-                        } else {
-                            // no path found for this pair: still keep the waypoint itself
+                        } else if (playable.has(String(b))) {
+                            // Keep a playable waypoint even when this segment failed.
                             const sid = String(b);
                             if (!seenIds.has(sid)) { orderedIds.push(sid); seenIds.add(sid); }
                         }

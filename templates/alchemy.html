@@ -97,7 +97,7 @@
         #radio-manager tbody tr {
             display: grid;
             grid-template-columns: 2rem minmax(0, 1fr) minmax(0, 1fr) auto;
-            grid-template-areas: "on name name del" "temp temp results results";
+            grid-template-areas: "on name name del" "temp temp results results"{% if vocal_filter_enabled %} "voice voice voice voice"{% endif %};
             align-items: center;
             gap: 0.5rem;
             padding: 0.6rem 0.5rem;
@@ -118,18 +118,22 @@
         #radio-manager tbody td:nth-child(2) { grid-area: name; font-weight: 600; font-size: 0.95rem; }
         #radio-manager tbody td:nth-child(3) { grid-area: temp; }
         #radio-manager tbody td:nth-child(4) { grid-area: results; }
-        #radio-manager tbody td:nth-child(5) { grid-area: del; justify-content: flex-end; }
+        {% if vocal_filter_enabled %}#radio-manager tbody td:nth-child(5) { grid-area: voice; }{% endif %}
+        #radio-manager tbody td:last-child { grid-area: del; justify-content: flex-end; }
         #radio-manager tbody td:nth-child(3)::before,
-        #radio-manager tbody td:nth-child(4)::before {
+        #radio-manager tbody td:nth-child(4)::before,
+        #radio-manager tbody td:nth-child(5)::before {
             flex: 0 0 auto;
             font-size: 0.8rem;
             color: var(--text-muted);
         }
         #radio-manager tbody td:nth-child(3)::before { content: "Temp (\03C4)"; }
         #radio-manager tbody td:nth-child(4)::before { content: "Results"; }
+        {% if vocal_filter_enabled %}#radio-manager tbody td:nth-child(5)::before { content: "Instrumental"; }{% endif %}
         #radio-manager tbody .radio-enabled { width: 1.25rem; height: 1.25rem; margin: 0; }
         #radio-manager tbody .radio-temperature,
-        #radio-manager tbody .radio-n-results { flex: 1 1 auto; width: 100%; min-width: 0; font-size: 16px; }
+        #radio-manager tbody .radio-n-results,
+        #radio-manager tbody .radio-vocal-mode { flex: 1 1 auto; width: 100%; min-width: 0; font-size: 16px; }
         #radio-manager tbody .radio-anchor-select { min-width: 0; font-size: 16px; }
         #radio-manager tbody .btn-sm { min-width: 36px; min-height: 36px; }
         #radio-manager .add-radio-row { padding: 0.25rem 0 0.5rem; border-bottom: 0; }
@@ -225,6 +229,7 @@
             </div>
         </fieldset>
 
+        {{ vocal_filter() }}
         <div class="song-player-options"></div>
         <div class="alchemy-controls task-buttons">
             <button id="run-alchemy" type="submit" class="btn btn-primary btn-block">Run Alchemy</button>
@@ -285,10 +290,10 @@
         <h2>Radios</h2>
         <button type="button" id="radio-back-to-alchemy-btn" class="btn btn-ghost btn-sm">← Back to Alchemy</button>
     </div>
-    <p style="font-size:0.9rem; color:var(--text-muted); margin-top:0.3rem;">A radio is a saved anchor plus a temperature and a number of results. <strong>Create Radio Playlists</strong> builds them on the selected server only; the scheduled run in Cron covers every server.</p>
+    <p style="font-size:0.9rem; color:var(--text-muted); margin-top:0.3rem;">Each radio uses its saved instrumental filter, temperature and result count. <strong>Create Radio Playlists</strong> builds them on the selected server only; the scheduled run in Cron covers every server.</p>
     <div class="responsive-table-wrapper" style="margin-top: 0.7rem;">
         <table>
-            <thead><tr><th style="text-align:center;">Enabled</th><th>Name</th><th>Temp (τ)</th><th title="Number of results">Results</th><th></th></tr></thead>
+            <thead><tr><th style="text-align:center;">Enabled</th><th>Name</th><th>Temp (τ)</th><th title="Number of results">Results</th>{% if vocal_filter_enabled %}<th>Instrumental</th>{% endif %}<th></th></tr></thead>
             <tbody id="radios-table-body"></tbody>
         </table>
     </div>
@@ -384,8 +389,11 @@
         const songRows = document.getElementById('song-rows');
         const addRowBtn = document.getElementById('add-row');
 
+        let cardFieldSeq = 0;
+
         function makeRow() {
             const rowCount = document.querySelectorAll('.alchemy-card').length;
+            const fieldSeq = ++cardFieldSeq;
             const card = document.createElement('div');
             card.className = 'alchemy-card op-add-active item-type-song'; // Default to ADD and Song
             card.innerHTML = `
@@ -404,17 +412,17 @@
                     <button type="button" class="card-close" aria-label="Remove item">&times;</button>
                 </div>
                 <div class="field-row song-field-row">
-                    <label>Song, Artist or Album name</label>
+                    <label for="alchemy-song-${fieldSeq}">Song, Artist or Album name</label>
                     <div class="autocomplete-container">
-                        <input type="text" placeholder="Start typing..." class="song" />
+                        <input type="text" id="alchemy-song-${fieldSeq}" placeholder="Start typing..." class="song" />
                         <div class="autocomplete-results autocomplete-results-artist hidden"></div>
                         <div class="autocomplete-results autocomplete-results-playlist hidden"></div>
                         <div class="autocomplete-results autocomplete-results-song hidden"></div>
                     </div>
                 </div>
                 <div class="field-row anchor-field-row hidden">
-                    <label>Select Anchor</label>
-                    <select class="anchor-select" style="width:100%;padding:0.5rem;border-radius:0.35rem;border:1px solid #ccc;">
+                    <label for="alchemy-anchor-${fieldSeq}">Select Anchor</label>
+                    <select id="alchemy-anchor-${fieldSeq}" class="anchor-select" style="width:100%;padding:0.5rem;border-radius:0.35rem;border:1px solid #ccc;">
                         <option value="">-- Select anchor --</option>
                     </select>
                 </div>
@@ -424,8 +432,8 @@
                     </div>
                     <div class="sunburst-selection" style="text-align:center;margin-top:0.5rem;font-size:0.95rem;font-weight:500;color:var(--text-title);min-height:1.4em;"></div>
                     <div class="sunburst-breadcrumb" style="text-align:center;margin-top:0.25rem;font-size:0.8rem;color:var(--text-muted);cursor:pointer;" title="Click to go back"></div>
-                    <select class="mood-select" style="display:none;"><option value="">--</option></select>
-                    <select class="centroid-select" style="display:none;"><option value="">--</option></select>
+                    <select class="mood-select" name="mood" style="display:none;"><option value="">--</option></select>
+                    <select class="centroid-select" name="centroid" style="display:none;"><option value="">--</option></select>
                 </div>
                 <input type="hidden" class="song-id" />
                 <input type="hidden" class="item-type" value="song" />
@@ -673,9 +681,25 @@
             subtractLabel.textContent = v.toFixed(2);
         });
 
+        let alchemyRun = 0;
+        const wrapper = document.getElementById('results-table-wrapper');
+        function clearAlchemyResults() {
+            alchemyHasRun = false;
+            AudioMusePlayer.hide(wrapper);
+            wrapper.replaceChildren();
+            resultsSection.classList.add('hidden');
+            playlistSection.classList.add('hidden');
+            saveAnchorPanel.classList.add('hidden');
+            window.currentResultIds = [];
+            window.lastAddCentroidVector = null;
+            window.lastAlchemyExclusions = [];
+            window.lastAlchemyInclusions = [];
+            window.lastAlchemyInclusionsEmbedding = null;
+        }
         const form = document.getElementById('alchemy-form');
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
+            let run = 0;
             try {
                 const rows = [...document.querySelectorAll('.alchemy-card')];
                 const items = rows.map(r => ({ 
@@ -696,28 +720,28 @@
 
                 const payload = { items: valid, n, temperature };
                 payload.subtract_distance = parseFloat(subtractSlider.value);
-                window.lastAddCentroidVector = null;
-                window.lastAlchemyExclusions = [];
-                window.lastAlchemyInclusions = [];
-                window.lastAlchemyInclusionsEmbedding = null;
+                run = ++alchemyRun;
 
                 const resp = await fetch("{{ url_for('alchemy_bp.alchemy_api') }}", { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                 const data = await readJsonBody(resp);
+                if (run !== alchemyRun) return;
 
                 if (!resp.ok || data === null || data.error) { showMessageBox('API Error', apiErrorText(data, `Server returned an error (HTTP ${resp.status})`), true); return }
+                clearAlchemyResults();
 
-                const wrapper = document.getElementById('results-table-wrapper');
-                wrapper.innerHTML = ''; // Clear previous results
-                AudioMusePlayer.hide(wrapper);
-                // Track current result IDs so playlist creation can use them
-                window.currentResultIds = [];
                 if (Array.isArray(data.ignored_anchors) && data.ignored_anchors.length > 0) {
                     showMessageBox('Anchor ignored', data.ignored_anchors.map(a => `'${a.name}' was ignored: ${a.problem}. Run the alchemy again and re-save it.`).join(' '), true);
                 }
                 if(data.results && data.results.length > 0) {
                     data.results = await AudioMusePlayer.arrange(wrapper, data.results, {});
+                    if (run !== alchemyRun) return;
                     window.currentResultIds = data.results.map(r => r.item_id).filter(Boolean);
                     wrapper.innerHTML = renderSongList(data.results, { metric: songDistanceBadge });
+                    if (data.shortfall > 0) {
+                        const note = document.createElement('p');
+                        note.textContent = data.results.length + ' of ' + data.requested + ' tracks qualified.';
+                        wrapper.prepend(note);
+                    }
                     AudioMusePlayer.show(wrapper);
                     // Save centroid + inclusions + exclusions from alchemy for potential anchor actions (not returned in anchors list)
                     window.lastAddCentroidVector = data.add_centroid_vector || null;
@@ -904,7 +928,7 @@
                         console.warn('Failed to draw alchemy plot', errPlot);
                     }
                 } else {
-                     wrapper.innerHTML = `<p style="text-align:center; padding:1rem;">No results found.</p>`;
+                     wrapper.innerHTML = `<p style="text-align:center; padding:1rem;">${AudioMuseVocals.filtered ? "No tracks matched this vocal filter." : "No results found."}</p>`;
                      document.getElementById('playlist-creator').classList.add('hidden');
 
                      // If there are no kept results but there are filtered_out/add/sub items,
@@ -1079,6 +1103,7 @@
                 }
                 document.getElementById('results').classList.remove('hidden');
             } catch (err) {
+                if (run && run !== alchemyRun) return;
                 console.error('Alchemy request failed', err);
                 showMessageBox('Request Failed', 'Failed to run Alchemy. See console for details.', true);
             }
@@ -1131,16 +1156,22 @@
         let _radiosCache = [];
         const radiosTableBody = document.getElementById('radios-table-body');
 
+        const addRadioVocalCell = (tr, mode) => {
+            const field = AudioMuseVocals.radioSelect(mode);
+            if (field) tr.insertCell(4).appendChild(field);
+        };
+
         const buildRadioRow = (radio) => {
             const tr = document.createElement('tr');
             tr.dataset.id = radio.id;
             tr.innerHTML = `
-                <td style="text-align:center;"><input type="checkbox" class="radio-enabled" ${radio.enabled ? 'checked' : ''}></td>
+                <td style="text-align:center;"><input type="checkbox" name="radio_enabled" class="radio-enabled" ${radio.enabled ? 'checked' : ''}></td>
                 <td class="radio-name"></td>
-                <td><input type="number" class="radio-temperature" step="0.1" min="0" max="10" value="${radio.temperature}"></td>
-                <td><input type="number" class="radio-n-results" min="1" max="${maxN}" value="${radio.n_results}"></td>
+                <td><input type="number" name="radio_temperature" class="radio-temperature" step="0.1" min="0" max="10" value="${radio.temperature}"></td>
+                <td><input type="number" name="radio_n_results" class="radio-n-results" min="1" max="${maxN}" value="${radio.n_results}"></td>
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-danger btn-delete-radio" title="Delete radio">✕</button></td>
             `;
+            addRadioVocalCell(tr, radio.vocal_mode);
             tr.querySelector('.radio-name').textContent = radio.name;
             return tr;
         };
@@ -1173,13 +1204,14 @@
             const tr = document.createElement('tr');
             tr.className = 'radio-new-row';
             tr.innerHTML = `
-                <td style="text-align:center;"><input type="checkbox" class="radio-enabled" checked></td>
-                <td><select class="radio-anchor-select"><option value="">-- Select anchor --</option></select></td>
-                <td><input type="number" class="radio-temperature" step="0.1" min="0" max="10" value="${defaultTemp}"></td>
-                <td><input type="number" class="radio-n-results" min="1" max="${maxN}" value="${defaultN}"></td>
+                <td style="text-align:center;"><input type="checkbox" name="radio_enabled" class="radio-enabled" checked></td>
+                <td><select name="radio_anchor" class="radio-anchor-select"><option value="">-- Select anchor --</option></select></td>
+                <td><input type="number" name="radio_temperature" class="radio-temperature" step="0.1" min="0" max="10" value="${defaultTemp}"></td>
+                <td><input type="number" name="radio_n_results" class="radio-n-results" min="1" max="${maxN}" value="${defaultN}"></td>
                 <td style="text-align:right;"><button type="button" class="btn btn-sm btn-ghost btn-cancel-radio" title="Cancel">✕</button></td>
             `;
             const select = tr.querySelector('.radio-anchor-select');
+            addRadioVocalCell(tr, AudioMuseVocals.defaultMode);
             availableAnchors.forEach(anchor => {
                 const opt = document.createElement('option');
                 opt.value = anchor.id;
@@ -1195,7 +1227,8 @@
             const nResults = tr.querySelector('.radio-n-results').value;
             const enabled = tr.querySelector('.radio-enabled').checked;
             if (temperature === '' || nResults === '') return null;
-            return { temperature: Number.parseFloat(temperature), n_results: Number.parseInt(nResults, 10), enabled };
+            const vocalMode = tr.querySelector('.radio-vocal-mode');
+            return { temperature: Number.parseFloat(temperature), n_results: Number.parseInt(nResults, 10), enabled, ...(vocalMode ? { vocal_mode: vocalMode.value } : {}) };
         };
 
         const saveRadioRow = async (tr) => {
@@ -1254,6 +1287,7 @@
             if (!settings) return true;
             return settings.temperature !== Number(cached.temperature)
                 || settings.n_results !== Number(cached.n_results)
+                || ('vocal_mode' in settings && settings.vocal_mode !== (cached.vocal_mode || 'mixed'))
                 || settings.enabled !== Boolean(cached.enabled);
         };
 

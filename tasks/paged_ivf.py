@@ -26,6 +26,9 @@ Main Features:
 * paged_ivf_item_count reads the item count out of the stored directory header
   alone (one substring of the first row), so the wizard's coverage bar costs no
   directory load.
+* Vocal filters restrict both nearest and farthest searches to cells with
+  eligible tracks. Nearest searches scan IVF_NPROBE cells at a time until k
+  matches are available.
 """
 
 from __future__ import annotations
@@ -832,6 +835,10 @@ class PagedIvfIndex:
     def __len__(self) -> int:
         return self._n_items
 
+    @property
+    def generation(self) -> str:
+        return self._generation
+
     def close(self) -> None:
         self._mmap = None
 
@@ -990,28 +997,41 @@ class PagedIvfIndex:
 
     def query(self, vector, k: int):
         q = np.nan_to_num(np.asarray(vector, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
-        order = self._rank_cells(q)
-        cache = self._cache()
-        probe = order[: max(1, self._nprobe)]
-        cells = self._read_cells(probe, cache)
+        from . import instrumental_manager as instrumental
+
+        selection = instrumental.current() if self._track_scoped else None
         allowed = self._availability_mask()
+        if selection is not None and selection.mode != instrumental.MIXED:
+            allowed = selection.mask(self._item_ids, allowed, self._generation)
+            probe = self._held_cells(np.argsort(self._cell_scores(q)), allowed)
+        else:
+            probe = self._rank_cells(q)
+        step = max(1, self._nprobe)
+        cache = self._cache()
         cand_ids: List[np.ndarray] = []
         cand_vecs: List[np.ndarray] = []
-        for cell_id in probe:
-            cell = cells.get(cell_id)
-            if cell is None:
-                continue
-            ids, vecs = cell
-            if ids.shape[0] == 0:
-                continue
-            if allowed is not None:
-                keep = allowed[ids]
-                if not keep.any():
+        found = 0
+        for start in range(0, len(probe), step):
+            chunk = probe[start:start + step]
+            cells = self._read_cells(chunk, cache)
+            for cell_id in chunk:
+                cell = cells.get(cell_id)
+                if cell is None:
                     continue
-                ids = ids[keep]
-                vecs = vecs[keep]
-            cand_ids.append(ids)
-            cand_vecs.append(vecs)
+                ids, vecs = cell
+                if ids.shape[0] == 0:
+                    continue
+                if allowed is not None:
+                    keep = allowed[ids]
+                    if not keep.any():
+                        continue
+                    ids = ids[keep]
+                    vecs = vecs[keep]
+                cand_ids.append(ids)
+                cand_vecs.append(vecs)
+                found += int(ids.shape[0])
+            if found >= k:
+                break
         if not cand_ids:
             return [], []
         cand_dist = self._distances_over_cells(q, cand_vecs)
@@ -1077,6 +1097,12 @@ class PagedIvfIndex:
             if 0 <= cell_id < self._num_cells
         ]
 
+    def _held_cells(self, order: np.ndarray, allowed: np.ndarray) -> List[int]:
+        held = np.zeros(self._num_cells, dtype=bool)
+        held[self._id2cell[allowed]] = True
+        order = np.asarray(order)
+        return [int(c) for c in order[held[order]]]
+
     def _max_distance_cell_ids(self, q: np.ndarray, k: int) -> List[int]:
         if k <= 0 or k >= self._num_cells:
             return [int(c) for c in np.unique(self._id2cell)]
@@ -1116,10 +1142,20 @@ class PagedIvfIndex:
             return None, None
         q = np.asarray(anchor, dtype=np.float32).reshape(-1)
         k = config.IVF_MAX_DISTANCE_NPROBE if nprobe is None else int(nprobe)
-        cell_ids = self._max_distance_cell_ids(q, k)
         state = {"max_d": float("-inf"), "far_id": None}
         qp = self._prep_query(q)
         allowed = self._availability_mask()
+        from . import instrumental_manager as instrumental
+
+        selection = instrumental.current() if self._track_scoped else None
+        if selection is not None and selection.mode != instrumental.MIXED:
+            allowed = selection.mask(self._item_ids, allowed, self._generation).copy()
+            allowed[int(int_id)] = False
+            cell_ids = self._held_cells(np.argsort(-self._cell_scores(q)), allowed)
+            if 0 < k < len(cell_ids):
+                cell_ids = cell_ids[:k]
+        else:
+            cell_ids = self._max_distance_cell_ids(q, k)
 
         def _consume(ids: np.ndarray, vecs: np.ndarray) -> None:
             if vecs.shape[0] == 0:

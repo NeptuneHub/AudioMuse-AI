@@ -554,6 +554,32 @@ def test_nearest_multi_does_not_starve_when_the_nearest_candidates_are_unavailab
     assert set(got) == set(avail_ids)
 
 
+@pytest.mark.parametrize("multi", [False, True])
+@pytest.mark.parametrize("mode, verdict", [("vocals_only", 2), ("instrumental_only", 1)])
+def test_vocal_filter_applies_before_cell_probing_and_ranking(monkeypatch, multi, mode, verdict):
+    from tasks import instrumental_manager as vocals
+
+    ids = ["elsewhere", "seed", *map(str, range(100)), "match"]
+    vectors = np.zeros((len(ids), 8), dtype=np.float32)
+    vectors[2:, 0] = 0.1
+    vectors[-1, 0] = 0.3
+    index = _install_minimal_index(monkeypatch, [(vectors[:2], ids[:2]), (vectors[2:], ids[2:])])
+    index["centroids"][1, 0] = 0.1
+    monkeypatch.setattr(config, "IVF_NPROBE", 1)
+    monkeypatch.setattr(config, "CLAP_ENABLED", True)
+    monkeypatch.setattr(config, "LYRICS_ENABLED", True)
+    monkeypatch.setattr(hji, "_server_ids", lambda *_: frozenset(ids[1:]))
+    kinds = np.zeros(len(ids), dtype=np.int8)
+    kinds[[0, 1, -1]] = verdict
+    monkeypatch.setattr(vocals, "_map", vocals._VocalMap(ids, {i: p for p, i in enumerate(ids)}, kinds))
+    monkeypatch.setattr("tasks.hyperbolic_manager.fetch_poincare_rows", lambda _: {"match": (vectors[-1], 0.3)})
+    with vocals.use_mode(mode):
+        if multi:
+            assert hji.hyperbolic_nearest_multi(vectors[:1], 1, exclude={"seed"}) == ["match"]
+        else:
+            assert [i for i, _ in hji.hyperbolic_nearest(vectors[0], 1, exclude={"seed"})] == ["match"]
+
+
 def test_nearest_multi_still_honours_exclude_after_the_availability_filter(monkeypatch):
     rng = np.random.default_rng(31)
     dim = 8

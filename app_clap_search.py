@@ -370,6 +370,7 @@ def clap_search_by_song_api():
         description: CLAP cache not loaded yet (run analysis first).
     """
     from config import CLAP_ENABLED, CLAP_SEARCH_DEFAULT_LIMIT
+    from tasks import instrumental_manager as instrumental
     from tasks.clap_text_search import (
         ClapIndexUnavailable,
         SongSeedNotFound,
@@ -415,6 +416,9 @@ def clap_search_by_song_api():
         attach_song_features(results)
         results = app_server_context.scope_results(results, parsed['limit'], id_key='item_id')
         if not results:
+            # The seed exists (no SongSeedNotFound); Only/Exclude left no match.
+            if instrumental.current().mode != instrumental.MIXED:
+                return jsonify({'results': [], 'count': 0})
             return json_error(ERR_NOT_FOUND, 'No similar songs found for this song.', results=[])
         return jsonify({'results': results, 'count': len(results)})
 
