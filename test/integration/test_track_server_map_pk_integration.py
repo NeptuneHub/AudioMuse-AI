@@ -269,7 +269,9 @@ def test_legacy_search_and_save_stay_mixed_without_map(vocal_client, monkeypatch
             'server': 'nd', 'playlist_name': 'Legacy', 'track_ids': response.json, **mode,
         })
         assert saved.status_code == 201
-        assert saved.json['mapped'] == 3 and saved.json['skipped'] == 0 and 'filtered' not in saved.json
+        assert saved.json['mapped'] == 3
+        assert saved.json['skipped'] == 0
+        assert 'filtered' not in saved.json
         assert provider.return_value.create_instant_playlist.call_args.args[:2] == (
             'Legacy', ['nav', 'collision', 'no-tags'],
         )
