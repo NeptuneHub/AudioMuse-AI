@@ -1481,8 +1481,9 @@ reloading a page starts again at the default chosen in the setup wizard
 there too. The scheduled Sonic Fingerprint uses that default; Album of the Week,
 like Album Creation, stays Mixed, and a radio uses its own saved mode.
 
-Mixed sends no `vocal_mode` at all, so every API answers exactly as it did
-before the filter existed. `vocal_mode` is optional for API clients, as a query
+Mixed sends no `vocal_mode` at all, so every search API answers exactly as it
+did before the filter existed; the radio list and radio saves add each radio's
+own `vocal_mode`, which is `mixed` for radios created before. `vocal_mode` is optional for API clients, as a query
 parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
 values returns one eligible flag per track for that mode. With Only or Exclude,
 a seed that exists but has no matching neighbour returns an empty list rather

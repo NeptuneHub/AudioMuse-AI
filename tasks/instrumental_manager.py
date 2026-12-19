@@ -20,7 +20,8 @@ Main Features:
   transaction, only when CLAP and lyrics analysis are enabled, and stores it
   next to the index in Postgres; every load of the audio index loads it too,
   so the two never drift apart: a digest of the song order must match the
-  loaded index. A failed map build keeps the new index and drops the old map.
+  loaded index. A failed map build keeps the new index and drops the old map;
+  a map that cannot be read or built never takes the audio index down with it.
 * Only and Exclude read the loaded map and are refused, with the reason, while
   there is none; Mixed never reads it.
 * default_mode is INSTRUMENTAL_FILTER_DEFAULT, or Mixed while CLAP or lyrics
@@ -31,6 +32,7 @@ import hashlib
 import logging
 import re
 from contextlib import contextmanager
+from itertools import islice
 from contextvars import ContextVar
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -200,7 +202,13 @@ def _judge_library(db_conn, item_ids):
 
 
 def _order_digest(item_ids):
-    return hashlib.sha256('\n'.join(map(str, item_ids)).encode('utf-8')).digest()
+    digest = hashlib.sha256()
+    ids = iter(item_ids)
+    separator = ''
+    while chunk := list(islice(ids, 8192)):
+        digest.update((separator + '\n'.join(map(str, chunk))).encode('utf-8'))
+        separator = '\n'
+    return digest.digest()
 
 
 def _delete_map(cur):
@@ -240,7 +248,11 @@ def store_map(db_conn, item_ids):
             cur.execute("RELEASE SAVEPOINT instrumental_map")
         except Exception as exc:
             cur.execute("ROLLBACK TO SAVEPOINT instrumental_map")
-            _delete_map(cur)
+            try:
+                _delete_map(cur)
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT instrumental_map")
+                logger.exception("Could not delete the old instrumental map; its song order digest keeps it off.")
             error_manager.record(
                 error_manager.classify(exc, ERR_INSTRUMENTAL_FILTER_UNAVAILABLE),
                 f"Instrumental map build failed, the filter stays off until the next index build: {exc}",
@@ -263,43 +275,62 @@ class _VocalMap:
         return self._kinds == _KIND[mode]
 
 
-def load_map(db_conn, id_map, reverse_id_map, *, generation=None):
-    global _map
+def _read_blob(db_conn):
     from .index_build_helpers import load_segmented_blob
     from .paged_ivf import IVF_DIR_TABLE
 
-    loaded = None
-    missing = missing_inputs()
-    if missing:
-        logger.info("Instrumental filter off: %s analysis is disabled.", ' and '.join(missing))
-    else:
+    guarded = getattr(db_conn, 'autocommit', False) is False
+    if not guarded:
+        return load_segmented_blob(db_conn, IVF_DIR_TABLE, _map_name())
+    with db_conn.cursor() as cur:
+        cur.execute("SAVEPOINT instrumental_map_read")
         try:
             blob = load_segmented_blob(db_conn, IVF_DIR_TABLE, _map_name())
         except Exception:
-            blob = None
-            logger.exception("Could not read the instrumental map; the instrumental filter stays off.")
-        kinds, digest = blob, None
-        if blob and bytes(blob[:len(_MAP_HEADER)]) == _MAP_HEADER:
-            start = len(_MAP_HEADER) + _DIGEST_SIZE
-            digest, kinds = bytes(blob[len(_MAP_HEADER):start]), blob[start:]
-        if not blob:
-            logger.warning("No instrumental map next to the audio index; the next analysis builds it.")
-        elif len(kinds) != len(id_map):
-            logger.error(
-                "The instrumental map covers %d songs but the audio index %d; it stays off until the next index build.",
-                len(kinds), len(id_map),
-            )
-        elif digest is not None and digest != _order_digest(id_map[i] for i in range(len(id_map))):
-            logger.error(
-                "The instrumental map belongs to another build of the audio index; "
-                "it stays off until the index and its map are loaded together again."
-            )
-        else:
-            loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(kinds, dtype=np.int8), generation)
-            logger.info(
-                "Instrumental map loaded: %d instrumental songs of %d.", len(loaded.instrumentals), len(kinds),
-            )
-    _map = loaded
+            cur.execute("ROLLBACK TO SAVEPOINT instrumental_map_read")
+            raise
+        cur.execute("RELEASE SAVEPOINT instrumental_map_read")
+    return blob
+
+
+def _read_map(db_conn, id_map, reverse_id_map, generation):
+    blob = _read_blob(db_conn)
+    if not blob:
+        logger.warning("No instrumental map next to the audio index; the next analysis builds it.")
+        return None
+    kinds, digest = blob, None
+    if bytes(blob[:len(_MAP_HEADER)]) == _MAP_HEADER:
+        start = len(_MAP_HEADER) + _DIGEST_SIZE
+        digest, kinds = bytes(blob[len(_MAP_HEADER):start]), blob[start:]
+    if len(kinds) != len(id_map):
+        logger.error(
+            "The instrumental map covers %d songs but the audio index %d; it stays off until the next index build.",
+            len(kinds), len(id_map),
+        )
+        return None
+    if digest is not None and digest != _order_digest(id_map[i] for i in range(len(id_map))):
+        logger.error(
+            "The instrumental map belongs to another build of the audio index; "
+            "it stays off until the index and its map are loaded together again."
+        )
+        return None
+    loaded = _VocalMap(id_map, reverse_id_map, np.frombuffer(kinds, dtype=np.int8), generation)
+    logger.info("Instrumental map loaded: %d instrumental songs of %d.", len(loaded.instrumentals), len(kinds))
+    return loaded
+
+
+def load_map(db_conn, id_map, reverse_id_map, *, generation=None):
+    global _map
+    missing = missing_inputs()
+    if missing:
+        logger.info("Instrumental filter off: %s analysis is disabled.", ' and '.join(missing))
+        _map = None
+        return
+    try:
+        _map = _read_map(db_conn, id_map, reverse_id_map, generation)
+    except Exception:
+        _map = None
+        logger.exception("Could not load the instrumental map; the instrumental filter stays off and Mixed search is unaffected.")
 
 
 def drop_map():

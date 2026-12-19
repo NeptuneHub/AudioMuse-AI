@@ -19,7 +19,10 @@ Main Features:
   missing seed stays 404 and filter drops are counted apart.
 * Each radio keeps its own mode; anchors store none. Without the map the
   filtered radios keep their playlists and say why; Mixed ones still run.
-* A map saved for another index order is refused.
+* A map saved for another index order is refused; a map that cannot be read,
+  built or cleaned up never costs the audio index, and the order digest is
+  hashed in chunks with the stored format unchanged.
+* An all-Mixed radio run keeps the summary it always had.
 * With CLAP or lyrics off: no switch, only Mixed accepted, radios run Mixed
   and the summary names them.
 * The wizard's default mode starts every switch; invalid or switched off is Mixed.
@@ -27,6 +30,7 @@ Main Features:
   and ignore vocal_mode: always Mixed.
 """
 
+from contextlib import nullcontext
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -614,6 +618,84 @@ def test_failed_map_build_keeps_the_index_and_drops_the_old_map(failure, code):
         'SAVEPOINT instrumental_map', 'ROLLBACK TO SAVEPOINT instrumental_map', vocals._DELETE_MAP,
     ]
     assert record.call_args.args[0] == code
+
+
+def test_a_failed_cleanup_after_a_failed_map_build_still_keeps_the_audio_build():
+    conn, plain, named = library_conn([])
+    named.execute.side_effect = RuntimeError('evidence row malformed')
+
+    def run(sql, *params):
+        if sql == vocals._DELETE_MAP:
+            raise RuntimeError('lock timeout')
+
+    plain.execute.side_effect = run
+    with patch('error.error_manager.record') as record:
+        vocals.store_map(conn, ['edition'])
+    assert [call.args[0] for call in plain.execute.call_args_list] == [
+        'SAVEPOINT instrumental_map', 'ROLLBACK TO SAVEPOINT instrumental_map', vocals._DELETE_MAP,
+        'ROLLBACK TO SAVEPOINT instrumental_map',
+    ]
+    record.assert_called_once()
+
+
+@pytest.mark.parametrize('failure', ['read', 'build'])
+def test_an_unreadable_map_never_breaks_the_index_load_and_drops_the_old_map(monkeypatch, failure):
+    from tasks import ivf_manager
+
+    ids = ['edition', 'sung']
+    blob = vocals._MAP_HEADER + vocals._order_digest(ids) + bytes([vocals._SILENT, vocals._SUNG])
+    conn = MagicMock()
+    conn.autocommit = False
+    cursor = conn.cursor.return_value.__enter__.return_value
+    index = Mock(generation='g2')
+    monkeypatch.setattr(vocals, '_map', vocals._VocalMap({0: 'old'}, {'old': 0}, np.array([vocals._SILENT], dtype=np.int8)))
+    for name in ('ivf_index', 'id_map', 'reverse_id_map'):
+        monkeypatch.setattr(ivf_manager, name, None)
+    read = patch('tasks.index_build_helpers.load_segmented_blob', return_value=blob)
+    if failure == 'read':
+        read = patch('tasks.index_build_helpers.load_segmented_blob', side_effect=RuntimeError('statement timeout'))
+    built = patch.object(vocals, '_VocalMap', side_effect=MemoryError('no room')) if failure == 'build' else nullcontext()
+    with read, built, patch('database.get_db', return_value=conn), patch(
+        'tasks.paged_ivf.load_paged_ivf_index', return_value=(index, dict(enumerate(ids)), {i: p for p, i in enumerate(ids)})
+    ):
+        ivf_manager.load_ivf_index_for_querying(force_reload=True)
+    assert ivf_manager.ivf_index is index and vocals._map is None
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    assert statements[0] == 'SAVEPOINT instrumental_map_read'
+    assert statements[1] == ('ROLLBACK TO SAVEPOINT instrumental_map_read' if failure == 'read' else 'RELEASE SAVEPOINT instrumental_map_read')
+    assert vocals.playlist_ids(ids) == ids
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True):
+        assert vocals.unavailable_reason() == 'Run an analysis to build the instrumental map.'
+
+
+def test_the_song_order_digest_is_read_in_chunks_but_stays_the_stored_format():
+    import hashlib
+
+    ids = [f'fp_{n:040d}' for n in range(20000)]
+    expected = hashlib.sha256('\n'.join(ids).encode('utf-8')).digest()
+    assert vocals._order_digest(ids) == vocals._order_digest(iter(ids)) == expected
+    assert vocals._order_digest([]) == hashlib.sha256(b'').digest()
+
+
+def test_an_all_mixed_radio_run_keeps_the_summary_it_always_had():
+    from tasks import radio_manager
+
+    radios = [{'name': name, 'anchor_id': anchor, 'temperature': 0, 'n_results': 10, 'enabled': True,
+               'vocal_mode': vocals.MIXED} for name, anchor in (('Calm', 4), ('Night', 5))]
+
+    def generate(add_items, **kwargs):
+        return {'results': [{'item_id': 'a'}] if add_items[0]['id'] == 4 else []}
+
+    with patch('tasks.ivf_manager.ensure_ivf_index_loaded', return_value=True), patch(
+        'database.get_alchemy_radios', return_value=radios
+    ), patch('tasks.mediaserver.registry.servers_for_scope', return_value=[None]), patch.object(
+        radio_manager, 'song_alchemy', side_effect=generate
+    ), patch.object(vocals, '_classify', side_effect=AssertionError('Mixed reads no map')), patch.object(
+        radio_manager, 'create_or_replace_playlist'
+    ):
+        summary = radio_manager.run_radio_playlists()
+    assert summary == {'message': 'Created 1 server radio playlist(s).', 'radios_enabled': 2, 'servers_enabled': 1,
+                       'playlists_created': 1, 'failed': ['Night']}
 
 
 def test_a_map_from_another_build_of_the_index_is_refused_and_mixed_still_works(monkeypatch):

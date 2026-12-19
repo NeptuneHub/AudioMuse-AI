@@ -808,6 +808,7 @@
                     return;
                 }
                 const run = ++similarRun;
+                currentTrackIds = [];
                 const seed = selectedSong;
                 const mode = document.getElementById('hyper-mode').value;
                 const limit = Number.parseInt(document.getElementById('hyper-limit').value, 10) || {{ hyperbolic_limit_default }};

@@ -681,7 +681,6 @@
         let alchemyRun = 0;
         const wrapper = document.getElementById('results-table-wrapper');
         function clearAlchemyResults() {
-            alchemyRun++;
             alchemyHasRun = false;
             AudioMusePlayer.hide(wrapper);
             wrapper.replaceChildren();
@@ -697,6 +696,7 @@
         const form = document.getElementById('alchemy-form');
         form.addEventListener('submit', async (e) => {
             e.preventDefault();
+            let run = 0;
             try {
                 const rows = [...document.querySelectorAll('.alchemy-card')];
                 const items = rows.map(r => ({ 
@@ -717,14 +717,14 @@
 
                 const payload = { items: valid, n, temperature };
                 payload.subtract_distance = parseFloat(subtractSlider.value);
-                clearAlchemyResults();
-                const run = alchemyRun;
+                run = ++alchemyRun;
 
                 const resp = await fetch("{{ url_for('alchemy_bp.alchemy_api') }}", { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
                 const data = await readJsonBody(resp);
                 if (run !== alchemyRun) return;
 
                 if (!resp.ok || data === null || data.error) { showMessageBox('API Error', apiErrorText(data, `Server returned an error (HTTP ${resp.status})`), true); return }
+                clearAlchemyResults();
 
                 if (Array.isArray(data.ignored_anchors) && data.ignored_anchors.length > 0) {
                     showMessageBox('Anchor ignored', data.ignored_anchors.map(a => `'${a.name}' was ignored: ${a.problem}. Run the alchemy again and re-save it.`).join(' '), true);
@@ -1100,6 +1100,7 @@
                 }
                 document.getElementById('results').classList.remove('hidden');
             } catch (err) {
+                if (run && run !== alchemyRun) return;
                 console.error('Alchemy request failed', err);
                 showMessageBox('Request Failed', 'Failed to run Alchemy. See console for details.', true);
             }

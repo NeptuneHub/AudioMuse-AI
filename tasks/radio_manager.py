@@ -188,8 +188,6 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         )
     if shortfalls:
         summary['message'] += " Fewer tracks qualified for " + ", ".join(shortfalls) + "."
-    if failed:
-        summary['message'] += " Skipped " + ", ".join(failed) + "."
     if blocked:
         summary['message'] += f" Filtered radios keep their playlists until the filter is back: {blocked}"
     logger.info(f"Radio playlist run finished: {summary}")

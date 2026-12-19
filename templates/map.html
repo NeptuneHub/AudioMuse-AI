@@ -290,6 +290,8 @@ function applyPlotlyTheme() {
 let mapRun = 0;
 async function loadAndPlot(n_or_pct) {
     const run = ++mapRun;
+    window._plotSelection = [];
+    renderSelectionPanel();
     document.getElementById('map-status').textContent = 'Loading...';
     try {
         const pct = String(n_or_pct || '25');

@@ -656,8 +656,19 @@ function updateSmartFadeAvailability() {
     }
 }
 
+function updateInstrumentalDefaultAvailability() {
+    var select = document.getElementById('INSTRUMENTAL_FILTER_DEFAULT');
+    if (!select) {
+        return;
+    }
+    var clap = modelSwitchFor('CLAP_ENABLED');
+    var lyrics = modelSwitchFor('LYRICS_ENABLED');
+    select.disabled = !(clap && clap.checked && lyrics && lyrics.checked);
+}
+
 function updateModelSwitchDependencies() {
     updateSmartFadeAvailability();
+    updateInstrumentalDefaultAvailability();
     var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
     var advanced = modelSwitchFor('SMART_FADE_ADVANCED');
     if (neural && advanced) {
