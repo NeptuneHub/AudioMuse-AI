@@ -62,6 +62,25 @@ def app():
     return app
 
 
+class _RecordingHasher:
+    STORED = '$argon2id$stored-hash'
+    DECOY = '$argon2id$decoy-hash'
+
+    def __init__(self):
+        self.hashed = []
+        self.verified = []
+
+    def hash(self, password):
+        self.hashed.append(password)
+        return self.DECOY
+
+    def verify(self, stored, password):
+        import argon2
+
+        self.verified.append(stored)
+        raise argon2.exceptions.VerifyMismatchError()
+
+
 def _fake_db(fetchone=None):
     cur = MagicMock()
     cur.__enter__ = lambda self: self
@@ -954,14 +973,36 @@ class TestSsoAccountsUnit:
         monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('an unusable username must not reach the database'))
         assert app_auth.sso_login_user(username, 'oidc:m', False) == (None, None, app_auth.SSO_INVALID_USERNAME)
 
-    def test_password_login_refuses_an_sso_row_without_reaching_argon2(self, monkeypatch):
-        db, cur = _fake_db(fetchone=(app_auth.sso_password_marker('https://idp/', 's'), 'admin'))
+    def test_password_login_refuses_an_sso_row_and_never_verifies_the_marker(self, monkeypatch):
+        marker = app_auth.sso_password_marker('https://idp/', 's')
+        db, cur = _fake_db(fetchone=(marker, 'admin'))
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
-        monkeypatch.setattr(
-            app_auth, '_get_password_hasher',
-            lambda: pytest.fail('an SSO marker is not an argon2 hash and must never be verified'),
-        )
+        hasher = _RecordingHasher()
+        monkeypatch.setattr(app_auth, '_get_password_hasher', lambda: hasher)
+        monkeypatch.setattr(app_auth, '_decoy_hashes', [])
+        assert app_auth.verify_additional_user('alice', marker) is None
         assert app_auth.verify_additional_user('alice', 'oidc:anything') is None
+        assert marker not in hasher.verified, 'an SSO marker is not an argon2 hash and must never be verified'
+
+    @pytest.mark.parametrize('account', ['unknown', 'sso', 'local'])
+    def test_every_refused_login_costs_exactly_one_password_check(self, monkeypatch, account):
+        rows = {
+            'unknown': None,
+            'sso': (app_auth.sso_password_marker('https://idp/', 's'), 'admin'),
+            'local': (_RecordingHasher.STORED, 'user'),
+        }
+        db, cur = _fake_db(fetchone=rows[account])
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        hasher = _RecordingHasher()
+        monkeypatch.setattr(app_auth, '_get_password_hasher', lambda: hasher)
+        monkeypatch.setattr(app_auth, '_decoy_hashes', [])
+        assert app_auth.verify_additional_user('someone', 'wrong-pw') is None
+        assert app_auth.verify_additional_user('someone', 'wrong-pw') is None
+        expected = _RecordingHasher.STORED if account == 'local' else _RecordingHasher.DECOY
+        assert hasher.verified == [expected, expected], (
+            'an unknown or SSO username must cost the same argon2 work as a wrong password'
+        )
+        assert len(hasher.hashed) == (0 if account == 'local' else 1), 'the decoy is hashed once and reused'
 
     def test_confirmation_tells_an_sso_session_it_has_no_password(self, app, monkeypatch):
         monkeypatch.setattr(
@@ -1034,3 +1075,54 @@ class TestSsoAccountsUnit:
         sql, params = cur.execute.call_args[0]
         assert 'password_hash LIKE %s AS sso' in sql
         assert params == ('oidc:%',)
+
+
+class TestLogAndUrlHygiene:
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://idp.example.test/a\nb',
+            'https://idp.example.test/a\rb',
+            'https://idp.example.test/a\tb',
+            'https://idp.example.test/a b',
+            'https://idp.example.test/' + chr(0x202E) + 'x',
+            'https://idp.example.test/' + chr(0x200B),
+            'https://idp.example.test/' + chr(0x2028) + 'x',
+        ],
+        ids=['newline', 'carriage-return', 'tab', 'space', 'rtl-override', 'zero-width', 'line-separator'],
+    )
+    def test_a_url_with_whitespace_or_control_characters_is_refused(self, url):
+        assert app_auth.http_url_problem(url, 'issuer URL') == 'The issuer URL must be a full http:// or https:// URL.'
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'https://idp.example.test/application/o/audiomuse/',
+            'http://192.168.1.20:9000/realms/home',
+            'https://idp.example.test/a%20b?x=1#frag',
+            'https://xn--bcher-kva.example/',
+        ],
+    )
+    def test_ordinary_urls_are_still_accepted(self, url):
+        assert app_auth.http_url_problem(url, 'issuer URL') is None
+
+    def test_a_forged_path_cannot_add_a_log_line_before_setup(self, app, monkeypatch, caplog):
+        monkeypatch.setattr(app_auth, 'setup_status', lambda: (True, None))
+        with caplog.at_level('WARNING'):
+            with app.test_request_context('/api/x%0A[INFO]-forged%0D'):
+                assert '\n' in app_auth.request.path
+                app_auth.auth_setup_barrier()
+        messages = [record.getMessage() for record in caplog.records if 'setup is still required' in record.getMessage()]
+        assert messages and all('\n' not in m and '\r' not in m for m in messages)
+
+    def test_a_forged_path_cannot_add_a_log_line_for_a_normal_user(self, app, monkeypatch, caplog):
+        import config
+
+        monkeypatch.setattr(config, 'AUTH_ENABLED', True)
+        with caplog.at_level('WARNING'):
+            with app.test_request_context('/api/setup/x%0A[INFO]-forged'):
+                assert '\n' in app_auth.request.path
+                g.auth_role, g.auth_user = 'user', 'bob'
+                app_auth.check_admin_needed()
+        messages = [record.getMessage() for record in caplog.records if 'denied access' in record.getMessage()]
+        assert messages and all('\n' not in m for m in messages)

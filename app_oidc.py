@@ -127,7 +127,7 @@ def discover(issuer_url, refresh=False):
     unusable = 'The provider did not answer a usable discovery document at this issuer URL.'
     document = _json_object(
         requests.get(url, headers={'Accept': 'application/json'}, timeout=_HTTP_TIMEOUT),
-        f'The discovery document {url}',
+        f'The discovery document {url!r}',
         unusable,
     )
     if _normalized_issuer(document.get('issuer')) != key:
@@ -553,7 +553,7 @@ def setup_oidc_test_api():
         logger.exception('Single sign-on provider test failed')
         return json_error(ERR_CONFIG_INVALID, exc.user_message, http_status=400)
     except requests.RequestException:
-        logger.exception('Single sign-on provider test could not reach %s', issuer)
+        logger.exception('Single sign-on provider test could not reach %r', issuer)
         return json_error(
             ERR_CONFIG_INVALID,
             'Could not reach the provider at this issuer URL. The server log has the reason.',

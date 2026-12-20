@@ -40,7 +40,9 @@ A new username, whether it is created on the Users page, by the Setup Wizard or 
 - it contains an invisible or control character, such as a line break, a tab, a zero-width space or a right-to-left override, because such a name can be made to look like another one;
 - it differs from an existing account only by capital letters or by full-width letters, for example `Admin` or `ADMIN` next to `admin`.
 
-Accented and non-Latin letters are allowed. Existing accounts are not changed by these rules and keep signing in.
+Accented and non-Latin letters are allowed. Existing accounts are not changed by these rules and keep signing in. Letters of different alphabets that only look alike, such as the Cyrillic letter a in place of the Latin `a`, are not compared, so check new names on the Users page if you let people choose their own username at your provider.
+
+A failed password login gives the same answer, after the same amount of work, whether the username does not exist, belongs to a single sign-on account, or has a different password, so the login page cannot be used to find out which usernames exist.
 
 # Single sign-on (OIDC)
 

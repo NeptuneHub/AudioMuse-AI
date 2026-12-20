@@ -262,7 +262,22 @@ class TestCallbackUrlAndProviderTest:
         assert 'Could not reach the provider' in body['error']
         assert 'token=abc' not in str(body)
 
-    @pytest.mark.parametrize('issuer', ['', 'not-a-url', 'https://[incomplete', 'https://idp:port/'])
+    def test_an_unreachable_provider_is_logged_quoted(self, monkeypatch, caplog):
+        def discover(issuer, refresh=False):
+            raise requests.ConnectionError('refused')
+
+        monkeypatch.setattr(app_oidc, 'discover', discover)
+        with caplog.at_level('ERROR', logger='app_oidc'):
+            self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
+        assert any("could not reach 'https://idp.example.test/'" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize(
+        'issuer',
+        [
+            '', 'not-a-url', 'https://[incomplete', 'https://idp:port/',
+            'https://idp.example.test/x\n[INFO]-forged', 'https://idp.example.test/' + chr(0x202E) + 'x',
+        ],
+    )
     def test_a_missing_or_malformed_issuer_is_refused_without_a_request(self, monkeypatch, issuer):
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', '')
         monkeypatch.setattr(app_oidc, 'discover', lambda *a, **k: pytest.fail('no request expected'))

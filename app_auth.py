@@ -166,7 +166,15 @@ def oidc_auto_callback_url():
 def http_url_problem(url, what):
     try:
         parts = urlsplit(url)
-        valid = parts.scheme in ('http', 'https') and bool(parts.hostname) and (parts.port or 0) >= 0
+        valid = (
+            parts.scheme in ('http', 'https')
+            and bool(parts.hostname)
+            and (parts.port or 0) >= 0
+            and not any(
+                character.isspace() or unicodedata.category(character) in _INVISIBLE_CATEGORIES
+                for character in url
+            )
+        )
     except ValueError:
         valid = False
     return None if valid else f'The {what} must be a full http:// or https:// URL.'
@@ -485,6 +493,15 @@ def update_additional_user_password(user_id, new_password):
     return True, None
 
 
+_decoy_hashes = []
+
+
+def _decoy_password_hash(hasher):
+    if not _decoy_hashes:
+        _decoy_hashes.append(hasher.hash(secrets.token_urlsafe(32)))
+    return _decoy_hashes[0]
+
+
 def verify_additional_user(username, password):
     """Verify credentials. Returns the role on success, otherwise None."""
     if not isinstance(username, str) or not isinstance(password, str):
@@ -496,19 +513,19 @@ def verify_additional_user(username, password):
             (username,),
         )
         row = cur.fetchone()
-    if not row:
-        return None
-    stored, role = row[0], row[1]
-    if not isinstance(stored, str) or not stored or _is_sso_hash(stored):
-        return None
+    stored, role = (row[0], row[1]) if row else (None, None)
     try:
         import argon2
     except ImportError:
         logger.exception("argon2 is not installed")
         return None
-
+    usable = isinstance(stored, str) and bool(stored) and not _is_sso_hash(stored)
     try:
-        _get_password_hasher().verify(stored, password)
+        hasher = _get_password_hasher()
+        if not usable:
+            hasher.verify(_decoy_password_hash(hasher), password)
+            return None
+        hasher.verify(stored, password)
     except (argon2.exceptions.VerifyMismatchError, argon2.exceptions.VerificationError):
         return None
     except Exception:
@@ -987,7 +1004,7 @@ def check_admin_needed():
     if role == 'admin':
         return None
     current_app.logger.warning(
-        "Non-admin user denied access to admin path %s",
+        "Non-admin user denied access to admin path %r",
         request.path,
     )
     if request.path.startswith('/api/'):
@@ -1026,7 +1043,7 @@ def auth_setup_barrier():
             return
         if request.path.startswith('/api/'):
             current_app.logger.warning(
-                "API access blocked because setup is still required: %s",
+                "API access blocked because setup is still required: %r",
                 request.path,
             )
             return json_error(ERR_FORBIDDEN, "Setup required")

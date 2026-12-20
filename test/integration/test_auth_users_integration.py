@@ -27,6 +27,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 
 import pytest
 
@@ -401,3 +402,27 @@ class TestUsernameCaseTwinsRealDb:
             thread.join()
         assert sorted(ok for ok, _ in results.values()) == [False, True]
         assert len(_usernames(conn)) == 1
+
+
+@pytest.mark.integration
+class TestLoginTimingRealDb:
+    def test_unknown_and_sso_usernames_take_as_long_as_a_wrong_password(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('local-user', 'pw-local', 'user')
+        app_auth.sso_login_user('sso-user', app_auth.sso_password_marker('https://idp/', 'sub-t'), False)
+        app_auth.verify_additional_user('nobody', 'warm-up')
+
+        def median_seconds(username):
+            times = []
+            for _ in range(5):
+                start = time.perf_counter()
+                assert app_auth.verify_additional_user(username, 'wrong-password') is None
+                times.append(time.perf_counter() - start)
+            return sorted(times)[2]
+
+        wrong_password = median_seconds('local-user')
+        for username in ('nobody', 'sso-user'):
+            ratio = median_seconds(username) / wrong_password
+            assert 0.5 < ratio < 2.0, (
+                f'{username}: {ratio:.2f}x the time of a wrong password lets a caller tell which usernames exist'
+            )
