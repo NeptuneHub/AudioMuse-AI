@@ -65,7 +65,7 @@ The **mandatory** parameter that you need to change from the example are this:
 | `OIDC_BUTTON_LABEL`     | Text of the single sign-on button on the login page | `Sign in with SSO` |
 | `OIDC_REDIRECT_URI`     | Callback URL registered at the provider; blank builds it from the request (`/auth/oidc/callback`) | `""` |
 | `OIDC_CA_CERT`     | PEM certificate of an `https://` provider with a self-signed or private-CA certificate; when set, only this certificate is trusted for the provider, also on an IP address it does not name | `""` |
-| `OIDC_VERIFY_TLS`     | Check the provider's HTTPS certificate. `false` accepts any certificate: last resort only, see [AUTH](AUTH.md#provider-on-an-ip-address-or-with-a-self-signed-certificate) | `true` |
+| `OIDC_VERIFY_TLS`     | Check the provider's HTTPS certificate. `false` accepts any certificate: last resort only, see [AUTH](AUTH.md#login-with-single-sign-on-oidc) | `true` |
 
 
 These parameters can be left as-is:

@@ -134,7 +134,16 @@ Learn how to use AudioMuse-AI effectively, from basic features to advanced funct
 <details>
 <summary>How to reset the Admin password?</summary>
 
-> From AudioMuse-AI v1.0.0, the Admin password is stored encrypted in the database. The only way to reset it is by accessing the PostgreSQL database and deleting it. See the [AUTHENTICATION](./AUTH.md) docs for more details.
+> If another admin can still sign in, they delete and recreate the account in **Administration > Users**.
+>
+> If no admin can sign in, delete the admin accounts in PostgreSQL (replace password, host, port, user and database with yours; `sudo apt install -y postgresql-client` provides `psql`):
+>
+> ```
+> PGPASSWORD=audiomusepassword psql -h 192.168.3.213 -p 5432 -U audiomuse -d audiomusedb \
+>   -c "DELETE FROM app_config WHERE key IN ('AUDIOMUSE_USER','AUDIOMUSE_PASSWORD'); DELETE FROM audiomuse_users WHERE role = 'admin';"
+> ```
+>
+> Then restart the Flask and worker containers: the Setup Wizard asks for a new admin username and password.
 
 </details>
 
