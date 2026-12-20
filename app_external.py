@@ -173,7 +173,7 @@ def search_tracks_endpoint():
     """
     Provides autocomplete suggestions for tracks based on a unified search query
     or legacy title/artist parameters.
-    A query must be at least 3 characters long.
+    A single character is enough. An empty query returns an empty list.
     ---
     tags:
       - External
@@ -197,7 +197,7 @@ def search_tracks_endpoint():
       200:
         description: A list of matching tracks.
       400:
-        description: Query string too short.
+        description: Invalid server selection.
       500:
         description: Internal server error.
     """

@@ -80,11 +80,12 @@ class TestTheTextSearchBodyContract:
         assert response.status_code == 400
         assert not searched
 
-    def test_a_real_query_still_reaches_the_search(self, client, searched):
+    @pytest.mark.parametrize('query', ['a', '  love song  '])
+    def test_a_real_query_still_reaches_the_search(self, client, searched, query):
         with patch('app_server_context.resolve_request_server_id', return_value=None):
-            response = client.post('/api/lyrics/search/text', json={'query': '  love song  '})
+            response = client.post('/api/lyrics/search/text', json={'query': query})
 
         assert response.status_code == 200
-        assert searched and searched[0][0] == 'love song', (
+        assert searched and searched[0][0] == query.strip(), (
             'the guard must not change what a valid query means: it is still stripped'
         )

@@ -40,6 +40,7 @@ import time
 import urllib.parse
 
 import pytest
+from playwright.sync_api import expect
 
 from test.e2e.e2e_helpers import unique_name
 from test.e2e.golden import ASR_TOLERANCE, GOLDEN_DIR, RECORD_ENV, TOLERANCE, Golden, Resolver, differences
@@ -58,7 +59,7 @@ UI_PLAYLIST_STEM = 'ui-similarity'
 UI_PLAYLIST_PREFIX = 'e2e-' + UI_PLAYLIST_STEM
 PICK_TIMEOUT_MS = 20000
 ANSWER_TIMEOUT_MS = 300000
-RENDER_TIMEOUT_S = 15
+RENDER_TIMEOUT_MS = 15000
 ALBUM_OF_THE_WEEK_PLAYLIST = 'Album of the Week by AudioMuse-AI'
 CRON_TICK_TIMEOUT_S = 150
 CRON_PLAYLIST_TIMEOUT_S = 120
@@ -159,9 +160,7 @@ def _pairs(rows):
 
 def _shown(page, container, expected_count):
     rows = page.locator(f'{container} .result-item')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != expected_count and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(expected_count, timeout=RENDER_TIMEOUT_MS)
     shown = []
     for index in range(rows.count()):
         row = rows.nth(index)
@@ -325,9 +324,7 @@ def test_similar_artists(flow, lib, ui_golden, api_golden):
     answer = _submit(page, '#find-artists-btn', '/api/similar_artists', 'GET')
     names = [row.get('artist') or row.get('name') for row in answer]
     rows = page.locator('#results-table-wrapper tr.artist-row')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != len(names) and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(len(names), timeout=RENDER_TIMEOUT_MS)
     shown = [rows.nth(i).locator('td').first.inner_text().strip() for i in range(rows.count())]
     assert shown == names, (shown, names)
     assert artist not in shown
@@ -356,6 +353,7 @@ def test_hyperbolic_neighbours(flow, lib, ui_golden, api_golden):
     _clean(problems, '/hyperbolic')
 
 
+@pytest.mark.usefixtures('page_base_url' if os.environ.get(ATTACH_ENV, '').strip() else 'seeded_plays')
 def test_sonic_fingerprint(flow):
     page, problems = flow
     _open(page, '/sonic_fingerprint', '#fingerprint-form')
@@ -427,10 +425,8 @@ def _cron_row(api, task_type):
 def _save_schedules(page, saved):
     page.wait_for_function("!document.getElementById('save-btn').disabled", timeout=PICK_TIMEOUT_MS)
     before = len(saved)
-    page.click('#save-btn')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S * 2
-    while len(saved) == before and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    with page.expect_event('dialog', timeout=RENDER_TIMEOUT_MS * 2):
+        page.click('#save-btn')
     assert saved[before:] == ['Saved'], saved
 
 
@@ -510,7 +506,7 @@ def _schedule(page, prefix, cron_expr, enabled=True):
 
 
 def _overlap_warning(page, visible):
-    page.locator('#cron-overlap-warning').wait_for(state='visible' if visible else 'hidden', timeout=RENDER_TIMEOUT_S * 1000)
+    page.locator('#cron-overlap-warning').wait_for(state='visible' if visible else 'hidden', timeout=RENDER_TIMEOUT_MS)
 
 
 def _warns_about(page, *names):
@@ -583,9 +579,7 @@ def test_library_browser_and_its_search(flow, lib, ui_golden):
         _open(page, '/browse', '#browse-title')
     listing = first.value.json()
     rows = page.locator('#browse-tbody tr')
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != len(listing['results']) and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(len(listing['results']), timeout=RENDER_TIMEOUT_MS)
     titles = [rows.nth(i).locator('td').nth(1).inner_text().strip() for i in range(rows.count())]
     assert titles == [row.get('title') for row in listing['results']], titles[:5]
     ui_golden.check('library browser: first page of songs', titles)
@@ -597,9 +591,7 @@ def test_library_browser_and_its_search(flow, lib, ui_golden):
     ) as searched:
         page.fill('#browse-q', fragment)
     found = searched.value.json()['results']
-    deadline = time.monotonic() + RENDER_TIMEOUT_S
-    while rows.count() != len(found) and time.monotonic() < deadline:
-        page.wait_for_timeout(200)
+    expect(rows).to_have_count(len(found), timeout=RENDER_TIMEOUT_MS)
     filtered = [rows.nth(i).locator('td').nth(1).inner_text().strip() for i in range(rows.count())]
     assert filtered == [row.get('title') for row in found], filtered
     assert wanted.title in filtered, filtered

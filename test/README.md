@@ -9,6 +9,21 @@ This folder contains the whole test suite:
 
 The API endpoint tests below are for developer purposes to verify the functionality of the AudioMuse-AI API endpoints. They are not included in the production Docker container and should be run from a local development machine.
 
+## API compatibility
+
+On pull requests to `main`, CI generates the Flasgger OpenAPI document from
+both the target commit and the proposed merge. It runs [oasdiff](https://www.oasdiff.com/)
+against them. New optional inputs are allowed. Removing parameters, adding
+required inputs or narrowing accepted values fails the check. The rules in
+`oasdiff-levels.txt` also flag wider enums, types, numeric ranges and lengths.
+
+To run the same check from the repository root, activate the test virtual
+environment, put oasdiff v1.46.0 on PATH and run
+`bash test/check_api_compatibility.sh origin/main`. The argument can be any
+local Git ref. The comparison includes uncommitted changes in the working tree.
+Keep Flask request tests for legacy inputs because the comparison only sees
+constraints declared in the OpenAPI document.
+
 ## Prerequisites
 
 - Python 3.8+

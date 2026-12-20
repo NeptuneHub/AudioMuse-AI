@@ -197,6 +197,42 @@ def test_invalid_mode_is_not_treated_as_mixed(client, mode):
     assert client.post('/api/alchemy', json={'vocal_mode': mode}).status_code == 400
 
 
+def test_legacy_similarity_request_needs_only_the_seed(client):
+    def neighbors(seed, **options):
+        assert seed == 'seed'
+        assert vocals.current().mode == vocals.MIXED
+        return [{'item_id': 'neighbor'}]
+
+    with patch('app_server_context.resolve_request_server_id', return_value=None), patch(
+        'app_server_context.resolve_input_item_id', return_value='seed'
+    ), patch('app_ivf.find_nearest_neighbors_by_id', side_effect=neighbors), patch(
+        'app_ivf._serialize_neighbor_results', side_effect=lambda rows, n: rows
+    ):
+        response = client.get('/api/similar_tracks?item_id=p1')
+    assert response.status_code == 200
+    assert response.json == [{'item_id': 'neighbor'}]
+
+
+def test_legacy_alchemy_defaults_to_songs_and_mixed_results(client):
+    def generate(**kwargs):
+        assert vocals.current().mode == vocals.MIXED
+        assert kwargs['add_items'] == [{'type': 'song', 'id': 'a'}]
+        assert kwargs['subtract_items'] == [{'type': 'song', 'id': 'b'}]
+        return {'results': [{'item_id': 'neighbor'}]}
+
+    with patch('app_alchemy.song_alchemy', side_effect=generate), patch(
+        'app_alchemy.attach_song_features'
+    ), patch('app_server_context.resolve_input_item_ids', return_value={}), patch(
+        'app_server_context.translate_ids_for_request', return_value={'neighbor': 'p2'}
+    ):
+        response = client.post('/api/alchemy', json={
+            'items': [{'op': 'ADD', 'id': 'a'}, {'op': 'SUBTRACT', 'id': 'b'}],
+        })
+    assert response.status_code == 200
+    assert response.json['results'] == [{'item_id': 'p2'}]
+    assert 'vocal_mode' not in response.json
+
+
 def test_filtered_alchemy_uses_canonical_ids_and_keeps_query_points(client):
     def generate(**kwargs):
         assert vocals.current().mode == vocals.INSTRUMENTAL

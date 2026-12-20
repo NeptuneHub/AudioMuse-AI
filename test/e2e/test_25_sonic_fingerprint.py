@@ -25,16 +25,6 @@ from test.e2e.e2e_helpers import assert_no_fp_ids, create_playlist, unique_name
 
 pytestmark = pytest.mark.e2e
 
-SEED_KEYS = ('B01', 'B02', 'B03')
-
-
-@pytest.fixture(scope='module')
-def seeded_plays(stack, library, navidrome, analyzed_library):
-    for key in SEED_KEYS:
-        for _ in range(2):
-            navidrome.scrobble(library.pid(key), submission=True)
-    return [library.pid(k) for k in SEED_KEYS]
-
 
 def test_fingerprint_reflects_play_history(stack, api, library, seeded_plays, golden):
     results = api.json('POST', '/api/sonic_fingerprint/generate', json={'n': 8})
