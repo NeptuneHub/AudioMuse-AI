@@ -44,6 +44,7 @@ import hashlib
 import logging
 import os
 import secrets
+import ssl
 import unicodedata
 from urllib.parse import urlsplit
 
@@ -155,6 +156,10 @@ def _new_username_has_case_twin(cur, username):
 
 OIDC_START_PATH = '/auth/oidc/start'
 OIDC_CALLBACK_PATH = '/auth/oidc/callback'
+PROVIDER_CERTIFICATE_HINT = (
+    'The provider certificate (OIDC_CA_CERT) must be one or more PEM certificates, '
+    'each starting with -----BEGIN CERTIFICATE-----.'
+)
 _AUTH_OPEN_PATHS = ('/login', '/auth', '/logout', OIDC_START_PATH, OIDC_CALLBACK_PATH)
 
 
@@ -178,6 +183,29 @@ def http_url_problem(url, what):
     except ValueError:
         valid = False
     return None if valid else f'The {what} must be a full http:// or https:// URL.'
+
+
+def pinned_certificate_context(certificate):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_flags |= getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0)
+    context.load_verify_locations(cadata=certificate)
+    if not context.cert_store_stats().get('x509'):
+        raise ValueError('no certificate found')
+    return context
+
+
+def provider_certificate_problem(certificate):
+    if 'PRIVATE KEY' in certificate:
+        return (
+            'The provider certificate field holds a private key: paste only the certificate, '
+            'never its key.'
+        )
+    try:
+        pinned_certificate_context(certificate)
+    except (ssl.SSLError, ValueError, TypeError):
+        return PROVIDER_CERTIFICATE_HINT
+    return None
 
 
 def sso_password_marker(issuer, subject):

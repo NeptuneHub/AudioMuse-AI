@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import ssl
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -79,6 +80,7 @@ class FakeProvider:
         self.raw_id_token = None
         self.userinfo = {'sub': 'subject-1'}
         self.token_requests = []
+        self.tls_seen = []
         self.userinfo_calls = 0
         self.nonce = None
         self.challenge = None
@@ -103,6 +105,10 @@ class FakeProvider:
             return _Resp(200, self.userinfo)
         raise AssertionError('unexpected GET ' + url)
 
+    def request(self, method, url, settings, **kwargs):
+        self.tls_seen.append(settings)
+        return (self.get if method == 'GET' else self.post)(url, **kwargs)
+
     def post(self, url, data=None, auth=None, headers=None, timeout=None, **kwargs):
         assert url == self.document['token_endpoint']
         self.token_requests.append({'data': dict(data), 'auth': auth})
@@ -118,8 +124,7 @@ def provider(monkeypatch):
     fake = FakeProvider()
     app_oidc._discovery_cache.clear()
     app_oidc._jwks_clients.clear()
-    monkeypatch.setattr(app_oidc.requests, 'get', fake.get)
-    monkeypatch.setattr(app_oidc.requests, 'post', fake.post)
+    monkeypatch.setattr(app_oidc, '_provider_request', fake.request)
     monkeypatch.setattr(pyjwt.PyJWKClient, 'fetch_data', lambda self: fake.jwks)
     for name, value in {
         'AUTH_ENABLED': True,
@@ -133,6 +138,8 @@ def provider(monkeypatch):
         'OIDC_ADMIN_GROUP': 'audiomuse-admins',
         'OIDC_BUTTON_LABEL': 'Sign in with authentik',
         'OIDC_REDIRECT_URI': '',
+        'OIDC_VERIFY_TLS': True,
+        'OIDC_CA_CERT': '',
     }.items():
         monkeypatch.setattr(config, name, value)
     yield fake
@@ -222,6 +229,20 @@ class TestRoundTrip:
         assert token_request['auth'] == (CLIENT_ID, CLIENT_SECRET)
         assert token_request['data']['redirect_uri'] == query['redirect_uri']
         assert provider.userinfo_calls == 0
+
+    def test_every_provider_call_of_a_login_uses_the_saved_tls_settings(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', False)
+        monkeypatch.setattr(config, 'OIDC_CA_CERT', 'ignored while the check is off')
+        provider.claims.pop('preferred_username')
+        provider.userinfo['preferred_username'] = 'alice'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        assert _callback(client, query).status_code == 200
+        assert provider.tls_seen == [(False, '')] * 3, 'discovery, token and userinfo'
+        (jwks_client,) = app_oidc._jwks_clients.values()
+        assert jwks_client.ssl_context.verify_mode == ssl.CERT_NONE, (
+            'the JWKS download is a provider call too and must follow the same TLS rule'
+        )
 
     def test_the_session_belongs_to_the_stored_account_when_the_provider_renames_it(self, app, provider, logins):
         calls, outcome = logins

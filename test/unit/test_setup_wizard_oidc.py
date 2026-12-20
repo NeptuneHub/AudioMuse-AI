@@ -24,12 +24,17 @@ Main Features:
   the issuer, or a configuration error that is never a media-server code.
 """
 
+import datetime
 import os
 import re
 from unittest.mock import MagicMock
 
 import pytest
 import requests
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 import app_auth
 import app_helper
@@ -64,6 +69,8 @@ def saved(monkeypatch):
     monkeypatch.setattr(config, 'OIDC_CLIENT_ID', '')
     monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', 'stored-secret')
     monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', '')
+    monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', True)
+    monkeypatch.setattr(config, 'OIDC_CA_CERT', '')
     monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
     monkeypatch.setattr(config, 'MEDIASERVER_OBSOLETE_FIELDS_BY_TYPE', {'jellyfin': []})
     monkeypatch.setattr(config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
@@ -112,6 +119,11 @@ class TestSave:
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp:port/', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_REDIRECT_URI': 'ftp://x/cb'}, 'redirect URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_CA_CERT': 'not a certificate'}, 'OIDC_CA_CERT'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_VERIFY_TLS': 'false',
+          'OIDC_CA_CERT': '-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n'}, 'private key'),
     ])
     def test_an_incomplete_sso_setup_is_refused_before_anything_is_saved(self, saved, values, fragment):
         post, save = saved
@@ -140,6 +152,30 @@ class TestSave:
         assert stored['OIDC_ENABLED'] is True
         assert stored['OIDC_ADMIN_GROUP'] == 'audiomuse-admins'
         assert 'OIDC_CLIENT_SECRET' not in stored, 'a blank secret must keep the stored one'
+
+    def test_a_provider_certificate_and_the_check_switch_are_saved(self, saved):
+        post, save = saved
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'idp.homelab.test')])
+        now = datetime.datetime.now(datetime.timezone.utc)
+        cert = (
+            x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now).not_valid_after(now + datetime.timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        pem = cert.public_bytes(serialization.Encoding.PEM).decode('ascii')
+        status, body = post({
+            'OIDC_ENABLED': 'true',
+            'OIDC_ISSUER_URL': 'https://192.168.1.20:9443/application/o/audiomuse/',
+            'OIDC_CLIENT_ID': 'client',
+            'OIDC_CA_CERT': pem,
+            'OIDC_VERIFY_TLS': 'false',
+        })
+        assert status == 200, body
+        stored = save.call_args[0][0]
+        assert stored['OIDC_CA_CERT'] == pem
+        assert stored['OIDC_VERIFY_TLS'] is False
 
     @pytest.mark.parametrize('field,new_value', [
         ('OIDC_ISSUER_URL', 'https://other-idp.example.test/'),
@@ -218,18 +254,22 @@ class TestCallbackUrlAndProviderTest:
     def test_a_found_provider_answers_its_issuer(self, monkeypatch):
         calls = []
 
-        def discover(issuer, refresh=False):
-            calls.append((issuer, refresh))
+        def discover(issuer, tls=None):
+            calls.append((issuer, tls))
             return {'issuer': issuer}
 
+        monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', True)
+        monkeypatch.setattr(config, 'OIDC_CA_CERT', '')
         monkeypatch.setattr(app_oidc, 'discover', discover)
         status, body = self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
         assert status == 200
         assert body == {'status': 'ok', 'issuer': 'https://idp.example.test/'}
-        assert calls == [('https://idp.example.test/', True)], 'the test must bypass the discovery cache'
+        assert calls == [('https://idp.example.test/', (True, ''))], (
+            'the test must pass its own TLS settings, which also keeps it out of the discovery cache'
+        )
 
     def test_a_bad_discovery_document_answers_only_the_curated_message(self, monkeypatch):
-        def discover(issuer, refresh=False):
+        def discover(issuer, tls=None):
             raise app_oidc.OidcError('raw provider reply secret-ish', 'Set the issuer URL exactly.')
 
         monkeypatch.setattr(app_oidc, 'discover', discover)
@@ -246,13 +286,13 @@ class TestCallbackUrlAndProviderTest:
             'authorization_endpoint': 'https://other.example.test/a',
             'token_endpoint': 'https://other.example.test/t',
         }
-        monkeypatch.setattr(app_oidc.requests, 'get', lambda *a, **k: reply)
+        monkeypatch.setattr(app_oidc, '_provider_request', lambda *a, **k: reply)
         status, body = self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
         assert status == 400
         assert "'https://other.example.test/'" in body['error']
 
     def test_an_unreachable_provider_is_not_reported_as_a_media_server(self, monkeypatch):
-        def discover(issuer, refresh=False):
+        def discover(issuer, tls=None):
             raise requests.ConnectionError('refused by 10.0.0.9 token=abc')
 
         monkeypatch.setattr(app_oidc, 'discover', discover)
@@ -263,7 +303,7 @@ class TestCallbackUrlAndProviderTest:
         assert 'token=abc' not in str(body)
 
     def test_an_unreachable_provider_is_logged_quoted(self, monkeypatch, caplog):
-        def discover(issuer, refresh=False):
+        def discover(issuer, tls=None):
             raise requests.ConnectionError('refused')
 
         monkeypatch.setattr(app_oidc, 'discover', discover)

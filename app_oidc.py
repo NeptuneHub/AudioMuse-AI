@@ -28,6 +28,10 @@ Main Features:
   ``Cache-Control: no-store`` and ``Referrer-Policy: no-referrer``, so the code
   in the callback URL is never cached or sent on as a referrer.
 * Discovery documents and JWKS clients are cached in-process for an hour.
+* Every call to the provider (discovery, token, userinfo, JWKS) follows one
+  TLS rule: the system CAs by default; only the pasted OIDC_CA_CERT when set,
+  whatever host name or IP the provider is reached by; no check at all when
+  OIDC_VERIFY_TLS is False, logged as a warning on every use.
 * ``/api/setup/oidc/test`` backs the Setup Wizard's Test button; it sits under
   /api/setup, so the barrier keeps it admin-only like the rest of the wizard.
 """
@@ -38,12 +42,14 @@ import functools
 import hashlib
 import logging
 import secrets
+import ssl
 import threading
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import jwt as pyjwt
 import requests
+from requests.adapters import HTTPAdapter
 from flask import jsonify, make_response, redirect, request, url_for
 
 import app_auth
@@ -114,19 +120,80 @@ def _json_object(response, what, user_message=None):
     return data
 
 
-def discover(issuer_url, refresh=False):
-    key = _normalized_issuer(issuer_url)
-    if not key:
-        raise OidcError('no issuer URL is configured', 'No single sign-on issuer URL is configured.')
-    now = time.monotonic()
-    with _cache_lock:
-        cached = _discovery_cache.get(key)
-    if cached and not refresh and now - cached[0] < _CACHE_SECONDS:
-        return cached[1]
+class _ProviderTlsAdapter(HTTPAdapter):
+    def __init__(self, ssl_context):
+        self._provider_context = ssl_context
+        self._provider_verify = ssl_context.verify_mode != ssl.CERT_NONE
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs.update(ssl_context=self._provider_context, assert_hostname=False)
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs.update(ssl_context=self._provider_context, assert_hostname=False)
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        super().cert_verify(conn, url, self._provider_verify, cert)
+        conn.ca_certs = None
+        conn.ca_cert_dir = None
+
+    def send(self, request, **kwargs):
+        kwargs['verify'] = self._provider_verify
+        return super().send(request, **kwargs)
+
+
+def _verify_flag(value):
+    if isinstance(value, str):
+        return value.strip().lower() not in ('0', 'false', 'no', 'off')
+    return value is not False
+
+
+def tls_settings(values=None):
+    values = values if isinstance(values, dict) else {}
+    verify = values.get('OIDC_VERIFY_TLS')
+    verify = _verify_flag(config.OIDC_VERIFY_TLS if verify in (None, '') else verify)
+    certificate = values.get('OIDC_CA_CERT')
+    certificate = str((config.OIDC_CA_CERT if certificate is None else certificate) or '').strip()
+    return verify, certificate if verify else ''
+
+
+def _tls_context(settings):
+    verify, certificate = settings
+    if not verify:
+        logger.warning(
+            'Single sign-on is NOT checking the HTTPS certificate of the provider '
+            '(OIDC_VERIFY_TLS is False): anyone on the network path can pose as the provider '
+            'and sign in as any user. Paste the provider certificate in OIDC_CA_CERT instead.'
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+    if not certificate:
+        return None
+    try:
+        return app_auth.pinned_certificate_context(certificate)
+    except (ssl.SSLError, ValueError, TypeError) as exc:
+        raise OidcError(
+            f'OIDC_CA_CERT is not usable ({exc})', app_auth.PROVIDER_CERTIFICATE_HINT
+        ) from exc
+
+
+def _provider_request(method, url, settings, **kwargs):
+    context = _tls_context(settings)
+    with requests.Session() as session:
+        if context is not None:
+            session.mount('https://', _ProviderTlsAdapter(context))
+        return session.request(method, url, timeout=_HTTP_TIMEOUT, **kwargs)
+
+
+def _fetch_discovery(key, issuer_url, settings):
     url = key + '/.well-known/openid-configuration'
     unusable = 'The provider did not answer a usable discovery document at this issuer URL.'
     document = _json_object(
-        requests.get(url, headers={'Accept': 'application/json'}, timeout=_HTTP_TIMEOUT),
+        _provider_request('GET', url, settings, headers={'Accept': 'application/json'}),
         f'The discovery document {url!r}',
         unusable,
     )
@@ -140,6 +207,21 @@ def discover(issuer_url, refresh=False):
     for field in ('authorization_endpoint', 'token_endpoint'):
         if not isinstance(document.get(field), str) or not document[field]:
             raise OidcError(f'the discovery document has no {field}', unusable)
+    return document
+
+
+def discover(issuer_url, tls=None):
+    key = _normalized_issuer(issuer_url)
+    if not key:
+        raise OidcError('no issuer URL is configured', 'No single sign-on issuer URL is configured.')
+    if tls is not None:
+        return _fetch_discovery(key, issuer_url, tls)
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _discovery_cache.get(key)
+    if cached and now - cached[0] < _CACHE_SECONDS:
+        return cached[1]
+    document = _fetch_discovery(key, issuer_url, tls_settings())
     with _cache_lock:
         _discovery_cache[key] = (now, document)
     return document
@@ -226,12 +308,13 @@ def _exchange_code(document, code, redirect_uri, verifier):
         data['client_id'] = client_id
         data['client_secret'] = client_secret
     tokens = _json_object(
-        requests.post(
+        _provider_request(
+            'POST',
             document['token_endpoint'],
+            tls_settings(),
             data=data,
             auth=auth,
             headers={'Accept': 'application/json'},
-            timeout=_HTTP_TIMEOUT,
         ),
         'The token endpoint',
     )
@@ -244,13 +327,18 @@ def _jwks_client(document):
     jwks_uri = document.get('jwks_uri')
     if not isinstance(jwks_uri, str) or not jwks_uri:
         raise OidcError('the discovery document has no jwks_uri')
+    settings = tls_settings()
     with _cache_lock:
-        client = _jwks_clients.get(jwks_uri)
+        client = _jwks_clients.get((jwks_uri, settings))
         if client is None:
             client = pyjwt.PyJWKClient(
-                jwks_uri, cache_keys=True, lifespan=_CACHE_SECONDS, timeout=_HTTP_TIMEOUT[1]
+                jwks_uri,
+                cache_keys=True,
+                lifespan=_CACHE_SECONDS,
+                timeout=_HTTP_TIMEOUT[1],
+                ssl_context=_tls_context(settings),
             )
-            _jwks_clients[jwks_uri] = client
+            _jwks_clients[(jwks_uri, settings)] = client
     return client
 
 
@@ -321,10 +409,11 @@ def _with_userinfo(document, access_token, claims):
     if not missing or not isinstance(endpoint, str) or not endpoint or not access_token:
         return claims
     info = _json_object(
-        requests.get(
+        _provider_request(
+            'GET',
             endpoint,
+            tls_settings(),
             headers={'Authorization': f'Bearer {access_token}', 'Accept': 'application/json'},
-            timeout=_HTTP_TIMEOUT,
         ),
         'The userinfo endpoint',
     )
@@ -517,8 +606,9 @@ def setup_oidc_test_api():
       - Setup
     summary: Fetch the provider's OpenID Connect discovery document for the in-flight issuer URL.
     description: |
-      Uses `config.OIDC_ISSUER_URL` from the body when present, otherwise the
-      stored value. Saves nothing.
+      Uses `config.OIDC_ISSUER_URL`, `config.OIDC_VERIFY_TLS` and
+      `config.OIDC_CA_CERT` from the body when present, otherwise the stored
+      values. Saves nothing and never touches the discovery cache.
     requestBody:
       required: false
       content:
@@ -531,11 +621,15 @@ def setup_oidc_test_api():
                 properties:
                   OIDC_ISSUER_URL:
                     type: string
+                  OIDC_VERIFY_TLS:
+                    type: string
+                  OIDC_CA_CERT:
+                    type: string
     responses:
       200:
         description: Discovery document found and consistent.
       400:
-        description: Missing or malformed issuer URL, unreachable provider, or a bad discovery document.
+        description: Missing or malformed issuer URL or certificate, unreachable or untrusted provider, or a bad discovery document.
     """
     data = request.get_json(silent=True) or {}
     values = data.get('config') if isinstance(data, dict) else None
@@ -545,13 +639,24 @@ def setup_oidc_test_api():
     problem = app_auth.http_url_problem(issuer, 'single sign-on issuer URL') if issuer else (
         'Enter the issuer URL of your provider first.'
     )
+    tls = tls_settings(values)
+    if not problem and tls[1]:
+        problem = app_auth.provider_certificate_problem(tls[1])
     if problem:
         return json_error(ERR_INVALID_REQUEST, problem)
     try:
-        document = discover(issuer, refresh=True)
+        document = discover(issuer, tls=tls)
     except OidcError as exc:
         logger.exception('Single sign-on provider test failed')
         return json_error(ERR_CONFIG_INVALID, exc.user_message, http_status=400)
+    except requests.exceptions.SSLError:
+        logger.exception('Single sign-on provider test could not trust the certificate of %r', issuer)
+        return json_error(
+            ERR_CONFIG_INVALID,
+            'The HTTPS certificate of the provider is not trusted. When it is self-signed or '
+            'from your own CA, paste it in the provider certificate field.',
+            http_status=400,
+        )
     except requests.RequestException:
         logger.exception('Single sign-on provider test could not reach %r', issuer)
         return json_error(

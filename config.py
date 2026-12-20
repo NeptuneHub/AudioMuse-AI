@@ -1890,6 +1890,11 @@ OIDC_ADMIN_GROUP = os.environ.get("OIDC_ADMIN_GROUP", "")
 OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", "Sign in with SSO")
 # Callback URL registered at the provider; blank means built from the request.
 OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", "")
+# PEM certificate of an https provider with a self-signed or private-CA certificate;
+# when set, only this certificate is trusted for the provider, whatever its host name.
+OIDC_CA_CERT = os.environ.get("OIDC_CA_CERT", "")
+# Check the provider's HTTPS certificate. False accepts any certificate: last resort only.
+OIDC_VERIFY_TLS = os.environ.get("OIDC_VERIFY_TLS", "True").lower() == "true"
 
 # True once the database overrides and the default music server were projected
 # onto these globals. False means this process is running on env values only.

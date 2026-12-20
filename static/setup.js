@@ -55,7 +55,7 @@ var hasAdminUser = false;
 var OIDC_INPUT_IDS = [
     'OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_SCOPES',
     'OIDC_USERNAME_CLAIM', 'OIDC_GROUPS_CLAIM', 'OIDC_ADMIN_GROUP', 'OIDC_BUTTON_LABEL',
-    'OIDC_REDIRECT_URI'
+    'OIDC_REDIRECT_URI', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS'
 ];
 var OIDC_REQUIRED_IDS = ['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'];
 var oidcAutoCallbackUrl = '';
@@ -111,6 +111,8 @@ function testOidcProvider() {
     var feedback = document.getElementById('oidc-test-feedback');
     var issuerInput = document.getElementById('OIDC_ISSUER_URL');
     var issuer = issuerInput ? issuerInput.value.trim() : '';
+    var certificateInput = document.getElementById('OIDC_CA_CERT');
+    var verifySelect = document.getElementById('OIDC_VERIFY_TLS');
     button.disabled = true;
     feedback.className = 'status-pending inline-feedback';
     feedback.style.display = 'block';
@@ -118,7 +120,11 @@ function testOidcProvider() {
     fetch('/api/setup/oidc/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config: { OIDC_ISSUER_URL: issuer } })
+        body: JSON.stringify({ config: {
+            OIDC_ISSUER_URL: issuer,
+            OIDC_CA_CERT: certificateInput ? certificateInput.value : '',
+            OIDC_VERIFY_TLS: verifySelect ? verifySelect.value : 'true'
+        } })
     }).then(function(resp) {
         return resp.json().catch(function() { return {}; }).then(function(data) {
             if (!resp.ok) {
@@ -1038,6 +1044,11 @@ function loadSetupData() {
         OIDC_INPUT_IDS.forEach(function(id) {
             fillSecretOrValue(document.getElementById(id), id, basicData, secretHasValue);
         });
+        var oidcVerifySelect = document.getElementById('OIDC_VERIFY_TLS');
+        if (oidcVerifySelect) {
+            oidcVerifySelect.value = String(basicData.OIDC_VERIFY_TLS).toLowerCase() === 'false' ? 'false' : 'true';
+            oidcVerifySelect.dataset.originalValue = oidcVerifySelect.value;
+        }
         oidcAutoCallbackUrl = data.oidc_callback_url || '';
         updateOidcCallbackDisplay();
         var visibleAdvancedData = Array.isArray(advancedData)

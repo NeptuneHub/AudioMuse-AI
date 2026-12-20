@@ -104,6 +104,8 @@ Then in AudioMuse-AI open **Administration > Setup Wizard > Authentication**:
    | Admin group | Members of this group sign in as admin; blank means single sign-on never gives admin | |
    | Button label | Text of the button on the login page | `Sign in with SSO` |
    | Redirect URL override | Leave blank unless a reverse proxy hides the real address | |
+   | Provider certificate (PEM) | Only for an `https://` provider with a self-signed or private-CA certificate, see below | |
+   | Check the provider certificate | Keep `True`; `False` is a last resort, see below | `True` |
 
 3. Copy **Redirect URL to register at the provider** into the provider's redirect URI list.
 4. Click **Test provider**. It reads the discovery document and reports whether the issuer matches.
@@ -114,6 +116,21 @@ The redirect URL is built from the address your browser uses: the `Host` header,
 Notes for other providers:
 - **Authelia** returns most claims from the userinfo endpoint; AudioMuse-AI reads them from there. To use an admin group, add `groups` to **Scopes**.
 - **Keycloak** sends groups only with a "Group Membership" mapper on the client (claim name `groups`). With "Full group path" on, group names start with `/`, so either turn it off or write the admin group as `/audiomuse-admins`.
+
+## Provider on an IP address or with a self-signed certificate
+
+AudioMuse-AI itself talks to the provider (discovery, token, userinfo and signing keys), so the AudioMuse-AI server must be able to reach and trust the issuer URL:
+
+- **`http://`**, for example `http://192.168.1.20:9000/application/o/audiomuse/`: works with no extra setting. An IP address works like a host name. Use plain `http://` only inside a network you trust: the client secret and the tokens cross it unencrypted.
+- **`https://` with a public certificate**, for example from Let's Encrypt: works with no extra setting.
+- **`https://` with a self-signed certificate, or one from your own CA**: paste that certificate into **Provider certificate (PEM)**, the whole text from `-----BEGIN CERTIFICATE-----` to `-----END CERTIFICATE-----`. AudioMuse-AI then trusts only this certificate for the provider, also when you reach the provider by an IP address or a name that the certificate does not list. With your own CA you can paste either the CA certificate or the provider's own certificate. Never paste a private key: the wizard refuses it.
+- **Last resort**: set **Check the provider certificate** to `False`. AudioMuse-AI then accepts any certificate from the provider, so anyone who can intercept the traffic between AudioMuse-AI and the provider can pose as the provider and sign in to AudioMuse-AI as any user, admins included. The Flask log warns at every sign-in while it is off, and **Provider certificate (PEM)** is ignored.
+
+To get the certificate, open the issuer URL in a browser, click the warning or padlock icon next to the address, show the certificate and export it in PEM (Base64) format. With OpenSSL: `openssl s_client -connect 192.168.1.20:9443 </dev/null | openssl x509`. Add `-servername` and the host name when you reach the provider by name.
+
+Moving an existing setup from `http://` to `https://`, or from an IP address to a name, changes the issuer URL, so existing single sign-on accounts stop working until you delete them on the Users page (see [How it works](#how-it-works)).
+
+**Test provider** uses the two fields as they are on screen, before you save. When the provider renews a self-signed certificate, paste the new one: until then single sign-on fails with "Single sign-on failed", and the password login keeps working. Your browser opens the provider's login page too, so it shows its own warning for a self-signed certificate; that warning is separate from these settings.
 
 ## Step by step: authentik with admin and normal users
 
@@ -173,11 +190,14 @@ Check that **Redirect URL to register at the provider** is the same URL you ente
 
 **9. Change roles later.** Move the user between the two groups in authentik. The new role applies at their next single sign-on login: they sign out of AudioMuse-AI and sign in again.
 
+**authentik on its own HTTPS port without a public certificate.** On port 9443 authentik answers with a temporary certificate that it creates again at every start, so a pasted copy would stop working at its next restart. Give it a stored certificate first: open **System > Brands**, click **Edit** on the default brand, expand **Other global settings**, set **Web Certificate** to `authentik Self-signed Certificate` and click **Save Changes** (it applies within 30 seconds). Then open **System > Certificates**, expand `authentik Self-signed Certificate`, click **Download Certificate** and paste the file's content into **Provider certificate (PEM)**. authentik serves that certificate only when it is reached by a host name: reached by a bare IP address, such as `https://192.168.1.20:9443`, it still answers with the temporary one, and the wizard reports that the certificate is not trusted. So use a host name in the issuer URL, for example `https://auth.home:9443/application/o/audiomuse/`. A local DNS entry, or `extra_hosts` in the AudioMuse-AI compose file, is enough, and the name does not need to appear in the certificate. The other options are a reverse proxy with its own certificate in front of authentik, or its plain `http://` port 9000 inside a trusted network.
+
 ## Troubleshooting
 
 The login page shows a short message. The exact reason is in the Flask log, on lines starting with `Single sign-on`.
 
 - **The provider shows a redirect URI error**: the redirect URL registered at the provider differs from the one AudioMuse-AI sends. Compare it with the wizard, including `http`/`https`, the port and any sub-path.
+- **"The HTTPS certificate of the provider is not trusted"**, or `CERTIFICATE_VERIFY_FAILED` in the log: the provider uses a self-signed or private-CA certificate. Paste it in **Provider certificate (PEM)** (see [Provider on an IP address or with a self-signed certificate](#provider-on-an-ip-address-or-with-a-self-signed-certificate)), or paste the new one if the provider renewed it.
 - **The discovery document names a different issuer**: the issuer URL must be the provider's own issuer. Only a trailing `/` may differ.
 - **The provider sent no `preferred_username` claim**: request the `profile` scope, or set **Username claim** to a claim your provider sends (for example `email`).
 - **No `groups` claim** (a warning in the log): the user was signed in as a normal user because AudioMuse-AI could not see their groups. Add the groups scope or mapper at the provider.

@@ -34,7 +34,12 @@ from flask_app import app
 from tasks.setup_manager import setup_manager
 from tasks import instrumental_manager, naming_preview
 from tasks.ai import prompts as ai_prompts
-from app_auth import check_setup_needed, http_url_problem, oidc_auto_callback_url
+from app_auth import (
+    check_setup_needed,
+    http_url_problem,
+    oidc_auto_callback_url,
+    provider_certificate_problem,
+)
 from ssrf_guard import validate_outbound_url
 import restart_manager
 import tasks.mediaserver as mediaserver
@@ -91,6 +96,8 @@ OIDC_FIELDS = [
     "OIDC_ADMIN_GROUP",
     "OIDC_BUTTON_LABEL",
     "OIDC_REDIRECT_URI",
+    "OIDC_VERIFY_TLS",
+    "OIDC_CA_CERT",
 ]
 AUTH_FIELDS = [
     "AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET",
@@ -597,7 +604,12 @@ def _oidc_problem(simulated, auth_will_be_enabled):
         return problem
     redirect_uri = str(simulated.OIDC_REDIRECT_URI or '').strip()
     if redirect_uri:
-        return http_url_problem(redirect_uri, 'single sign-on redirect URL')
+        problem = http_url_problem(redirect_uri, 'single sign-on redirect URL')
+        if problem:
+            return problem
+    certificate = str(simulated.OIDC_CA_CERT or '').strip()
+    if certificate:
+        return provider_certificate_problem(certificate)
     return None
 
 
