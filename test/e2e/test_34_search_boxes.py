@@ -20,16 +20,17 @@ Main Features:
 * the unfiltered song pickers load the next page on scroll, with no duplicate,
   driven by the endpoint's X-Search-Has-More header
 * artist and playlist pickers send the same paged request
-* ArrowDown + Enter picks a suggestion, closes the list and fills the page
+* ArrowDown + Enter picks a suggestion, Escape dismisses it without a pick
 * an alchemy pick refused as a duplicate leaves the list open for another pick
 * the map Search button searches the text typed after an earlier pick
 * no console error, page error, failed request or HTTP 500 on the way
 """
 
-import time
+import re
 import urllib.parse
 
 import pytest
+from playwright.sync_api import expect
 
 import test.e2e.test_33_ui_flows as ui
 
@@ -105,13 +106,6 @@ def _rows(box):
     return box.locator('[role="option"]')
 
 
-def _wait_rows(box, expected):
-    deadline = time.monotonic() + ui.RENDER_TIMEOUT_S
-    while _rows(box).count() != expected and time.monotonic() < deadline:
-        time.sleep(0.2)
-    return _rows(box).count()
-
-
 def _identity(row):
     return row.get('item_id') or row.get('id') or row.get('artist')
 
@@ -142,8 +136,9 @@ def test_one_letter_searches_and_scrolling_loads_the_next_page(flow, picker):
     assert isinstance(rows, list), rows
     assert len(rows) <= PAGE, len(rows)
     if rows:
-        assert _wait_rows(box, len(rows)) == len(rows)
-        assert box.is_visible()
+        expect(_rows(box)).to_have_count(len(rows), timeout=ui.RENDER_TIMEOUT_MS)
+        expect(box).to_be_visible()
+        expect(field).to_have_attribute('aria-expanded', 'true')
 
     if picker['paged']:
         assert len(rows) == PAGE, f"{picker['name']}: the seeded catalogue must fill the first page"
@@ -152,25 +147,33 @@ def test_one_letter_searches_and_scrolling_loads_the_next_page(flow, picker):
             box.evaluate('b => { b.scrollTop = b.scrollHeight; }')
         more = second.value.json()
         assert more, f"{picker['name']}: the second page is empty"
-        assert _wait_rows(box, len(rows) + len(more)) == len(rows) + len(more)
+        expect(_rows(box)).to_have_count(len(rows) + len(more), timeout=ui.RENDER_TIMEOUT_MS)
         seen = [_identity(row) for row in rows + more]
         assert len(seen) == len(set(seen)), f"{picker['name']}: a row came back twice across pages"
 
     if rows:
         field.press('ArrowDown')
-        assert 'active' in (_rows(box).first.get_attribute('class') or '')
+        active = _rows(box).first
+        expect(active).to_have_class(re.compile(r'\bactive\b'))
+        expect(active).to_have_attribute('aria-selected', 'true')
+        active_id = active.get_attribute('id')
+        assert active_id
+        expect(field).to_have_attribute('aria-activedescendant', active_id)
         before = field.input_value()
         field.press('Enter')
-        page.wait_for_timeout(300)
-        assert not box.is_visible(), f"{picker['name']}: the list stayed open after the pick"
+        expect(box).to_be_hidden()
+        expect(field).to_have_attribute('aria-expanded', 'false')
         kind, selector = picker['picked']
         target = page.locator(selector).first
-        if kind == 'value':
-            assert target.input_value(), f"{picker['name']}: the pick was not recorded"
+        if kind == 'value' and picker['endpoint'] == TRACKS:
+            expect(target).to_have_value(rows[0]['item_id'])
+        elif kind == 'value':
+            expect(target).to_have_value(re.compile(r'\S'))
         elif kind == 'changed':
-            assert target.input_value() != before, f"{picker['name']}: the pick did not fill the input"
+            expect(target).not_to_have_value(before)
+            expect(target).to_have_value(re.compile(r'\S'))
         else:
-            assert target.inner_text().strip(), f"{picker['name']}: the pick was not shown"
+            expect(target).to_have_text(re.compile(r'\S'), use_inner_text=True)
     ui._clean(problems, picker['path'])
 
 
@@ -180,6 +183,23 @@ def _first_suggestion(page, field, box):
     row = _rows(box).first
     row.wait_for(state='visible', timeout=ui.PICK_TIMEOUT_MS)
     return row
+
+
+def test_escape_dismisses_the_highlighted_song_without_picking_it(flow):
+    page, problems = flow
+    ui._open(page, '/similarity', '#similarity-form')
+    field = page.locator('#search_query')
+    box = page.locator('#autocomplete-results')
+    first = _first_suggestion(page, field, box)
+    field.press('ArrowDown')
+    expect(first).to_have_attribute('aria-selected', 'true')
+    field.press('Escape')
+    expect(box).to_be_hidden()
+    expect(field).to_have_attribute('aria-expanded', 'false')
+    expect(field).not_to_have_attribute('aria-activedescendant', re.compile('.*'))
+    expect(field).to_have_value(LETTER)
+    expect(page.locator('#selected_item_id')).to_have_value('')
+    ui._clean(problems, '/similarity')
 
 
 def test_a_duplicate_alchemy_pick_keeps_the_list_open(flow):
@@ -193,10 +213,9 @@ def test_a_duplicate_alchemy_pick_keeps_the_list_open(flow):
     assert picked
     box = second.locator('.autocomplete-results-song')
     _first_suggestion(page, second.locator('input.song'), box).click()
-    page.wait_for_timeout(300)
-    assert second.locator('.song-id').input_value() == ''
-    assert box.is_visible(), 'a refused duplicate must leave the suggestions open for another pick'
-    assert _rows(box).count() >= 1
+    expect(page.get_by_role('heading', name='Duplicate Song')).to_be_visible()
+    expect(second.locator('.song-id')).to_have_value('')
+    expect(_rows(box).first).to_be_visible()
     ui._clean(problems, '/alchemy')
 
 

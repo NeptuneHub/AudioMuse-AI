@@ -20,6 +20,7 @@ Main Features:
 * stack / api / db / navidrome / library session fixtures
 * seeded_catalogue inserts the seed rows (test/e2e/seed) bound to the
   placeholder files, before the analysis
+* seeded_plays gives both Sonic Fingerprint tests the same listening history
 * analyzed_library runs POST /api/analysis/start on every album once and waits
   for the web process to have loaded every index it builds
 * an autouse liveness check fails the next test when a stack process died
@@ -155,6 +156,15 @@ def analyzed_library(stack, seeded_catalogue):
             )
         time.sleep(2)
     return AnalyzedLibrary(task_id, final, stack.library, fresh)
+
+
+@pytest.fixture(scope='session')
+def seeded_plays(library, navidrome, analyzed_library):
+    songs = [library.pid(key) for key in ('B01', 'B02', 'B03')]
+    for song in songs:
+        for _ in range(2):
+            navidrome.scrobble(song, submission=True)
+    return songs
 
 
 @pytest.fixture(scope='session')

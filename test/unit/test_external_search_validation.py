@@ -87,13 +87,20 @@ class TestSearchQueryValidation:
         assert backend.call_count == 1
         assert backend.call_args.args[0] == 'abc'
 
-    def test_legacy_title_artist_params_build_query(self, ext, client):
+    @pytest.mark.parametrize('params, expected', [
+        ({'title': 'Song 1'}, 'Song 1'),
+        ({'artist': 'Artist A'}, 'Artist A'),
+        ({'title': 'Song 1', 'artist': 'Artist A'}, 'Artist A Song 1'),
+        ({'search_query': '', 'title': 'Song 1'}, 'Song 1'),
+        ({'search_query': 'new', 'artist': 'Artist A', 'title': 'Song 1'}, 'new'),
+    ])
+    def test_legacy_title_artist_params_build_query(self, ext, client, params, expected):
         with patch.object(ext, 'search_tracks_unified', return_value=[]) as backend:
-            resp = client.get('/search', query_string={'title': 'Song 1', 'artist': 'Artist A'})
+            resp = client.get('/search', query_string=params)
         assert resp.status_code == 200
         assert resp.get_json() == []
         assert backend.call_count == 1
-        assert backend.call_args.args[0] == 'Artist A Song 1'
+        assert backend.call_args.args[0] == expected
 
 
 class TestGetEmbeddingDecodesBothVectors:

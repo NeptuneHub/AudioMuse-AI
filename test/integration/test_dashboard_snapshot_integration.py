@@ -15,6 +15,7 @@ second connection writing the catalogue the way analysis and server sweeps do
 Main Features:
 * An unchanged snapshot is never rewritten or locked, on both the current and
   the legacy (no primary key) dashboard_stats schema.
+* Clearing the no voice list commits just the marked deletions and resets its count.
 * Idle refreshes skip both scans; a change to any input table rescans only the
   block that reads it (the no voice count only on a lyrics write), and
   TRUNCATE, a failed scan, a missing snapshot or disabled change counters all
@@ -42,6 +43,7 @@ from flask import Flask
 from psycopg2 import sql
 
 import app_dashboard
+import database
 from app_dashboard import _merge_dashboard_content
 
 
@@ -281,6 +283,26 @@ def test_only_lyrics_writes_rescan_the_no_voice_count(catalogue, monkeypatch):
     app_dashboard.refresh_dashboard_no_voice_stats(app)
     assert scans == [True]
     assert _snapshot(db)[-1]['no_voice_tracks'] == 1
+
+
+def test_clear_no_voice_only_removes_marked_lyrics_once(catalogue, monkeypatch):
+    _, db, writer = catalogue
+    monkeypatch.setattr(database, 'get_db', lambda: db)
+    sentinel = app_dashboard.no_lyrics_axes()
+    with db, db.cursor() as cur:
+        cur.executemany(
+            'INSERT INTO lyrics_embedding (item_id, axis_vector) VALUES (%s, %s)',
+            [('marked', sentinel), ('sung', b'lyrics'), ('unknown', None)],
+        )
+    _merge_dashboard_content(db, {'no_voice_tracks': 1, 'total_songs': 3})
+
+    assert database.clear_no_voice_lyrics(sentinel) == 1
+    with writer.cursor() as cur:
+        cur.execute('SELECT item_id, axis_vector FROM lyrics_embedding ORDER BY item_id')
+        rows = [(item, bytes(axes) if axes is not None else None) for item, axes in cur]
+        assert rows == [('sung', b'lyrics'), ('unknown', None)]
+    assert _snapshot(writer)[-1] == {'no_voice_tracks': 0, 'total_songs': 3}
+    assert database.clear_no_voice_lyrics(sentinel) == 0
 
 
 def test_failed_scan_missing_snapshot_and_untracked_counters_rescan(catalogue, monkeypatch):

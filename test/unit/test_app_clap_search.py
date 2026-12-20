@@ -63,7 +63,7 @@ def search_calls(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize('body', [{'query': 'upbeat'}, {'query': 'upbeat', 'limit': None}])
+@pytest.mark.parametrize('body', [{'query': 'a'}, {'query': 'upbeat'}, {'query': 'upbeat', 'limit': None}])
 def test_missing_or_null_limit_uses_the_default(client, search_calls, body):
     response = client.post('/api/clap/search', json=body)
     assert response.status_code == 200

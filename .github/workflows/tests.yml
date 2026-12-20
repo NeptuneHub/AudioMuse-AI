@@ -13,6 +13,9 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        # The PR merge commit and its parents, including the target branch.
+        fetch-depth: 2
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -24,7 +27,17 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r test/requirements.txt
 
+    - name: Check API compatibility with the PR base
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        curl -fsSL --retry 3 https://github.com/oasdiff/oasdiff/releases/download/v1.46.0/oasdiff_1.46.0_linux_amd64.tar.gz -o "$RUNNER_TEMP/oasdiff.tar.gz"
+        echo "f426537c8798109d096d2b72e63b02bfcc1de03f3b732c215032b872f76b39c9  $RUNNER_TEMP/oasdiff.tar.gz" | sha256sum -c -
+        tar -xzf "$RUNNER_TEMP/oasdiff.tar.gz" -C "$RUNNER_TEMP" oasdiff
+        PATH="$RUNNER_TEMP:$PATH" bash test/check_api_compatibility.sh "$BASE_SHA"
+
     - name: Run unit tests with coverage
+      if: ${{ !cancelled() }}
       run: |
         pytest test/unit/ -v --tb=short \
           --cov --cov-report=term-missing --cov-report=xml
