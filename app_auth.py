@@ -35,6 +35,8 @@ Main Features:
   ``oidc:`` marker of issuer and subject: password login refuses them, and
   ``sso_login_user`` creates them or re-syncs their role, never demoting the
   last admin. The OIDC flow itself lives in ``app_oidc``.
+* Every new username (local, wizard admin or SSO) is refused when it holds
+  invisible or control characters, or differs from an existing name only by case.
 """
 
 import datetime
@@ -42,6 +44,7 @@ import hashlib
 import logging
 import os
 import secrets
+import unicodedata
 from urllib.parse import urlsplit
 
 from flask import (
@@ -114,6 +117,41 @@ SSO_LAST_ADMIN = 'last_admin'
 SSO_RETRY = 'retry'
 SSO_ERROR = 'error'
 SSO_INVALID_USERNAME = 'invalid_username'
+
+USERNAME_MAX_LENGTH = 128
+USERNAME_TOO_LONG_MESSAGE = "Username is too long."
+USERNAME_INVISIBLE_MESSAGE = "Username contains invisible or control characters."
+USERNAME_CASE_TWIN_MESSAGE = (
+    "A user with that name already exists, written with different capital letters."
+)
+_INVISIBLE_CATEGORIES = frozenset(('Cc', 'Cf', 'Cs', 'Zl', 'Zp'))
+_INVISIBLE_FILLERS = frozenset(
+    '\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u3164\uffa0'
+    + ''.join(map(chr, range(0xFE00, 0xFE10)))
+    + ''.join(map(chr, range(0xE0100, 0xE01F0)))
+)
+
+
+def _username_problem(username):
+    if len(username) > USERNAME_MAX_LENGTH:
+        return USERNAME_TOO_LONG_MESSAGE
+    for character in username:
+        if character in _INVISIBLE_FILLERS or unicodedata.category(character) in _INVISIBLE_CATEGORIES:
+            return USERNAME_INVISIBLE_MESSAGE
+    return None
+
+
+def _username_key(username):
+    return unicodedata.normalize('NFKC', username).casefold()
+
+
+def _new_username_has_case_twin(cur, username):
+    key = _username_key(username)
+    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+    cur.execute("SELECT username FROM audiomuse_users")
+    names = [row[0] for row in cur.fetchall()]
+    return username not in names and any(_username_key(name) == key for name in names)
+
 
 OIDC_START_PATH = '/auth/oidc/start'
 OIDC_CALLBACK_PATH = '/auth/oidc/callback'
@@ -277,8 +315,9 @@ def create_additional_user(username, password, role=USER_ROLE_USER):
     if normalized_role is None:
         return False, "Invalid role."
     username = username.strip()
-    if len(username) > 128:
-        return False, "Username is too long."
+    problem = _username_problem(username)
+    if problem:
+        return False, problem
 
     hasher = _get_password_hasher()
     try:
@@ -289,6 +328,9 @@ def create_additional_user(username, password, role=USER_ROLE_USER):
 
     db = _get_db()
     with db.cursor() as cur:
+        if _new_username_has_case_twin(cur, username):
+            db.rollback()
+            return False, USERNAME_CASE_TWIN_MESSAGE
         cur.execute(
             f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "
             f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s) "
@@ -313,7 +355,7 @@ def _locked_admin_count(cur):
 
 
 def sso_login_user(username, marker, want_admin):
-    if not isinstance(username, str) or not username.strip() or len(username.strip()) > 128:
+    if not isinstance(username, str) or not username.strip() or _username_problem(username.strip()):
         return None, None, SSO_INVALID_USERNAME
     username = username.strip()
     role = USER_ROLE_ADMIN if want_admin else USER_ROLE_USER
@@ -327,6 +369,9 @@ def sso_login_user(username, marker, want_admin):
             )
             row = cur.fetchone()
             if row is None:
+                if _new_username_has_case_twin(cur, username):
+                    db.rollback()
+                    return None, None, SSO_USERNAME_TAKEN
                 cur.execute(
                     f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "
                     f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s) "
@@ -530,8 +575,9 @@ def upsert_admin_user(username, password):
     if not isinstance(password, str) or not password:
         return False, "Password is required."
     username = username.strip()
-    if len(username) > 128:
-        return False, "Username is too long."
+    problem = _username_problem(username)
+    if problem:
+        return False, problem
     try:
         password_hash = _get_password_hasher().hash(password)
     except Exception:
@@ -539,6 +585,9 @@ def upsert_admin_user(username, password):
         return False, "Failed to hash password."
     db = _get_db()
     with db.cursor() as cur:
+        if _new_username_has_case_twin(cur, username):
+            db.rollback()
+            return False, USERNAME_CASE_TWIN_MESSAGE
         cur.execute(
             f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "
             f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s) "

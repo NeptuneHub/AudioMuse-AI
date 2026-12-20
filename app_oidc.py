@@ -24,7 +24,9 @@ Main Features:
   then maps the username and admin group through ``app_auth.sso_login_user``.
 * Success sets the normal ``audiomuse_jwt`` cookie and answers a page that
   refreshes to the dashboard: a 302 at the end of the provider's cross-site
-  redirect chain would not carry that SameSite=Strict cookie.
+  redirect chain would not carry that SameSite=Strict cookie. Both routes answer
+  ``Cache-Control: no-store`` and ``Referrer-Policy: no-referrer``, so the code
+  in the callback URL is never cached or sent on as a referrer.
 * Discovery documents and JWKS clients are cached in-process for an hour.
 * ``/api/setup/oidc/test`` backs the Setup Wizard's Test button; it sits under
   /api/setup, so the barrier keeps it admin-only like the rest of the wizard.
@@ -32,6 +34,7 @@ Main Features:
 
 import base64
 import datetime
+import functools
 import hashlib
 import logging
 import secrets
@@ -100,7 +103,7 @@ def _normalized_issuer(url):
 def _json_object(response, what, user_message=None):
     if response.status_code != 200:
         raise OidcError(
-            f'{what} answered HTTP {response.status_code}: {response.text[:300]}', user_message
+            f'{what} answered HTTP {response.status_code}: {response.text[:300]!r}', user_message
         )
     try:
         data = response.json()
@@ -354,11 +357,10 @@ def _complete_login(secret):
     state = request.args.get('state') or ''
     if not secrets.compare_digest(state.encode('utf-8'), flow['state'].encode('utf-8')):
         raise OidcError('the state does not match this browser sign-in', keep_flow=True)
-    if request.args.get('error'):
-        raise OidcError(
-            f"the provider refused the login: {request.args.get('error')} "
-            f"{request.args.get('error_description', '')}".strip()
-        )
+    error = request.args.get('error')
+    if error:
+        description = request.args.get('error_description') or ''
+        raise OidcError(f'the provider refused the login: {error[:200]!r} {description[:500]!r}')
     code = request.args.get('code')
     if not code:
         raise OidcError('the provider sent no authorization code')
@@ -390,6 +392,18 @@ def _login_failure(message, keep_flow=False):
     return response
 
 
+def _private_page(view):
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        response = make_response(view(*args, **kwargs))
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        return response
+
+    return wrapper
+
+
+@_private_page
 def oidc_start():
     """
     Start a single sign-on login.
@@ -446,6 +460,7 @@ def oidc_start():
     return response
 
 
+@_private_page
 def oidc_callback():
     """
     Finish a single sign-on login.

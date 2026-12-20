@@ -333,6 +333,17 @@ class TestRefusals:
         self._refused(_callback(client, query, error='access_denied'))
         assert provider.token_requests == []
 
+    def test_provider_error_text_cannot_forge_a_log_line(self, app, provider, logins, caplog):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        forged = "x\n[INFO]-[20-12-2099 00-00-00]-Single sign-on login for 'admin' as admin."
+        with caplog.at_level('ERROR', logger='app_oidc'):
+            self._refused(_callback(client, query, error='access_denied\r\nmore', error_description=forged + 'y' * 2000))
+        logged = [str(record.exc_info[1]) for record in caplog.records if record.exc_info]
+        assert logged and all('\n' not in text and '\r' not in text for text in logged)
+        assert all(len(text) < 900 for text in logged)
+        assert provider.token_requests == []
+
     @pytest.mark.parametrize('claim,value', [
         ('nonce', 'other-nonce'),
         ('aud', 'another-client'),
@@ -448,9 +459,14 @@ class TestUserinfo:
         assert 'usable username' in body
         assert calls == []
 
-    def test_a_too_long_username_gets_the_username_message_not_the_generic_one(self, app, provider, monkeypatch, caplog):
+    @pytest.mark.parametrize(
+        'username',
+        ['x' * 129, 'ad\nmin', 'evil\u202egnp.exe', 'adm\u200bin', 'admin\ufeff', 'admin\u3164', 'admin\ufe0f'],
+        ids=['too-long', 'newline', 'right-to-left-override', 'zero-width-space', 'bom', 'hangul-filler', 'variation-selector'],
+    )
+    def test_an_unusable_username_gets_the_username_message_not_the_generic_one(self, app, provider, monkeypatch, caplog, username):
         monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('an unusable username must not reach the database'))
-        provider.claims['preferred_username'] = 'x' * 129
+        provider.claims['preferred_username'] = username
         client = app.test_client()
         _, query = _start(client, provider)
         with caplog.at_level('ERROR', logger='app_oidc'):
@@ -508,6 +524,54 @@ class TestClientAuthAndUrls:
         ):
             assert app_oidc.oidc_callback_url() == 'https://music.example.test/am/auth/oidc/callback'
             assert app_auth.oidc_auto_callback_url() == app_oidc.oidc_callback_url()
+
+
+def _assert_private(response):
+    assert response.headers.get('Cache-Control') == 'no-store'
+    assert response.headers.get('Referrer-Policy') == 'no-referrer'
+
+
+class TestPrivateHeaders:
+    def test_success_page_is_never_cached_and_sends_no_referrer(self, app, provider, logins):
+        client = app.test_client()
+        start, query = _start(client, provider)
+        _assert_private(start)
+        response = _callback(client, query)
+        assert 'http-equiv="refresh"' in response.get_data(as_text=True)
+        _assert_private(response)
+
+    def test_refused_page_is_never_cached_and_sends_no_referrer(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        response = _callback(client, query, state='forged')
+        assert 'login-error' in response.get_data(as_text=True)
+        _assert_private(response)
+
+    def test_unreachable_provider_page_is_never_cached(self, app, provider, logins, monkeypatch):
+        def unreachable(*args, **kwargs):
+            raise RuntimeError('the provider is down')
+
+        monkeypatch.setattr(app_oidc, 'discover', unreachable)
+        response = app.test_client().get('/auth/oidc/start')
+        assert response.status_code == 200
+        _assert_private(response)
+
+    def test_switched_off_redirects_carry_the_headers_too(self, app, provider, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_ENABLED', False)
+        client = app.test_client()
+        for path in ('/auth/oidc/start', '/auth/oidc/callback?code=x&state=y'):
+            response = client.get(path)
+            assert response.status_code == 302
+            _assert_private(response)
+
+    def test_password_login_page_is_unchanged(self, app, provider):
+        response = app.test_client().get('/login')
+        assert 'Referrer-Policy' not in response.headers
+        assert 'Cache-Control' not in response.headers
+
+    def test_routes_keep_their_api_docs(self):
+        assert 'Start a single sign-on login.' in app_oidc.oidc_start.__doc__
+        assert 'Finish a single sign-on login.' in app_oidc.oidc_callback.__doc__
 
 
 class TestSwitchedOff:

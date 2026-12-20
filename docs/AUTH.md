@@ -32,6 +32,16 @@ Creating a user, changing any password (your own, or - as an admin - another use
 
 Bearer-token (`API_TOKEN`) callers are exempt from `current_password`: the token itself is the credential and it is not tied to an account password.
 
+## Usernames
+
+A new username, whether it is created on the Users page, by the Setup Wizard or by a first single sign-on login, is refused when:
+
+- it is longer than 128 characters;
+- it contains an invisible or control character, such as a line break, a tab, a zero-width space or a right-to-left override, because such a name can be made to look like another one;
+- it differs from an existing account only by capital letters or by full-width letters, for example `Admin` or `ADMIN` next to `admin`.
+
+Accented and non-Latin letters are allowed. Existing accounts are not changed by these rules and keep signing in.
+
 # Single sign-on (OIDC)
 
 AudioMuse-AI can also sign users in through an external OpenID Connect provider such as authentik, Authelia or Keycloak. The feature is off by default. You turn it on in the Setup Wizard, in the Authentication section, and it only works when `AUTH_ENABLED` is true.
@@ -50,7 +60,7 @@ The username and password form stays on the login page, next to the new single s
 4. The provider identity is mapped to an AudioMuse-AI account:
    - The username is the value of the username claim (`preferred_username` by default) at the first login.
    - The first login creates the account automatically. Deciding who may log in is the provider's job: allow only the right users or groups to use the AudioMuse-AI application there.
-   - The account remembers the provider identity (issuer + subject). After that, only the same identity can use that username. A username that already belongs to a local password account, or to another provider identity, is refused. Accounts are never merged.
+   - The account remembers the provider identity (issuer + subject). After that, only the same identity can use that username. A username that already belongs to a local password account, or to another provider identity, is refused, and so is one that differs from such a name only by capital letters (see [Usernames](#usernames)). Accounts are never merged.
    - One provider identity always signs in to its one account. If the username changes at the provider later, the AudioMuse-AI account keeps its first name, and the role still follows the admin group.
    - The role is `admin` when the user is a member of the configured admin group, and `user` otherwise. It is checked again at every single sign-on login, so removing someone from the admin group demotes them at their next login. Single sign-on never demotes the last admin: that login is refused instead, and you sign in with the local admin.
 5. The user gets the normal AudioMuse-AI session cookie (8 hours), exactly like a password login.
@@ -59,7 +69,9 @@ What single sign-on accounts cannot do:
 - They have no AudioMuse-AI password. The Users page shows them as `user (SSO)` or `admin (SSO)` and offers no "Change password" for them.
 - Creating users, deleting users and changing passwords must be confirmed with your own password (see above). An admin who signed in with single sign-on cannot do that, so manage users with a local admin account.
 - Logout ends the AudioMuse-AI session only. The provider session stays open, so the next click on the single sign-on button may sign you in without asking for the password again.
-- Deleting a single sign-on account on the Users page ends its sessions. If the provider still allows that user, the next single sign-on login creates the account again. To lock someone out, remove their access at the provider.
+- Deleting a single sign-on account on the Users page ends its sessions. If the provider still allows that user, the next single sign-on login creates the account again.
+- Removing someone at the provider, or taking them out of the admin group, only takes effect at their next single sign-on login. A session that is already open keeps working, with its role, until it expires (up to 8 hours). To cut someone off at once, remove their access at the provider and then delete their account on the Users page.
+- Turning single sign-on off hides the button and closes its routes, but sessions already opened through it also keep working until they expire. Delete the accounts on the Users page to end them sooner.
 - If you change the issuer URL (another provider, or another application at the same provider), the provider identities change. Existing single sign-on accounts then can no longer log in ("username already belongs to another account"). Delete them on the Users page and they are created again at the next login.
 - Changing the issuer URL or the client ID also clears the saved client secret, unless you type the new one in the same save. The secret of one provider is never sent to another.
 
@@ -69,10 +81,10 @@ At the provider, create an application (also called a client or relying party) f
 
 - **Client type**: confidential, with a client secret. A public client also works: leave the client secret blank in AudioMuse-AI.
 - **Grant type**: authorization code. AudioMuse-AI always sends PKCE with S256.
-- **Redirect URI**: exactly the value shown in the Setup Wizard under "Redirect URL to register at the provider", for example `https://audiomuse.example.com/auth/oidc/callback`. Behind a reverse proxy on a sub-path it includes that path, for example `https://example.com/audiomuse/auth/oidc/callback`.
+- **Redirect URI**: exactly the value shown in the Setup Wizard under "Redirect URL to register at the provider", for example `https://audiomuse.example.com/auth/oidc/callback`. Behind a reverse proxy on a sub-path it includes that path, for example `https://example.com/audiomuse/auth/oidc/callback`. Register this one exact URL. Never use a wildcard or a regular expression such as `.*`: with it, anyone who can open your AudioMuse-AI login page can sign in as any of your users, admins included, who opens a link they send.
 - **Scopes**: `openid`, `profile` and `email`. Add the scope that carries the groups if your provider needs one and you want admins to come from a group.
 - **ID token signing**: any asymmetric algorithm whose keys the provider publishes (RS256, ES256, ...), or HS256 signed with the client secret.
-- **Claims**: the username claim must be in the ID token or in the userinfo answer. For admin mapping, the groups claim must list group names.
+- **Claims**: the username claim must be in the ID token or in the userinfo answer. For admin mapping, the groups claim must list group names. Pick a username claim that users cannot change themselves: a claim they can edit, such as a display name, lets someone take another person's name before that person's first login.
 
 Then in AudioMuse-AI open **Administration > Setup Wizard > Authentication**:
 
@@ -116,7 +128,7 @@ The menu and button names below are those of authentik 2026.11. Older versions u
 - **Authorization Flow**: `default-provider-authorization-implicit-consent` signs users in without a consent screen; the `explicit-consent` flow asks once.
 - **Client Type**: `Confidential` (the default).
 - **Client ID** and **Client Secret**: keep the generated values and copy both for later.
-- **Redirect URIs/Origins**: click **Add entry**, keep `Strict` and `Authorization`, and enter `https://audiomuse.example.com/auth/oidc/callback`. Use the value the AudioMuse-AI wizard shows.
+- **Redirect URIs/Origins**: click **Add entry**, keep `Strict` and `Authorization`, and enter `https://audiomuse.example.com/auth/oidc/callback`. Use the value the AudioMuse-AI wizard shows. Never switch it to `Regex` with `.*`, even though authentik suggests it to allow any redirect URI: it lets an outsider sign in as any authentik user, admins included, who opens a link they send.
 - **Signing Key**: keep a certificate, for example the preselected `authentik Self-signed Certificate`, to get RS256 tokens. If you clear it, authentik signs the tokens with HS256 and the client secret; AudioMuse-AI accepts that too.
 - **Advanced protocol settings > Scopes**: keep the default `openid`, `email` and `profile` mappings. The `profile` scope carries `preferred_username` and `groups`. Leave **Subject mode** at its default and do not change it later: a different subject makes existing AudioMuse-AI single sign-on accounts unusable.
 
@@ -168,7 +180,8 @@ The login page shows a short message. The exact reason is in the Flask log, on l
 - **The provider sent no `preferred_username` claim**: request the `profile` scope, or set **Username claim** to a claim your provider sends (for example `email`).
 - **No `groups` claim** (a warning in the log): the user was signed in as a normal user because AudioMuse-AI could not see their groups. Add the groups scope or mapper at the provider.
 - **The ID token failed verification because of `iat` or `exp`**: the clocks of the two servers differ by more than 2 minutes.
-- **"This username already belongs to another AudioMuse-AI account"**: a local account, or an account of another provider identity, already has that name. Rename or delete it on the Users page, or use another username claim.
+- **"This username already belongs to another AudioMuse-AI account"**: a local account, or an account of another provider identity, already has that name, or the same name in other capital letters. Delete it on the Users page, or use another username claim.
+- **"The provider did not send a usable username"**: the username claim is missing, longer than 128 characters, or contains invisible or control characters (see [Usernames](#usernames)). Fix the name at the provider or choose another username claim.
 
 # Password reset
 

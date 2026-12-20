@@ -310,3 +310,94 @@ class TestSsoLoginRealDb:
         with conn.cursor() as cur:
             cur.execute("SELECT username FROM audiomuse_users WHERE password_hash = %s", (marker,))
             assert [r[0] for r in cur.fetchall()] == ['kate']
+
+
+def _usernames(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT username FROM audiomuse_users ORDER BY id")
+        return [row[0] for row in cur.fetchall()]
+
+
+@pytest.mark.integration
+class TestUsernameCaseTwinsRealDb:
+    @pytest.mark.parametrize('twin', ['Admin', 'ADMIN', '\uff21dmin'], ids=['capital', 'upper', 'fullwidth'])
+    def test_a_local_user_cannot_copy_an_existing_name_in_another_case(self, users_db, twin):
+        conn, app_auth = users_db
+        assert app_auth.create_additional_user('admin', 'pw', 'admin') == (True, None)
+        assert app_auth.create_additional_user(twin, 'pw', 'user') == (False, app_auth.USERNAME_CASE_TWIN_MESSAGE)
+        assert _usernames(conn) == ['admin']
+
+    def test_the_exact_name_keeps_the_already_exists_message(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('admin', 'pw', 'admin')
+        ok, err = app_auth.create_additional_user('admin', 'pw', 'user')
+        assert ok is False and 'already exists' in err
+
+    def test_sso_cannot_create_a_twin_of_a_local_account(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('admin', 'pw-local', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-twin')
+        assert app_auth.sso_login_user('ADMIN', marker, True) == (None, None, app_auth.SSO_USERNAME_TAKEN)
+        assert _usernames(conn) == ['admin']
+        assert app_auth.verify_additional_user('admin', 'pw-local') == 'admin'
+
+    def test_a_local_user_cannot_copy_an_sso_name_in_another_case(self, users_db):
+        conn, app_auth = users_db
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-erin')
+        assert app_auth.sso_login_user('erin', marker, False) == ('erin', 'user', None)
+        assert app_auth.create_additional_user('Erin', 'pw', 'admin') == (False, app_auth.USERNAME_CASE_TWIN_MESSAGE)
+        assert _usernames(conn) == ['erin']
+
+    def test_the_wizard_admin_cannot_copy_an_existing_name_in_another_case(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('admin', 'pw', 'user')
+        assert app_auth.upsert_admin_user('Admin', 'pw') == (False, app_auth.USERNAME_CASE_TWIN_MESSAGE)
+        assert _hash_of(conn, 'admin')[1] == 'user'
+        assert app_auth.upsert_admin_user('admin', 'pw-2') == (True, None)
+        assert app_auth.verify_additional_user('admin', 'pw-2') == 'admin'
+
+    def test_twins_made_before_the_rule_keep_working(self, users_db):
+        conn, app_auth = users_db
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-old')
+        app_auth.create_additional_user('admin', 'pw', 'admin')
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO audiomuse_users (username, password_hash, role) VALUES (%s, %s, 'user')",
+                ('Admin', marker),
+            )
+        conn.commit()
+        assert app_auth.sso_login_user('Admin', marker, False) == ('Admin', 'user', None)
+        assert app_auth.verify_additional_user('admin', 'pw') == 'admin'
+        assert app_auth.upsert_admin_user('admin', 'pw-2') == (True, None)
+        assert _usernames(conn) == ['admin', 'Admin']
+
+    def test_different_names_are_still_created(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('admin', 'pw', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-admin2')
+        assert app_auth.create_additional_user('admin2', 'pw', 'user') == (True, None)
+        assert app_auth.sso_login_user('administrator', marker, False) == ('administrator', 'user', None)
+        assert _usernames(conn) == ['admin', 'admin2', 'administrator']
+
+    def test_concurrent_twins_create_one_account(self, users_db, pg_dsn, monkeypatch):
+        conn, app_auth = users_db
+        local = threading.local()
+        monkeypatch.setattr(app_auth, '_get_db', lambda: local.conn)
+        gate = threading.Barrier(2)
+        results = {}
+
+        def create(name):
+            local.conn = psycopg2.connect(pg_dsn)
+            try:
+                gate.wait()
+                results[name] = app_auth.create_additional_user(name, 'pw', 'user')
+            finally:
+                local.conn.close()
+
+        threads = [threading.Thread(target=create, args=(name,)) for name in ('kim', 'KIM')]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert sorted(ok for ok, _ in results.values()) == [False, True]
+        assert len(_usernames(conn)) == 1

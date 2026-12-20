@@ -623,6 +623,46 @@ class TestPasswordHashingUnit:
         assert ok is False
         assert 'role' in err.lower()
 
+    @pytest.mark.parametrize(
+        'username',
+        [
+            'ad\nmin', 'ad\tmin', 'evil\u202egnp.exe', 'adm\u200bin', 'adm\u200din', 'admin\ufeff',
+            'admin\u00ad', 'ad\u2028min', 'admin\u3164', 'admin\ufe0f', 'admin\U000e0041', '\ud800admin',
+        ],
+        ids=[
+            'newline', 'tab', 'rtl-override', 'zero-width-space', 'zero-width-joiner', 'bom',
+            'soft-hyphen', 'line-separator', 'hangul-filler', 'variation-selector', 'tag-letter', 'lone-surrogate',
+        ],
+    )
+    @pytest.mark.parametrize('create', ['local', 'wizard'])
+    def test_an_invisible_character_is_refused_before_hashing_and_the_database(self, monkeypatch, username, create):
+        monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('a refused username must not reach the database'))
+        monkeypatch.setattr(app_auth, '_get_password_hasher', lambda: pytest.fail('a refused username must not be hashed'))
+        if create == 'local':
+            ok, err = app_auth.create_additional_user(username, 'pw', 'user')
+        else:
+            ok, err = app_auth.upsert_admin_user(username, 'pw')
+        assert (ok, err) == (False, app_auth.USERNAME_INVISIBLE_MESSAGE)
+
+    @pytest.mark.parametrize('create', ['local', 'wizard'])
+    def test_a_too_long_username_keeps_its_message(self, monkeypatch, create):
+        monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('a refused username must not reach the database'))
+        if create == 'local':
+            assert app_auth.create_additional_user('x' * 129, 'pw', 'user') == (False, 'Username is too long.')
+        else:
+            assert app_auth.upsert_admin_user('x' * 129, 'pw') == (False, 'Username is too long.')
+
+    @pytest.mark.parametrize(
+        'username',
+        ['Jos\u00e9', 'Zo\u00eb Ann', '\u5c71\u7530', '\u0395\u03bb\u03ad\u03bd\u03b7', "o'brien", 'ana-maria_2', 'x' * 128],
+        ids=['accent', 'space', 'cjk', 'greek', 'apostrophe', 'punctuation', 'max-length'],
+    )
+    def test_ordinary_international_names_are_still_created(self, monkeypatch, username):
+        db, cur = _fake_db(fetchone=(1,))
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        assert app_auth.create_additional_user(username, 'pw', 'user') == (True, None)
+        assert cur.execute.call_args[0][1][0] == username
+
     def test_duplicate_username_returns_error(self, monkeypatch):
         db, cur = _fake_db(fetchone=None)
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
@@ -905,7 +945,11 @@ class TestSsoAccountsUnit:
         assert marker != app_auth.sso_password_marker('https://other/', 'sub-1')
         assert marker != app_auth.sso_password_marker('https://idp/', 'sub-2')
 
-    @pytest.mark.parametrize('username', ['', '   ', None, 42, 'x' * 129], ids=['empty', 'blank', 'none', 'number', 'too-long'])
+    @pytest.mark.parametrize(
+        'username',
+        ['', '   ', None, 42, 'x' * 129, 'ad\nmin', 'evil\u202egnp.exe', 'adm\u200bin', 'ad\u2028min'],
+        ids=['empty', 'blank', 'none', 'number', 'too-long', 'newline', 'rtl-override', 'zero-width', 'line-separator'],
+    )
     def test_an_unusable_username_is_refused_with_three_values_before_the_database(self, monkeypatch, username):
         monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('an unusable username must not reach the database'))
         assert app_auth.sso_login_user(username, 'oidc:m', False) == (None, None, app_auth.SSO_INVALID_USERNAME)
