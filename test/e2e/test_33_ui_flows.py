@@ -353,9 +353,8 @@ def test_hyperbolic_neighbours(flow, lib, ui_golden, api_golden):
     _clean(problems, '/hyperbolic')
 
 
-def test_sonic_fingerprint(flow, request):
-    if not os.environ.get(ATTACH_ENV, '').strip():
-        request.getfixturevalue('seeded_plays')
+@pytest.mark.usefixtures('page_base_url' if os.environ.get(ATTACH_ENV, '').strip() else 'seeded_plays')
+def test_sonic_fingerprint(flow):
     page, problems = flow
     _open(page, '/sonic_fingerprint', '#fingerprint-form')
     page.locator('#navidrome_user').wait_for(state='visible', timeout=PICK_TIMEOUT_MS)

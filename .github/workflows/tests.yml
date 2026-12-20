@@ -31,7 +31,9 @@ jobs:
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: |
-        curl -fsSL --retry 3 https://github.com/oasdiff/oasdiff/releases/download/v1.46.0/oasdiff_1.46.0_linux_amd64.tar.gz -o "$RUNNER_TEMP/oasdiff.tar.gz"
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+          https://github.com/oasdiff/oasdiff/releases/download/v1.46.0/oasdiff_1.46.0_linux_amd64.tar.gz \
+          -o "$RUNNER_TEMP/oasdiff.tar.gz"
         echo "f426537c8798109d096d2b72e63b02bfcc1de03f3b732c215032b872f76b39c9  $RUNNER_TEMP/oasdiff.tar.gz" | sha256sum -c -
         tar -xzf "$RUNNER_TEMP/oasdiff.tar.gz" -C "$RUNNER_TEMP" oasdiff
         PATH="$RUNNER_TEMP:$PATH" bash test/check_api_compatibility.sh "$BASE_SHA"

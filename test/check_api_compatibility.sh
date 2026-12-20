@@ -13,8 +13,10 @@ git archive "${1:-origin/main}" | tar -x -C "$tmp/base"
 # bootstrap and background jobs. Point config reads at an empty socket directory.
 export AUDIOMUSE_ROLE=worker POSTGRES_HOST="$tmp" TEMP_DIR="$tmp"
 export_spec() (
-    cd "$1"
-    python - "$2" <<'PY'
+    local source_dir="$1"
+    local output_file="$2"
+    cd "$source_dir"
+    python - "$output_file" <<'PY'
 import json
 import logging
 import sys
