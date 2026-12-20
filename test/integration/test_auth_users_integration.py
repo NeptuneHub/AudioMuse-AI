@@ -16,12 +16,17 @@ Main Features:
 * Argon2 create/verify roundtrip and duplicate-username rejection.
 * Admin-user counting and refusing to delete the last admin.
 * Password updates stamping ``password_changed_at`` for session revocation.
+* SSO accounts: created password-less, role synced from the admin group, the
+  last admin never demoted, local or foreign usernames never taken over, a
+  renamed identity keeping its one account, and concurrent first logins
+  collapsing to one row.
 """
 
 import datetime
 import os
 import sys
 import tempfile
+import threading
 
 import pytest
 
@@ -209,3 +214,99 @@ class TestPasswordChangeStampRealDb:
     def test_get_session_user_unknown_returns_none(self, users_db):
         _, app_auth = users_db
         assert app_auth.get_session_user('ghost') is None
+
+
+def _hash_of(conn, username):
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT password_hash, role FROM audiomuse_users WHERE username = %s", (username,)
+        )
+        return cur.fetchone()
+
+
+@pytest.mark.integration
+class TestSsoLoginRealDb:
+    def test_first_login_creates_an_account_without_a_password(self, users_db):
+        conn, app_auth = users_db
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-1')
+        assert app_auth.sso_login_user('erin', marker, False) == ('erin', 'user', None)
+        assert _hash_of(conn, 'erin') == (marker, 'user')
+        assert app_auth.verify_additional_user('erin', marker) is None
+        assert app_auth.get_session_user('erin')['sso'] is True
+        listed = app_auth.list_additional_users()
+        assert [(u['username'], u['sso']) for u in listed] == [('erin', True)]
+        assert all('password_hash' not in u for u in listed)
+
+    def test_role_follows_the_admin_group_at_every_login(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-2')
+        assert app_auth.sso_login_user('frank', marker, False) == ('frank', 'user', None)
+        assert app_auth.sso_login_user('frank', marker, True) == ('frank', 'admin', None)
+        assert app_auth.count_admin_users() == 2
+        assert app_auth.sso_login_user('frank', marker, False) == ('frank', 'user', None)
+        assert _hash_of(conn, 'frank') == (marker, 'user')
+
+    def test_the_last_admin_is_never_demoted(self, users_db):
+        conn, app_auth = users_db
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-3')
+        assert app_auth.sso_login_user('gina', marker, True) == ('gina', 'admin', None)
+        assert app_auth.sso_login_user('gina', marker, False) == (None, None, app_auth.SSO_LAST_ADMIN)
+        assert _hash_of(conn, 'gina') == (marker, 'admin'), (
+            'zero admins would send every request back to the unauthenticated setup wizard'
+        )
+
+    def test_a_local_account_is_never_taken_over(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('hank', 'pw-local', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-4')
+        assert app_auth.sso_login_user('hank', marker, True) == (None, None, app_auth.SSO_USERNAME_TAKEN)
+        assert app_auth.verify_additional_user('hank', 'pw-local') == 'admin'
+
+    def test_another_identity_cannot_reuse_an_sso_username(self, users_db):
+        conn, app_auth = users_db
+        first = app_auth.sso_password_marker('https://idp/', 'sub-5')
+        second = app_auth.sso_password_marker('https://idp/', 'sub-6')
+        assert app_auth.sso_login_user('ivy', first, False) == ('ivy', 'user', None)
+        assert app_auth.sso_login_user('ivy', second, True) == (None, None, app_auth.SSO_USERNAME_TAKEN)
+        assert _hash_of(conn, 'ivy') == (first, 'user')
+
+    def test_concurrent_first_logins_create_one_account(self, users_db, pg_dsn, monkeypatch):
+        conn, app_auth = users_db
+        local = threading.local()
+        monkeypatch.setattr(app_auth, '_get_db', lambda: local.conn)
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-7')
+        gate = threading.Barrier(2)
+        results = []
+
+        def login():
+            local.conn = psycopg2.connect(pg_dsn)
+            try:
+                gate.wait()
+                results.append(app_auth.sso_login_user('jack', marker, False))
+            finally:
+                local.conn.close()
+
+        threads = [threading.Thread(target=login) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert results == [('jack', 'user', None), ('jack', 'user', None)]
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM audiomuse_users WHERE username = 'jack'")
+            assert cur.fetchone()[0] == 1
+
+    def test_a_renamed_identity_keeps_one_account_and_loses_admin_with_its_group(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-8')
+        assert app_auth.sso_login_user('kate', marker, True) == ('kate', 'admin', None)
+        assert app_auth.sso_login_user('kate-renamed', marker, False) == ('kate', 'user', None)
+        assert app_auth.get_session_user('kate')['role'] == 'user', (
+            'a session issued before the rename must lose admin with the group'
+        )
+        assert app_auth.get_session_user('kate-renamed') is None
+        with conn.cursor() as cur:
+            cur.execute("SELECT username FROM audiomuse_users WHERE password_hash = %s", (marker,))
+            assert [r[0] for r in cur.fetchall()] == ['kate']

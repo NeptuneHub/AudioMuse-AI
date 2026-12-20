@@ -1868,6 +1868,29 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "")
 # Default is True to preserve the current secure behavior.
 AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "True").lower() == "true"
 
+# --- Single sign-on (OIDC) ---
+# Optional login through an external OpenID Connect provider (authentik, Authelia,
+# Keycloak...). Only used when AUTH_ENABLED is True; local password login stays.
+OIDC_ENABLED = os.environ.get("OIDC_ENABLED", "False").lower() == "true"
+# Issuer URL of the provider, e.g. https://auth.example.com/application/o/audiomuse/
+OIDC_ISSUER_URL = os.environ.get("OIDC_ISSUER_URL", "")
+# Client ID registered at the provider for AudioMuse-AI.
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
+# Client secret; blank for a public client.
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
+# Space-separated scopes requested at login.
+OIDC_SCOPES = os.environ.get("OIDC_SCOPES", "openid profile email")
+# Claim that becomes the AudioMuse-AI username.
+OIDC_USERNAME_CLAIM = os.environ.get("OIDC_USERNAME_CLAIM", "preferred_username")
+# Claim that lists the user's groups.
+OIDC_GROUPS_CLAIM = os.environ.get("OIDC_GROUPS_CLAIM", "groups")
+# Members of this group sign in as admin; blank means SSO users are never admin.
+OIDC_ADMIN_GROUP = os.environ.get("OIDC_ADMIN_GROUP", "")
+# Text of the SSO button on the login page.
+OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", "Sign in with SSO")
+# Callback URL registered at the provider; blank means built from the request.
+OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", "")
+
 # True once the database overrides and the default music server were projected
 # onto these globals. False means this process is running on env values only.
 # NOTE: every SetupManager read swallows connection failures (table check ->

@@ -31,12 +31,18 @@ Main Features:
   session user to confirm with their own password (bearer-token callers
   exempt).
 * One-shot legacy env -> users-table seed and the startup JWT-secret resolution.
+* SSO (OIDC) accounts are ordinary rows whose ``password_hash`` is an
+  ``oidc:`` marker of issuer and subject: password login refuses them, and
+  ``sso_login_user`` creates them or re-syncs their role, never demoting the
+  last admin. The OIDC flow itself lives in ``app_oidc``.
 """
 
 import datetime
+import hashlib
 import logging
 import os
 import secrets
+from urllib.parse import urlsplit
 
 from flask import (
     current_app,
@@ -97,6 +103,46 @@ def _normalize_role(role):
     return role
 
 
+SSO_PASSWORD_PREFIX = 'oidc:'
+_SSO_HASH_PATTERN = SSO_PASSWORD_PREFIX + '%'
+SSO_NO_PASSWORD_MESSAGE = (
+    "This account signs in with SSO and has no password here. "
+    "Use a local account for this action."
+)
+SSO_USERNAME_TAKEN = 'username_taken'
+SSO_LAST_ADMIN = 'last_admin'
+SSO_RETRY = 'retry'
+SSO_ERROR = 'error'
+SSO_INVALID_USERNAME = 'invalid_username'
+
+OIDC_START_PATH = '/auth/oidc/start'
+OIDC_CALLBACK_PATH = '/auth/oidc/callback'
+_AUTH_OPEN_PATHS = ('/login', '/auth', '/logout', OIDC_START_PATH, OIDC_CALLBACK_PATH)
+
+
+def oidc_auto_callback_url():
+    scheme = 'https' if _original_request_is_https() else 'http'
+    return f'{scheme}://{request.host}{request.script_root}{OIDC_CALLBACK_PATH}'
+
+
+def http_url_problem(url, what):
+    try:
+        parts = urlsplit(url)
+        valid = parts.scheme in ('http', 'https') and bool(parts.hostname) and (parts.port or 0) >= 0
+    except ValueError:
+        valid = False
+    return None if valid else f'The {what} must be a full http:// or https:// URL.'
+
+
+def sso_password_marker(issuer, subject):
+    digest = hashlib.sha256(f'{issuer}|{subject}'.encode('utf-8')).hexdigest()
+    return SSO_PASSWORD_PREFIX + digest
+
+
+def _is_sso_hash(stored):
+    return isinstance(stored, str) and stored.startswith(SSO_PASSWORD_PREFIX)
+
+
 MASKED_SERVER_URL = '*****'
 
 
@@ -136,22 +182,26 @@ def _jwt_secret():
 
 
 def list_additional_users(username=None):
-    """Return dicts ``{id, username, role, created_at}`` for user rows.
+    """Return dicts ``{id, username, role, created_at, sso}`` for user rows.
 
     When ``username`` is provided, the query is scoped to that single row
     so non-admin callers never pull other accounts out of the database.
-    Password hashes are never returned.
+    Password hashes are never returned; ``sso`` only says whether the row
+    is an SSO account.
     """
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         if username is None:
             cur.execute(
-                "SELECT id, username, role, created_at FROM audiomuse_users ORDER BY username ASC"
+                "SELECT id, username, role, created_at, password_hash LIKE %s AS sso "
+                "FROM audiomuse_users ORDER BY username ASC",
+                (_SSO_HASH_PATTERN,),
             )
         else:
             cur.execute(
-                "SELECT id, username, role, created_at FROM audiomuse_users WHERE username = %s",
-                (username,),
+                "SELECT id, username, role, created_at, password_hash LIKE %s AS sso "
+                "FROM audiomuse_users WHERE username = %s",
+                (_SSO_HASH_PATTERN, username),
             )
         rows = cur.fetchall()
     out = []
@@ -162,6 +212,7 @@ def list_additional_users(username=None):
                 'username': row['username'],
                 'role': row['role'] or USER_ROLE_USER,
                 'created_at': to_local_str(row['created_at']),
+                'sso': bool(row['sso']),
             }
         )
     return out
@@ -180,7 +231,7 @@ def count_admin_users():
 
 
 def get_additional_user_by_id(user_id):
-    """Return ``{id, username, role}`` for a given row id, or None."""
+    """Return ``{id, username, role, sso}`` for a given row id, or None."""
     try:
         user_id = int(user_id)
     except (TypeError, ValueError):
@@ -188,8 +239,9 @@ def get_additional_user_by_id(user_id):
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         cur.execute(
-            "SELECT id, username, role FROM audiomuse_users WHERE id = %s",
-            (user_id,),
+            "SELECT id, username, role, password_hash LIKE %s AS sso "
+            "FROM audiomuse_users WHERE id = %s",
+            (_SSO_HASH_PATTERN, user_id),
         )
         row = cur.fetchone()
     if not row:
@@ -198,6 +250,7 @@ def get_additional_user_by_id(user_id):
         'id': row['id'],
         'username': row['username'],
         'role': row['role'] or USER_ROLE_USER,
+        'sso': bool(row['sso']),
     }
 
 
@@ -249,6 +302,65 @@ def create_additional_user(username, password, role=USER_ROLE_USER):
     return True, None
 
 
+def _locked_admin_count(cur):
+    # To avoid deadlocks when two admin changes race (delete, SSO demotion),
+    # acquire the admin-group lock first in a stable order.
+    cur.execute(
+        "SELECT id FROM audiomuse_users WHERE role = %s ORDER BY id FOR UPDATE",
+        (USER_ROLE_ADMIN,),
+    )
+    return len(cur.fetchall())
+
+
+def sso_login_user(username, marker, want_admin):
+    if not isinstance(username, str) or not username.strip() or len(username.strip()) > 128:
+        return None, SSO_INVALID_USERNAME
+    username = username.strip()
+    role = USER_ROLE_ADMIN if want_admin else USER_ROLE_USER
+    db = _get_db()
+    try:
+        with db.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (marker,))
+            cur.execute(
+                "SELECT username, role FROM audiomuse_users WHERE password_hash = %s ORDER BY id LIMIT 1",
+                (marker,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "
+                    f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s) "
+                    f"ON CONFLICT (username) DO NOTHING RETURNING id",
+                    (username, marker, role, _password_stamp()),
+                )
+                if cur.fetchone() is None:
+                    db.rollback()
+                    return None, None, SSO_USERNAME_TAKEN
+            else:
+                username = row[0]
+                current_role = _normalize_role(row[1]) or USER_ROLE_USER
+                if current_role != role:
+                    if current_role == USER_ROLE_ADMIN and _locked_admin_count(cur) <= 1:
+                        db.rollback()
+                        return None, None, SSO_LAST_ADMIN
+                    cur.execute(
+                        "UPDATE audiomuse_users SET role = %s WHERE username = %s AND password_hash = %s",
+                        (role, username, marker),
+                    )
+                    if cur.rowcount != 1:
+                        db.rollback()
+                        return None, None, SSO_RETRY
+        db.commit()
+        return username, role, None
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.exception(f"Failed to sign in SSO user {username!r}")
+        return None, None, SSO_ERROR
+
+
 def delete_additional_user_safe(user_id):
     """Atomically delete a user, refusing to delete the last admin.
 
@@ -281,14 +393,7 @@ def delete_additional_user_safe(user_id):
                 return "not_found", None
             target_role = row[0]
             if target_role == USER_ROLE_ADMIN:
-                # To avoid deadlocks when two admins delete each other at the
-                # same time, acquire the admin-group lock first in a stable order.
-                cur.execute(
-                    "SELECT id FROM audiomuse_users WHERE role = %s ORDER BY id FOR UPDATE",
-                    (USER_ROLE_ADMIN,),
-                )
-                admin_count = len(cur.fetchall())
-                if admin_count <= 1:
+                if _locked_admin_count(cur) <= 1:
                     db.rollback()
                     return "last_admin", None
             cur.execute("DELETE FROM audiomuse_users WHERE id = %s", (user_id,))
@@ -349,7 +454,7 @@ def verify_additional_user(username, password):
     if not row:
         return None
     stored, role = row[0], row[1]
-    if not isinstance(stored, str) or not stored:
+    if not isinstance(stored, str) or not stored or _is_sso_hash(stored):
         return None
     try:
         import argon2
@@ -368,14 +473,15 @@ def verify_additional_user(username, password):
 
 
 def get_session_user(username):
-    """Return ``{username, role, password_changed_at}`` for a username, or None."""
+    """Return ``{username, role, password_changed_at, sso}`` for a username, or None."""
     if not isinstance(username, str) or not username:
         return None
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         cur.execute(
-            "SELECT username, role, password_changed_at FROM audiomuse_users WHERE username = %s",
-            (username,),
+            "SELECT username, role, password_changed_at, password_hash LIKE %s AS sso "
+            "FROM audiomuse_users WHERE username = %s",
+            (_SSO_HASH_PATTERN, username),
         )
         row = cur.fetchone()
     if not row:
@@ -384,6 +490,7 @@ def get_session_user(username):
         'username': row['username'],
         'role': _normalize_role(row['role']) or USER_ROLE_USER,
         'password_changed_at': row['password_changed_at'],
+        'sso': bool(row['sso']),
     }
 
 
@@ -397,6 +504,8 @@ def _confirm_password_error(data):
     """
     if getattr(g, 'auth_method', None) == 'bearer':
         return None
+    if getattr(g, 'auth_sso', False):
+        return SSO_NO_PASSWORD_MESSAGE
     username = getattr(g, 'auth_user', None)
     password = data.get('current_password') if isinstance(data, dict) else None
     if (
@@ -606,7 +715,7 @@ def _session_from_token(token, jwt_secret):
     and the token was issued at or after the user's last password change, so
     deleting a user or changing a password revokes their live sessions.
 
-    Returns ``(username, role)`` from the database (authoritative over the
+    Returns ``(username, role, sso)`` from the database (authoritative over the
     token claims), or None. Fails closed on malformed claims and DB errors.
     """
     if not token or not jwt_secret:
@@ -643,7 +752,7 @@ def _session_from_token(token, jwt_secret):
             return None
         if issued_at < changed_at:
             return None
-    return row['username'], row['role']
+    return row['username'], row['role'], bool(row.get('sso'))
 
 
 def _issue_session_token(username, role, secret):
@@ -676,8 +785,8 @@ def check_auth_needed(jwt_secret):
 
     Returns None when the request is authenticated or auth is disabled.
     Returns a Response (redirect or JSON 401) otherwise.
-    Populates ``flask.g.auth_role``, ``flask.g.auth_user`` and
-    ``flask.g.auth_method`` ('session' or 'bearer').
+    Populates ``flask.g.auth_role``, ``flask.g.auth_user``,
+    ``flask.g.auth_method`` ('session' or 'bearer') and ``flask.g.auth_sso``.
     """
     import config as _cfg
 
@@ -685,6 +794,7 @@ def check_auth_needed(jwt_secret):
     g.auth_role = 'admin'
     g.auth_user = None
     g.auth_method = None
+    g.auth_sso = False
 
     if not _cfg.AUTH_ENABLED:
         return None
@@ -695,7 +805,7 @@ def check_auth_needed(jwt_secret):
     # closed by treating a missing secret as "no valid session".
     session = _session_from_token(request.cookies.get('audiomuse_jwt'), jwt_secret)
     if session is not None:
-        g.auth_user, g.auth_role = session
+        g.auth_user, g.auth_role, g.auth_sso = session
         g.auth_method = 'session'
         return None
 
@@ -873,7 +983,7 @@ def auth_setup_barrier():
             return json_error(ERR_FORBIDDEN, "Setup required")
         return redirect(url_for('setup_page'))
 
-    if request.path in ('/login', '/auth', '/logout'):
+    if request.path in _AUTH_OPEN_PATHS:
         return
     auth_response = check_auth_needed(_jwt_secret())
     if auth_response:
@@ -922,6 +1032,19 @@ def resolve_jwt_secret(setup_manager):
 # and match the names used by existing templates via ``url_for``.
 
 
+def render_login(login_error=None, sso_redirect=None):
+    import config as _cfg
+
+    return render_template(
+        'login.html',
+        title='Login - AudioMuse-AI',
+        login_error=login_error,
+        sso_redirect=sso_redirect,
+        oidc_enabled=bool(_cfg.AUTH_ENABLED and _cfg.OIDC_ENABLED),
+        oidc_label=_cfg.OIDC_BUTTON_LABEL,
+    )
+
+
 def login_page():
     """
     Login page.
@@ -941,7 +1064,7 @@ def login_page():
         return redirect(url_for('dashboard_bp.dashboard_page'))
     if _session_from_token(request.cookies.get('audiomuse_jwt'), _jwt_secret()) is not None:
         return redirect(url_for('dashboard_bp.dashboard_page'))
-    return render_template('login.html', title='Login - AudioMuse-AI')
+    return render_login()
 
 
 def auth_endpoint():
@@ -1020,11 +1143,7 @@ def auth_endpoint():
         current_app.logger.warning(f"Failed login attempt for user: {user!r}")
         if is_ajax:
             return json_error(ERR_UNAUTHORIZED, "Invalid credentials")
-        return render_template(
-            'login.html',
-            title='Login - AudioMuse-AI',
-            login_error='Invalid username or password.',
-        )
+        return render_login(login_error='Invalid username or password.')
 
     secret = _jwt_secret()
     if not secret:
@@ -1310,6 +1429,11 @@ def update_user_password_endpoint(user_id):
         return json_error(ERR_FORBIDDEN, "Forbidden")
     if not target:
         return json_error(ERR_NOT_FOUND, "User not found.")
+    if target.get('sso'):
+        return json_error(
+            ERR_INVALID_REQUEST,
+            "This account signs in with SSO and has no password here.",
+        )
     data = request.get_json(silent=True) or {}
     new_password = data.get('password') or ''
     if not isinstance(new_password, str) or not new_password:

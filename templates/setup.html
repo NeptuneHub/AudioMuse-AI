@@ -692,6 +692,132 @@
                     </label>
                     <input id="API_TOKEN" name="API_TOKEN" type="password" placeholder="api-token" autocomplete="new-password">
                 </div>
+                <div id="oidc-section" style="display:none;">
+                    <h3 style="margin-bottom:1rem;">Single sign-on (OIDC)</h3>
+                    <div class="field-row">
+                        <label for="OIDC_ENABLED" class="label-with-tooltip">
+                            Enable single sign-on
+                            <span class="info-tooltip" tabindex="0">
+                                <span class="info-icon"></span>
+                                <span class="tooltip-text">When True, the login page also shows a button that signs users in through an external OpenID Connect provider (authentik, Authelia, Keycloak...). The username and password login keeps working, so the local admin can always sign in. See docs/AUTH.md for a step by step guide.</span>
+                            </span>
+                        </label>
+                        <select id="OIDC_ENABLED" name="OIDC_ENABLED">
+                            <option value="false">False</option>
+                            <option value="true">True</option>
+                        </select>
+                    </div>
+                    <div id="oidc-details">
+                    <div class="field-grid">
+                        <div>
+                            <label for="OIDC_ISSUER_URL" class="required-label label-with-tooltip">
+                                Issuer URL
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The issuer of your provider. AudioMuse-AI reads its settings from this URL plus /.well-known/openid-configuration. For authentik it looks like https://authentik.example.com/application/o/audiomuse/</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_ISSUER_URL" name="OIDC_ISSUER_URL" type="text" placeholder="https://authentik.example.com/application/o/audiomuse/">
+                        </div>
+                        <div>
+                            <label for="OIDC_CLIENT_ID" class="required-label label-with-tooltip">
+                                Client ID
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The client ID your provider shows for the AudioMuse-AI application.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_CLIENT_ID" name="OIDC_CLIENT_ID" type="text" placeholder="client-id">
+                        </div>
+                        <div>
+                            <label for="OIDC_CLIENT_SECRET" class="label-with-tooltip">
+                                Client secret
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The client secret of a confidential client. Leave blank for a public client. When it is already saved, leaving the field unchanged keeps it, unless the issuer URL or client ID changes: then type the new secret.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_CLIENT_SECRET" name="OIDC_CLIENT_SECRET" type="password" placeholder="client-secret" autocomplete="new-password">
+                        </div>
+                        <div>
+                            <label for="OIDC_SCOPES" class="label-with-tooltip">
+                                Scopes
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Space-separated scopes asked at login. openid is always added. authentik sends the groups with the profile scope; Authelia needs the groups scope added here to sign admins in.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_SCOPES" name="OIDC_SCOPES" type="text" placeholder="openid profile email">
+                        </div>
+                        <div>
+                            <label for="OIDC_USERNAME_CLAIM" class="label-with-tooltip">
+                                Username claim
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The claim that becomes the AudioMuse-AI username. The account is created at the first login. A username that already belongs to a local account is refused, never merged.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_USERNAME_CLAIM" name="OIDC_USERNAME_CLAIM" type="text" placeholder="preferred_username">
+                        </div>
+                        <div>
+                            <label for="OIDC_GROUPS_CLAIM" class="label-with-tooltip">
+                                Groups claim
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The claim that lists the groups of the user. Only used to find the admin group.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_GROUPS_CLAIM" name="OIDC_GROUPS_CLAIM" type="text" placeholder="groups">
+                        </div>
+                        <div>
+                            <label for="OIDC_ADMIN_GROUP" class="label-with-tooltip">
+                                Admin group
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Members of this provider group sign in as admin; everybody else signs in as a normal user. The role is checked again at every single sign-on login. Leave blank so single sign-on never gives admin.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_ADMIN_GROUP" name="OIDC_ADMIN_GROUP" type="text" placeholder="audiomuse-admins">
+                        </div>
+                        <div>
+                            <label for="OIDC_BUTTON_LABEL" class="label-with-tooltip">
+                                Button label
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The text of the single sign-on button on the login page.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_BUTTON_LABEL" name="OIDC_BUTTON_LABEL" type="text" placeholder="Sign in with SSO">
+                        </div>
+                        <div>
+                            <label for="OIDC_REDIRECT_URI" class="label-with-tooltip">
+                                Redirect URL override
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Leave blank: AudioMuse-AI builds it from the address you use, shown below. Set it only when a reverse proxy hides the real address, then register the same value at the provider.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_REDIRECT_URI" name="OIDC_REDIRECT_URI" type="text" placeholder="https://audiomuse.example.com/auth/oidc/callback">
+                        </div>
+                        <div>
+                            <label for="oidc-callback-url" class="label-with-tooltip">
+                                Redirect URL to register at the provider
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Copy this value into the redirect URI list of the AudioMuse-AI application at your provider. It must match exactly.</span>
+                                </span>
+                            </label>
+                            <input id="oidc-callback-url" type="text" readonly>
+                        </div>
+                    </div>
+                    <div class="field-row" style="margin-top:1rem;">
+                        <button id="oidc-test-button" type="button">Test provider</button>
+                    </div>
+                    <div class="field-row">
+                        <p id="oidc-test-feedback" class="inline-feedback" style="display:none; margin:0; width:100%;"></p>
+                    </div>
+                    </div>
+                </div>
             </section>
 
             <section class="section" id="ml-models-section">

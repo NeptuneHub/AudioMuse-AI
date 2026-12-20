@@ -79,6 +79,7 @@ from app_auth import (
     resolve_jwt_secret,
     server_url_for_role,
 )
+from app_oidc import init_app as init_oidc
 
 from error.error_manager import AudioMuseError
 from error.error_dictionary import (
@@ -235,8 +236,10 @@ def inject_globals():
     )
 
 
-# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users).
+# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users),
+# then the optional single sign-on routes (/auth/oidc/start, /auth/oidc/callback).
 init_auth(app, setup_manager, _get_jwt_secret)
+init_oidc(app)
 
 
 @app.before_request

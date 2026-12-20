@@ -54,6 +54,16 @@ The **mandatory** parameter that you need to change from the example are this:
 | `AUDIOMUSE_PASSWORD`     | Password for web UI login   | *(N/A - from Secret)* |
 | `API_TOKEN`     | Bearer token for API/worker requests | *(N/A - from Secret)* |
 | `JWT_SECRET`     | HMAC key used to sign session JWTs | *from Secret OR automatically created if blank* |
+| `OIDC_ENABLED`     | Show a single sign-on button that logs in through an OpenID Connect provider (only with `AUTH_ENABLED`). See [AUTH](AUTH.md) | `false` |
+| `OIDC_ISSUER_URL`     | Issuer URL of the provider (discovery is read from `/.well-known/openid-configuration` below it) | `""` |
+| `OIDC_CLIENT_ID`     | Client ID registered at the provider | `""` |
+| `OIDC_CLIENT_SECRET`     | Client secret; blank for a public client | `""` |
+| `OIDC_SCOPES`     | Space-separated scopes asked at login (`openid` is always added) | `openid profile email` |
+| `OIDC_USERNAME_CLAIM`     | Claim that becomes the AudioMuse-AI username | `preferred_username` |
+| `OIDC_GROUPS_CLAIM`     | Claim that lists the user's groups | `groups` |
+| `OIDC_ADMIN_GROUP`     | Provider group whose members sign in as admin; blank means single sign-on never gives admin | `""` |
+| `OIDC_BUTTON_LABEL`     | Text of the single sign-on button on the login page | `Sign in with SSO` |
+| `OIDC_REDIRECT_URI`     | Callback URL registered at the provider; blank builds it from the request (`/auth/oidc/callback`) | `""` |
 
 
 These parameters can be left as-is:

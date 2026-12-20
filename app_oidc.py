@@ -1,0 +1,565 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""OpenID Connect single sign-on: optional login through an external provider.
+
+``app.py`` registers the routes here right after ``app_auth``, which owns
+the users table, the session cookie and the barrier that leaves these routes
+open. Nothing happens unless AUTH_ENABLED and OIDC_ENABLED are both on, and the
+local password login always stays.
+
+Main Features:
+* ``/auth/oidc/start`` sends the browser to the provider with PKCE S256, a
+  nonce and a state kept in a signed 10-minute SameSite=Lax cookie, so the
+  flow needs no server-side storage and works on any worker.
+* ``/auth/oidc/callback`` exchanges the code and verifies the ID token: RS, ES
+  and PS keys come from the JWKS, HS keys from the client secret (authentik
+  without a signing key), and the token's alg picks exactly one, so the two
+  can never be confused. It reads userinfo only when a needed claim is missing,
+  then maps the username and admin group through ``app_auth.sso_login_user``.
+* Success sets the normal ``audiomuse_jwt`` cookie and answers a page that
+  refreshes to the dashboard: a 302 at the end of the provider's cross-site
+  redirect chain would not carry that SameSite=Strict cookie.
+* Discovery documents and JWKS clients are cached in-process for an hour.
+* ``/api/setup/oidc/test`` backs the Setup Wizard's Test button; it sits under
+  /api/setup, so the barrier keeps it admin-only like the rest of the wizard.
+"""
+
+import base64
+import datetime
+import hashlib
+import logging
+import secrets
+import threading
+import time
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+
+import jwt as pyjwt
+import requests
+from flask import jsonify, make_response, redirect, request, url_for
+
+import app_auth
+import config
+from error.error_dictionary import ERR_CONFIG_INVALID, ERR_INVALID_REQUEST
+from error.responses import json_error
+
+logger = logging.getLogger(__name__)
+
+SETUP_TEST_PATH = '/api/setup/oidc/test'
+FLOW_COOKIE = 'audiomuse_oidc_flow'
+_FLOW_AUDIENCE = 'audiomuse-oidc-flow'
+_FLOW_SECONDS = 600
+_HTTP_TIMEOUT = (5, 10)
+_CACHE_SECONDS = 3600
+_CLOCK_SKEW_SECONDS = 120
+_HMAC_ALGORITHMS = ('HS256', 'HS384', 'HS512')
+_ASYMMETRIC_ALGORITHMS = (
+    'RS256', 'RS384', 'RS512',
+    'ES256', 'ES384', 'ES512',
+    'PS256', 'PS384', 'PS512',
+    'EdDSA',
+)
+GENERIC_LOGIN_ERROR = 'Single sign-on failed. Try again, or sign in with your password.'
+_SSO_REFUSAL_MESSAGES = {
+    app_auth.SSO_USERNAME_TAKEN: (
+        'This username already belongs to another AudioMuse-AI account, so single '
+        'sign-on cannot use it. Ask your admin.'
+    ),
+    app_auth.SSO_LAST_ADMIN: (
+        'Your provider no longer lists you as an admin, but you are the last admin. '
+        'Sign in with a local admin account.'
+    ),
+    app_auth.SSO_INVALID_USERNAME: 'The provider did not send a usable username.',
+}
+
+_cache_lock = threading.Lock()
+_discovery_cache = {}
+_jwks_clients = {}
+
+
+class OidcError(Exception):
+    def __init__(self, reason, user_message=None, keep_flow=False):
+        super().__init__(reason)
+        self.user_message = user_message or GENERIC_LOGIN_ERROR
+        self.keep_flow = keep_flow
+
+
+def sso_enabled():
+    return bool(config.AUTH_ENABLED and config.OIDC_ENABLED)
+
+
+def _normalized_issuer(url):
+    return (url or '').strip().rstrip('/') if isinstance(url, str) else ''
+
+
+def _json_object(response, what, user_message=None):
+    if response.status_code != 200:
+        raise OidcError(
+            f'{what} answered HTTP {response.status_code}: {response.text[:300]}', user_message
+        )
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise OidcError(f'{what} did not answer JSON', user_message) from exc
+    if not isinstance(data, dict):
+        raise OidcError(f'{what} did not answer a JSON object', user_message)
+    return data
+
+
+def discover(issuer_url, refresh=False):
+    key = _normalized_issuer(issuer_url)
+    if not key:
+        raise OidcError('no issuer URL is configured', 'No single sign-on issuer URL is configured.')
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _discovery_cache.get(key)
+    if cached and not refresh and now - cached[0] < _CACHE_SECONDS:
+        return cached[1]
+    url = key + '/.well-known/openid-configuration'
+    unusable = 'The provider did not answer a usable discovery document at this issuer URL.'
+    document = _json_object(
+        requests.get(url, headers={'Accept': 'application/json'}, timeout=_HTTP_TIMEOUT),
+        f'The discovery document {url}',
+        unusable,
+    )
+    if _normalized_issuer(document.get('issuer')) != key:
+        raise OidcError(
+            f"the discovery document names issuer {document.get('issuer')!r}, "
+            f"not {issuer_url!r}",
+            f"The provider's issuer is {document.get('issuer')!r}: set the issuer URL to "
+            f"exactly that value.",
+        )
+    for field in ('authorization_endpoint', 'token_endpoint'):
+        if not isinstance(document.get(field), str) or not document[field]:
+            raise OidcError(f'the discovery document has no {field}', unusable)
+    with _cache_lock:
+        _discovery_cache[key] = (now, document)
+    return document
+
+
+def oidc_callback_url():
+    return (config.OIDC_REDIRECT_URI or '').strip() or app_auth.oidc_auto_callback_url()
+
+
+def _scopes():
+    scopes = (config.OIDC_SCOPES or '').split()
+    if 'openid' not in scopes:
+        scopes.insert(0, 'openid')
+    return ' '.join(scopes)
+
+
+def _with_query(url, params):
+    parts = urlsplit(url)
+    query = parse_qsl(parts.query, keep_blank_values=True) + list(params.items())
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+
+def _encode_flow(values, secret):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    payload = dict(values)
+    payload.update(
+        aud=_FLOW_AUDIENCE,
+        iat=now,
+        exp=now + datetime.timedelta(seconds=_FLOW_SECONDS),
+    )
+    return pyjwt.encode(payload, secret, algorithm='HS256')
+
+
+def _decode_flow(token, secret):
+    if not secret:
+        raise OidcError('the server has no JWT secret to check the sign-in cookie')
+    if not token:
+        raise OidcError(
+            'the sign-in cookie is missing: it lasts 10 minutes and needs cookies enabled',
+            'Your single sign-on attempt expired. Please try again.',
+        )
+    try:
+        flow = pyjwt.decode(token, secret, algorithms=['HS256'], audience=_FLOW_AUDIENCE)
+    except pyjwt.InvalidTokenError as exc:
+        raise OidcError(
+            f'the sign-in cookie is invalid or expired ({exc})',
+            'Your single sign-on attempt expired. Please try again.',
+        ) from exc
+    for field in ('state', 'nonce', 'verifier', 'redirect_uri'):
+        if not isinstance(flow.get(field), str) or not flow[field]:
+            raise OidcError(f'the sign-in cookie has no {field}')
+    return flow
+
+
+def _flow_cookie_args():
+    return {
+        'path': '/',
+        'httponly': True,
+        'samesite': 'Lax',
+        'secure': app_auth._original_request_is_https(),
+    }
+
+
+def _exchange_code(document, code, redirect_uri, verifier):
+    data = {
+        'grant_type': 'authorization_code',
+        'code': code,
+        'redirect_uri': redirect_uri,
+        'code_verifier': verifier,
+    }
+    auth = None
+    client_id = config.OIDC_CLIENT_ID
+    client_secret = config.OIDC_CLIENT_SECRET
+    methods = document.get('token_endpoint_auth_methods_supported') or ['client_secret_basic']
+    if not client_secret:
+        data['client_id'] = client_id
+    elif 'client_secret_basic' in methods or 'client_secret_post' not in methods:
+        auth = (quote(client_id, safe=''), quote(client_secret, safe=''))
+    else:
+        data['client_id'] = client_id
+        data['client_secret'] = client_secret
+    tokens = _json_object(
+        requests.post(
+            document['token_endpoint'],
+            data=data,
+            auth=auth,
+            headers={'Accept': 'application/json'},
+            timeout=_HTTP_TIMEOUT,
+        ),
+        'The token endpoint',
+    )
+    if not isinstance(tokens.get('id_token'), str) or not tokens['id_token']:
+        raise OidcError('the token endpoint returned no id_token: is the openid scope allowed?')
+    return tokens
+
+
+def _jwks_client(document):
+    jwks_uri = document.get('jwks_uri')
+    if not isinstance(jwks_uri, str) or not jwks_uri:
+        raise OidcError('the discovery document has no jwks_uri')
+    with _cache_lock:
+        client = _jwks_clients.get(jwks_uri)
+        if client is None:
+            client = pyjwt.PyJWKClient(
+                jwks_uri, cache_keys=True, lifespan=_CACHE_SECONDS, timeout=_HTTP_TIMEOUT[1]
+            )
+            _jwks_clients[jwks_uri] = client
+    return client
+
+
+def _verification_key(document, id_token, alg):
+    if alg in _HMAC_ALGORITHMS:
+        if not config.OIDC_CLIENT_SECRET:
+            raise OidcError(f'the id_token is signed with {alg}, which needs the client secret')
+        return config.OIDC_CLIENT_SECRET
+    if alg not in _ASYMMETRIC_ALGORITHMS:
+        raise OidcError(f'the id_token uses the unsupported algorithm {alg!r}')
+    if not pyjwt.algorithms.has_crypto:
+        raise OidcError(
+            f'the id_token is signed with {alg}, which needs the cryptography package; '
+            f'this image does not have it'
+        )
+    try:
+        return _jwks_client(document).get_signing_key_from_jwt(id_token).key
+    except pyjwt.PyJWKClientError as exc:
+        raise OidcError(
+            f'no JWKS key at {document.get("jwks_uri")!r} verifies the id_token ({exc})'
+        ) from exc
+
+
+def _verify_id_token(document, id_token, nonce):
+    try:
+        alg = pyjwt.get_unverified_header(id_token).get('alg')
+    except pyjwt.InvalidTokenError as exc:
+        raise OidcError(f'the id_token is malformed ({exc})') from exc
+    key = _verification_key(document, id_token, alg)
+    try:
+        claims = pyjwt.decode(
+            id_token,
+            key,
+            algorithms=[alg],
+            audience=config.OIDC_CLIENT_ID,
+            issuer=document['issuer'],
+            leeway=_CLOCK_SKEW_SECONDS,
+            options={'require': ['exp', 'iat', 'iss', 'aud', 'sub']},
+        )
+    except pyjwt.InvalidTokenError as exc:
+        raise OidcError(f'the id_token failed verification ({exc})') from exc
+    if not isinstance(claims.get('nonce'), str) or not secrets.compare_digest(
+        claims['nonce'].encode('utf-8'), nonce.encode('utf-8')
+    ):
+        raise OidcError('the id_token nonce does not match this sign-in')
+    audience = claims.get('aud')
+    if isinstance(audience, list) and len(audience) > 1 and 'azp' not in claims:
+        raise OidcError('the id_token has several audiences and no azp')
+    if 'azp' in claims and claims['azp'] != config.OIDC_CLIENT_ID:
+        raise OidcError(f"the id_token was issued to {claims['azp']!r}, not this client")
+    if not isinstance(claims.get('sub'), str) or not claims['sub']:
+        raise OidcError('the id_token has no subject')
+    return claims
+
+
+def _missing_claims(claims):
+    missing = []
+    if config.OIDC_USERNAME_CLAIM not in claims:
+        missing.append(config.OIDC_USERNAME_CLAIM)
+    if (config.OIDC_ADMIN_GROUP or '').strip() and config.OIDC_GROUPS_CLAIM not in claims:
+        missing.append(config.OIDC_GROUPS_CLAIM)
+    return missing
+
+
+def _with_userinfo(document, access_token, claims):
+    missing = _missing_claims(claims)
+    endpoint = document.get('userinfo_endpoint')
+    if not missing or not isinstance(endpoint, str) or not endpoint or not access_token:
+        return claims
+    info = _json_object(
+        requests.get(
+            endpoint,
+            headers={'Authorization': f'Bearer {access_token}', 'Accept': 'application/json'},
+            timeout=_HTTP_TIMEOUT,
+        ),
+        'The userinfo endpoint',
+    )
+    if info.get('sub') != claims['sub']:
+        raise OidcError('the userinfo subject does not match the id_token subject')
+    merged = dict(info)
+    merged.update(claims)
+    return merged
+
+
+def _wants_admin(claims, username):
+    group = (config.OIDC_ADMIN_GROUP or '').strip()
+    if not group:
+        return False
+    groups = claims.get(config.OIDC_GROUPS_CLAIM)
+    if isinstance(groups, str):
+        groups = [groups]
+    if not isinstance(groups, list):
+        logger.warning(
+            "Single sign-on: the provider sent no %r claim for %r, so the account is a "
+            "normal user. Add the groups scope or claim at the provider to sign admins in.",
+            config.OIDC_GROUPS_CLAIM, username,
+        )
+        return False
+    return group in groups
+
+
+def _complete_login(secret):
+    flow = _decode_flow(request.cookies.get(FLOW_COOKIE), secret)
+    state = request.args.get('state') or ''
+    if not secrets.compare_digest(state.encode('utf-8'), flow['state'].encode('utf-8')):
+        raise OidcError('the state does not match this browser sign-in', keep_flow=True)
+    if request.args.get('error'):
+        raise OidcError(
+            f"the provider refused the login: {request.args.get('error')} "
+            f"{request.args.get('error_description', '')}".strip()
+        )
+    code = request.args.get('code')
+    if not code:
+        raise OidcError('the provider sent no authorization code')
+    document = discover(config.OIDC_ISSUER_URL)
+    tokens = _exchange_code(document, code, flow['redirect_uri'], flow['verifier'])
+    claims = _verify_id_token(document, tokens['id_token'], flow['nonce'])
+    claims = _with_userinfo(document, tokens.get('access_token'), claims)
+    username = claims.get(config.OIDC_USERNAME_CLAIM)
+    if not isinstance(username, str) or not username.strip():
+        raise OidcError(
+            f'the provider sent no {config.OIDC_USERNAME_CLAIM!r} claim',
+            _SSO_REFUSAL_MESSAGES[app_auth.SSO_INVALID_USERNAME],
+        )
+    username = username.strip()
+    marker = app_auth.sso_password_marker(document['issuer'], claims['sub'])
+    account, role, refusal = app_auth.sso_login_user(username, marker, _wants_admin(claims, username))
+    if refusal:
+        raise OidcError(
+            f'the account mapping for {username!r} was refused ({refusal})',
+            _SSO_REFUSAL_MESSAGES.get(refusal),
+        )
+    return account, role
+
+
+def _login_failure(message, keep_flow=False):
+    response = make_response(app_auth.render_login(login_error=message))
+    if not keep_flow:
+        response.delete_cookie(FLOW_COOKIE, **_flow_cookie_args())
+    return response
+
+
+def oidc_start():
+    """
+    Start a single sign-on login.
+    ---
+    tags:
+      - Auth
+    summary: Redirect the browser to the configured OpenID Connect provider.
+    description: |
+      Only active when authentication and single sign-on are both enabled.
+      Sets a short-lived signed cookie holding the state, nonce and PKCE
+      verifier of this attempt.
+    responses:
+      302:
+        description: Redirect to the provider, or to /login when single sign-on is off.
+      200:
+        description: Login page with an error when the provider cannot be reached.
+    """
+    if not sso_enabled():
+        return redirect(url_for('login_page'))
+    try:
+        secret = app_auth._jwt_secret()
+        if not secret:
+            raise OidcError('the server has no JWT secret to sign the sign-in cookie')
+        document = discover(config.OIDC_ISSUER_URL)
+        state = secrets.token_urlsafe(32)
+        nonce = secrets.token_urlsafe(32)
+        verifier = secrets.token_urlsafe(64)
+        redirect_uri = oidc_callback_url()
+        target = _with_query(
+            document['authorization_endpoint'],
+            {
+                'response_type': 'code',
+                'client_id': config.OIDC_CLIENT_ID,
+                'redirect_uri': redirect_uri,
+                'scope': _scopes(),
+                'state': state,
+                'nonce': nonce,
+                'code_challenge': _b64url(hashlib.sha256(verifier.encode('ascii')).digest()),
+                'code_challenge_method': 'S256',
+            },
+        )
+        flow = _encode_flow(
+            {'state': state, 'nonce': nonce, 'verifier': verifier, 'redirect_uri': redirect_uri},
+            secret,
+        )
+    except OidcError as exc:
+        logger.exception('Single sign-on could not start')
+        return _login_failure(exc.user_message)
+    except Exception:
+        logger.exception('Single sign-on could not start')
+        return _login_failure(GENERIC_LOGIN_ERROR)
+    response = make_response(redirect(target))
+    response.set_cookie(FLOW_COOKIE, flow, max_age=_FLOW_SECONDS, **_flow_cookie_args())
+    return response
+
+
+def oidc_callback():
+    """
+    Finish a single sign-on login.
+    ---
+    tags:
+      - Auth
+    summary: Provider redirect target; verifies the login and sets the session cookie.
+    description: |
+      Exchanges the authorization code, verifies the ID token, then signs the
+      user in, creating the account on the first login. An account is an admin
+      when the provider lists it in the configured admin group. A username that
+      belongs to a local account or to another provider identity is refused.
+    parameters:
+      - name: code
+        in: query
+        schema: { type: string }
+      - name: state
+        in: query
+        schema: { type: string }
+      - name: error
+        in: query
+        schema: { type: string }
+    responses:
+      200:
+        description: A page that moves to the dashboard, or the login page with an error.
+      302:
+        description: Redirect to /login when single sign-on is off.
+    """
+    if not sso_enabled():
+        return redirect(url_for('login_page'))
+    secret = app_auth._jwt_secret()
+    try:
+        username, role = _complete_login(secret)
+    except OidcError as exc:
+        logger.exception('Single sign-on login refused')
+        return _login_failure(exc.user_message, exc.keep_flow)
+    except Exception:
+        logger.exception('Single sign-on login failed')
+        return _login_failure(GENERIC_LOGIN_ERROR)
+    logger.info('Single sign-on login for %r as %s.', username, role)
+    response = make_response(
+        app_auth.render_login(sso_redirect=url_for('dashboard_bp.dashboard_page'))
+    )
+    app_auth._set_session_cookie(response, app_auth._issue_session_token(username, role, secret))
+    response.delete_cookie(FLOW_COOKIE, **_flow_cookie_args())
+    return response
+
+
+def setup_oidc_test_api():
+    """
+    Test a single sign-on provider.
+    ---
+    tags:
+      - Setup
+    summary: Fetch the provider's OpenID Connect discovery document for the in-flight issuer URL.
+    description: |
+      Uses `config.OIDC_ISSUER_URL` from the body when present, otherwise the
+      stored value. Saves nothing.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              config:
+                type: object
+                properties:
+                  OIDC_ISSUER_URL:
+                    type: string
+    responses:
+      200:
+        description: Discovery document found and consistent.
+      400:
+        description: Missing or malformed issuer URL, unreachable provider, or a bad discovery document.
+    """
+    data = request.get_json(silent=True) or {}
+    values = data.get('config') if isinstance(data, dict) else None
+    if not isinstance(values, dict):
+        values = {}
+    issuer = str(values.get('OIDC_ISSUER_URL') or config.OIDC_ISSUER_URL or '').strip()
+    problem = app_auth.http_url_problem(issuer, 'single sign-on issuer URL') if issuer else (
+        'Enter the issuer URL of your provider first.'
+    )
+    if problem:
+        return json_error(ERR_INVALID_REQUEST, problem)
+    try:
+        document = discover(issuer, refresh=True)
+    except OidcError as exc:
+        logger.exception('Single sign-on provider test failed')
+        return json_error(ERR_CONFIG_INVALID, exc.user_message, http_status=400)
+    except requests.RequestException:
+        logger.exception('Single sign-on provider test could not reach %s', issuer)
+        return json_error(
+            ERR_CONFIG_INVALID,
+            'Could not reach the provider at this issuer URL. The server log has the reason.',
+            http_status=400,
+        )
+    return jsonify({'status': 'ok', 'issuer': document['issuer']})
+
+
+def init_app(app):
+    app.add_url_rule(
+        app_auth.OIDC_START_PATH, endpoint='oidc_start', view_func=oidc_start, methods=['GET']
+    )
+    app.add_url_rule(
+        app_auth.OIDC_CALLBACK_PATH,
+        endpoint='oidc_callback',
+        view_func=oidc_callback,
+        methods=['GET'],
+    )
+    app.add_url_rule(
+        SETUP_TEST_PATH,
+        endpoint='setup_oidc_test_api',
+        view_func=setup_oidc_test_api,
+        methods=['POST'],
+    )

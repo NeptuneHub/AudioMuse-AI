@@ -1,0 +1,518 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Unit tests for the OIDC single sign-on flow in app_oidc.
+
+Drives /auth/oidc/start and /auth/oidc/callback through a Flask test client
+against an in-process fake provider (discovery, token, userinfo and JWKS
+answered by mocks), with the account mapping in app_auth mocked.
+
+Main Features:
+* Full round trips with RS256 (JWKS) and HS256 (client secret) ID tokens,
+  PKCE checked by the fake token endpoint, and the session cookie issued.
+* Refusals: state, nonce, audience, issuer, expiry, algorithm confusion,
+  missing or forged flow cookie, provider errors, userinfo subject mismatch.
+* Claim handling: userinfo only when a claim is missing, admin group mapping,
+  issuer trailing slash, redirect URL override and forwarded scheme.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import jwt as pyjwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from flask import Blueprint, Flask
+from jwt.algorithms import RSAAlgorithm
+
+import app_auth
+import app_oidc
+import config
+
+REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+ISSUER = 'https://idp.example.test/application/o/audiomuse/'
+CLIENT_ID = 'audiomuse-client'
+CLIENT_SECRET = 'c' * 48
+SECRET = 'j' * 64
+_RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
+
+
+class _Resp:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = json.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+class FakeProvider:
+    def __init__(self):
+        jwk = json.loads(RSAAlgorithm.to_jwk(_RSA_KEY.public_key()))
+        jwk.update(kid='k1', alg='RS256', use='sig')
+        self.jwks = {'keys': [jwk]}
+        self.document = {
+            'issuer': ISSUER,
+            'authorization_endpoint': 'https://idp.example.test/application/o/authorize/',
+            'token_endpoint': 'https://idp.example.test/application/o/token/',
+            'userinfo_endpoint': 'https://idp.example.test/application/o/userinfo/',
+            'jwks_uri': 'https://idp.example.test/application/o/audiomuse/jwks/',
+        }
+        self.claims = {'sub': 'subject-1', 'preferred_username': 'alice', 'groups': ['audiomuse-users']}
+        self.alg = 'RS256'
+        self.raw_id_token = None
+        self.userinfo = {'sub': 'subject-1'}
+        self.token_requests = []
+        self.userinfo_calls = 0
+        self.nonce = None
+        self.challenge = None
+
+    def id_token(self):
+        now = int(time.time())
+        payload = {'iss': ISSUER, 'aud': CLIENT_ID, 'nonce': self.nonce, 'iat': now, 'exp': now + 300}
+        payload.update(self.claims)
+        payload = {k: v for k, v in payload.items() if v is not None}
+        if self.raw_id_token:
+            return self.raw_id_token(payload)
+        if self.alg == 'RS256':
+            return pyjwt.encode(payload, _RSA_KEY, algorithm='RS256', headers={'kid': 'k1'})
+        return pyjwt.encode(payload, CLIENT_SECRET, algorithm=self.alg)
+
+    def get(self, url, headers=None, timeout=None, **kwargs):
+        if url == ISSUER.rstrip('/') + '/.well-known/openid-configuration':
+            return _Resp(200, self.document)
+        if url == self.document['userinfo_endpoint']:
+            self.userinfo_calls += 1
+            assert headers['Authorization'] == 'Bearer at-1'
+            return _Resp(200, self.userinfo)
+        raise AssertionError('unexpected GET ' + url)
+
+    def post(self, url, data=None, auth=None, headers=None, timeout=None, **kwargs):
+        assert url == self.document['token_endpoint']
+        self.token_requests.append({'data': dict(data), 'auth': auth})
+        verifier = data['code_verifier']
+        assert _b64url(hashlib.sha256(verifier.encode('ascii')).digest()) == self.challenge, (
+            'the token request must carry the PKCE verifier of the S256 challenge sent at start'
+        )
+        return _Resp(200, {'access_token': 'at-1', 'token_type': 'Bearer', 'id_token': self.id_token()})
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    fake = FakeProvider()
+    app_oidc._discovery_cache.clear()
+    app_oidc._jwks_clients.clear()
+    monkeypatch.setattr(app_oidc.requests, 'get', fake.get)
+    monkeypatch.setattr(app_oidc.requests, 'post', fake.post)
+    monkeypatch.setattr(pyjwt.PyJWKClient, 'fetch_data', lambda self: fake.jwks)
+    for name, value in {
+        'AUTH_ENABLED': True,
+        'OIDC_ENABLED': True,
+        'OIDC_ISSUER_URL': ISSUER,
+        'OIDC_CLIENT_ID': CLIENT_ID,
+        'OIDC_CLIENT_SECRET': CLIENT_SECRET,
+        'OIDC_SCOPES': 'profile email',
+        'OIDC_USERNAME_CLAIM': 'preferred_username',
+        'OIDC_GROUPS_CLAIM': 'groups',
+        'OIDC_ADMIN_GROUP': 'audiomuse-admins',
+        'OIDC_BUTTON_LABEL': 'Sign in with authentik',
+        'OIDC_REDIRECT_URI': '',
+    }.items():
+        monkeypatch.setattr(config, name, value)
+    yield fake
+    app_oidc._discovery_cache.clear()
+    app_oidc._jwks_clients.clear()
+
+
+@pytest.fixture
+def logins(monkeypatch):
+    calls = []
+    outcome = {'refusal': None, 'stored_name': None}
+
+    def fake_sso_login_user(username, marker, want_admin):
+        calls.append((username, marker, want_admin))
+        if outcome['refusal']:
+            return None, None, outcome['refusal']
+        return (outcome['stored_name'] or username), ('admin' if want_admin else 'user'), None
+
+    monkeypatch.setattr(app_auth, 'sso_login_user', fake_sso_login_user)
+    return calls, outcome
+
+
+@pytest.fixture
+def app(monkeypatch):
+    flask_app = Flask(__name__, template_folder=os.path.join(REPO, 'templates'))
+    flask_app.add_url_rule('/login', 'login_page', app_auth.login_page)
+    flask_app.add_url_rule('/auth', 'auth_endpoint', app_auth.auth_endpoint, methods=['POST'])
+    dash = Blueprint('dashboard_bp', __name__)
+    dash.add_url_rule('/dashboard', 'dashboard_page', lambda: 'dash')
+    flask_app.register_blueprint(dash)
+    app_oidc.init_app(flask_app)
+    monkeypatch.setattr(app_auth, '_jwt_secret_getter', lambda: SECRET)
+    return flask_app
+
+
+def _start(client, provider, **kwargs):
+    response = client.get('/auth/oidc/start', **kwargs)
+    assert response.status_code == 302, response.get_data(as_text=True)
+    target = urlsplit(response.headers['Location'])
+    assert target.netloc == 'idp.example.test'
+    query = {k: v[0] for k, v in parse_qs(target.query).items()}
+    provider.nonce = query['nonce']
+    provider.challenge = query['code_challenge']
+    return response, query
+
+
+def _callback(client, query, **params):
+    args = {'code': 'code-1', 'state': query['state']}
+    args.update(params)
+    return client.get('/auth/oidc/callback', query_string=args)
+
+
+def _session_payload(client):
+    cookie = client.get_cookie('audiomuse_jwt')
+    assert cookie is not None, 'a successful sign-on must set the session cookie'
+    return pyjwt.decode(cookie.value, SECRET, algorithms=['HS256'])
+
+
+class TestRoundTrip:
+    def test_rs256_login_sets_the_session_and_refreshes_to_the_dashboard(self, app, provider, logins):
+        calls, _ = logins
+        client = app.test_client()
+        start, query = _start(client, provider)
+
+        assert query['response_type'] == 'code'
+        assert query['client_id'] == CLIENT_ID
+        assert query['scope'] == 'openid profile email'
+        assert query['code_challenge_method'] == 'S256'
+        assert query['redirect_uri'] == 'http://localhost/auth/oidc/callback'
+        flow_header = [h for h in start.headers.getlist('Set-Cookie') if h.startswith('audiomuse_oidc_flow=')]
+        assert flow_header and 'SameSite=Lax' in flow_header[0] and 'HttpOnly' in flow_header[0], (
+            'the flow cookie must survive the cross-site redirect back from the provider'
+        )
+
+        response = _callback(client, query)
+        body = response.get_data(as_text=True)
+
+        assert response.status_code == 200
+        assert 'http-equiv="refresh"' in body and '/dashboard' in body, (
+            'a 302 would end the cross-site redirect chain and lose the Strict session cookie'
+        )
+        assert _session_payload(client)['sub'] == 'alice'
+        assert client.get_cookie('audiomuse_oidc_flow') is None
+        marker = app_auth.sso_password_marker(ISSUER, 'subject-1')
+        assert calls == [('alice', marker, False)]
+        token_request = provider.token_requests[0]
+        assert token_request['auth'] == (CLIENT_ID, CLIENT_SECRET)
+        assert token_request['data']['redirect_uri'] == query['redirect_uri']
+        assert provider.userinfo_calls == 0
+
+    def test_the_session_belongs_to_the_stored_account_when_the_provider_renames_it(self, app, provider, logins):
+        calls, outcome = logins
+        outcome['stored_name'] = 'alice-first-name'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        assert _callback(client, query).status_code == 200
+        assert calls[0][0] == 'alice'
+        assert _session_payload(client)['sub'] == 'alice-first-name'
+
+    def test_hs256_id_token_is_verified_with_the_client_secret(self, app, provider, logins):
+        provider.alg = 'HS256'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        response = _callback(client, query)
+        assert 'http-equiv="refresh"' in response.get_data(as_text=True)
+        assert _session_payload(client)['sub'] == 'alice'
+
+    def test_admin_group_member_is_mapped_to_admin(self, app, provider, logins):
+        calls, _ = logins
+        provider.claims['groups'] = ['audiomuse-users', 'audiomuse-admins']
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert calls[0][2] is True
+        assert _session_payload(client)['role'] == 'admin'
+
+    def test_blank_admin_group_never_asks_for_admin(self, app, provider, logins, monkeypatch):
+        calls, _ = logins
+        monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', '')
+        provider.claims['groups'] = ['audiomuse-admins']
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert calls[0][2] is False
+
+    def test_issuer_configured_without_trailing_slash_matches(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', ISSUER.rstrip('/'))
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert _session_payload(client)['sub'] == 'alice'
+
+
+class TestRefusals:
+    def _refused(self, response):
+        body = response.get_data(as_text=True)
+        assert response.status_code == 200
+        assert 'http-equiv="refresh"' not in body
+        assert 'login-error' in body
+        return body
+
+    def test_state_mismatch(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query, state='forged'))
+        assert client.get_cookie('audiomuse_jwt') is None
+        assert provider.token_requests == []
+
+    def test_a_stale_callback_leaves_the_newer_sign_in_working(self, app, provider, logins):
+        client = app.test_client()
+        _, first = _start(client, provider)
+        _, second = _start(client, provider)
+        self._refused(_callback(client, first))
+        assert client.get_cookie('audiomuse_oidc_flow') is not None, (
+            'a callback for another attempt must not cancel the one in flight'
+        )
+        assert _callback(client, second).status_code == 200
+        assert _session_payload(client)['sub'] == 'alice'
+
+    def test_callback_without_a_flow_cookie(self, app, provider, logins):
+        client = app.test_client()
+        body = self._refused(client.get('/auth/oidc/callback?code=x&state=y'))
+        assert 'expired' in body
+
+    def test_expired_flow_cookie(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        now = int(time.time())
+        stale = pyjwt.encode(
+            {'state': query['state'], 'nonce': 'n', 'verifier': 'v', 'redirect_uri': 'r',
+             'aud': 'audiomuse-oidc-flow', 'iat': now - 1200, 'exp': now - 600},
+            SECRET, algorithm='HS256',
+        )
+        client.set_cookie('audiomuse_oidc_flow', stale)
+        self._refused(_callback(client, query))
+        assert provider.token_requests == []
+
+    def test_session_token_is_not_accepted_as_a_flow_cookie(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        session = app_auth._issue_session_token('alice', 'admin', SECRET)
+        client.set_cookie('audiomuse_oidc_flow', session)
+        self._refused(_callback(client, query))
+
+    def test_flow_cookie_is_not_accepted_as_a_session(self, app, provider, logins, monkeypatch):
+        client = app.test_client()
+        _start(client, provider)
+        flow = client.get_cookie('audiomuse_oidc_flow').value
+        monkeypatch.setattr(
+            app_auth, 'get_session_user',
+            lambda name: pytest.fail('a flow token must never reach the user lookup'),
+        )
+        assert app_auth._session_from_token(flow, SECRET) is None
+
+    def test_provider_error_parameter(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query, error='access_denied'))
+        assert provider.token_requests == []
+
+    @pytest.mark.parametrize('claim,value', [
+        ('nonce', 'other-nonce'),
+        ('aud', 'another-client'),
+        ('iss', 'https://evil.example.test/'),
+        ('exp', 1000),
+        ('azp', 'another-client'),
+        ('sub', None),
+    ])
+    def test_bad_id_token_claims(self, app, provider, logins, claim, value):
+        calls, _ = logins
+        client = app.test_client()
+        _, query = _start(client, provider)
+        if claim == 'nonce':
+            original = provider.id_token
+
+            def wrong_nonce():
+                provider.nonce = value
+                return original()
+
+            provider.id_token = wrong_nonce
+        else:
+            provider.claims[claim] = value
+        self._refused(_callback(client, query))
+        assert calls == []
+        assert client.get_cookie('audiomuse_jwt') is None
+
+    def test_hs256_without_a_client_secret(self, app, provider, logins, monkeypatch):
+        provider.alg = 'HS256'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', '')
+        self._refused(_callback(client, query))
+
+    def test_hs256_signed_with_the_public_key_is_refused(self, app, provider, logins):
+        public_pem = _RSA_KEY.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+
+        def forged(payload):
+            header = _b64url(json.dumps({'alg': 'HS256', 'typ': 'JWT', 'kid': 'k1'}).encode())
+            body = _b64url(json.dumps(payload).encode())
+            signature = hmac.new(public_pem, f'{header}.{body}'.encode(), hashlib.sha256).digest()
+            return f'{header}.{body}.{_b64url(signature)}'
+
+        provider.raw_id_token = forged
+        calls, _ = logins
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query))
+        assert calls == []
+
+    def test_unsigned_id_token_is_refused(self, app, provider, logins):
+        provider.raw_id_token = lambda payload: pyjwt.encode(payload, None, algorithm='none')
+        calls, _ = logins
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query))
+        assert calls == []
+
+    def test_discovery_issuer_mismatch(self, app, provider, logins):
+        provider.document['issuer'] = 'https://other.example.test/'
+        client = app.test_client()
+        response = client.get('/auth/oidc/start')
+        assert response.status_code == 200
+        assert 'login-error' in response.get_data(as_text=True)
+
+    def test_mapping_refusal_shows_its_message(self, app, provider, logins):
+        _, outcome = logins
+        outcome['refusal'] = app_auth.SSO_USERNAME_TAKEN
+        client = app.test_client()
+        _, query = _start(client, provider)
+        body = self._refused(_callback(client, query))
+        assert 'already belongs to another' in body
+        assert client.get_cookie('audiomuse_jwt') is None
+
+
+class TestUserinfo:
+    def test_missing_claims_are_read_from_userinfo(self, app, provider, logins):
+        calls, _ = logins
+        provider.claims.pop('preferred_username')
+        provider.claims.pop('groups')
+        provider.userinfo = {'sub': 'subject-1', 'preferred_username': 'bob', 'groups': ['audiomuse-admins']}
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert provider.userinfo_calls == 1
+        assert calls[0][0] == 'bob' and calls[0][2] is True
+
+    def test_signed_id_token_claims_win_over_userinfo(self, app, provider, logins):
+        calls, _ = logins
+        provider.claims.pop('preferred_username')
+        provider.userinfo = {'sub': 'subject-1', 'preferred_username': 'bob', 'groups': ['audiomuse-admins']}
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert calls[0][0] == 'bob' and calls[0][2] is False
+
+    def test_userinfo_subject_mismatch_is_refused(self, app, provider, logins):
+        calls, _ = logins
+        provider.claims.pop('preferred_username')
+        provider.userinfo = {'sub': 'someone-else', 'preferred_username': 'mallory'}
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert calls == []
+
+    def test_no_username_anywhere_is_refused(self, app, provider, logins):
+        calls, _ = logins
+        provider.claims.pop('preferred_username')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        body = _callback(client, query).get_data(as_text=True)
+        assert 'usable username' in body
+        assert calls == []
+
+    def test_missing_groups_claim_signs_in_as_user_with_a_warning(self, app, provider, logins, caplog):
+        calls, _ = logins
+        provider.claims.pop('groups')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        with caplog.at_level('WARNING', logger='app_oidc'):
+            _callback(client, query)
+        assert provider.userinfo_calls == 1
+        assert calls[0][2] is False
+        assert any("'groups' claim" in record.getMessage() for record in caplog.records)
+
+
+class TestClientAuthAndUrls:
+    def test_client_secret_post_when_basic_is_not_offered(self, app, provider, logins):
+        provider.document['token_endpoint_auth_methods_supported'] = ['client_secret_post']
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        request = provider.token_requests[0]
+        assert request['auth'] is None
+        assert request['data']['client_id'] == CLIENT_ID
+        assert request['data']['client_secret'] == CLIENT_SECRET
+
+    def test_public_client_sends_only_its_id(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', '')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        request = provider.token_requests[0]
+        assert request['auth'] is None
+        assert request['data']['client_id'] == CLIENT_ID
+        assert 'client_secret' not in request['data']
+
+    def test_redirect_override_is_sent_and_reused_at_the_token_endpoint(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://music.example.test/am/auth/oidc/callback')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        assert query['redirect_uri'] == 'https://music.example.test/am/auth/oidc/callback'
+        _callback(client, query)
+        assert provider.token_requests[0]['data']['redirect_uri'] == query['redirect_uri']
+
+    def test_automatic_callback_follows_forwarded_proto_and_script_root(self, app, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', '')
+        with app.test_request_context(
+            '/setup', base_url='http://music.example.test/am', headers={'X-Forwarded-Proto': 'https'}
+        ):
+            assert app_oidc.oidc_callback_url() == 'https://music.example.test/am/auth/oidc/callback'
+            assert app_auth.oidc_auto_callback_url() == app_oidc.oidc_callback_url()
+
+
+class TestSwitchedOff:
+    @pytest.mark.parametrize('flag', ['AUTH_ENABLED', 'OIDC_ENABLED'])
+    def test_routes_send_back_to_login(self, app, provider, monkeypatch, flag):
+        monkeypatch.setattr(config, flag, False)
+        client = app.test_client()
+        for path in ('/auth/oidc/start', '/auth/oidc/callback?code=x&state=y'):
+            response = client.get(path)
+            assert response.status_code == 302
+            assert response.headers['Location'].endswith('/login')
+
+    def test_login_page_shows_the_button_only_when_enabled(self, app, provider, monkeypatch):
+        client = app.test_client()
+        body = client.get('/login').get_data(as_text=True)
+        assert 'Sign in with authentik' in body and '/auth/oidc/start' in body
+        monkeypatch.setattr(config, 'OIDC_ENABLED', False)
+        body = client.get('/login').get_data(as_text=True)
+        assert '/auth/oidc/start' not in body
+        assert 'id="login-form"' in body

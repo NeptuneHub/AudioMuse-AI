@@ -34,7 +34,7 @@ from flask_app import app
 from tasks.setup_manager import setup_manager
 from tasks import instrumental_manager, naming_preview
 from tasks.ai import prompts as ai_prompts
-from app_auth import check_setup_needed
+from app_auth import check_setup_needed, http_url_problem, oidc_auto_callback_url
 from ssrf_guard import validate_outbound_url
 import restart_manager
 import tasks.mediaserver as mediaserver
@@ -80,10 +80,25 @@ def _plex_pin_headers(client_id):
     }
 
 
-AUTH_FIELDS = ["AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET"]
+OIDC_FIELDS = [
+    "OIDC_ENABLED",
+    "OIDC_ISSUER_URL",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_ADMIN_GROUP",
+    "OIDC_BUTTON_LABEL",
+    "OIDC_REDIRECT_URI",
+]
+AUTH_FIELDS = [
+    "AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET",
+] + OIDC_FIELDS
 SECRET_FIELDS = {
     "AUDIOMUSE_PASSWORD",
     "API_TOKEN",
+    "OIDC_CLIENT_SECRET",
     "JELLYFIN_TOKEN",
     "EMBY_TOKEN",
     "NAVIDROME_PASSWORD",
@@ -554,6 +569,38 @@ def _song_demo_seconds_problem(filtered_values):
     return 'The song demo length (SONG_DEMO_SECONDS) must be a number of at least %g seconds.' % MIN_SECONDS
 
 
+def _oidc_client_changed(values):
+    for key in ('OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'):
+        if key not in values:
+            continue
+        stored = str(getattr(config, key, '') or '').strip().rstrip('/')
+        if stored and str(values[key] or '').strip().rstrip('/') != stored:
+            return True
+    return False
+
+
+def _oidc_problem(simulated, auth_will_be_enabled):
+    enabled = simulated.OIDC_ENABLED
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() == 'true'
+    if not (auth_will_be_enabled and enabled):
+        return None
+    issuer = str(simulated.OIDC_ISSUER_URL or '').strip()
+    if not issuer:
+        return 'Single sign-on needs the issuer URL of your provider (OIDC_ISSUER_URL).'
+    if not str(simulated.OIDC_CLIENT_ID or '').strip():
+        return 'Single sign-on needs the client ID registered at your provider (OIDC_CLIENT_ID).'
+    if not str(simulated.OIDC_USERNAME_CLAIM or '').strip():
+        return 'Single sign-on needs the claim that holds the username (OIDC_USERNAME_CLAIM).'
+    problem = http_url_problem(issuer, 'single sign-on issuer URL')
+    if problem:
+        return problem
+    redirect_uri = str(simulated.OIDC_REDIRECT_URI or '').strip()
+    if redirect_uri:
+        return http_url_problem(redirect_uri, 'single sign-on redirect URL')
+    return None
+
+
 def _get_allowed_setup_keys():
     allowed_keys = set()
     for f in setup_manager.get_all_fields(config):
@@ -696,6 +743,7 @@ def setup_api():
                 f['secret'] = True
                 f['has_value'] = bool(f.get('value')) and f['name'] not in inactive_server_fields
                 f['value'] = ''
+                f['default'] = ''
             else:
                 f['secret'] = False
                 f['has_value'] = bool(f.get('overridden', False))
@@ -745,6 +793,7 @@ def setup_api():
                 'setup_saved': not check_setup_needed(),
                 'has_admin_user': _has_admin_user(),
                 'model_coverage': model_coverage_levels(),
+                'oidc_callback_url': oidc_auto_callback_url(),
             }
         )
 
@@ -784,6 +833,8 @@ def setup_api():
                 value = filtered_values[key]
                 if value is None or (isinstance(value, str) and not value.strip()):
                     del filtered_values[key]
+        if 'OIDC_CLIENT_SECRET' not in filtered_values and _oidc_client_changed(filtered_values):
+            filtered_values['OIDC_CLIENT_SECRET'] = ''
 
         prompt_problem = _validate_ai_prompt_values(filtered_values)
         if prompt_problem:
@@ -885,6 +936,9 @@ def setup_api():
             auth_will_be_enabled = simulated.AUTH_ENABLED.strip().lower() == 'true'
         else:
             auth_will_be_enabled = bool(simulated.AUTH_ENABLED)
+        oidc_problem = _oidc_problem(simulated, auth_will_be_enabled)
+        if oidc_problem:
+            return json_error(ERR_INVALID_REQUEST, oidc_problem)
         if auth_will_be_enabled:
             try:
                 existing_admins = count_admin_users()

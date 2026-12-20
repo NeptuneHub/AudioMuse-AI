@@ -1,0 +1,270 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Setup Wizard support for OIDC single sign-on.
+
+Drives the /api/setup save path and the /api/setup/oidc/test probe with the
+database, restart and provider calls mocked, and checks that the wizard page,
+config.py and PARAMETERS.md agree on the SSO parameters.
+
+Main Features:
+* Every OIDC parameter is a basic auth field with a config.py default, an
+  input on the wizard page and a PARAMETERS.md row; the secret is masked.
+* Saving refuses an enabled SSO without issuer or client id, or with a
+  malformed URL, ignores SSO while authentication is off, and keeps a stored
+  client secret when the field comes back blank.
+* A different issuer or client id never inherits the stored client secret, and
+  GET /api/setup never carries a secret value, not even in a field default.
+* GET /api/setup answers the automatic callback URL; the provider test answers
+  the issuer, or a configuration error that is never a media-server code.
+"""
+
+import os
+import re
+from unittest.mock import MagicMock
+
+import pytest
+import requests
+
+import app_auth
+import app_helper
+import app_oidc
+import app_setup
+import config
+from error.error_dictionary import ERR_CONFIG_INVALID
+from tasks.mediaserver import registry
+
+REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+
+
+def _read(*parts):
+    with open(os.path.join(REPO, *parts), encoding='utf-8') as handle:
+        return handle.read()
+
+
+def _status_and_body(result):
+    if isinstance(result, tuple):
+        return result[1], result[0].get_json()
+    return result.status_code, result.get_json()
+
+
+@pytest.fixture
+def saved(monkeypatch):
+    allowed = {'MEDIASERVER_TYPE', 'AUTH_ENABLED'} | set(app_setup.OIDC_FIELDS)
+    monkeypatch.setattr(app_setup, '_get_allowed_setup_keys', lambda: allowed)
+    monkeypatch.setattr(app_setup, '_has_admin_user', lambda: True)
+    monkeypatch.setattr(config, 'AUTH_ENABLED', True)
+    monkeypatch.setattr(config, 'OIDC_ENABLED', False)
+    monkeypatch.setattr(config, 'OIDC_ISSUER_URL', '')
+    monkeypatch.setattr(config, 'OIDC_CLIENT_ID', '')
+    monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', 'stored-secret')
+    monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', '')
+    monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
+    monkeypatch.setattr(config, 'MEDIASERVER_OBSOLETE_FIELDS_BY_TYPE', {'jellyfin': []})
+    monkeypatch.setattr(config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
+    monkeypatch.setattr(config, 'MEDIASERVER_CONFIG_KEYS', set())
+    monkeypatch.setattr(config, 'MUSIC_LIBRARIES', '')
+    monkeypatch.setattr(config, 'refresh_config', MagicMock())
+    monkeypatch.setattr(app_setup.setup_manager, '_is_valid_server_config', lambda _cfg: True)
+    monkeypatch.setattr(app_setup.setup_manager, 'delete_config_values', MagicMock())
+    save = MagicMock()
+    monkeypatch.setattr(app_setup.setup_manager, 'save_config_values', save)
+    monkeypatch.setattr(app_auth, 'count_admin_users', lambda: 1)
+    monkeypatch.setattr(registry, 'save_default_server_settings', MagicMock())
+    monkeypatch.setattr(app_setup.restart_manager, 'publish_restart_request', MagicMock(return_value=True))
+    monkeypatch.setattr(app_setup.restart_manager, 'schedule_flask_restart', MagicMock(return_value=True))
+    monkeypatch.setattr(app_helper, 'stop_plugin_tasks_before_restart', MagicMock())
+
+    def post(values):
+        with app_setup.app.test_request_context('/api/setup', method='POST', json={'config': values}):
+            return _status_and_body(app_setup.setup_api())
+
+    return post, save
+
+
+class TestCatalog:
+    def test_every_oidc_field_is_a_basic_auth_field_with_a_default(self):
+        for name in app_setup.OIDC_FIELDS:
+            assert name in app_setup.BASIC_FIELDS, name
+            assert hasattr(config, name), name
+        assert 'OIDC_CLIENT_SECRET' in app_setup.SECRET_FIELDS
+        assert config.OIDC_ENABLED is False or 'OIDC_ENABLED' in os.environ
+
+    def test_every_oidc_field_has_a_wizard_input_and_a_parameters_row(self):
+        page = _read('templates', 'setup.html')
+        parameters = _read('docs', 'PARAMETERS.md')
+        for name in app_setup.OIDC_FIELDS:
+            assert re.search(r'id="%s" name="%s"' % (name, name), page), name + ' has no wizard input'
+            assert '| `%s`' % name in parameters, name + ' has no PARAMETERS.md row'
+
+
+class TestSave:
+    @pytest.mark.parametrize('values,fragment', [
+        ({'OIDC_ENABLED': 'true', 'OIDC_CLIENT_ID': 'c'}, 'OIDC_ISSUER_URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/'}, 'OIDC_CLIENT_ID'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'idp.example', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://[incomplete', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp:port/', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_REDIRECT_URI': 'ftp://x/cb'}, 'redirect URL'),
+    ])
+    def test_an_incomplete_sso_setup_is_refused_before_anything_is_saved(self, saved, values, fragment):
+        post, save = saved
+        status, body = post(values)
+        assert status == 400
+        assert fragment in body['error']
+        save.assert_not_called()
+
+    def test_sso_is_not_validated_while_authentication_is_off(self, saved):
+        post, save = saved
+        status, _ = post({'AUTH_ENABLED': 'false', 'OIDC_ENABLED': 'true'})
+        assert status == 200
+        save.assert_called_once()
+
+    def test_a_complete_sso_setup_saves_and_keeps_a_blank_secret(self, saved):
+        post, save = saved
+        status, body = post({
+            'OIDC_ENABLED': 'true',
+            'OIDC_ISSUER_URL': 'https://idp.example.test/application/o/audiomuse/',
+            'OIDC_CLIENT_ID': 'client',
+            'OIDC_CLIENT_SECRET': '',
+            'OIDC_ADMIN_GROUP': 'audiomuse-admins',
+        })
+        assert status == 200, body
+        stored = save.call_args[0][0]
+        assert stored['OIDC_ENABLED'] is True
+        assert stored['OIDC_ADMIN_GROUP'] == 'audiomuse-admins'
+        assert 'OIDC_CLIENT_SECRET' not in stored, 'a blank secret must keep the stored one'
+
+    @pytest.mark.parametrize('field,new_value', [
+        ('OIDC_ISSUER_URL', 'https://other-idp.example.test/'),
+        ('OIDC_CLIENT_ID', 'other-client'),
+    ])
+    def test_another_provider_or_client_never_inherits_the_stored_secret(self, saved, monkeypatch, field, new_value):
+        post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/application/o/audiomuse/')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
+        values = {
+            'OIDC_ENABLED': 'true',
+            'OIDC_ISSUER_URL': 'https://idp.example.test/application/o/audiomuse',
+            'OIDC_CLIENT_ID': 'client',
+            'OIDC_CLIENT_SECRET': '',
+        }
+        status, body = post(values)
+        assert status == 200, body
+        assert 'OIDC_CLIENT_SECRET' not in save.call_args[0][0], 'the same client keeps its secret'
+        status, body = post(dict(values, **{field: new_value}))
+        assert status == 200, body
+        assert save.call_args[0][0]['OIDC_CLIENT_SECRET'] == '', (
+            'the old provider secret must never be sent to a different provider or client'
+        )
+        status, body = post(dict(values, **{field: new_value, 'OIDC_CLIENT_SECRET': 'new-secret'}))
+        assert save.call_args[0][0]['OIDC_CLIENT_SECRET'] == 'new-secret'
+
+
+class TestCallbackUrlAndProviderTest:
+    def test_get_answers_the_automatic_callback_url(self, monkeypatch):
+        monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
+        monkeypatch.setattr(config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
+        monkeypatch.setattr(config, 'MUSIC_LIBRARIES', '')
+        monkeypatch.setattr(app_setup.setup_manager, 'get_all_fields', lambda cfg: [])
+        monkeypatch.setattr(app_setup.setup_manager, 'get_raw_overrides', lambda ensure_table=True: {})
+        monkeypatch.setattr(app_setup, 'check_setup_needed', lambda: False)
+        monkeypatch.setattr(app_setup, '_has_admin_user', lambda: True)
+        monkeypatch.setattr(app_setup, 'model_coverage_levels', lambda: {})
+        monkeypatch.setattr(app_setup, '_build_ai_prompt_payload', lambda: {})
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://override.example.test/cb')
+        with app_setup.app.test_request_context(
+            '/api/setup', base_url='http://music.example.test/am',
+            headers={'X-Forwarded-Proto': 'https'},
+        ):
+            body = app_setup.setup_api().get_json()
+        assert body['oidc_callback_url'] == 'https://music.example.test/am/auth/oidc/callback'
+
+    def test_get_never_carries_a_secret_value(self, monkeypatch):
+        monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
+        monkeypatch.setattr(config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
+        monkeypatch.setattr(config, 'MUSIC_LIBRARIES', '')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', 'dummy-live-secret')
+        monkeypatch.setattr(
+            app_setup.setup_manager, 'get_raw_overrides',
+            lambda ensure_table=True: {'OIDC_CLIENT_SECRET': 'dummy-stored-secret'},
+        )
+        monkeypatch.setattr(app_setup, 'check_setup_needed', lambda: False)
+        monkeypatch.setattr(app_setup, '_has_admin_user', lambda: True)
+        monkeypatch.setattr(app_setup, 'model_coverage_levels', lambda: {})
+        monkeypatch.setattr(app_setup, '_build_ai_prompt_payload', lambda: {})
+        with app_setup.app.test_request_context('/api/setup'):
+            response = app_setup.setup_api()
+        text = response.get_data(as_text=True)
+        secret = next(f for f in response.get_json()['basic_fields'] if f['name'] == 'OIDC_CLIENT_SECRET')
+        assert secret['has_value'] is True and secret['value'] == '' and secret['default'] == ''
+        assert 'dummy-live-secret' not in text and 'dummy-stored-secret' not in text
+
+    def _probe(self, values):
+        with app_setup.app.test_request_context(app_oidc.SETUP_TEST_PATH, method='POST', json={'config': values}):
+            return _status_and_body(app_oidc.setup_oidc_test_api())
+
+    def test_the_provider_test_stays_inside_the_admin_only_wizard_api(self):
+        assert app_oidc.SETUP_TEST_PATH == '/api/setup/oidc/test'
+        assert app_auth.is_admin_path(app_oidc.SETUP_TEST_PATH)
+        assert app_auth.is_setup_allowed_path(app_oidc.SETUP_TEST_PATH)
+
+    def test_a_found_provider_answers_its_issuer(self, monkeypatch):
+        calls = []
+
+        def discover(issuer, refresh=False):
+            calls.append((issuer, refresh))
+            return {'issuer': issuer}
+
+        monkeypatch.setattr(app_oidc, 'discover', discover)
+        status, body = self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
+        assert status == 200
+        assert body == {'status': 'ok', 'issuer': 'https://idp.example.test/'}
+        assert calls == [('https://idp.example.test/', True)], 'the test must bypass the discovery cache'
+
+    def test_a_bad_discovery_document_answers_only_the_curated_message(self, monkeypatch):
+        def discover(issuer, refresh=False):
+            raise app_oidc.OidcError('raw provider reply secret-ish', 'Set the issuer URL exactly.')
+
+        monkeypatch.setattr(app_oidc, 'discover', discover)
+        status, body = self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
+        assert status == 400
+        assert body['error_code'] == ERR_CONFIG_INVALID
+        assert body['error'] == 'Set the issuer URL exactly.'
+        assert 'raw provider reply' not in str(body)
+
+    def test_the_real_issuer_mismatch_names_the_provider_issuer(self, monkeypatch):
+        reply = MagicMock(status_code=200)
+        reply.json.return_value = {
+            'issuer': 'https://other.example.test/',
+            'authorization_endpoint': 'https://other.example.test/a',
+            'token_endpoint': 'https://other.example.test/t',
+        }
+        monkeypatch.setattr(app_oidc.requests, 'get', lambda *a, **k: reply)
+        status, body = self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
+        assert status == 400
+        assert "'https://other.example.test/'" in body['error']
+
+    def test_an_unreachable_provider_is_not_reported_as_a_media_server(self, monkeypatch):
+        def discover(issuer, refresh=False):
+            raise requests.ConnectionError('refused by 10.0.0.9 token=abc')
+
+        monkeypatch.setattr(app_oidc, 'discover', discover)
+        status, body = self._probe({'OIDC_ISSUER_URL': 'https://idp.example.test/'})
+        assert status == 400
+        assert body['error_code'] == ERR_CONFIG_INVALID
+        assert 'Could not reach the provider' in body['error']
+        assert 'token=abc' not in str(body)
+
+    @pytest.mark.parametrize('issuer', ['', 'not-a-url', 'https://[incomplete', 'https://idp:port/'])
+    def test_a_missing_or_malformed_issuer_is_refused_without_a_request(self, monkeypatch, issuer):
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', '')
+        monkeypatch.setattr(app_oidc, 'discover', lambda *a, **k: pytest.fail('no request expected'))
+        status, _ = self._probe({'OIDC_ISSUER_URL': issuer})
+        assert status == 400

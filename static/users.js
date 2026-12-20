@@ -172,7 +172,7 @@
             tdRole.className = 'users-cell-role';
             tdRole.setAttribute('data-label', 'Role');
             tdRole.style.padding = '0.5rem';
-            tdRole.textContent = roleLabel(u.role);
+            tdRole.textContent = u.sso ? roleLabel(u.role) + ' (SSO)' : roleLabel(u.role);
             const tdCreated = document.createElement('td');
             tdCreated.className = 'users-cell-created';
             tdCreated.setAttribute('data-label', 'Created');
@@ -186,7 +186,7 @@
 
             const isSelf = currentUser && u.username === currentUser;
 
-            if (isAdmin || isSelf) {
+            if ((isAdmin || isSelf) && !u.sso) {
                 const pw = document.createElement('button');
                 pw.type = 'button';
                 pw.className = 'btn btn-primary';

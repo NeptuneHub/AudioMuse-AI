@@ -4,6 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ title }}</title>
+    {% if sso_redirect %}
+    <meta http-equiv="refresh" content="0;url={{ sso_redirect }}">
+    {% endif %}
     <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='images/favicon-32x32.ico') }}" sizes="32x32">
     <!-- Prevent Flash of Unstyled Content (FOUC) for dark mode -->
     <script>
@@ -90,11 +93,34 @@
             font-size: 0.9rem;
             text-align: center;
         }
+        .login-divider {
+            margin: 0;
+            text-align: center;
+            color: var(--text-muted, #666);
+            font-size: 0.9rem;
+        }
+        .login-sso-button {
+            display: block;
+            padding: 0.65rem;
+            border: 1px solid var(--accent-color, #4a7fcb);
+            border-radius: 4px;
+            color: var(--accent-color, #4a7fcb);
+            font-size: 1rem;
+            text-align: center;
+            text-decoration: none;
+        }
+        .login-sso-button:hover {
+            opacity: 0.9;
+        }
     </style>
 </head>
 <body>
     <div class="login-container">
         <h1>AudioMuse-AI</h1>
+        {% if sso_redirect %}
+        <p class="subtitle">Signing you in...</p>
+        <a class="login-sso-button" href="{{ sso_redirect }}">Continue</a>
+        {% else %}
         <p class="subtitle">Sign in to continue</p>
         <form id="login-form" action="{{ url_for('auth_endpoint') }}" method="post">
             <input type="text" id="login-user" name="user" placeholder="Username" autocomplete="username" required>
@@ -106,6 +132,11 @@
             <p id="login-error" style="display: none; color: var(--error-color, #c0392b);"></p>
             {% endif %}
         </form>
+        {% if oidc_enabled %}
+        <p class="login-divider">or</p>
+        <a id="login-sso" class="login-sso-button" href="{{ url_for('oidc_start') }}">{{ oidc_label }}</a>
+        {% endif %}
+        {% endif %}
     </div>
 </body>
 </html>

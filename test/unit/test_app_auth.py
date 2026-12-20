@@ -18,6 +18,8 @@ Main Features:
 * current_password confirmation gates on password change and delete
   endpoints, with the bearer exemption and self-change cookie re-issue.
 * Argon2 create/verify roundtrip with empty, invalid-role, and duplicate guards.
+* SSO accounts: the marker never reaches argon2, no password change or
+  confirmation for them, the session flag, and the open SSO routes.
 """
 
 import datetime
@@ -893,3 +895,93 @@ class TestCreateUserConfirmation:
             g.auth_role, g.auth_user, g.auth_method = 'admin', None, 'bearer'
             result = app_auth.create_user_endpoint()
         assert _status(result) == 201
+
+
+class TestSsoAccountsUnit:
+    def test_marker_is_prefixed_and_bound_to_issuer_and_subject(self):
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-1')
+        assert marker.startswith(app_auth.SSO_PASSWORD_PREFIX)
+        assert marker == app_auth.sso_password_marker('https://idp/', 'sub-1')
+        assert marker != app_auth.sso_password_marker('https://other/', 'sub-1')
+        assert marker != app_auth.sso_password_marker('https://idp/', 'sub-2')
+
+    def test_password_login_refuses_an_sso_row_without_reaching_argon2(self, monkeypatch):
+        db, cur = _fake_db(fetchone=(app_auth.sso_password_marker('https://idp/', 's'), 'admin'))
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        monkeypatch.setattr(
+            app_auth, '_get_password_hasher',
+            lambda: pytest.fail('an SSO marker is not an argon2 hash and must never be verified'),
+        )
+        assert app_auth.verify_additional_user('alice', 'oidc:anything') is None
+
+    def test_confirmation_tells_an_sso_session_it_has_no_password(self, app, monkeypatch):
+        monkeypatch.setattr(
+            app_auth, 'verify_additional_user',
+            lambda u, p: pytest.fail('an SSO account has no password to verify'),
+        )
+        with app.test_request_context('/api/users'):
+            g.auth_user, g.auth_method, g.auth_sso = 'alice', 'session', True
+            err = app_auth._confirm_password_error({'current_password': 'x'})
+        assert err == app_auth.SSO_NO_PASSWORD_MESSAGE
+
+    def test_password_change_is_refused_for_an_sso_account(self, app, monkeypatch):
+        _install_endpoint_mocks(monkeypatch)
+        monkeypatch.setattr(
+            app_auth, 'get_additional_user_by_id',
+            lambda user_id: {'id': int(user_id), 'username': 'bob', 'role': 'user', 'sso': True},
+        )
+        monkeypatch.setattr(
+            app_auth, 'update_additional_user_password',
+            lambda user_id, pw: pytest.fail('the SSO binding must never be overwritten by a password'),
+        )
+        with app.test_request_context(
+            '/api/users/5/password', method='PUT',
+            json={'password': 'new', 'current_password': 'right-pw'},
+        ):
+            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+            result = app_auth.update_user_password_endpoint(5)
+        assert _status(result) == 400
+        assert 'SSO' in result[0].get_json()['error']
+
+    @pytest.mark.parametrize('sso', [True, False])
+    def test_session_copies_the_sso_flag_of_the_row(self, app, monkeypatch, sso):
+        import config
+
+        monkeypatch.setattr(config, 'AUTH_ENABLED', True)
+        row = _session_row(username='alice')
+        row['sso'] = sso
+        monkeypatch.setattr(app_auth, 'get_session_user', lambda u: row)
+        secret = 'unit-secret'
+        token = _token(secret, sub='alice')
+        with app.test_request_context('/api/foo', headers={'Cookie': f'audiomuse_jwt={token}'}):
+            assert app_auth.check_auth_needed(secret) is None
+            assert g.auth_sso is sso
+
+    @pytest.mark.parametrize('path', ['/auth/oidc/start', '/auth/oidc/callback'])
+    def test_barrier_leaves_the_sso_routes_open(self, app, monkeypatch, path):
+        monkeypatch.setattr(app_auth, 'setup_status', lambda: (False, None))
+        monkeypatch.setattr(
+            app_auth, 'check_auth_needed',
+            lambda secret: pytest.fail('the provider redirect arrives without a session'),
+        )
+        with app.test_request_context(path):
+            assert app_auth.auth_setup_barrier() is None
+
+    def test_user_list_exposes_the_sso_flag_and_never_the_hash(self, monkeypatch):
+        created = datetime.datetime(2026, 1, 1)
+        cur = MagicMock()
+        cur.__enter__ = lambda self: self
+        cur.__exit__ = lambda self, *a: None
+        cur.fetchall.return_value = [
+            {'id': 1, 'username': 'alice', 'role': 'admin', 'created_at': created, 'sso': False},
+            {'id': 2, 'username': 'bob', 'role': 'user', 'created_at': created, 'sso': True},
+        ]
+        db = MagicMock()
+        db.cursor.return_value = cur
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        users = app_auth.list_additional_users()
+        assert [u['sso'] for u in users] == [False, True]
+        assert all('password_hash' not in u for u in users)
+        sql, params = cur.execute.call_args[0]
+        assert 'password_hash LIKE %s AS sso' in sql
+        assert params == ('oidc:%',)
