@@ -16,8 +16,9 @@ Main Features:
 * An unchanged snapshot is never rewritten or locked, on both the current and
   the legacy (no primary key) dashboard_stats schema.
 * Idle refreshes skip both scans; a change to any input table rescans only the
-  block that reads it, and TRUNCATE, a failed scan, a missing snapshot or
-  disabled change counters all force a rescan.
+  block that reads it (the no voice count only on a lyrics write), and
+  TRUNCATE, a failed scan, a missing snapshot or disabled change counters all
+  force a rescan.
 * A statistics reset, a TRUNCATE refilled in one transaction and the one-hour
   safety rescan all force a rescan, and a change committed during a scan is
   picked up by the next check; a refresh running in another process is never
@@ -129,6 +130,7 @@ def catalogue(shared_pg_dsn, monkeypatch):
                     );
                     CREATE TABLE clap_embedding (item_id TEXT);
                     CREATE TABLE analysis_exclusions (item_id TEXT);
+                    CREATE TABLE lyrics_embedding (item_id TEXT, axis_vector BYTEA);
                     CREATE TABLE dashboard_stats (id INTEGER PRIMARY KEY, updated_at TIMESTAMP, content JSONB);
                 """)
             with writer, writer.cursor() as cur:
@@ -253,6 +255,32 @@ def test_every_fast_input_table_and_truncate_trigger_a_rescan(catalogue, monkeyp
         time.sleep(0.1)
         app_dashboard.refresh_dashboard_stats(app)
     assert _snapshot(db)[-1]['total_songs'] == 0
+
+
+def test_only_lyrics_writes_rescan_the_no_voice_count(catalogue, monkeypatch):
+    app, db, _ = catalogue
+    scans = []
+    collect = app_dashboard._collect_no_voice_metrics
+    monkeypatch.setattr(
+        app_dashboard, '_collect_no_voice_metrics', lambda cur: scans.append(True) or collect(cur)
+    )
+    app_dashboard.refresh_dashboard_no_voice_stats(app)
+    assert scans == [True]
+    assert _snapshot(db)[-1]['no_voice_tracks'] == 0
+
+    scans.clear()
+    _write(catalogue, 'score', "INSERT INTO score (item_id) VALUES ('a')")
+    app_dashboard.refresh_dashboard_no_voice_stats(app)
+    assert scans == []
+
+    sentinel = app_dashboard.no_lyrics_axes().hex()
+    _write(
+        catalogue, 'lyrics_embedding',
+        f"INSERT INTO lyrics_embedding VALUES ('a', decode('{sentinel}', 'hex')), ('b', decode('00', 'hex'))",
+    )
+    app_dashboard.refresh_dashboard_no_voice_stats(app)
+    assert scans == [True]
+    assert _snapshot(db)[-1]['no_voice_tracks'] == 1
 
 
 def test_failed_scan_missing_snapshot_and_untracked_counters_rescan(catalogue, monkeypatch):

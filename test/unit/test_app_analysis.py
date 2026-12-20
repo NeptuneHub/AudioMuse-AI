@@ -21,8 +21,8 @@ Main Features:
   names the task that actually won, even when that task has since finished
 * Cleaning also refuses while a sweep runs, which analysis deliberately does not
 * A queue failure answers 500 rather than leaving a half-claimed row
-* The unanalyzable list is emptied only after the typed phrase, and the
-  dashboard count drops to 0 in the same transaction
+* The unanalyzable and no voice lists are emptied only after their typed
+  phrase, and the dashboard count drops to 0 in the same transaction
 """
 
 from unittest.mock import MagicMock, patch
@@ -35,7 +35,8 @@ import database
 import app_analysis
 import taskqueue
 from app_analysis import analysis_bp
-from app_helper import CLEAR_EXCLUSIONS_PHRASE
+from app_helper import CLEAR_EXCLUSIONS_PHRASE, CLEAR_NO_VOICE_PHRASE
+from tasks.instrumental_manager import no_lyrics_axes
 
 
 @pytest.fixture
@@ -378,6 +379,31 @@ class TestClearUnanalyzableList:
         db.commit.assert_not_called()
 
 
+class TestClearNoVoiceList:
+    PATH = '/api/analysis/no_voice/clear'
+
+    def test_only_its_own_phrase_deletes_the_sentinel_rows(self, client, monkeypatch):
+        calls = []
+        monkeypatch.setattr(database, 'clear_no_voice_lyrics', lambda axes: calls.append(axes) or 4)
+
+        assert client.post(self.PATH, json={'confirmation': CLEAR_EXCLUSIONS_PHRASE}).status_code == 400
+        response = client.post(self.PATH, json={'confirmation': CLEAR_NO_VOICE_PHRASE})
+
+        assert response.status_code == 200
+        assert response.get_json() == {'success': True, 'deleted': 4}
+        assert calls == [no_lyrics_axes()]
+
+    def test_the_delete_matches_the_sentinel_axes_and_zeroes_the_dashboard_count(self, monkeypatch):
+        cur = MagicMock(rowcount=2)
+        db = TestClearUnanalyzableList._db(monkeypatch, cur)
+
+        assert database.clear_no_voice_lyrics(b'axes') == 2
+        delete, stats = cur.execute.call_args_list
+        assert delete.args == ("DELETE FROM lyrics_embedding WHERE axis_vector = %s", (b'axes',))
+        assert 'no_voice_tracks' in stats.args[0]
+        db.commit.assert_called_once_with()
+
+
 class TestCleaningPage:
     def test_the_page_renders_with_the_catalogue_default(self, client):
         with patch('app_analysis.render_template', return_value='<html></html>') as render:
@@ -404,9 +430,11 @@ class TestBlueprintWiring:
         assert rules['analysis_bp.clear_analysis_exclusions_endpoint'] == (
             '/api/analysis/exclusions/clear'
         )
+        assert rules['analysis_bp.clear_no_voice_endpoint'] == '/api/analysis/no_voice/clear'
 
     @pytest.mark.parametrize(
-        'path', ['/api/analysis/start', '/api/cleaning/start', '/api/analysis/exclusions/clear']
+        'path', ['/api/analysis/start', '/api/cleaning/start', '/api/analysis/exclusions/clear',
+                 '/api/analysis/no_voice/clear']
     )
     def test_the_start_endpoints_accept_post_only(self, client, path):
         assert client.get(path).status_code == 405

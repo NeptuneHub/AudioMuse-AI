@@ -83,6 +83,18 @@ class TestSnapshotCompleteness:
 
         assert metrics['_complete'] is True
 
+    def test_the_no_voice_count_reads_only_lyrics_and_a_failure_blocks_it(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(dash, '_counted_or_none',
+                            lambda cur, sql, params=None: seen.append(sql) or None)
+
+        assert dash._collect_no_voice_metrics(_cursor_with()) == {
+            'no_voice_tracks': None, '_complete': False,
+        }
+        assert seen == ["SELECT COUNT(*) FROM lyrics_embedding WHERE axis_vector = %s"]
+        assert 'lyrics_embedding' not in dash._DASHBOARD_BLOCK_INPUTS['fast']
+        assert dash._DASHBOARD_BLOCK_INPUTS['novoice'] == ('lyrics_embedding',)
+
 
 class TestCadenceSplit:
     def test_fast_block_carries_no_distribution_chart_keys(self, monkeypatch):

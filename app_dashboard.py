@@ -28,9 +28,11 @@ Main Features:
   ``refresh_dashboard_stats()`` every 60s; the CHARTS block (Genres, Moods
   Coverage, Tempo) via ``refresh_dashboard_charts_stats()`` at most hourly,
   carrying its own ``charts_updated_at`` stamp so the UI can label it honestly.
-  Both are checked every minute and skip their scan while PostgreSQL's change
-  counters say their tables are unchanged, with a one-hour safety rescan; an
-  unchanged result is never rewritten (idle disk I/O, #1060).
+  The NO VOICE block (songs whose lyrics row is the no-lyrics sentinel) rides
+  the FAST tick but reads only lyrics_embedding. Every block is checked every
+  minute and skips its scan while PostgreSQL's change counters say its tables
+  are unchanged, with a one-hour safety rescan; an unchanged result is never
+  rewritten (idle disk I/O, #1060).
 * LIVE tier: workers (pg_stat_activity), recent tasks (one line per task type)
   and cron (tiny tables) only.
 * Both distribution pies count each song ONCE under its winning label. Summing
@@ -47,8 +49,9 @@ from flask import Blueprint, render_template, jsonify, request
 from psycopg2.extras import DictCursor
 
 import config
-from app_helper import CLEAR_EXCLUSIONS_PHRASE, search_query_arg
+from app_helper import CLEAR_EXCLUSIONS_PHRASE, CLEAR_NO_VOICE_PHRASE, search_query_arg
 from database import get_db, like_contains_pattern
+from tasks.instrumental_manager import no_lyrics_axes
 from tasks.mediaserver import registry
 from tz_helper import LOCAL_TZ_FMT, UTC_NOW_SQL, to_local_str
 from error.error_dictionary import (
@@ -84,7 +87,7 @@ def dashboard_page():
 # so there is nothing to leak. Deep pages are clamped by DASHBOARD_BROWSE_MAX_OFFSET
 # so a 1M-row table can never be walked end to end.
 
-_BROWSE_KINDS = ('songs', 'artists', 'albums', 'unanalyzable')
+_BROWSE_KINDS = ('songs', 'artists', 'albums', 'unanalyzable', 'novoice')
 _BROWSE_FILTERS = ('all', 'unique', 'duplicates', 'orphan')
 
 
@@ -102,6 +105,7 @@ def browse_page():
         'browse.html', title='AudioMuse-AI - Browse', active='browse',
         browse_servers=servers, page_size=config.DASHBOARD_BROWSE_PAGE_SIZE,
         max_offset=config.DASHBOARD_BROWSE_MAX_OFFSET, clean_phrase=CLEAR_EXCLUSIONS_PHRASE,
+        no_voice_phrase=CLEAR_NO_VOICE_PHRASE,
     )
 
 
@@ -210,6 +214,22 @@ def _browse_unanalyzable_sql(server_id, q):
     return sql, params
 
 
+def _browse_novoice_sql(server_id, q):
+    params = [no_lyrics_axes()]
+    sql = ("SELECT s.title, s.author, s.album, s.album_artist, s.year, NULL::bigint AS copies "
+           "FROM lyrics_embedding l JOIN score s ON s.item_id = l.item_id "
+           "WHERE l.axis_vector = %s")
+    if server_id:
+        sql += (" AND EXISTS (SELECT 1 FROM track_server_map t "
+                "WHERE t.item_id = s.item_id AND t.server_id = %s)")
+        params.append(server_id)
+    if q:
+        sql += " AND s.search_u ILIKE %s"
+        params.append(_browse_like(q))
+    sql += " ORDER BY s.author ASC, s.title ASC, s.item_id ASC"
+    return sql, params
+
+
 def _browse_serialize(kind, rows):
     out = []
     if kind == 'artists':
@@ -276,6 +296,8 @@ def _browse_total(content, kind, server_id, server_name, filt, has_q):
         return content.get('distinct_albums')
     if kind == 'unanalyzable' and server_id is None:
         return content.get('unanalyzable_tracks')
+    if kind == 'novoice' and server_id is None:
+        return content.get('no_voice_tracks')
     return None
 
 
@@ -328,6 +350,8 @@ def browse_api():
         sql, params = _browse_albums_sql(server_id, q)
     elif kind == 'unanalyzable':
         sql, params = _browse_unanalyzable_sql(server_id, q)
+    elif kind == 'novoice':
+        sql, params = _browse_novoice_sql(server_id, q)
     else:
         sql, params = _browse_songs_sql(server_id, filt, q)
 
@@ -662,6 +686,13 @@ def _collect_fast_metrics(cur):
         )
     )
     return metrics
+
+
+def _collect_no_voice_metrics(cur):
+    count = _counted_or_none(
+        cur, "SELECT COUNT(*) FROM lyrics_embedding WHERE axis_vector = %s", (no_lyrics_axes(),)
+    )
+    return {'no_voice_tracks': count, '_complete': count is not None}
 
 
 def _collect_charts_metrics(cur):
@@ -1082,18 +1113,19 @@ def _merge_dashboard_content(db, content):
 _DASHBOARD_BLOCK_INPUTS = {
     'fast': ('score', 'track_server_map', 'music_servers', 'clap_embedding', 'analysis_exclusions'),
     'charts': ('score',),
+    'novoice': ('lyrics_embedding',),
 }
 # Safety rescan for anything the counters can miss (a crash, a reset by hand):
 # a block is rescanned at least once an hour even when its tables look unchanged.
-_DASHBOARD_BLOCK_MAX_SKIP_SECONDS = {'fast': 3600, 'charts': 3600}
+_DASHBOARD_BLOCK_MAX_SKIP_SECONDS = {'fast': 3600, 'charts': 3600, 'novoice': 3600}
 # The heavy charts keep at most one scan an hour. Known limit: the counters
 # cannot tell columns apart, so a score write the dashboard never reads (Smart
 # Fade caches) still costs one rescan; an identical result is not rewritten.
-_DASHBOARD_BLOCK_MIN_SCAN_SECONDS = {'fast': 0, 'charts': DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS}
+_DASHBOARD_BLOCK_MIN_SCAN_SECONDS = {'fast': 0, 'charts': DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS, 'novoice': 0}
 # A failed or partial scan waits this long (or the block's own spacing when
 # shorter) before the next try, also when no snapshot was ever published.
 _DASHBOARD_FAILED_SCAN_RETRY_SECONDS = 300
-_DASHBOARD_REFRESH_LOCKS = {'fast': 726354827, 'charts': 726354828}
+_DASHBOARD_REFRESH_LOCKS = {'fast': 726354827, 'charts': 726354828, 'novoice': 726354829}
 _last_published_inputs = {}
 _next_retry_at = {}
 
@@ -1211,6 +1243,12 @@ def refresh_dashboard_stats(app):
     # FAST cadence (every 60s): cheap counts and per-server rows, scanned only
     # when one of their tables changed.
     _refresh_dashboard_block(app, _collect_fast_metrics, "dashboard_stats", 'fast', 'total_songs')
+
+
+def refresh_dashboard_no_voice_stats(app):
+    _refresh_dashboard_block(
+        app, _collect_no_voice_metrics, "dashboard no voice count", 'novoice', 'no_voice_tracks'
+    )
 
 
 def refresh_dashboard_charts_stats(app):

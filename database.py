@@ -1434,24 +1434,34 @@ def delete_stale_analysis_exclusions(server_id, present_provider_item_ids, conn=
         cur.close()
 
 
-def clear_analysis_exclusions():
+def _clear_marked_rows(delete_sql, params, stats_key):
     db = get_db()
     try:
         with db.cursor() as cur:
-            cur.execute("DELETE FROM analysis_exclusions")
+            cur.execute(delete_sql, params)
             deleted = cur.rowcount
             cur.execute(
                 "UPDATE dashboard_stats "
-                "SET content = jsonb_set(content, '{unanalyzable_tracks}', '0') WHERE id = 1"
+                "SET content = jsonb_set(content, '{" + stats_key + "}', '0') WHERE id = 1"
             )
         db.commit()
     except Exception:
         try:
             db.rollback()
         except Exception:
-            logger.debug("Analysis-exclusion clear rollback failed", exc_info=True)
+            logger.debug("Clear of %s rollback failed", stats_key, exc_info=True)
         raise
     return int(deleted if deleted is not None and deleted >= 0 else 0)
+
+
+def clear_analysis_exclusions():
+    return _clear_marked_rows("DELETE FROM analysis_exclusions", None, 'unanalyzable_tracks')
+
+
+def clear_no_voice_lyrics(axis_blob):
+    return _clear_marked_rows(
+        "DELETE FROM lyrics_embedding WHERE axis_vector = %s", (axis_blob,), 'no_voice_tracks'
+    )
 
 
 def get_lyrics_axis_vectors(item_ids):

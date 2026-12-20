@@ -93,6 +93,11 @@ def _no_lyrics_embedding():
     return np.asarray(config.LYRICS_INSTRUMENTAL_EMBEDDING, dtype=np.float32).tobytes()
 
 
+@lru_cache(maxsize=1)
+def no_lyrics_axes():
+    return np.full(LYRICS_AXES, config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32).tobytes()
+
+
 def _lyrics_state(sentinel, size, axis):
     axes = _vector(axis, LYRICS_AXES)
     if size != config.LYRICS_EMBEDDING_DIMENSION * 4 or axes is None:
