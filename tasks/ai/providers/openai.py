@@ -41,6 +41,27 @@ _OLLAMA_CHAT_PATH = "/api/chat"
 _ZEROABLE_ARGS = ("tempo_min", "tempo_max", "energy_min", "min_rating")
 
 _MODELS_REJECTING_REASONING = set()
+_MODELS_REQUIRING_REASONING = set()
+_REASONING_EFFORT_LADDER = ("minimal", "low", "medium")
+
+
+def _is_reasoning_required_error(message: str) -> bool:
+    """Return True when a 400 says reasoning cannot be disabled for this model."""
+    if "reasoning" not in message:
+        return False
+    return any(
+        phrase in message
+        for phrase in ("mandatory", "cannot be disabled", "must be enabled", "requires reasoning", "can't be disabled")
+    )
+
+
+def _next_reasoning_effort(current: str):
+    """Return the next supported effort after "none", or None if exhausted."""
+    if current == "none":
+        return _REASONING_EFFORT_LADDER[0]
+    if current in _REASONING_EFFORT_LADDER[:-1]:
+        return _REASONING_EFFORT_LADDER[_REASONING_EFFORT_LADDER.index(current) + 1]
+    return None
 
 
 def _tool_function_specs(tools: List[Dict]) -> List[Dict]:
@@ -117,7 +138,9 @@ def generate_text(
             "temperature": temp,
             "max_tokens": out_tokens,
         }
-        if model_name not in _MODELS_REJECTING_REASONING:
+        if model_name in _MODELS_REQUIRING_REASONING:
+            payload["reasoning_effort"] = _REASONING_EFFORT_LADDER[0]
+        elif model_name not in _MODELS_REJECTING_REASONING:
             payload["reasoning_effort"] = "low" if is_deepseek else "none"
     else:
         payload = {
@@ -249,6 +272,16 @@ def generate_text(
                     error_code = error_obj.get("code", "") or ""
                     error_param = error_obj.get("param", "") or ""
                     error_message = (error_obj.get("message", "") or "").lower()
+                    if "reasoning_effort" in payload and _is_reasoning_required_error(error_message):
+                        next_effort = _next_reasoning_effort(payload["reasoning_effort"])
+                        if next_effort is not None:
+                            logger.info(
+                                "Model requires reasoning (400); retrying with reasoning_effort=%s",
+                                next_effort,
+                            )
+                            payload["reasoning_effort"] = next_effort
+                            _MODELS_REQUIRING_REASONING.add(model_name)
+                            continue
                     if "reasoning_effort" in payload and (
                         error_param == "reasoning_effort" or "reasoning_effort" in error_message
                     ):

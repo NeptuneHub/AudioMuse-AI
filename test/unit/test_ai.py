@@ -155,8 +155,10 @@ from tasks.ai.prompts import playlist_concept_prompt_template
 @pytest.fixture(autouse=True)
 def _reset_reasoning_cache():
     ai_openai._MODELS_REJECTING_REASONING.clear()
+    ai_openai._MODELS_REQUIRING_REASONING.clear()
     yield
     ai_openai._MODELS_REJECTING_REASONING.clear()
+    ai_openai._MODELS_REQUIRING_REASONING.clear()
 
 
 class TestCleanPlaylistName:
@@ -778,6 +780,58 @@ class TestGetOpenAICompatiblePlaylistName:
         assert 'reasoning_effort' not in second_call_data
         assert 'temperature' in second_call_data
         assert second_call_data.get('max_tokens') == 8000
+
+    @patch('tasks.ai.providers.openai.os.environ.get')
+    @patch('tasks.ai.providers.openai.requests.post')
+    @patch('tasks.ai.providers.openai.time.sleep')
+    def test_reasoning_mandatory_retries_with_minimal_and_caches(self, mock_sleep, mock_post, mock_env):
+        mock_env.side_effect = (
+            lambda key, default=None: "0" if key == "OPENAI_API_CALL_DELAY_SECONDS" else default
+        )
+
+        def mandatory_response():
+            response = Mock()
+            response.status_code = 400
+            response.json.return_value = {
+                'error': {
+                    'message': 'Reasoning is mandatory for this endpoint and cannot be disabled.',
+                    'code': 400,
+                }
+            }
+            response.raise_for_status.side_effect = requests.exceptions.HTTPError(response=response)
+            return response
+
+        success = Mock()
+        success.status_code = 200
+        success.raise_for_status = Mock()
+        success.iter_lines.return_value = [
+            b'data: {"choices":[{"delta":{"content":"OK Playlist"}}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+        ]
+        mock_post.side_effect = [mandatory_response(), success, success]
+
+        result = get_openai_compatible_playlist_name(
+            server_url="https://openrouter.ai/api/v1/chat/completions",
+            model_name="google/gemini-helium",
+            full_prompt="test",
+            api_key="test-key",
+        )
+        assert result == "OK Playlist"
+        first = json.loads(mock_post.call_args_list[0][1]['data'])
+        second = json.loads(mock_post.call_args_list[1][1]['data'])
+        assert first['reasoning_effort'] == 'none'
+        assert second['reasoning_effort'] == 'minimal'
+        assert 'google/gemini-helium' in ai_openai._MODELS_REQUIRING_REASONING
+
+        # The discovered requirement is cached for subsequent calls.
+        assert get_openai_compatible_playlist_name(
+            server_url="https://openrouter.ai/api/v1/chat/completions",
+            model_name="google/gemini-helium",
+            full_prompt="test",
+            api_key="test-key",
+        ) == "OK Playlist"
+        third = json.loads(mock_post.call_args_list[2][1]['data'])
+        assert third['reasoning_effort'] == 'minimal'
 
 
 _TOOL_REPLY = {'choices': [{'message': {'tool_calls': [
