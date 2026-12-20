@@ -26,6 +26,14 @@ Create users and pick their **Role** in **Administration > Users**. With single 
 
 Single sign-on adds a button to the login page; the username and password login keeps working. **Enable authentication** must be `True`.
 
+The Setup Wizard always requires one local admin username and password, even when single sign-on is enabled. Single sign-on accounts are created on their first SSO login, so they cannot be used to complete the first setup. You can enable single sign-on in the same wizard; keep the local admin as a fallback for when the provider is unavailable.
+
+SSO accounts have no AudioMuse-AI password. The Users page shows them as `admin (SSO)` or `user (SSO)` and offers no password change. An SSO admin cannot create or delete users or change passwords, because those actions must be confirmed with your own password: use the local admin for user management.
+
+Role changes at the provider (moving a user into or out of **Admin group**) apply at the user's next SSO login. An open session keeps its old role until it expires (up to 8 hours); delete the account in **Administration > Users** to end its sessions immediately. Deleting an SSO account does not block the user for long: if the provider still allows them, their next SSO login creates the account again.
+
+The [Password reset](#password-reset) command also removes SSO admin accounts. A user still in the provider's **Admin group** gets an admin account again at their next SSO login; to remove SSO admin access, remove the user from that group at the provider.
+
 ### Settings
 
 | Field | What to enter |
@@ -80,3 +88,30 @@ Example: authentik at `https://authentik.example.com`, AudioMuse-AI at `https://
 3. Use a host name in the issuer URL, for example `https://auth.home:9443/application/o/audiomuse/`, not a bare IP: on a bare IP authentik answers with a temporary certificate.
 
 If single sign-on fails, the reason is in the Flask log on lines starting with `Single sign-on`.
+
+## Password reset
+
+If you have lost access to all admin accounts, reset admin access by deleting both the legacy admin config entries and all admin rows in `audiomuse_users`. This removes every admin account, whether single sign-on (OIDC) is enabled or not, and sends you back to the Setup Wizard on the next access to create a new admin user and password.
+
+From an ubuntu cli you can install the postgresql client if you don't already have it:
+```
+sudo apt update && sudo apt install -y postgresql-client
+```
+
+Then replace these parameters:
+- `PGPASSWORD=audiomusepassword`: database password
+- `-U audiomuse`: database user
+- `-d audiomusedb`: database name
+- `-h 192.168.3.213`: database host
+- `-p 5432`: database port
+
+Run:
+```
+PGPASSWORD=audiomusepassword psql -h 192.168.3.213 -p 5432 -U audiomuse -d audiomusedb \
+  -c "DELETE FROM app_config WHERE key IN ('AUDIOMUSE_USER','AUDIOMUSE_PASSWORD'); DELETE FROM audiomuse_users WHERE role = 'admin';"
+```
+If everything is configured correctly you should see something like:
+```
+DELETE 2
+DELETE 1
+```
