@@ -460,9 +460,10 @@ def test_the_page_reorders_by_track_results_through_the_smart_fade_endpoint():
     source = _repo_file('templates', 'recording_search.html')
     player = _repo_file('static', 'song_player.js')
     app_source = _repo_file('app.py')
-    assert 'body: JSON.stringify({ item_id: selectedSong.item_id, n_results: limit })' in source
+    assert 'body: JSON.stringify({ item_id: song.item_id, n_results: limit })' in source
     assert 'smart_fade: true' not in source and 'request.smart_fade' not in source
-    assert "currentResults = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed });" in source
+    assert "const songs = await AudioMusePlayer.arrange(resultsList, data.results || [], { seed });" in source
+    assert 'currentResults = songs;' in source
     assert "'smart_fade': url_for('recording_search_bp.recording_search_smart_fade_api')," in app_source
     assert "const body = { item_ids: seed ? [seed.item_id, ...ids.filter(id => id !== seed.item_id)] : ids };" in player
     assert 'if (!nextChoice.smart || !rows.length) return rows;' in player

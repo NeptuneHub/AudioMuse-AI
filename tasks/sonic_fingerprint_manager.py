@@ -48,7 +48,7 @@ def run_sonic_fingerprint_task(server_scope="all", inline_task_id=None):
     return run_playlist_task_per_server(
         'sonic_fingerprint', 'sonic fingerprint',
         SONIC_FINGERPRINT_CRON_PLAYLIST_NAME, 'Sonic Fingerprint',
-        build_ids, server_scope, inline_task_id,
+        build_ids, server_scope, inline_task_id, vocal_default=True,
     )
 
 
@@ -160,7 +160,13 @@ def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
         f"Calculated average vector (sonic fingerprint) from {len(weighted_vectors)} songs."
     )
 
+    from . import instrumental_manager as instrumental
+
     contributing_seed_ids = list(embeddings_map.keys())
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        eligible = selection.eligible(contributing_seed_ids)
+        contributing_seed_ids = [i for i in contributing_seed_ids if i in eligible]
     num_seed_songs = len(contributing_seed_ids)
 
     neighbors_to_find = total_desired_size - num_seed_songs
@@ -179,8 +185,9 @@ def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
         logger.info(
             f"Searching for {neighbors_to_find} new neighbors to supplement the {num_seed_songs} seed songs."
         )
+        query_size = total_desired_size if selection.mode != instrumental.MIXED else neighbors_to_find
         similar_songs_from_ivf = find_nearest_neighbors_by_vector(
-            query_vector=average_vector, n=neighbors_to_find, eliminate_duplicates=True
+            query_vector=average_vector, n=query_size, eliminate_duplicates=True
         )
         logger.info(f"Found {len(similar_songs_from_ivf)} similar songs for the sonic fingerprint.")
 

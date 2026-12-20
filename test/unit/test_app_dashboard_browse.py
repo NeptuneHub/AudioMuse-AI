@@ -21,7 +21,8 @@ Main Features:
   to empty when the snapshot already knows the count is 0
 * has_more never advertises a page past the offset cap
 * User search text is escaped so % / _ are literal, not wildcards
-* The clean form shows and checks the one phrase the clear endpoint expects
+* Each clean form shows and checks the one phrase its clear endpoint expects
+* No voice lists the songs whose lyrics row is the no voice sentinel
 """
 
 import json
@@ -33,7 +34,7 @@ import pytest
 from flask import Flask
 
 import app_dashboard as dash
-from app_helper import CLEAR_EXCLUSIONS_PHRASE
+from app_helper import CLEAR_EXCLUSIONS_PHRASE, CLEAR_NO_VOICE_PHRASE
 
 
 class TestBrowseLike:
@@ -125,6 +126,21 @@ class TestBrowseUnanalyzable:
             'reason_code': 2007, 'created_at': 'created', 'updated_at': 'updated',
             'server': 'Jellyfin',
         }]
+
+
+class TestBrowseNoVoice:
+    def test_sql_lists_sentinel_rows_server_scoped_and_searchable_without_ids(self):
+        sql, params = dash._browse_novoice_sql('srv1', 'quiet')
+        assert 'l.axis_vector = %s' in sql
+        assert 't.server_id = %s' in sql
+        assert 'item_id' not in _projection(sql)
+        assert 'LIMIT' not in sql
+        assert params == [dash.no_lyrics_axes(), 'srv1', '%quiet%']
+
+    def test_the_total_comes_from_the_snapshot_only_for_the_catalogue(self):
+        content = {'no_voice_tracks': 9}
+        assert dash._browse_total(content, 'novoice', None, None, 'all', False) == 9
+        assert dash._browse_total(content, 'novoice', 'srv1', 'Main', 'all', False) is None
 
 
 class TestBrowseSerialize:
@@ -339,25 +355,23 @@ class TestCleanPhrase:
 
         assert app.test_client().get('/browse').status_code == 200
         assert render.call_args.kwargs['clean_phrase'] == CLEAR_EXCLUSIONS_PHRASE
+        assert render.call_args.kwargs['no_voice_phrase'] == CLEAR_NO_VOICE_PHRASE
 
-    def test_the_template_shows_and_checks_that_one_phrase(self):
+    def test_the_template_carries_each_phrase_as_a_safe_script_literal(self):
         src = (Path(__file__).resolve().parents[2] / 'templates' / 'browse.html').read_text(
             encoding='utf-8')
         env = jinja2.Environment(autoescape=True)
-        html = env.from_string(
-            src.split('{% block content %}')[1].split('{% endblock %}')[0]
-        ).render(is_admin=True, clean_phrase='PHRASE <x>', page_size=1)
         script = env.from_string(
             src.split('{% block bodyAdditions %}')[1].split('{% endblock %}')[0]
-        ).render(clean_phrase='PHRASE <x>', page_size=1, max_offset=1,
-                 url_for=lambda *a, **k: '#')
+        ).render(clean_phrase='PHRASE <x>', no_voice_phrase='VOICE <y>', page_size=1,
+                 max_offset=1, url_for=lambda *a, **k: '#')
 
-        assert 'PHRASE &lt;x&gt;' in html
-        literal = next(
-            line for line in script.splitlines() if 'const CLEAN_PHRASE' in line
-        ).split('=', 1)[1].strip().rstrip(';')
-        assert json.loads(literal) == 'PHRASE <x>'
-        assert '<' not in literal
+        literals = [
+            json.loads(line.split(':', 1)[1].strip().rstrip(','))
+            for line in script.splitlines() if line.strip().startswith('phrase:')
+        ]
+        assert literals == ['PHRASE <x>', 'VOICE <y>']
+        assert '<x>' not in script and '<y>' not in script
 
 
 class TestDominantLabelTieBreak:

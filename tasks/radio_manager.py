@@ -27,6 +27,10 @@ Main Features:
 * Reports progress through an optional ``report`` callback: the cron tick passes
   one that heartbeats its task_status row, so a run that outlives the queue
   maintenance grace period is not mistaken for a row with nothing behind it.
+* A radio's Only or Exclude filter runs as Mixed while CLAP or lyrics analysis
+  is off, with a warning; the stored mode applies again once both are on.
+  Without the instrumental map a filtered radio is skipped and keeps its
+  playlist; the summary names both cases and the reason.
 """
 
 import logging
@@ -35,6 +39,7 @@ from app_logging import sanitize_log_value
 from error import error_manager
 from error.error_dictionary import ERR_INDEX_EMPTY
 
+from . import instrumental_manager as instrumental
 from .song_alchemy import song_alchemy
 from .mediaserver import create_or_replace_playlist, create_playlist
 
@@ -64,6 +69,19 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         )
 
     radios = [r for r in get_alchemy_radios() if r.get('enabled')]
+    missing = instrumental.missing_inputs()
+    ran_mixed = []
+    for radio in radios:
+        if missing and radio.get('vocal_mode', instrumental.MIXED) != instrumental.MIXED:
+            logger.warning(
+                "Radio '%s' stores the %s filter, which needs %s analysis; it runs as Mixed.",
+                sanitize_log_value(str(radio.get('name'))), radio['vocal_mode'], ' and '.join(missing),
+            )
+            radio['vocal_mode'] = instrumental.MIXED
+            ran_mixed.append(str(radio.get('name')))
+    blocked = None
+    if any(radio.get('vocal_mode', instrumental.MIXED) != instrumental.MIXED for radio in radios):
+        blocked = instrumental.unavailable_reason()
     servers = registry.servers_for_scope(server_scope)
     logger.info(
         "Radio playlist run started for %d radio(s) across %d server(s).",
@@ -71,6 +89,7 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
     )
 
     failed = []
+    shortfalls = []
     created = 0
     total = max(1, len(servers) * len(radios))
     done = 0
@@ -88,11 +107,15 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                         done * 100.0 / total,
                     )
                     try:
-                        outcome = song_alchemy(
-                            add_items=[{'type': 'anchor', 'id': radio['anchor_id']}],
-                            n_results=int(radio['n_results']),
-                            temperature=float(radio['temperature']),
-                        )
+                        mode = radio.get('vocal_mode', instrumental.MIXED)
+                        if blocked and mode != instrumental.MIXED:
+                            raise ValueError(f"its {mode} filter is not available: {blocked}")
+                        with instrumental.use_mode(mode):
+                            outcome = song_alchemy(
+                                add_items=[{'type': 'anchor', 'id': radio['anchor_id']}],
+                                n_results=int(radio['n_results']),
+                                temperature=float(radio['temperature']),
+                            )
                         if cancel is not None:
                             cancel(force=True)
                         item_ids = [
@@ -100,6 +123,10 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                             for row in (outcome.get('results') or [])
                             if row.get('item_id')
                         ]
+                        if mode != instrumental.MIXED:
+                            item_ids = instrumental.playlist_ids(item_ids, mode)
+                            mapped = registry.translate_ids(item_ids, server.get('server_id') if server else None)
+                            item_ids = [i for i in item_ids if i in mapped]
                         if not item_ids:
                             ignored = outcome.get('ignored_anchors') or []
                             if ignored:
@@ -116,11 +143,15 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
                                     f"radio playlist '{playlist_name}'"
                                 )
                         except NotImplementedError:
+                            if mode != instrumental.MIXED:
+                                raise RuntimeError("Filtered radio requires playlist replacement") from None
                             if create_playlist(playlist_name, item_ids) is None:
                                 raise RuntimeError(
                                     f"Media server reported failure creating "
                                     f"radio playlist '{playlist_name}'"
                                 ) from None
+                        if mode != instrumental.MIXED and len(item_ids) < int(radio['n_results']):
+                            shortfalls.append(f"{playlist_name} ({len(item_ids)}/{radio['n_results']})")
                         created += 1
                         logger.info(
                             "Radio playlist '%s' upserted on %s with %d tracks.",
@@ -150,5 +181,14 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         "playlists_created": created,
         "failed": failed,
     }
+    if ran_mixed:
+        summary['ran_as_mixed'] = ran_mixed
+        summary['message'] += (
+            f" Ran as Mixed while {' and '.join(missing)} analysis is off: " + ", ".join(ran_mixed) + "."
+        )
+    if shortfalls:
+        summary['message'] += " Fewer tracks qualified for " + ", ".join(shortfalls) + "."
+    if blocked:
+        summary['message'] += f" Filtered radios keep their playlists until the filter is back: {blocked}"
     logger.info(f"Radio playlist run finished: {summary}")
     return summary

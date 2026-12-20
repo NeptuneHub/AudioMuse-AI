@@ -94,14 +94,14 @@
             <p>Upload a backup file (.sql or .zip) from your machine and restore the database to that state. <strong>This will replace all current data.</strong><br>The Flask and worker containers will be restarted automatically and you will be redirected to the home page.</p>
 
             <div style="margin-bottom:1rem;">
-                <label style="display:block; margin-bottom:0.5rem; font-weight:600;">Select backup file:</label>
+                <label for="restore-file-input" style="display:block; margin-bottom:0.5rem; font-weight:600;">Select backup file:</label>
                 <input type="file" id="restore-file-input" accept=".sql,.zip" style="display:none;">
                 <button type="button" id="restore-file-btn" class="btn btn-primary">Choose File</button>
                 <span id="restore-file-name" style="margin-left:0.75rem; color:var(--text-sub);">No file selected</span>
             </div>
 
             <div class="restore-confirm-area" id="restore-confirm-area">
-                <label>To confirm, type the following phrase exactly:</label>
+                <label for="restore-confirm-input">To confirm, type the following phrase exactly:</label>
                 <p style="font-style:italic; margin-bottom:0.5rem; color:var(--text-main);">I want to restore the database from the backup. This action is not reversible</p>
                 <input type="text" id="restore-confirm-input" placeholder="Type the phrase above..." autocomplete="off">
                 <button id="restore-btn" class="btn btn-danger" disabled>Restore</button>

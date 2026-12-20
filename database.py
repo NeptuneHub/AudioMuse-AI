@@ -1434,24 +1434,34 @@ def delete_stale_analysis_exclusions(server_id, present_provider_item_ids, conn=
         cur.close()
 
 
-def clear_analysis_exclusions():
+def _clear_marked_rows(delete_sql, params, stats_key):
     db = get_db()
     try:
         with db.cursor() as cur:
-            cur.execute("DELETE FROM analysis_exclusions")
+            cur.execute(delete_sql, params)
             deleted = cur.rowcount
             cur.execute(
                 "UPDATE dashboard_stats "
-                "SET content = jsonb_set(content, '{unanalyzable_tracks}', '0') WHERE id = 1"
+                "SET content = jsonb_set(content, '{" + stats_key + "}', '0') WHERE id = 1"
             )
         db.commit()
     except Exception:
         try:
             db.rollback()
         except Exception:
-            logger.debug("Analysis-exclusion clear rollback failed", exc_info=True)
+            logger.debug("Clear of %s rollback failed", stats_key, exc_info=True)
         raise
     return int(deleted if deleted is not None and deleted >= 0 else 0)
+
+
+def clear_analysis_exclusions():
+    return _clear_marked_rows("DELETE FROM analysis_exclusions", None, 'unanalyzable_tracks')
+
+
+def clear_no_voice_lyrics(axis_blob):
+    return _clear_marked_rows(
+        "DELETE FROM lyrics_embedding WHERE axis_vector = %s", (axis_blob,), 'no_voice_tracks'
+    )
 
 
 def get_lyrics_axis_vectors(item_ids):
@@ -2017,6 +2027,11 @@ def init_db():
             cur.execute("ALTER TABLE alchemy_anchors ADD COLUMN IF NOT EXISTS inclusions JSONB")
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS alchemy_radios (id SERIAL PRIMARY KEY, anchor_id INTEGER UNIQUE NOT NULL REFERENCES alchemy_anchors(id) ON DELETE CASCADE, temperature DOUBLE PRECISION NOT NULL, n_results INTEGER NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            )
+            _ensure_column(
+                cur, 'alchemy_radios', 'vocal_mode',
+                "vocal_mode TEXT NOT NULL DEFAULT 'mixed' "
+                "CHECK (vocal_mode IN ('mixed', 'instrumental_only', 'vocals_only'))",
             )
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS migration_session (
@@ -3120,7 +3135,7 @@ def get_alchemy_radios():
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled "
+            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled, r.vocal_mode "
             "FROM alchemy_radios r JOIN alchemy_anchors a ON a.id = r.anchor_id "
             "ORDER BY a.name"
         )
@@ -3133,14 +3148,14 @@ def get_alchemy_radios():
         cur.close()
 
 
-def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True):
+def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True, vocal_mode='mixed'):
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "INSERT INTO alchemy_radios (anchor_id, temperature, n_results, enabled) "
-            "VALUES (%s, %s, %s, %s) RETURNING id, anchor_id, temperature, n_results, enabled",
-            (anchor_id, temperature, n_results, bool(enabled)),
+            "INSERT INTO alchemy_radios (anchor_id, temperature, n_results, enabled, vocal_mode) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id, anchor_id, temperature, n_results, enabled, vocal_mode",
+            (anchor_id, temperature, n_results, bool(enabled), vocal_mode),
         )
         row = cur.fetchone()
         conn.commit()
@@ -3153,14 +3168,15 @@ def create_alchemy_radio(anchor_id, temperature, n_results, enabled=True):
         cur.close()
 
 
-def update_alchemy_radio(radio_id, temperature, n_results, enabled):
+def update_alchemy_radio(radio_id, temperature, n_results, enabled, vocal_mode=None):
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "UPDATE alchemy_radios SET temperature = %s, n_results = %s, enabled = %s "
-            "WHERE id = %s RETURNING id, anchor_id, temperature, n_results, enabled",
-            (temperature, n_results, bool(enabled), radio_id),
+            "UPDATE alchemy_radios SET temperature = %s, n_results = %s, enabled = %s, "
+            "vocal_mode = COALESCE(%s, vocal_mode) "
+            "WHERE id = %s RETURNING id, anchor_id, temperature, n_results, enabled, vocal_mode",
+            (temperature, n_results, bool(enabled), vocal_mode, radio_id),
         )
         row = cur.fetchone()
         conn.commit()

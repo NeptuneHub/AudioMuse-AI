@@ -33,6 +33,7 @@ import config
 from sanitization import sanitize_for_log
 
 from tasks.setup_manager import setup_manager
+from tasks import instrumental_manager
 
 # Swagger imports
 from flasgger import Swagger
@@ -219,6 +220,9 @@ def inject_globals():
         clap_enabled=CLAP_ENABLED,
         lyrics_enabled=LYRICS_ENABLED,
         neural_enabled=NEURAL_FINGERPRINT_ENABLED,
+        # The Instrumental switch needs the inputs of the instrumental map.
+        vocal_filter_enabled=not instrumental_manager.missing_inputs(),
+        vocal_filter_default=instrumental_manager.default_mode(),
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),
@@ -1212,6 +1216,7 @@ def _register_blueprints(flask_app):
     from app_path import path_bp
     from app_external import external_bp
     from app_alchemy import alchemy_bp
+    from app_instrumental import instrumental_bp
     from app_map import map_bp
     from app_artist_similarity import artist_similarity_bp
     from app_album_creation import album_creation_bp
@@ -1233,7 +1238,7 @@ def _register_blueprints(flask_app):
     flask_app.register_blueprint(external_bp, url_prefix='/external')
     for blueprint in (
         clustering_bp, analysis_bp, cron_bp, ivf_bp, sonic_fingerprint_bp, path_bp,
-        alchemy_bp, map_bp, artist_similarity_bp, album_creation_bp, clap_search_bp,
+        instrumental_bp, alchemy_bp, map_bp, artist_similarity_bp, album_creation_bp, clap_search_bp,
         lyrics_search_bp,
         sem_grove_bp, backup_bp, migration_bp, dashboard_bp, users_bp, sync_bp,
         music_servers_bp, hyperbolic_bp, recording_search_bp, demo_bp, models_bp,
@@ -1526,6 +1531,7 @@ if not _is_worker:
             from app_dashboard import (
                 refresh_dashboard_stats,
                 refresh_dashboard_charts_stats,
+                refresh_dashboard_no_voice_stats,
                 dashboard_refresh_interval,
             )
 
@@ -1541,6 +1547,7 @@ if not _is_worker:
                     # keep at most one scan an hour (app_dashboard gates both).
                     refresh_dashboard_stats(app)
                     refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_no_voice_stats(app)
                 except Exception:
                     app.logger.exception('dashboard stats refresh failed')
                 sleep(fast_interval)

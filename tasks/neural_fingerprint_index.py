@@ -1114,7 +1114,9 @@ def _availability_mask(pack):
 
 
 def _allowed_tracks(pack, exclude_ids):
-    allowed = _availability_mask(pack)
+    from . import instrumental_manager as instrumental
+
+    allowed = instrumental.current().mask(pack.ids, _availability_mask(pack), ('neural', pack.build_id))
     if not exclude_ids:
         return allowed
     allowed = np.ones(pack.ids.size, dtype=np.bool_) if allowed is None else allowed.copy()

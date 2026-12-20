@@ -154,6 +154,7 @@
             </div>
         </fieldset>
 
+        {{ vocal_filter() }}
         <div class="song-player-options"></div>
         <button type="submit" class="btn btn-primary btn-block">
             Generate My Sonic Fingerprint
@@ -321,6 +322,7 @@
                 }
             });
 
+            let fingerprintRun = 0;
             fingerprintForm.addEventListener('submit', async function (event) {
                 event.preventDefault();
 
@@ -357,6 +359,8 @@
                 resultsTableWrapper.innerHTML = '';
                 fingerprintSummary.classList.add('hidden');
                 AudioMusePlayer.hide(resultsTableWrapper);
+                const run = ++fingerprintRun;
+                currentTrackIds = [];
 
                 try {
                     const response = await fetch("{{ url_for('sonic_fingerprint_bp.generate_sonic_fingerprint_endpoint') }}", {
@@ -365,6 +369,7 @@
                         body: JSON.stringify(payload)
                     });
                     const data = await response.json();
+                    if (run !== fingerprintRun) return;
 
                     if (!response.ok) throw new Error(apiErrorText(data, `HTTP error! status: ${response.status}`));
 
@@ -376,6 +381,7 @@
                     }
 
                     const songs = await AudioMusePlayer.arrange(resultsTableWrapper, data, {});
+                    if (run !== fingerprintRun) return;
                     currentTrackIds = songs.map(track => track.item_id);
                     statusDiv.textContent = `Found ${songs.length} recommended tracks.`;
                     resultsTableWrapper.innerHTML = renderSongList(songs, { metric: songDistanceBadge });
@@ -385,6 +391,7 @@
                     playlistStatusDiv.textContent = '';
                     document.getElementById('playlist_name').value = 'My Sonic Fingerprint Mix';
                 } catch (error) {
+                    if (run !== fingerprintRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     fingerprintSummary.classList.add('hidden');

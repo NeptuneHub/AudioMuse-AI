@@ -15,8 +15,9 @@ status routes in `app.py`.
 Main Features:
 * Routes: `/cleaning` page, `/api/analysis/start` (enqueues
   `tasks.analysis.run_analysis_task`), `/api/cleaning/start` and
-  `/api/analysis/exclusions/clear` (empties the unanalyzable list after the
-  typed confirmation phrase).
+  `/api/analysis/exclusions/clear` and `/api/analysis/no_voice/clear` (empty
+  the unanalyzable and the no voice lists after their typed confirmation
+  phrase, so the next analysis checks those songs again).
 * Archives previously successful main tasks to REVOKED on a new start and
   guards against a second concurrent main task via `get_active_main_task`.
 """
@@ -38,7 +39,8 @@ import taskqueue
 # App helper functions
 import database
 
-from app_helper import CLEAR_EXCLUSIONS_PHRASE, admit_and_enqueue_main_task
+from app_helper import CLEAR_EXCLUSIONS_PHRASE, CLEAR_NO_VOICE_PHRASE, admit_and_enqueue_main_task
+from tasks.instrumental_manager import no_lyrics_axes
 from error.error_dictionary import ERR_DB_QUERY, ERR_INVALID_REQUEST
 from error.responses import json_error, json_exception
 
@@ -194,15 +196,58 @@ def clear_analysis_exclusions_endpoint():
       503:
         description: Database error.
     """
+    return _clear_marked_list(CLEAR_EXCLUSIONS_PHRASE, database.clear_analysis_exclusions, 'unanalyzable')
+
+
+@analysis_bp.route('/api/analysis/no_voice/clear', methods=['POST'])
+def clear_no_voice_endpoint():
+    """
+    Delete every no voice mark so the next analysis looks for the lyrics of those songs again.
+    ---
+    tags:
+      - Analysis
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              confirmation:
+                type: string
+                description: The exact confirmation phrase shown on the page.
+    responses:
+      200:
+        description: The list was cleaned.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                success:
+                  type: boolean
+                deleted:
+                  type: integer
+      400:
+        description: Confirmation phrase missing or wrong.
+      503:
+        description: Database error.
+    """
+    return _clear_marked_list(
+        CLEAR_NO_VOICE_PHRASE, lambda: database.clear_no_voice_lyrics(no_lyrics_axes()), 'no voice'
+    )
+
+
+def _clear_marked_list(phrase, clear, name):
     data = request.get_json(silent=True)
     confirmation = data.get('confirmation') if isinstance(data, dict) else None
-    if not isinstance(confirmation, str) or confirmation.strip() != CLEAR_EXCLUSIONS_PHRASE:
+    if not isinstance(confirmation, str) or confirmation.strip() != phrase:
         return json_error(ERR_INVALID_REQUEST, 'Confirmation text does not match.')
     try:
-        deleted = database.clear_analysis_exclusions()
+        deleted = clear()
     except Exception as exc:
-        return json_exception(exc, ERR_DB_QUERY, 'Could not clean the unanalyzable list.')
-    logger.info("Unanalyzable list cleaned: %d marks removed.", deleted)
+        return json_exception(exc, ERR_DB_QUERY, f'Could not clean the {name} list.')
+    logger.info("The %s list was cleaned: %d marks removed.", name, deleted)
     return jsonify({'success': True, 'deleted': deleted})
 
 

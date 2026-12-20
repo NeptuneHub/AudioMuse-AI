@@ -14,8 +14,7 @@ writes SUCCESS, FAIL or REVOKED on its own row. It raises TaskFailed for an
 error no retry can fix, TaskCancelled from its cancel check, and anything else
 for a failure worth retrying; the recap line goes in the dict it returns.
 The one terminal row a task writes is its own child's, through
-taskqueue.end_child. Before this module every task carried its own copy of the
-three things below, and they drifted.
+taskqueue.end_child.
 
 Main Features:
 * task_run_prologue resolves the claimed id and the id to report under; it
@@ -23,9 +22,8 @@ Main Features:
 * make_cancel_check / cancel_guard is the ONE cooperative cancellation: it reads
   the task's own row and its parent's on a dedicated autocommit connection,
   throttled to QUEUE_CANCEL_CHECK_SECONDS, and raises TaskCancelled. A failed
-  read never cancels. Every task calls
-  it once with force=True BEFORE its first report, so a row a cancel wiped is
-  never written to again. A parent is passed only by a supervised child that has
+  read never cancels. Every task calls it once with force=True BEFORE its first
+  report, so a row a cancel wiped is never written to again. A parent is passed only by a supervised child that has
   nothing to report to once its parent is over; a task that merely carries
   lineage watches its own row alone
 * make_task_reporter is the ONE progress reporter. It writes RUNNING and only
@@ -39,11 +37,12 @@ Main Features:
   the loop over every remaining server on a dead connection
 * run_playlist_task_per_server is the WHOLE body of a scheduled one-playlist-
   per-server task. The caller passes its label, playlist names and a callable
-  returning the ids; the prologue, forced cancel check, reporter, heartbeat, the empty result that
-  PRESERVES the previous playlist, the dated-playlist fallback and the rule that
+  returning the ids; the prologue, cancel check, reporter, heartbeat, the empty
+  result that PRESERVES the previous playlist, the dated-playlist fallback and the rule that
   only a failure on EVERY server fails the task live here once. Inline in Flask
   (inline_task_id) app_cron writes the terminal row and the heartbeat beats
-  inside QUEUE_INLINE_STALE_SECONDS
+  inside QUEUE_INLINE_STALE_SECONDS. With vocal_default (Sonic Fingerprint) the
+  ids follow the INSTRUMENTAL_FILTER_DEFAULT, failing once without a map.
 """
 
 import logging
@@ -67,7 +66,9 @@ from database import (
 from psycopg2 import InterfaceError, OperationalError
 
 from error import error_manager
-from error.error_dictionary import ERR_DB_CONNECTION
+from error.error_dictionary import ERR_DB_CONNECTION, ERR_INSTRUMENTAL_FILTER_UNAVAILABLE
+
+from . import instrumental_manager as instrumental
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +293,8 @@ def _playlist_heartbeat_cadence(inline):
 
 
 def run_playlist_task_per_server(task_type, label, playlist_name, fallback_name,
-                                 build_ids, server_scope="all", inline_task_id=None):
+                                 build_ids, server_scope="all", inline_task_id=None,
+                                 vocal_default=False):
     from flask_app import app
 
     from .mediaserver import create_or_replace_playlist
@@ -308,6 +310,16 @@ def run_playlist_task_per_server(task_type, label, playlist_name, fallback_name,
         )
         created = [0]
         current = ['resolving the server scope']
+        mode = instrumental.default_mode() if vocal_default else instrumental.MIXED
+        if mode != instrumental.MIXED:
+            logger.info("The %s uses the %s instrumental filter (INSTRUMENTAL_FILTER_DEFAULT).", label, mode)
+            reason = instrumental.unavailable_reason()
+            if reason:
+                raise error_manager.AudioMuseError(
+                    ERR_INSTRUMENTAL_FILTER_UNAVAILABLE,
+                    f"The {label} uses the {mode} filter (INSTRUMENTAL_FILTER_DEFAULT), "
+                    f"which is not available: {reason}",
+                )
 
         def build(_server, server_name):
             current[0] = f"the {label} for {server_name}"
@@ -316,7 +328,8 @@ def run_playlist_task_per_server(task_type, label, playlist_name, fallback_name,
                 every_minutes=every_minutes,
                 stop_after_minutes=stop_after_minutes,
             ):
-                track_ids = build_ids()
+                with instrumental.use_mode(mode):
+                    track_ids = instrumental.playlist_ids(build_ids())
                 cancel(force=True)
                 if not track_ids:
                     logger.warning(

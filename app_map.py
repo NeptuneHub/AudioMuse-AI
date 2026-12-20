@@ -334,7 +334,7 @@ def _serialize_buckets(full_light, used_projection):
     return new_cache
 
 
-def _translated_bucket(entry, server_id):
+def _translated_bucket(entry, server_id, selection=None):
     """A cached union bucket rewritten to ``server_id``'s provider ids, dropping
     fp_/unmapped rows, and re-serialized + gzipped. None when the bucket is empty.
 
@@ -350,6 +350,9 @@ def _translated_bucket(entry, server_id):
 
     payload = json.loads(raw)
     items = payload.get('items') or []
+    if selection is not None:
+        allowed = selection.eligible([it['item_id'] for it in items if it.get('item_id')])
+        items = [it for it in items if it.get('item_id') in allowed]
     ids = [it.get('item_id') for it in items if it.get('item_id')]
     try:
         mapping = registry.translate_ids(ids, server_id)
@@ -569,6 +572,14 @@ def map_api():
         logger.warning("Invalid server selection.", exc_info=True)
         return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
     from tasks.mediaserver import registry
+
+    from tasks import instrumental_manager as instrumental
+
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        # Keep the shared union and translated buckets pristine.
+        scoped = _translated_bucket(entry, server_id, selection)
+        return _bucket_response(scoped) if scoped else jsonify({'items': [], 'projection': 'none'})
 
     # The legacy fast path streams score.item_id verbatim; that is safe only while
     # ids are still legacy provider ids. Once the catalogue is canonicalized (fp_

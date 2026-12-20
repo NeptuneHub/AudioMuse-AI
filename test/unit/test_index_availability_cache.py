@@ -19,6 +19,8 @@ Main Features:
 * The idle drop is armed for exactly one TTL, the only window that never
   discards a still-servable entry and never keeps an unservable one.
 * invalidate clears per server and globally.
+* No cache's idle timer outlives its test: a 30 s one left armed here fired
+  inside another file's idle heap trim tests.
 """
 
 import time
@@ -26,6 +28,8 @@ import time
 import pytest
 
 from tasks.index_availability import AvailabilityCache
+
+pytestmark = pytest.mark.usefixtures('no_idle_timer_running')
 
 
 class TestAvailabilityCacheTtl:

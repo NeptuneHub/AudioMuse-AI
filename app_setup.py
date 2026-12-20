@@ -32,7 +32,7 @@ from flask import request, jsonify, render_template, make_response
 import config
 from flask_app import app
 from tasks.setup_manager import setup_manager
-from tasks import naming_preview
+from tasks import instrumental_manager, naming_preview
 from tasks.ai import prompts as ai_prompts
 from app_auth import check_setup_needed
 from ssrf_guard import validate_outbound_url
@@ -135,6 +135,7 @@ ENUM_FIELD_OPTIONS = {
     'AI_MODEL_PROVIDER': ['NONE', 'OLLAMA', 'OPENAI', 'GEMINI', 'MISTRAL'],
     'CLUSTER_ALGORITHM': ['kmeans', 'dbscan', 'gmm', 'spectral'],
     'AI_NAMING_PROMPT_MODE': ['concept', 'title'],
+    'INSTRUMENTAL_FILTER_DEFAULT': list(instrumental_manager.MODES),
     'PATH_DISTANCE_METRIC': ['angular', 'euclidean'],
     'IVF_METRIC': ['angular', 'euclidean', 'dot'],
 }
@@ -791,6 +792,14 @@ def setup_api():
         demo_problem = _song_demo_seconds_problem(filtered_values)
         if demo_problem:
             return json_error(ERR_INVALID_REQUEST, demo_problem)
+
+        # The Instrumental switch default is used on every page and schedule, so a typo never reaches the DB.
+        vocal_default = filtered_values.get('INSTRUMENTAL_FILTER_DEFAULT', instrumental_manager.MIXED)
+        if vocal_default not in instrumental_manager.MODES:
+            return json_error(
+                ERR_INVALID_REQUEST,
+                'INSTRUMENTAL_FILTER_DEFAULT must be mixed, instrumental_only or vocals_only.',
+            )
 
         # Validate any Lyrics API URL templates before persisting them.
         for slot in (1, 2):

@@ -614,13 +614,14 @@
             { title: 'Artists (unique)', value: totalArtists.toLocaleString(), kind: 'artists' },
             { title: 'Albums (unique)', value: (c.distinct_albums || 0).toLocaleString(), kind: 'albums' },
             { title: 'Unanalyzable songs', value: (c.unanalyzable_tracks || 0).toLocaleString(), kind: 'unanalyzable' },
+            { title: 'No voice songs', value: (c.no_voice_tracks || 0).toLocaleString(), kind: 'novoice', noun: 'no voice songs' },
         ];
 
         cards.forEach(card => {
             const div = document.createElement('div');
             div.className = 'dash-stat-card';
             const href = BROWSE_URL + '?kind=' + card.kind;
-            const tip = 'Click to open the full list of ' + card.kind;
+            const tip = 'Click to open the full list of ' + (card.noun || card.kind);
             div.innerHTML = `<h3>${card.title}</h3>
                              <div class="dash-stat"><a class="dash-stat-link" href="${href}" title="${tip}">${card.value}</a></div>`;
             host.appendChild(div);
