@@ -905,6 +905,11 @@ class TestSsoAccountsUnit:
         assert marker != app_auth.sso_password_marker('https://other/', 'sub-1')
         assert marker != app_auth.sso_password_marker('https://idp/', 'sub-2')
 
+    @pytest.mark.parametrize('username', ['', '   ', None, 42, 'x' * 129], ids=['empty', 'blank', 'none', 'number', 'too-long'])
+    def test_an_unusable_username_is_refused_with_three_values_before_the_database(self, monkeypatch, username):
+        monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('an unusable username must not reach the database'))
+        assert app_auth.sso_login_user(username, 'oidc:m', False) == (None, None, app_auth.SSO_INVALID_USERNAME)
+
     def test_password_login_refuses_an_sso_row_without_reaching_argon2(self, monkeypatch):
         db, cur = _fake_db(fetchone=(app_auth.sso_password_marker('https://idp/', 's'), 'admin'))
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)

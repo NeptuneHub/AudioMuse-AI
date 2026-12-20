@@ -448,6 +448,18 @@ class TestUserinfo:
         assert 'usable username' in body
         assert calls == []
 
+    def test_a_too_long_username_gets_the_username_message_not_the_generic_one(self, app, provider, monkeypatch, caplog):
+        monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('an unusable username must not reach the database'))
+        provider.claims['preferred_username'] = 'x' * 129
+        client = app.test_client()
+        _, query = _start(client, provider)
+        with caplog.at_level('ERROR', logger='app_oidc'):
+            body = _callback(client, query).get_data(as_text=True)
+        assert 'usable username' in body
+        assert app_oidc.GENERIC_LOGIN_ERROR not in body
+        assert client.get_cookie('audiomuse_jwt') is None
+        assert not any('Single sign-on login failed' in record.getMessage() for record in caplog.records)
+
     def test_missing_groups_claim_signs_in_as_user_with_a_warning(self, app, provider, logins, caplog):
         calls, _ = logins
         provider.claims.pop('groups')

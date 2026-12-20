@@ -314,7 +314,7 @@ def _locked_admin_count(cur):
 
 def sso_login_user(username, marker, want_admin):
     if not isinstance(username, str) or not username.strip() or len(username.strip()) > 128:
-        return None, SSO_INVALID_USERNAME
+        return None, None, SSO_INVALID_USERNAME
     username = username.strip()
     role = USER_ROLE_ADMIN if want_admin else USER_ROLE_USER
     db = _get_db()

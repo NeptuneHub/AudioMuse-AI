@@ -105,28 +105,32 @@ Notes for other providers:
 
 This example assumes authentik at `https://authentik.example.com` and AudioMuse-AI at `https://audiomuse.example.com`. Members of the authentik group `audiomuse-admins` become AudioMuse-AI admins, and members of `audiomuse-users` become normal users. Nobody else can sign in.
 
-**1. Create the two groups.** In the authentik admin interface open **Directory > Groups**, click **Create**, and name the group `audiomuse-admins`. Do the same for `audiomuse-users`.
+The menu and button names below are those of authentik 2026.11. Older versions use **Create** where this guide says **New ...**.
 
-**2. Put the users in the groups.** Open **Directory > Users**, open a user, go to the **Groups** tab and click **Add to existing group**. Add the people who will manage AudioMuse-AI to `audiomuse-admins`, and everybody else who may use it to `audiomuse-users`. An admin does not also need to be in `audiomuse-users`.
+**1. Create the two groups.** In the authentik admin interface open **Directory > Groups**, click **New Group**, enter the **Group Name** `audiomuse-admins` and click **Create Group**. Do the same for `audiomuse-users`.
 
-**3. Create the provider.** Open **Applications > Providers**, click **Create** and pick **OAuth2/OpenID Provider**:
-- **Name**: `AudioMuse-AI`.
-- **Authorization flow**: `default-provider-authorization-implicit-consent` signs users in without a consent screen; the `explicit-consent` flow asks once.
-- **Client type**: `Confidential`.
+**2. Put the users in the groups.** Open **Directory > Users**, open a user, go to the **Groups** tab and click **Add to existing group**. In the dialog click **+**, tick the group, click **Confirm** and then **Add Group**. Add the people who will manage AudioMuse-AI to `audiomuse-admins`, and everybody else who may use it to `audiomuse-users`. An admin does not also need to be in `audiomuse-users`.
+
+**3. Create the provider.** Open **Applications > Providers**, click **New Provider** and pick **OAuth2/OpenID Provider**:
+- **Provider Name**: `AudioMuse-AI`.
+- **Authorization Flow**: `default-provider-authorization-implicit-consent` signs users in without a consent screen; the `explicit-consent` flow asks once.
+- **Client Type**: `Confidential` (the default).
 - **Client ID** and **Client Secret**: keep the generated values and copy both for later.
-- **Redirect URIs/Origins**: matching mode `Strict`, URL `https://audiomuse.example.com/auth/oidc/callback`. Use the value the AudioMuse-AI wizard shows.
-- **Signing Key**: pick a certificate, for example `authentik Self-signed Certificate`, to get RS256 tokens. If you leave it empty, authentik signs the tokens with HS256 and the client secret; AudioMuse-AI accepts that too.
+- **Redirect URIs/Origins**: click **Add entry**, keep `Strict` and `Authorization`, and enter `https://audiomuse.example.com/auth/oidc/callback`. Use the value the AudioMuse-AI wizard shows.
+- **Signing Key**: keep a certificate, for example the preselected `authentik Self-signed Certificate`, to get RS256 tokens. If you clear it, authentik signs the tokens with HS256 and the client secret; AudioMuse-AI accepts that too.
 - **Advanced protocol settings > Scopes**: keep the default `openid`, `email` and `profile` mappings. The `profile` scope carries `preferred_username` and `groups`. Leave **Subject mode** at its default and do not change it later: a different subject makes existing AudioMuse-AI single sign-on accounts unusable.
 
-Save the provider. Newer authentik versions can also do steps 3 and 4 together with **Applications > Applications > Create with Provider**, using the same values.
+Click **Create**. Instead of steps 3, 4 and 5 you can also click **Applications > Applications > New Application**: its wizard asks for the same values (application, then **OAuth2/OpenID Provider**, then the provider settings, then **Bind existing policy/group/user** for each group) and creates everything with **Create Application**.
 
-**4. Create the application.** Open **Applications > Applications** and click **Create**:
+**4. Create the application.** Open **Applications > Applications**, click the arrow next to **New Application** and pick **with Existing Provider...**:
 - **Name**: `AudioMuse-AI`.
-- **Slug**: `audiomuse`. The slug becomes part of the issuer URL.
+- **Slug**: `audiomuse`. authentik fills in `audio-muse-ai` from the name; change it, because the slug becomes part of the issuer URL.
 - **Provider**: `AudioMuse-AI`, the provider from step 3.
 - **Launch URL** (optional): `https://audiomuse.example.com/auth/oidc/start`, so the tile in the authentik user dashboard signs straight into AudioMuse-AI.
 
-**5. Allow only the two groups.** Open the application, go to **Policy / Group / User Bindings**, click **Bind existing policy/group/user**, choose **Group** and select `audiomuse-admins`. Repeat for `audiomuse-users`. Once an application has bindings, only members of a bound group may use it. Without any binding, every authentik user could log in and get a normal AudioMuse-AI account.
+Click **Create Application**.
+
+**5. Allow only the two groups.** Open the application and go to **Policy / Group / User Bindings**. Click **Create or bind...**, pick **Bind a group**, select `audiomuse-admins` in **Group** and click **Create**. Repeat for `audiomuse-users`. Older versions name the button **Bind existing policy/group/user** and then ask for **Group**. Once an application has bindings, only members of a bound group may use it. Without any binding, every authentik user could log in and get a normal AudioMuse-AI account.
 
 **6. Find the issuer URL.** Open the provider from step 3. Its overview shows **OpenID Configuration Issuer**, here `https://authentik.example.com/application/o/audiomuse/`.
 
