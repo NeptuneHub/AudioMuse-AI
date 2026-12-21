@@ -93,28 +93,40 @@ In the authentik admin interface, open **Applications > Applications > New Appli
 | Authorization flow | `default-provider-authorization-implicit-consent` (or the explicit-consent flow) |
 | Invalidation flow | `default-provider-invalidation-flow` |
 | Redirect URI | Paste the copied URL with the **Strict** matching mode |
+| Logout URI | Leave empty. AudioMuse-AI handles its own session logout |
 | Signing key | Select an available RSA or EC signing key (recommended) |
 | Scopes | Keep the default `openid`, `profile` and `email` mappings |
 | Issuer mode | Use the application-specific issuer |
 
 Create the application. Open its provider and copy the generated **Client ID** and **Client Secret**. See the [authentik provider setup guide](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/create-oauth2-provider/).
 
-**3. Paste the settings in AudioMuse-AI**
+**3. Restrict application access with two groups (recommended)**
+
+In authentik, create these groups under **Directory > Groups** and assign your users to the appropriate group.
+
+| Group | Access |
+|---|---|
+| `audiomuse-admins` | Administrator |
+| `audiomuse-users` | Normal user |
+
+Open the AudioMuse-AI application in authentik. Under **Policy / Group / User Bindings**, bind both groups to the application and set its **Policy engine mode** to `Any`.
+
+With these two bindings, membership in either group grants SSO access. Members of neither group are denied access. Without application bindings, authentik allows all its users to access the application. See [authentik application access bindings](https://docs.goauthentik.io/add-secure-apps/applications/manage_apps/#use-bindings-to-control-access).
+
+**4. Paste the settings in AudioMuse-AI**
+
+In the authentik admin interface, go to **Applications > Providers**, click the AudioMuse-AI provider and open its **Overview** tab. Copy the **OpenID Configuration URL**, for example `https://authentik.example.com/application/o/audiomuse/.well-known/openid-configuration`. Paste the entire URL into **Issuer URL** in AudioMuse-AI.
 
 | Wizard field | Value |
 |---|---|
 | Issuer URL | `https://authentik.example.com/application/o/audiomuse/` or paste authentik's full OpenID Configuration URL |
 | Client ID | Copy from authentik |
 | Client secret | Copy from authentik |
-| Admin group | Optional. Leave blank for normal SSO users only |
+| Admin group | `audiomuse-admins` |
 
 All the advanced settings are already filled with suitable defaults. Click **Test provider connection**, then **Save**. The test reads the provider configuration and fills in the exact issuer URL. Open the login page and try **Sign in with SSO** to verify the client credentials, redirect URL and user claims.
 
-**4. Optional admin access through authentik**
-
-Create an authentik group named `audiomuse-admins` under **Directory > Groups**, add the users who should administer AudioMuse-AI, and enter `audiomuse-admins` in **Admin group** in the wizard.
-
-To restrict who can sign in, configure application access under the authentik application's **Policy / Group / User Bindings**. For example, create an additional `audiomuse-users` group, add the normal users to it, and bind both groups to the application with an `Any` policy engine mode. The **Admin group** setting only controls the AudioMuse-AI role. The identity provider controls which users may sign in.
+Authentik controls who can sign in through the application bindings. You can authorize any groups in authentik. All authorized users receive normal access to AudioMuse-AI by default. Only members of the group specified in **Admin group** receive admin access. Leave that field empty to give all SSO users normal access.
 
 ### Use a different OpenID Connect provider
 
