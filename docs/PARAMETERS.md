@@ -64,7 +64,7 @@ The **mandatory** parameter that you need to change from the example are this:
 | `OIDC_USER_GROUP`     | Required provider group whose members can sign in as normal users | `audiomuseai-users` |
 | `OIDC_ADMIN_GROUP`     | Required provider group whose members can sign in as admins; users outside both groups are denied | `audiomuseai-admin` |
 | `OIDC_BUTTON_LABEL`     | Text of the single sign-on button on the login page | `Sign in with SSO` |
-| `OIDC_REDIRECT_URI`     | Callback URL registered at the provider; blank builds it from the request (`/auth/oidc/callback`) | `""` |
+| `OIDC_REDIRECT_URI`     | Callback URL to register at the provider; required when SSO is enabled and sent verbatim as `redirect_uri` | `""` |
 | `OIDC_CA_CERT`     | PEM certificate of an `https://` provider with a self-signed or private-CA certificate; a hostname mismatch is allowed only if the server presents the exact single pasted certificate. CA-issued certificates and bundles require a matching endpoint name | `""` |
 | `OIDC_VERIFY_TLS`     | Check the provider's HTTPS certificate. `false` accepts any certificate: last resort only, see [AUTH](AUTH.md#login-with-single-sign-on-oidc) | `true` |
 | `OIDC_HTTP_CONNECT_TIMEOUT`     | Connect timeout in seconds for provider discovery, token, JWKS and userinfo calls. Failed connect attempts are retried twice before reporting a timeout. Raise it for a slow or lossy self-hosted network | `10` |

@@ -72,9 +72,11 @@ On the first setup, enable authentication and create a local admin account. Keep
 
 This setup was tested with authentik 2026.11.1. In this example, authentik is at `https://authentik.example.com` and AudioMuse-AI is at `https://audiomuse.example.com`. Substitute your own addresses.
 
-**1. Copy your redirect and logout URLs from AudioMuse-AI**
+**1. Enter your redirect URL and copy the logout URL in AudioMuse-AI**
 
-Open **Administration > Setup Wizard > Authentication** using the address you normally use to access AudioMuse-AI. Enable authentication and single sign-on. Copy the redirect and back-channel logout URLs shown in the wizard.
+Open **Administration > Setup Wizard > Authentication** using the address you normally use to access AudioMuse-AI. Enable authentication and single sign-on. In **Redirect URL to register at the provider**, enter the exact public URL users reach AudioMuse-AI at, ending in `/auth/oidc/callback`. AudioMuse-AI saves this value and sends it unchanged as the OIDC `redirect_uri`. Use **Copy URL** to copy it, then register the same URL at your provider.
+
+The **Back-channel logout URL** is derived from that Redirect URL and shown below it. Use **Copy URL** on that row to copy it for the provider.
 
 For example:
 
@@ -82,6 +84,8 @@ For example:
 https://audiomuse.example.com/auth/oidc/callback
 https://audiomuse.example.com/auth/oidc/backchannel-logout
 ```
+
+The Redirect URL in AudioMuse-AI and the Redirect URI registered at the provider must match exactly, including the scheme, host, port (for example `:443` if you register it explicitly) and path.
 
 **2. Create the application in authentik**
 
@@ -135,7 +139,7 @@ Only members of one of the two groups configured in AudioMuse-AI can sign in, ev
 
 ### Use a different OpenID Connect provider
 
-Create a web application (authorization code flow with PKCE S256) and register the exact redirect URL shown by AudioMuse-AI. Choose a confidential client using `client_secret_basic` or `client_secret_post`, or a public client if supported. Copy the issuer, client ID and, for confidential clients, the client secret into the wizard. When switching an existing client to public, clear the client secret and save.
+Create a web application (authorization code flow with PKCE S256) and register the exact Redirect URL entered in AudioMuse-AI. AudioMuse-AI sends that saved URL unchanged as the OIDC redirect URI, so the two values must match. Choose a confidential client using `client_secret_basic` or `client_secret_post`, or a public client if supported. Copy the issuer, client ID and, for confidential clients, the client secret into the wizard. When switching an existing client to public, clear the client secret and save.
 
 AudioMuse-AI uses standard OIDC discovery, signed ID tokens and JSON UserInfo. It supports both asymmetric signing keys and shared-secret HMAC signing. It automatically reads the authorization, token, UserInfo and signing-key endpoints from discovery.
 
@@ -151,11 +155,10 @@ For most authentik installations you can leave this section collapsed. These fie
 | Username claim | `preferred_username` | The provider supplies the username under a different claim |
 | Groups claim | `groups` | The provider supplies group membership under a different claim |
 | Button label | `Sign in with SSO` | Customize the text on the login page |
-| Redirect URL override | Empty | The automatic URL is wrong, for example behind a reverse proxy |
 | Provider certificate (PEM) | Empty | The HTTPS provider uses a private or self-signed certificate |
 | Check the provider certificate | Verify | Keep verification enabled |
 
-Use the automatic redirect URL unless you need to override it. The URL must match the provider's registration exactly, including the scheme, port and path. Use HTTPS for both the provider and AudioMuse-AI.
+The Redirect URL field is prefilled from the address you used to open the wizard, but it is editable. Set it to the exact URL registered at the provider if they differ, for example behind a reverse proxy or when the provider requires an explicit `:443` port. Use HTTPS for both the provider and AudioMuse-AI.
 
 ### Self-signed HTTPS certificate
 

@@ -184,18 +184,9 @@ _AUTH_OPEN_PATHS = ('/login', '/auth', '/logout', OIDC_START_PATH, OIDC_CALLBACK
                     OIDC_BACKCHANNEL_LOGOUT_PATH)
 
 
-def _request_public_host():
-    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
-    host = forwarded_host or request.host
-    forwarded_port = request.headers.get('X-Forwarded-Port', '').split(',')[0].strip()
-    if forwarded_host and forwarded_port and ':' not in host:
-        return f'{host}:{forwarded_port}'
-    return host
-
-
 def oidc_auto_callback_url():
     scheme = 'https' if _original_request_is_https() else 'http'
-    return f'{scheme}://{_request_public_host()}{request.script_root}{OIDC_CALLBACK_PATH}'
+    return f'{scheme}://{request.host}{request.script_root}{OIDC_CALLBACK_PATH}'
 
 
 def oidc_auto_backchannel_logout_url():
@@ -1481,7 +1472,10 @@ def _cross_site_browser_request():
             return None
         return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == 'https' else 80)
 
-    expected = origin(f'{scheme}://{_request_public_host()}')
+    expected = origin(f'{scheme}://{request.host}')
+    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
+    if forwarded_host:
+        expected = origin(f'{scheme}://{forwarded_host}')
     for header in ('Origin', 'Referer'):
         value = request.headers.get(header)
         if not value:

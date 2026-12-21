@@ -45,6 +45,7 @@ from error.error_dictionary import ERR_CONFIG_INVALID
 from tasks.mediaserver import registry
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+REDIRECT_URI = 'https://music.example.test/auth/oidc/callback'
 
 
 def _read(*parts):
@@ -128,6 +129,17 @@ class TestCatalog:
             assert config._OIDC_PROVIDER_DEFAULTS[name] == default
             assert re.search(r'id="%s"[^>]+placeholder="%s"' % (name, default), page)
 
+    def test_redirect_url_is_editable_and_tooltips_keep_tooltip_styling(self):
+        page = _read('templates', 'setup.html')
+        script = _read('static', 'setup.js')
+        assert re.search(
+            r'<input id="OIDC_REDIRECT_URI" name="OIDC_REDIRECT_URI" type="text"', page
+        )
+        assert 'id="oidc-callback-url"' not in page
+        assert '#setup-form button:not(.info-tooltip)' in page
+        assert "copyOidcUrl('OIDC_REDIRECT_URI'" in script
+        assert 'oidc-callback-url' not in script
+
 
 class TestSave:
     def test_security_setting_change_revokes_existing_sessions(self, saved, monkeypatch):
@@ -135,7 +147,7 @@ class TestSave:
         monkeypatch.setattr(config, 'OIDC_ENABLED', True)
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/')
         monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
-        status, _ = post({'OIDC_GROUPS_CLAIM': 'new_groups'})
+        status, _ = post({'OIDC_GROUPS_CLAIM': 'new_groups', 'OIDC_REDIRECT_URI': REDIRECT_URI})
         assert status == 200
         assert save.call_args.kwargs == {'invalidate_oidc_sessions': True}
 
@@ -154,9 +166,11 @@ class TestSave:
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://[incomplete', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp:port/', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/?query=1', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c'}, 'redirect URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_REDIRECT_URI': 'ftp://x/cb'}, 'redirect URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_REDIRECT_URI': REDIRECT_URI,
           'OIDC_CA_CERT': 'not a certificate'}, 'OIDC_CA_CERT'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_USER_GROUP': ''}, 'OIDC_USER_GROUP'),
@@ -165,6 +179,7 @@ class TestSave:
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_USER_GROUP': 'music', 'OIDC_ADMIN_GROUP': 'music'}, 'different names'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_REDIRECT_URI': REDIRECT_URI,
           'OIDC_VERIFY_TLS': 'false',
           'OIDC_CA_CERT': '-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n'}, 'private key'),
     ])
@@ -194,12 +209,14 @@ class TestSave:
             'OIDC_CLIENT_SECRET': '',
             'OIDC_USER_GROUP': 'music-listeners',
             'OIDC_ADMIN_GROUP': 'music-admins',
+            'OIDC_REDIRECT_URI': REDIRECT_URI,
         })
         assert status == 200, body
         stored = save.call_args[0][0]
         assert stored['OIDC_ENABLED'] is True
         assert stored['OIDC_USER_GROUP'] == 'music-listeners'
         assert stored['OIDC_ADMIN_GROUP'] == 'music-admins'
+        assert stored['OIDC_REDIRECT_URI'] == REDIRECT_URI
         assert 'OIDC_CLIENT_SECRET' not in stored, 'a blank secret must keep the stored one'
 
     def test_disabling_sso_discards_provider_settings_even_if_submitted(self, saved, monkeypatch):
@@ -223,13 +240,14 @@ class TestSave:
     def test_reenabling_sso_writes_clean_defaults_and_does_not_inherit_the_old_secret(self, saved):
         post, save = saved
         status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://new-idp.example.test/',
-                          'OIDC_CLIENT_ID': 'new-client'})
+                          'OIDC_CLIENT_ID': 'new-client', 'OIDC_REDIRECT_URI': REDIRECT_URI})
         assert status == 200
         stored = save.call_args[0][0]
         assert stored['OIDC_CLIENT_SECRET'] == ''
         assert stored['OIDC_CA_CERT'] == ''
         assert stored['OIDC_USER_GROUP'] == 'audiomuseai-users'
         assert stored['OIDC_ADMIN_GROUP'] == 'audiomuseai-admin'
+        assert stored['OIDC_REDIRECT_URI'] == REDIRECT_URI
         assert set(config._OIDC_PROVIDER_DEFAULTS).issubset(stored)
 
     def test_a_provider_certificate_and_the_check_switch_are_saved(self, saved):
@@ -248,6 +266,7 @@ class TestSave:
             'OIDC_ENABLED': 'true',
             'OIDC_ISSUER_URL': 'https://192.168.1.20:9443/application/o/audiomuse/',
             'OIDC_CLIENT_ID': 'client',
+            'OIDC_REDIRECT_URI': REDIRECT_URI,
             'OIDC_CA_CERT': pem,
             'OIDC_VERIFY_TLS': 'false',
         })
@@ -271,6 +290,7 @@ class TestSave:
             'OIDC_ISSUER_URL': 'https://idp.example.test/application/o/audiomuse',
             'OIDC_CLIENT_ID': 'client',
             'OIDC_CLIENT_SECRET': '',
+            'OIDC_REDIRECT_URI': REDIRECT_URI,
         }
         status, body = post(values)
         assert status == 200, body
@@ -288,14 +308,16 @@ class TestSave:
         monkeypatch.setattr(config, 'OIDC_ENABLED', True)
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/')
         monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
-        status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_CLIENT_SECRET': ''}, clear_oidc_client_secret=True)
+        status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_CLIENT_SECRET': '',
+                          'OIDC_REDIRECT_URI': REDIRECT_URI}, clear_oidc_client_secret=True)
         assert status == 200
         assert save.call_args[0][0]['OIDC_CLIENT_SECRET'] == ''
 
     def test_pasted_client_id_and_claim_names_are_trimmed(self, saved):
         post, save = saved
         status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': ' https://idp.example.test/ ',
-                          'OIDC_CLIENT_ID': ' client ', 'OIDC_USERNAME_CLAIM': ' preferred_username '})
+                          'OIDC_CLIENT_ID': ' client ', 'OIDC_USERNAME_CLAIM': ' preferred_username ',
+                          'OIDC_REDIRECT_URI': REDIRECT_URI})
         assert status == 200
         assert save.call_args[0][0]['OIDC_CLIENT_ID'] == 'client'
         assert save.call_args[0][0]['OIDC_USERNAME_CLAIM'] == 'preferred_username'
@@ -306,10 +328,23 @@ class TestSave:
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/application/o/audiomuse/')
         monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
         status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL':
-                          'https://idp.example.test/application/o/audiomuse/.well-known/openid-configuration'})
+                          'https://idp.example.test/application/o/audiomuse/.well-known/openid-configuration',
+                          'OIDC_REDIRECT_URI': REDIRECT_URI})
         assert status == 200
         assert save.call_args[0][0]['OIDC_ISSUER_URL'] == 'https://idp.example.test/application/o/audiomuse'
         assert 'OIDC_CLIENT_SECRET' not in save.call_args[0][0]
+
+    def test_redirect_url_with_explicit_default_port_is_saved_verbatim(self, saved):
+        post, save = saved
+        exact = 'https://music.example.test:443/auth/oidc/callback'
+        status, body = post({
+            'OIDC_ENABLED': 'true',
+            'OIDC_ISSUER_URL': 'https://idp.example.test/',
+            'OIDC_CLIENT_ID': 'client',
+            'OIDC_REDIRECT_URI': exact,
+        })
+        assert status == 200, body
+        assert save.call_args[0][0]['OIDC_REDIRECT_URI'] == exact
 
 
 class TestCallbackUrlAndProviderTest:

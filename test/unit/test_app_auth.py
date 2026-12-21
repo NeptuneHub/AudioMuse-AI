@@ -1333,14 +1333,10 @@ class TestBrowserOriginChecks:
             'X-Forwarded-Host': 'music.test',
         }).status_code == 403
 
-    def test_reverse_proxy_forwarded_host_and_port_are_used_for_callback_url(self):
+    def test_auto_callback_url_uses_request_host_without_appending_forwarded_ports(self):
         with self._app().test_request_context(
-            '/setup', base_url='http://127.0.0.1:8000',
-            headers={
-                'X-Forwarded-Proto': 'https',
-                'X-Forwarded-Host': 'music.test',
-                'X-Forwarded-Port': '8443',
-            },
+            '/setup', base_url='https://music.test:8443',
+            headers={'X-Forwarded-Port': '443'},
         ):
             assert app_auth.oidc_auto_callback_url() == 'https://music.test:8443/auth/oidc/callback'
             assert app_auth.oidc_auto_backchannel_logout_url() == (

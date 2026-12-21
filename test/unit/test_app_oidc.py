@@ -139,7 +139,7 @@ def provider(monkeypatch):
         'OIDC_USER_GROUP': 'audiomuseai-users',
         'OIDC_ADMIN_GROUP': 'audiomuseai-admin',
         'OIDC_BUTTON_LABEL': 'Sign in with authentik',
-        'OIDC_REDIRECT_URI': '',
+        'OIDC_REDIRECT_URI': 'http://localhost/auth/oidc/callback',
         'OIDC_VERIFY_TLS': True,
         'OIDC_CA_CERT': '',
     }.items():
@@ -840,19 +840,23 @@ class TestClientAuthAndUrls:
         _callback(client, query)
         assert provider.token_requests[0]['data']['redirect_uri'] == query['redirect_uri']
 
+    def test_redirect_override_with_explicit_default_port_is_sent_verbatim(self, app, provider, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://music.example.test:443/auth/oidc/callback')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        assert query['redirect_uri'] == 'https://music.example.test:443/auth/oidc/callback'
+
     def test_invalid_redirect_override_is_refused_even_when_set_outside_the_wizard(self, app, provider, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://music.example.test/callback#fragment')
         response = app.test_client().get('/auth/oidc/start')
         assert response.status_code == 200
         assert 'redirect URL must not contain credentials or a fragment' in response.get_data(as_text=True)
 
-    def test_automatic_callback_follows_forwarded_proto_and_script_root(self, app, monkeypatch):
+    def test_missing_redirect_uri_is_refused_at_the_authorization_step(self, app, provider, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', '')
-        with app.test_request_context(
-            '/setup', base_url='http://music.example.test/am', headers={'X-Forwarded-Proto': 'https'}
-        ):
-            assert app_oidc.oidc_callback_url() == 'https://music.example.test/am/auth/oidc/callback'
-            assert app_auth.oidc_auto_callback_url() == app_oidc.oidc_callback_url()
+        response = app.test_client().get('/auth/oidc/start')
+        assert response.status_code == 200
+        assert 'redirect URL must be a full http:// or https:// URL' in response.get_data(as_text=True)
 
 
 def _assert_private(response):

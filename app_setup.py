@@ -624,10 +624,11 @@ def _oidc_problem(simulated, auth_will_be_enabled):
     if problem:
         return problem
     redirect_uri = str(simulated.OIDC_REDIRECT_URI or '').strip()
-    if redirect_uri:
-        problem = oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
-        if problem:
-            return problem
+    if not redirect_uri:
+        return 'Single sign-on needs the redirect URL to register at your provider (OIDC_REDIRECT_URI).'
+    problem = oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
+    if problem:
+        return problem
     certificate = str(simulated.OIDC_CA_CERT or '').strip()
     if certificate:
         return provider_certificate_problem(certificate)

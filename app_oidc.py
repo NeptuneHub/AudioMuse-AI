@@ -432,7 +432,7 @@ def discover(issuer_url, tls=None):
 
 
 def oidc_callback_url():
-    return (config.OIDC_REDIRECT_URI or '').strip() or app_auth.oidc_auto_callback_url()
+    return (config.OIDC_REDIRECT_URI or '').strip()
 
 
 def _scopes():

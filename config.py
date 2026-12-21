@@ -1917,7 +1917,8 @@ OIDC_USER_GROUP = os.environ.get("OIDC_USER_GROUP", _OIDC_PROVIDER_DEFAULTS['OID
 OIDC_ADMIN_GROUP = os.environ.get("OIDC_ADMIN_GROUP", _OIDC_PROVIDER_DEFAULTS['OIDC_ADMIN_GROUP'])
 # Text of the SSO button on the login page.
 OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", _OIDC_PROVIDER_DEFAULTS['OIDC_BUTTON_LABEL'])
-# Callback URL registered at the provider; blank means built from the request.
+# Public callback URL registered at the provider; entered in the setup wizard
+# and sent verbatim as redirect_uri.
 OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", _OIDC_PROVIDER_DEFAULTS['OIDC_REDIRECT_URI'])
 # PEM certificate of an https provider with a self-signed or private-CA certificate;
 # a single certificate is pinned even on an IP it does not name, while a private

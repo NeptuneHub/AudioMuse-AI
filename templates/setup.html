@@ -36,7 +36,7 @@
         content: ' *';
         color: #c0392b;
     }
-    #setup-form button {
+    #setup-form button:not(.info-tooltip) {
         border: none;
         border-radius: 10px;
         padding: 0.95rem 1.25rem;
@@ -46,7 +46,7 @@
         font-weight: 700;
         font-size: 1rem;
     }
-    #setup-form button:disabled {
+    #setup-form button:not(.info-tooltip):disabled {
         opacity: 0.6;
         cursor: not-allowed;
     }
@@ -126,7 +126,7 @@
         margin: 0;
     }
     @media (max-width: 640px) {
-        #setup-form button {
+        #setup-form button:not(.info-tooltip) {
             width: 100%;
         }
         .field-row {
@@ -728,25 +728,25 @@
                     <div id="oidc-details">
                     <p class="subtitle">Create an OAuth2/OpenID Connect application at your identity provider, then copy its issuer URL and client credentials here.</p>
                     <div class="field-row">
-                        <label for="oidc-callback-url" class="label-with-tooltip">
+                        <label for="OIDC_REDIRECT_URI" class="required-label label-with-tooltip">
                             Redirect URL to register at the provider
                             <button type="button" class="info-tooltip" aria-label="More info">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Paste this exact URL in the provider's redirect URI (or callback URL) field and select strict matching. It must match exactly.</span>
+                                <span class="tooltip-text">Enter the exact public URL you register at your provider, including the scheme, host, port if any, and /auth/oidc/callback path. AudioMuse-AI sends this value unchanged as the OIDC redirect URI.</span>
                             </button>
                         </label>
                         <div class="oidc-copy-row">
-                            <input id="oidc-callback-url" type="text" readonly>
+                            <input id="OIDC_REDIRECT_URI" name="OIDC_REDIRECT_URI" type="text" placeholder="https://audiomuse.example.com/auth/oidc/callback">
                             <button id="oidc-copy-callback" type="button">Copy URL</button>
                         </div>
-                        <output id="oidc-copy-feedback">Use this exact URL when creating the application at your provider.</output>
+                        <output id="oidc-copy-feedback">Copy this exact URL into your provider's redirect URI field and select strict matching.</output>
                     </div>
                     <div class="field-row">
                         <label for="oidc-logout-url" class="label-with-tooltip">
                             Back-channel logout URL to register at the provider
                             <button type="button" class="info-tooltip" aria-label="More info">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Register this URL as the provider's back-channel logout URI. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
+                                <span class="tooltip-text">Register this URL as the provider's back-channel logout URI. It is derived from the Redirect URL above. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
                             </button>
                         </label>
                         <div class="oidc-copy-row">
@@ -853,16 +853,6 @@
                                 </button>
                             </label>
                             <input id="OIDC_BUTTON_LABEL" name="OIDC_BUTTON_LABEL" type="text" placeholder="Sign in with SSO">
-                        </div>
-                        <div>
-                            <label for="OIDC_REDIRECT_URI" class="label-with-tooltip">
-                                Redirect URL override
-                                <button type="button" class="info-tooltip" aria-label="More info">
-                                    <span class="info-icon"></span>
-                                    <span class="tooltip-text">Leave blank to use the automatically generated redirect URL shown above. Set this only if that URL is wrong or you need a fixed public URL.</span>
-                                </button>
-                            </label>
-                            <input id="OIDC_REDIRECT_URI" name="OIDC_REDIRECT_URI" type="text" placeholder="https://audiomuse.example.com/auth/oidc/callback">
                         </div>
                         <div>
                             <label for="OIDC_CA_CERT" class="label-with-tooltip">
