@@ -227,6 +227,7 @@ def inject_globals():
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),
+        is_sso=getattr(g, 'auth_sso', False),
         current_user=current_user,
         plugin_menu_items=plugin_menu_items,
         nav_music_servers=nav_music_servers,
@@ -268,6 +269,7 @@ _STATUS_POLL_PATHS = frozenset({
     '/api/active_tasks',
     '/api/last_task',
     '/api/health',
+    '/api/version',
 })
 _STATUS_POLL_PREFIXES = ('/api/status/',)
 

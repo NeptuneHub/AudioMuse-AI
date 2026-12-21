@@ -90,8 +90,14 @@ def _original_request_is_https():
     truth for the Secure cookie flag so the decision can't drift per call site."""
     if request.is_secure:
         return True
-    forwarded_proto = request.headers.get('X-Forwarded-Proto', '')
-    return forwarded_proto.split(',')[0].strip().lower() == 'https'
+    forwarded_proto = request.headers.get('X-Forwarded-Proto', '').split(',')[0].strip().lower()
+    if forwarded_proto:
+        return forwarded_proto == 'https'
+    try:
+        from tls_listener import is_tls_peer
+        return is_tls_peer(request.environ.get('REMOTE_ADDR'), request.environ.get('REMOTE_PORT'))
+    except Exception:
+        return False
 
 
 # --- User model constants ---------------------------------------------------
@@ -175,9 +181,18 @@ _AUTH_OPEN_PATHS = ('/login', '/auth', '/logout', OIDC_START_PATH, OIDC_CALLBACK
                     OIDC_BACKCHANNEL_LOGOUT_PATH)
 
 
+def _request_public_host():
+    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
+    host = forwarded_host or request.host
+    forwarded_port = request.headers.get('X-Forwarded-Port', '').split(',')[0].strip()
+    if forwarded_host and forwarded_port and ':' not in host:
+        return f'{host}:{forwarded_port}'
+    return host
+
+
 def oidc_auto_callback_url():
     scheme = 'https' if _original_request_is_https() else 'http'
-    return f'{scheme}://{request.host}{request.script_root}{OIDC_CALLBACK_PATH}'
+    return f'{scheme}://{_request_public_host()}{request.script_root}{OIDC_CALLBACK_PATH}'
 
 
 def oidc_auto_backchannel_logout_url():
@@ -1023,6 +1038,10 @@ def _session_from_token(token, jwt_secret):
                     return None
         except Exception:
             logger.exception('Failed to check SSO session revocation')
+            try:
+                _get_db().rollback()
+            except Exception:
+                pass
             return None
     elif oidc_session is not None:
         return None
@@ -1374,10 +1393,7 @@ def _cross_site_browser_request():
             return None
         return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == 'https' else 80)
 
-    expected = origin(f'{scheme}://{request.host}')
-    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
-    if forwarded_host:
-        expected = origin(f'{scheme}://{forwarded_host}')
+    expected = origin(f'{scheme}://{_request_public_host()}')
     for header in ('Origin', 'Referer'):
         value = request.headers.get(header)
         if not value:

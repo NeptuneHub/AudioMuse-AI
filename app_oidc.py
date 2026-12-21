@@ -77,6 +77,7 @@ FLOW_COOKIE = app_auth.OIDC_FLOW_COOKIE
 _FLOW_AUDIENCE = 'audiomuse-oidc-flow'
 _FLOW_SECONDS = 600
 _HTTP_TIMEOUT = (5, 10)
+_MAX_RESPONSE_BYTES = 1024 * 1024
 _CACHE_SECONDS = 3600
 _DISCOVERY_FAILURE_SECONDS = 30
 _JWKS_REFRESH_SECONDS = 30
@@ -208,7 +209,7 @@ class _ProviderTlsAdapter(HTTPAdapter):
             return {}
         options = {'ssl_context': self._provider_context}
         if not self._provider_context.check_hostname:
-            options['assert_hostname'] = False
+            options['assert_hostname'] = False  # NOSONAR(S5527) - single-cert pin or explicit verify-off; the leaf is checked in _CheckProviderCertificate
         return options
 
     def init_poolmanager(self, *args, **kwargs):
@@ -307,7 +308,29 @@ def _provider_request(method, url, settings, **kwargs):
         session.mount('https://', _ProviderTlsAdapter(context))
         # A redirect can forward secrets (in particular a 307/308 token POST)
         # or downgrade TLS. Use the actual endpoints published in discovery.
-        return session.request(method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, **kwargs)
+        response = session.request(
+            method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, stream=True, **kwargs
+        )
+        try:
+            declared = response.headers.get('Content-Length', '')
+            if declared.isdigit() and int(declared) > _MAX_RESPONSE_BYTES:
+                raise OidcError(
+                    f'the provider response is larger than {_MAX_RESPONSE_BYTES} bytes',
+                    'The provider sent a response that is too large.',
+                )
+            content = bytearray()
+            for chunk in response.iter_content(65536):
+                content.extend(chunk)
+                if len(content) > _MAX_RESPONSE_BYTES:
+                    raise OidcError(
+                        f'the provider response is larger than {_MAX_RESPONSE_BYTES} bytes',
+                        'The provider sent a response that is too large.',
+                    )
+            response._content = bytes(content)
+            response._content_consumed = True
+            return response
+        finally:
+            response.close()
 
 
 def _fetch_discovery(key, issuer_url, settings):
@@ -572,8 +595,11 @@ def _jwks_client(document):
     return client
 
 
-def _verification_key(document, id_token, alg):
+def _verification_key(document, id_token, alg, header=None):
     if alg in _HMAC_ALGORITHMS:
+        advertised = document.get('id_token_signing_alg_values_supported')
+        if isinstance(advertised, list) and any(value in _ASYMMETRIC_ALGORITHMS for value in advertised):
+            raise OidcError(f'the provider advertises asymmetric signing; {alg} tokens are refused')
         if not config.OIDC_CLIENT_SECRET:
             raise OidcError(f'the id_token is signed with {alg}, which needs the client secret')
         return config.OIDC_CLIENT_SECRET
@@ -586,7 +612,9 @@ def _verification_key(document, id_token, alg):
         )
     try:
         client = _jwks_client(document)
-        kid = pyjwt.get_unverified_header(id_token).get('kid')
+        if header is None:
+            header = pyjwt.get_unverified_header(id_token)  # NOSONAR(S5659) - header is used only to select the JWKS key before verification
+        kid = header.get('kid')
         if kid is None:
             # A key ID is optional when a provider publishes a single signing key.
             keys = [key for key in client.get_jwk_set().keys if key.public_key_use in (None, 'sig')]
@@ -605,13 +633,14 @@ def _verification_key(document, id_token, alg):
 
 def _verify_provider_token(document, token, required_claims):
     try:
-        alg = pyjwt.get_unverified_header(token).get('alg')  # NOSONAR(S5659) - reads the alg header only; the token is verified below with the JWKS key
+        header = pyjwt.get_unverified_header(token)  # NOSONAR(S5659) - reads the alg header only; the token is verified below with the JWKS key
+        alg = header.get('alg')
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(f'the id_token is malformed ({str(exc)[:300]!r})') from None
     advertised = document.get('id_token_signing_alg_values_supported')
     if advertised is not None and (not isinstance(advertised, list) or alg not in advertised):
         raise OidcError('the id_token signing algorithm is not advertised by the provider')
-    key = _verification_key(document, token, alg)
+    key = _verification_key(document, token, alg, header=header)
     try:
         claims = pyjwt.decode(
             token,

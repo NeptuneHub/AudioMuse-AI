@@ -1072,6 +1072,36 @@ class TestSsoAccountsUnit:
             assert app_auth.check_auth_needed(secret) is None
             assert g.auth_sso is sso
 
+    def test_revocation_query_error_rolls_back_the_request_connection(self, app, monkeypatch):
+        import config
+
+        monkeypatch.setattr(config, 'AUTH_ENABLED', True)
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp/')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
+        monkeypatch.setattr(config, 'OIDC_USER_GROUP', 'audiomuse-users')
+        monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', 'audiomuse-admins')
+        row = _session_row(username='alice')
+        row.update(id=1, sso=True, sso_marker='oidc:marker')
+        monkeypatch.setattr(app_auth, 'get_session_user', lambda u: row)
+        db = MagicMock()
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+
+        def fail(cur, session, lock=False):
+            raise RuntimeError('database failed')
+
+        monkeypatch.setattr(app_auth, '_oidc_session_revoked', fail)
+        secret = 'unit-secret'
+        token = _token(secret, sub='alice', oidc={
+            'issuer': 'https://idp/', 'client_id': 'client', 'marker': 'oidc:marker',
+            'sid': 'session', 'iat': 1, 'user_id': 1,
+            'user_group': 'audiomuse-users', 'admin_group': 'audiomuse-admins',
+            'config_fingerprint': app_auth.oidc_config_fingerprint(secret),
+        })
+        with app.test_request_context('/api/foo'):
+            assert app_auth._session_from_token(token, secret) is None
+        db.rollback.assert_called_once_with()
+
     @pytest.mark.parametrize('path', ['/auth/oidc/start', '/auth/oidc/callback', '/auth/oidc/backchannel-logout'])
     def test_barrier_leaves_the_sso_routes_open(self, app, monkeypatch, path):
         monkeypatch.setattr(app_auth, 'setup_status', lambda: (False, None))
@@ -1172,6 +1202,20 @@ class TestBrowserOriginChecks:
             'Origin': 'https://evil.example.test', 'X-Forwarded-Proto': 'https',
             'X-Forwarded-Host': 'music.test',
         }).status_code == 403
+
+    def test_reverse_proxy_forwarded_host_and_port_are_used_for_callback_url(self):
+        with self._app().test_request_context(
+            '/setup', base_url='http://127.0.0.1:8000',
+            headers={
+                'X-Forwarded-Proto': 'https',
+                'X-Forwarded-Host': 'music.test',
+                'X-Forwarded-Port': '8443',
+            },
+        ):
+            assert app_auth.oidc_auto_callback_url() == 'https://music.test:8443/auth/oidc/callback'
+            assert app_auth.oidc_auto_backchannel_logout_url() == (
+                'https://music.test:8443/auth/oidc/backchannel-logout'
+            )
 
     def test_same_host_different_scheme_is_cross_origin(self):
         client = self._app().test_client()

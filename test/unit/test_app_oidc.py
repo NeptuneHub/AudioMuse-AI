@@ -560,6 +560,13 @@ class TestRefusals:
         monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', '')
         self._refused(_callback(client, query))
 
+    def test_hs256_is_refused_when_the_provider_also_advertises_asymmetric_signing(self, app, provider, logins):
+        provider.document['id_token_signing_alg_values_supported'] = ['RS256', 'HS256']
+        provider.alg = 'HS256'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query))
+
     def test_hs256_signed_with_the_public_key_is_refused(self, app, provider, logins):
         public_pem = _RSA_KEY.public_key().public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo

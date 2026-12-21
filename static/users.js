@@ -16,6 +16,7 @@
 
     const currentUser = table.getAttribute('data-current-user') || '';
     const isAdmin = (table.getAttribute('data-is-admin') || 'false') === 'true';
+    const isSso = (table.getAttribute('data-is-sso') || 'false') === 'true';
 
     const pwPanel = document.getElementById('change-password-panel');
     const pwTarget = document.getElementById('change-password-target');
@@ -186,7 +187,7 @@
 
             const isSelf = currentUser && u.username === currentUser;
 
-            if ((isAdmin || isSelf) && !u.sso) {
+            if ((isAdmin || isSelf) && !u.sso && !isSso) {
                 const pw = document.createElement('button');
                 pw.type = 'button';
                 pw.className = 'btn btn-primary';
@@ -196,7 +197,7 @@
                 tdAct.appendChild(pw);
             }
 
-            if (isAdmin) {
+            if (isAdmin && !isSso) {
                 if (isSelf) {
                     const span = document.createElement('span');
                     span.style.opacity = '0.7';

@@ -121,6 +121,29 @@ def test_one_port_answers_http_and_https_and_reports_the_real_client(dual_server
     assert status['cert_dir'] == config.FLASK_HTTPS_CERT_DIR
 
 
+def test_tls_peer_is_marked_only_for_https_connections(dual_server):
+    assert tls_listener.prepare_tls() is True
+    port = dual_server
+    https_connection = http.client.HTTPSConnection('127.0.0.1', port, context=_insecure(), timeout=10)
+    https_connection.connect()
+    https_port = https_connection.sock.getsockname()[1]
+    deadline = time.time() + 3
+    while time.time() < deadline and not tls_listener.is_tls_peer('127.0.0.1', https_port):
+        time.sleep(0.01)
+    assert tls_listener.is_tls_peer('127.0.0.1', https_port) is True
+    https_connection.request('GET', '/')
+    assert https_connection.getresponse().read() == b'ok from 127.0.0.1'
+    https_connection.close()
+
+    http_connection = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    http_connection.connect()
+    http_port = http_connection.sock.getsockname()[1]
+    assert tls_listener.is_tls_peer('127.0.0.1', http_port) is False
+    http_connection.request('GET', '/')
+    assert http_connection.getresponse().read() == b'ok from 127.0.0.1'
+    http_connection.close()
+
+
 def test_a_client_whose_first_byte_arrives_late_is_still_served_as_http(dual_server, monkeypatch):
     monkeypatch.setattr(tls_listener, 'SNIFF_TIMEOUT', 0.3)
     tls_listener.prepare_tls()

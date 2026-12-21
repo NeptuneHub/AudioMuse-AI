@@ -76,12 +76,52 @@ _CHUNK = 65536
 _HIGH_WATER = 1 << 20
 _MAX_PENDING = 256
 _LOCK = threading.Lock()
+_TLS_PEERS_LOCK = threading.Lock()
+_TLS_PEERS = {}
 _STATE = {'prepared': False, 'context': None, 'error': None, 'adopted': 0, 'cert_dir': None}
 _NOT_PREPARED = (
     'the web server never ran the HTTPS hook: gunicorn did not load gunicorn.conf.py '
     '(start it from /app or set GUNICORN_CMD_ARGS="--config /app/gunicorn.conf.py"), '
     'or the server entry point is not one of gunicorn, waitress or app.py'
 )
+
+
+def _peer_key(address):
+    try:
+        return str(address[0]), int(address[1])
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
+def _mark_tls_peer(address):
+    key = _peer_key(address)
+    if key is None:
+        return
+    with _TLS_PEERS_LOCK:
+        _TLS_PEERS[key] = _TLS_PEERS.get(key, 0) + 1
+
+
+def _unmark_tls_peer(address):
+    key = _peer_key(address)
+    if key is None:
+        return
+    with _TLS_PEERS_LOCK:
+        count = _TLS_PEERS.get(key, 0)
+        if count <= 1:
+            _TLS_PEERS.pop(key, None)
+        else:
+            _TLS_PEERS[key] = count - 1
+
+
+def is_tls_peer(remote_addr, remote_port):
+    if remote_addr in (None, '') or remote_port in (None, ''):
+        return False
+    try:
+        key = str(remote_addr), int(remote_port)
+    except (TypeError, ValueError):
+        return False
+    with _TLS_PEERS_LOCK:
+        return key in _TLS_PEERS
 
 
 def _host_addresses():
@@ -265,6 +305,7 @@ class _TlsRelay:
         self.tls = context.wrap_bio(self.incoming, self.outgoing, server_side=True)
         self.to_client, self.to_app = bytearray(), bytearray()
         self.handshaken = self.client_done = self.app_done = False
+        self._marked_tls = False
         self.inner_write_closed = self.raw_write_closed = False
         try:
             self.raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -277,6 +318,9 @@ class _TlsRelay:
         try:
             self.tls.do_handshake()
             self.handshaken = True
+            if not self._marked_tls:
+                _mark_tls_peer(self.addr)
+                self._marked_tls = True
         except ssl.SSLWantReadError:
             pass
 
@@ -368,6 +412,9 @@ class _TlsRelay:
         except OSError as exc:
             logger.debug('TLS relay with %s ended: %s', self.addr, exc)
         finally:
+            if self._marked_tls:
+                _unmark_tls_peer(self.addr)
+                self._marked_tls = False
             for sock in (self.raw, self.inner):
                 try:
                     sock.close()

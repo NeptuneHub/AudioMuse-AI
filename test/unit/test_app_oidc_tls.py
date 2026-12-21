@@ -248,6 +248,14 @@ def homelab(serve):
     return serve(cert, key), _pem(cert)
 
 
+def test_provider_response_is_size_capped(homelab, monkeypatch):
+    server, pem = homelab
+    monkeypatch.setattr(app_oidc, '_MAX_RESPONSE_BYTES', 64)
+    with pytest.raises(app_oidc.OidcError) as raised:
+        app_oidc.discover(server.base, tls=(True, pem))
+    assert 'too large' in raised.value.user_message.lower()
+
+
 class TestSettings:
     @pytest.mark.parametrize('values,expected', [
         ({}, (True, '')),
