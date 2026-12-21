@@ -313,9 +313,7 @@ def _provider_request(method, url, settings, **kwargs):
         for attempt in range(_HTTP_CONNECT_RETRIES + 1):
             try:
                 # codeql[py/full-ssrf]
-                response = session.request(
-                    method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, stream=True, **kwargs
-                )
+                response = session.request(method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, stream=True, **kwargs)
                 break
             except requests.exceptions.ConnectTimeout:
                 if attempt == _HTTP_CONNECT_RETRIES:
