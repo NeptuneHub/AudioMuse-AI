@@ -19,6 +19,7 @@ umap-learn
 av==13.1.0
 psutil
 PyJWT==2.12.1
+cryptography==50.0.0
 argon2-cffi==25.1.0
 onnx==1.14.1
 resampy
