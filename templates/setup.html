@@ -723,6 +723,7 @@
                             <option value="false">Disabled</option>
                             <option value="true">Enabled</option>
                         </select>
+                        <p id="oidc-disable-notice" class="notice" hidden>Saving with single sign-on disabled removes the saved provider settings and ends existing SSO sessions.</p>
                     </div>
                     <div id="oidc-details">
                     <p class="subtitle">Create an OAuth2/OpenID Connect application at your identity provider, then copy its issuer URL and client credentials here.</p>
@@ -739,6 +740,20 @@
                             <button id="oidc-copy-callback" type="button">Copy URL</button>
                         </div>
                         <small id="oidc-copy-feedback" role="status">Use this exact URL when creating the application at your provider.</small>
+                    </div>
+                    <div class="field-row">
+                        <label for="oidc-logout-url" class="label-with-tooltip">
+                            Back-channel logout URL to register at the provider
+                            <span class="info-tooltip" tabindex="0">
+                                <span class="info-icon"></span>
+                                <span class="tooltip-text">In authentik, paste this in Logout URI and select Back-channel. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
+                            </span>
+                        </label>
+                        <div class="oidc-copy-row">
+                            <input id="oidc-logout-url" type="text" readonly>
+                            <button id="oidc-copy-logout" type="button">Copy URL</button>
+                        </div>
+                        <small id="oidc-logout-copy-feedback" role="status">Register this URL for provider-initiated session revocation.</small>
                     </div>
                     <div class="field-grid">
                         <div>
@@ -774,15 +789,25 @@
                             <small class="oidc-help">Required for confidential clients (recommended). The saved secret is kept for the same issuer and client ID. Clear it to switch to a public client.</small>
                         </div>
                         <div>
-                            <label for="OIDC_ADMIN_GROUP" class="label-with-tooltip">
-                                Admin group (optional)
+                            <label for="OIDC_USER_GROUP" class="required-label label-with-tooltip">
+                                User group
                                 <span class="info-tooltip" tabindex="0">
                                     <span class="info-icon"></span>
-                                    <span class="tooltip-text">Exact name of the group at your provider. Members become AudioMuse-AI admins. Every other permitted user gets a normal account. Leave empty to give all SSO users normal access.</span>
+                                    <span class="tooltip-text">Exact name of the provider group whose members receive normal AudioMuse-AI access.</span>
                                 </span>
                             </label>
-                            <input id="OIDC_ADMIN_GROUP" name="OIDC_ADMIN_GROUP" type="text" placeholder="audiomuse-admins">
-                            <small class="oidc-help">Only fill this in if you want your provider to manage admin access.</small>
+                            <input id="OIDC_USER_GROUP" name="OIDC_USER_GROUP" type="text" placeholder="audiomuseai-users">
+                        </div>
+                        <div>
+                            <label for="OIDC_ADMIN_GROUP" class="required-label label-with-tooltip">
+                                Admin group
+                                <span class="info-tooltip" tabindex="0">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Exact name of the provider group whose members receive administrator access. Users outside both configured groups are denied access.</span>
+                                </span>
+                            </label>
+                            <input id="OIDC_ADMIN_GROUP" name="OIDC_ADMIN_GROUP" type="text" placeholder="audiomuseai-admin">
+                            <small class="oidc-help">Only members of either configured group can sign in. Users in both groups receive admin access.</small>
                         </div>
                     </div>
                     <details id="oidc-advanced" class="advanced-section">
@@ -794,7 +819,7 @@
                                 Scopes
                                 <span class="info-tooltip" tabindex="0">
                                     <span class="info-icon"></span>
-                                    <span class="tooltip-text">Space-separated scopes asked at login. openid is always added. authentik sends the groups with the profile scope; Authelia needs the groups scope added here to sign admins in.</span>
+                                    <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. authentik sends groups with the profile scope; Authelia needs the groups scope added here.</span>
                                 </span>
                             </label>
                             <input id="OIDC_SCOPES" name="OIDC_SCOPES" type="text" placeholder="openid profile email">
@@ -814,7 +839,7 @@
                                 Groups claim
                                 <span class="info-tooltip" tabindex="0">
                                     <span class="info-icon"></span>
-                                    <span class="tooltip-text">The claim that lists the groups of the user. Only used to find the admin group.</span>
+                                    <span class="tooltip-text">The claim that lists the user's groups. Required to verify membership in one of the two allowed groups.</span>
                                 </span>
                             </label>
                             <input id="OIDC_GROUPS_CLAIM" name="OIDC_GROUPS_CLAIM" type="text" placeholder="groups">

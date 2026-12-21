@@ -26,7 +26,8 @@ Main Features:
   plain yes/no for everyone else.
 * Sessions validated against the users table on every request: deleting a
   user or changing a password revokes that user's live JWT sessions, and the
-  row's role is authoritative over token claims.
+  row's role is authoritative over token claims. SSO sessions additionally
+  check the shared back-channel logout revocation table.
 * User creation, password changes, and user deletion require the acting
   session user to confirm with their own password (bearer-token callers
   exempt).
@@ -41,6 +42,7 @@ Main Features:
 
 import datetime
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -118,6 +120,9 @@ SSO_LAST_ADMIN = 'last_admin'
 SSO_RETRY = 'retry'
 SSO_ERROR = 'error'
 SSO_INVALID_USERNAME = 'invalid_username'
+SSO_SESSION_REVOKED = 'session_revoked'
+SESSION_SECONDS = 8 * 3600
+OIDC_REVOCATION_SECONDS = SESSION_SECONDS + 15 * 60
 
 USERNAME_MAX_LENGTH = 128
 USERNAME_TOO_LONG_MESSAGE = "Username is too long."
@@ -156,16 +161,22 @@ def _new_username_has_case_twin(cur, username):
 
 OIDC_START_PATH = '/auth/oidc/start'
 OIDC_CALLBACK_PATH = '/auth/oidc/callback'
+OIDC_BACKCHANNEL_LOGOUT_PATH = '/auth/oidc/backchannel-logout'
 PROVIDER_CERTIFICATE_HINT = (
     'The provider certificate (OIDC_CA_CERT) must be one or more PEM certificates, '
     'each starting with -----BEGIN CERTIFICATE-----.'
 )
-_AUTH_OPEN_PATHS = ('/login', '/auth', '/logout', OIDC_START_PATH, OIDC_CALLBACK_PATH)
+_AUTH_OPEN_PATHS = ('/login', '/auth', '/logout', OIDC_START_PATH, OIDC_CALLBACK_PATH,
+                    OIDC_BACKCHANNEL_LOGOUT_PATH)
 
 
 def oidc_auto_callback_url():
     scheme = 'https' if _original_request_is_https() else 'http'
     return f'{scheme}://{request.host}{request.script_root}{OIDC_CALLBACK_PATH}'
+
+
+def oidc_auto_backchannel_logout_url():
+    return oidc_auto_callback_url().removesuffix(OIDC_CALLBACK_PATH) + OIDC_BACKCHANNEL_LOGOUT_PATH
 
 
 def oidc_issuer_from_input(value):
@@ -327,6 +338,17 @@ def count_admin_users():
     return int(row[0]) if row and row[0] is not None else 0
 
 
+def count_local_admin_users():
+    db = _get_db()
+    with db.cursor() as cur:
+        cur.execute(
+            'SELECT COUNT(*) FROM audiomuse_users WHERE role = %s AND password_hash NOT LIKE %s',
+            (USER_ROLE_ADMIN, _SSO_HASH_PATTERN),
+        )
+        row = cur.fetchone()
+    return int(row[0]) if row else 0
+
+
 def get_additional_user_by_id(user_id):
     """Return ``{id, username, role, sso}`` for a given row id, or None."""
     try:
@@ -413,7 +435,62 @@ def _locked_admin_count(cur):
     return len(cur.fetchall())
 
 
-def sso_login_user(username, marker, want_admin):
+def _oidc_revocation_key(issuer, client_id, marker, sid):
+    identity = json.dumps([issuer, client_id, marker, sid], ensure_ascii=True)
+    return hashlib.sha256(identity.encode('utf-8')).hexdigest()
+
+
+def _oidc_revocation_keys(session):
+    issuer, client_id, marker, sid = (session[name] for name in ('issuer', 'client_id', 'marker', 'sid'))
+    subject_key = _oidc_revocation_key(issuer, client_id, marker, '')
+    session_keys = []
+    if sid:
+        session_keys = [
+            _oidc_revocation_key(issuer, client_id, '', sid),
+            _oidc_revocation_key(issuer, client_id, marker, sid),
+        ]
+    return subject_key, session_keys
+
+
+def _oidc_session_revoked(cur, session, lock=False):
+    subject_key, session_keys = _oidc_revocation_keys(session)
+    if lock:
+        # Serialize provisioning with a concurrent logout for this subject or
+        # session. The caller commits or rolls back the transaction.
+        for key in sorted([subject_key] + session_keys):
+            cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
+    cur.execute(
+        'SELECT 1 FROM audiomuse_oidc_revocations WHERE expires_at > CURRENT_TIMESTAMP '
+        'AND ((scope_key = %s AND revoked_before >= %s) OR scope_key = ANY(%s)) LIMIT 1',
+        (subject_key, session['iat'], session_keys),
+    )
+    return cur.fetchone() is not None
+
+
+def record_oidc_logout(issuer, client_id, subject, sid, issued_at):
+    """Record a verified provider logout, scoped to a session or subject."""
+    marker = sso_password_marker(issuer, subject) if subject else ''
+    key = _oidc_revocation_key(issuer, client_id, marker, sid or '')
+    db = _get_db()
+    try:
+        with db.cursor() as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
+            cur.execute('DELETE FROM audiomuse_oidc_revocations WHERE expires_at <= CURRENT_TIMESTAMP')
+            cur.execute(
+                'INSERT INTO audiomuse_oidc_revocations (scope_key, revoked_before, expires_at) '
+                "VALUES (%s, %s, CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')) "
+                'ON CONFLICT (scope_key) DO UPDATE SET '
+                'revoked_before = GREATEST(audiomuse_oidc_revocations.revoked_before, EXCLUDED.revoked_before), '
+                'expires_at = GREATEST(audiomuse_oidc_revocations.expires_at, EXCLUDED.expires_at)',
+                (key, issued_at, OIDC_REVOCATION_SECONDS),
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def sso_login_user(username, marker, want_admin, oidc_session=None):
     if not isinstance(username, str) or not username.strip() or _username_problem(username.strip()):
         return None, None, SSO_INVALID_USERNAME
     username = username.strip()
@@ -421,6 +498,9 @@ def sso_login_user(username, marker, want_admin):
     db = _get_db()
     try:
         with db.cursor() as cur:
+            if oidc_session is not None and _oidc_session_revoked(cur, oidc_session, lock=True):
+                db.rollback()
+                return None, None, SSO_SESSION_REVOKED
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (marker,))
             cur.execute(
                 "SELECT username, role FROM audiomuse_users WHERE password_hash = %s ORDER BY id LIMIT 1",
@@ -586,13 +666,14 @@ def verify_additional_user(username, password):
 
 
 def get_session_user(username):
-    """Return ``{username, role, password_changed_at, sso}`` for a username, or None."""
+    """Return internal account data for session validation, or None."""
     if not isinstance(username, str) or not username:
         return None
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         cur.execute(
-            "SELECT username, role, password_changed_at, password_hash LIKE %s AS sso "
+            "SELECT id, username, role, password_changed_at, "
+            "CASE WHEN password_hash LIKE %s THEN password_hash END AS sso_marker "
             "FROM audiomuse_users WHERE username = %s",
             (_SSO_HASH_PATTERN, username),
         )
@@ -600,10 +681,12 @@ def get_session_user(username):
     if not row:
         return None
     return {
+        'id': row['id'],
         'username': row['username'],
         'role': _normalize_role(row['role']) or USER_ROLE_USER,
         'password_changed_at': row['password_changed_at'],
-        'sso': bool(row['sso']),
+        'sso': bool(row['sso_marker']),
+        'sso_marker': row['sso_marker'],
     }
 
 
@@ -852,6 +935,36 @@ def _session_from_token(token, jwt_secret):
         return None
     if row is None:
         return None
+    oidc_session = payload.get('oidc')
+    if row.get('sso'):
+        import config as _cfg
+
+        # Older SSO cookies had no provider-session identity. Reauthenticate
+        # them so a back-channel logout can unambiguously invalidate them.
+        if not isinstance(oidc_session, dict) or not _cfg.OIDC_ENABLED:
+            return None
+        if (
+            not isinstance(oidc_session.get('issuer'), str)
+            or oidc_session['issuer'].rstrip('/') != oidc_issuer_from_input(_cfg.OIDC_ISSUER_URL).rstrip('/')
+            or oidc_session.get('client_id') != _cfg.OIDC_CLIENT_ID
+            or oidc_session.get('marker') != row.get('sso_marker')
+            or not oidc_session.get('marker')
+            or oidc_session.get('user_id') != row.get('id')
+            or not isinstance(oidc_session.get('sid'), str)
+            or not isinstance(oidc_session.get('iat'), int)
+            or oidc_session.get('user_group') != (_cfg.OIDC_USER_GROUP or '').strip()
+            or oidc_session.get('admin_group') != (_cfg.OIDC_ADMIN_GROUP or '').strip()
+        ):
+            return None
+        try:
+            with _get_db().cursor() as cur:
+                if _oidc_session_revoked(cur, oidc_session):
+                    return None
+        except Exception:
+            logger.exception('Failed to check SSO session revocation')
+            return None
+    elif oidc_session is not None:
+        return None
     changed_at = row['password_changed_at']
     if changed_at is not None:
         # Normalize a tz-aware stamp (hand-migrated TIMESTAMPTZ column) to
@@ -872,14 +985,16 @@ def _session_from_token(token, jwt_secret):
     return row['username'], row['role'], bool(row.get('sso'))
 
 
-def _issue_session_token(username, role, secret):
+def _issue_session_token(username, role, secret, *, oidc_session=None):
     now = datetime.datetime.now(datetime.timezone.utc)
     payload = {
         'sub': username,
         'role': role,
         'iat': now,
-        'exp': now + datetime.timedelta(hours=8),
+        'exp': now + datetime.timedelta(seconds=SESSION_SECONDS),
     }
+    if oidc_session is not None:
+        payload['oidc'] = oidc_session
     return pyjwt.encode(payload, secret, algorithm='HS256')
 
 
@@ -893,7 +1008,7 @@ def _set_session_cookie(resp, token):
         # Secure when the original request was HTTPS, including via a reverse
         # proxy (X-Forwarded-Proto) even when ProxyFix is disabled.
         secure=_original_request_is_https(),
-        max_age=8 * 3600,
+        max_age=SESSION_SECONDS,
     )
 
 
@@ -1071,7 +1186,7 @@ def check_admin_needed():
 
 def auth_setup_barrier():
     """Single before_request guard: setup -> auth -> admin."""
-    if request.path.startswith('/static/') or request.path == '/api/health':
+    if request.path.startswith('/static/') or request.path in ('/api/health', OIDC_BACKCHANNEL_LOGOUT_PATH):
         return
 
     setup_needed, outage = setup_status()

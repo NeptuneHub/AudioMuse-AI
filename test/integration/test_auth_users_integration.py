@@ -79,11 +79,15 @@ def pg_dsn():
 
 @pytest.fixture
 def users_db(pg_dsn, monkeypatch):
+    from database import OIDC_REVOCATIONS_DDL
+
     conn = psycopg2.connect(pg_dsn)
     conn.autocommit = False
     with conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS audiomuse_users CASCADE")
+        cur.execute("DROP TABLE IF EXISTS audiomuse_oidc_revocations")
         cur.execute(_USERS_DDL)
+        cur.execute(OIDC_REVOCATIONS_DDL)
     conn.commit()
     import app_auth
 
@@ -311,6 +315,102 @@ class TestSsoLoginRealDb:
         with conn.cursor() as cur:
             cur.execute("SELECT username FROM audiomuse_users WHERE password_hash = %s", (marker,))
             assert [r[0] for r in cur.fetchall()] == ['kate']
+
+
+@pytest.mark.integration
+class TestOidcRevocationRealDb:
+    def test_provider_logout_revokes_matching_sessions_and_prevents_recreation(self, users_db, monkeypatch):
+        conn, app_auth = users_db
+        import config
+
+        issuer = 'https://idp/'
+        client_id = 'audiomuse'
+        subject = 'subject-1'
+        marker = app_auth.sso_password_marker(issuer, subject)
+        secret = 'a' * 48
+        now = int(time.time())
+        for key, value in {
+            'OIDC_ENABLED': True, 'OIDC_ISSUER_URL': issuer, 'OIDC_CLIENT_ID': client_id,
+            'OIDC_USER_GROUP': 'audiomuse-users', 'OIDC_ADMIN_GROUP': 'audiomuse-admins',
+        }.items():
+            monkeypatch.setattr(config, key, value)
+
+        def login(sid, issued_at):
+            session = {'issuer': issuer, 'client_id': client_id, 'marker': marker, 'sid': sid,
+                       'iat': issued_at, 'user_group': 'audiomuse-users', 'admin_group': 'audiomuse-admins'}
+            result = app_auth.sso_login_user('alice', marker, False, oidc_session=session)
+            if result[2]:
+                return result[2]
+            session['user_id'] = app_auth.get_session_user('alice')['id']
+            return app_auth._issue_session_token('alice', 'user', secret, oidc_session=session)
+
+        first = login('sid-1', now)
+        second = login('sid-2', now)
+        assert app_auth._session_from_token(first, secret) == ('alice', 'user', True)
+        assert app_auth._session_from_token(second, secret) == ('alice', 'user', True)
+        app_auth.record_oidc_logout(issuer, client_id, None, 'sid-1', now)
+        assert app_auth._session_from_token(first, secret) is None
+        assert app_auth._session_from_token(second, secret) == ('alice', 'user', True)
+        app_auth.record_oidc_logout(issuer, client_id, subject, None, now)
+        assert app_auth._session_from_token(second, secret) is None
+        assert app_auth._session_from_token(app_auth._issue_session_token('alice', 'user', secret), secret) is None
+        user_id = app_auth.get_session_user('alice')['id']
+        assert app_auth.delete_additional_user_safe(user_id)[0] == 'deleted'
+        assert login('sid-2', now) == app_auth.SSO_SESSION_REVOKED
+        assert app_auth.get_session_user('alice') is None
+        # A later login using a new provider session is allowed when the
+        # verified provider identity once again has an authorized group.
+        fresh = login('sid-3', now + 1)
+        assert app_auth._session_from_token(fresh, secret) == ('alice', 'user', True)
+        assert app_auth._session_from_token(second, secret) is None
+        with conn.cursor() as cur:
+            cur.execute('SELECT COUNT(*) FROM audiomuse_oidc_revocations')
+            assert cur.fetchone()[0] == 2
+        # A repeated notification is idempotent and cannot revoke a newer sid.
+        app_auth.record_oidc_logout(issuer, client_id, subject, None, now)
+        assert app_auth._session_from_token(fresh, secret) == ('alice', 'user', True)
+
+    def test_disabling_oidc_erases_provider_configuration_and_cannot_reseed_it(self, users_db, pg_dsn, monkeypatch):
+        conn, app_auth = users_db
+        import config
+        from tasks.setup_manager import SetupManager
+
+        monkeypatch.setattr(config, 'refresh_config', lambda: None)
+        manager = SetupManager(pg_dsn)
+        provider_values = dict(config._OIDC_PROVIDER_DEFAULTS, OIDC_ENABLED=True,
+                               OIDC_ISSUER_URL='https://old-idp/', OIDC_CLIENT_ID='old-client',
+                               OIDC_CLIENT_SECRET='old-secret', OIDC_CA_CERT='old-certificate')
+        manager.save_config_values(dict(provider_values, AUTH_ENABLED=True))
+        before = manager.get_raw_overrides()
+        assert before['OIDC_CLIENT_SECRET'] == 'old-secret'
+        assert before['OIDC_CA_CERT'] == 'old-certificate'
+        marker = app_auth.sso_password_marker('https://old-idp/', 'subject')
+        assert app_auth.sso_login_user('alice', marker, False) == ('alice', 'user', None)
+        assert app_auth.create_additional_user('local-admin', 'password', 'admin') == (True, None)
+        assert app_auth.count_local_admin_users() == 1
+        old_local = app_auth.get_session_user('local-admin')['password_changed_at']
+        old_sso = app_auth.get_session_user('alice')['password_changed_at']
+        manager.save_config_values({'OIDC_ENABLED': False}, clear_oidc_config=True)
+        stored = manager.get_raw_overrides()
+        assert stored['OIDC_ENABLED'] == 'False'
+        assert not any(key in stored for key in config._OIDC_PROVIDER_DEFAULTS)
+        assert stored['AUTH_ENABLED'] == 'True'
+        assert app_auth.get_session_user('alice')['password_changed_at'] > old_sso
+        assert app_auth.get_session_user('local-admin')['password_changed_at'] == old_local
+        assert app_auth.verify_additional_user('local-admin', 'password') == 'admin'
+
+        # A stale startup that still has the old provider credentials must not
+        # restore them while the stored enabled flag is false.
+        from types import SimpleNamespace
+        stale = SimpleNamespace(**provider_values, _OIDC_PROVIDER_DEFAULTS=config._OIDC_PROVIDER_DEFAULTS)
+        manager.persist_missing_config_values(stale)
+        assert not any(key in manager.get_raw_overrides() for key in config._OIDC_PROVIDER_DEFAULTS)
+        # Conversely, a concurrent startup running with the disabled snapshot
+        # must not erase a newly enabled provider.
+        manager.save_config_values({'OIDC_ENABLED': True, 'OIDC_CLIENT_SECRET': 'new-secret'})
+        stale.OIDC_ENABLED = False
+        manager.persist_missing_config_values(stale)
+        assert manager.get_raw_overrides()['OIDC_CLIENT_SECRET'] == 'new-secret'
 
 
 def _usernames(conn):

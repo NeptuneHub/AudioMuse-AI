@@ -54,11 +54,12 @@ var currentNoRestrictionCheckbox = null;  // pseudo-entry: when checked, MUSIC_L
 var hasAdminUser = false;
 var OIDC_INPUT_IDS = [
     'OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_SCOPES',
-    'OIDC_USERNAME_CLAIM', 'OIDC_GROUPS_CLAIM', 'OIDC_ADMIN_GROUP', 'OIDC_BUTTON_LABEL',
+    'OIDC_USERNAME_CLAIM', 'OIDC_GROUPS_CLAIM', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP', 'OIDC_BUTTON_LABEL',
     'OIDC_REDIRECT_URI', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS'
 ];
-var OIDC_REQUIRED_IDS = ['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'];
+var OIDC_REQUIRED_IDS = ['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP'];
 var oidcAutoCallbackUrl = '';
+var oidcAutoLogoutUrl = '';
 var oidcTestRevision = 0;
 
 function fillSecretOrValue(input, name, basicData, secretHasValue) {
@@ -82,11 +83,24 @@ function updateOidcCallbackDisplay() {
     var typed = override ? override.value.trim() : '';
     out.value = typed || oidcAutoCallbackUrl;
     document.getElementById('oidc-copy-feedback').textContent = 'Use this exact URL when creating the application at your provider.';
+    var logoutUrl = oidcAutoLogoutUrl;
+    try {
+        var parsed = new URL(out.value);
+        var callbackPath = '/auth/oidc/callback';
+        if (parsed.pathname.endsWith(callbackPath)) {
+            parsed.pathname = parsed.pathname.slice(0, -callbackPath.length) + '/auth/oidc/backchannel-logout';
+            parsed.search = '';
+            parsed.hash = '';
+            logoutUrl = parsed.href;
+        }
+    } catch (err) { /* The issuer/save validation will show invalid URL errors. */ }
+    document.getElementById('oidc-logout-url').value = logoutUrl;
+    document.getElementById('oidc-logout-copy-feedback').textContent = 'Register this URL for provider-initiated session revocation.';
 }
 
-async function copyOidcCallback() {
-    var input = document.getElementById('oidc-callback-url');
-    var feedback = document.getElementById('oidc-copy-feedback');
+async function copyOidcUrl(inputId, feedbackId, label) {
+    var input = document.getElementById(inputId);
+    var feedback = document.getElementById(feedbackId);
     try {
         if (navigator.clipboard && window.isSecureContext) {
             await navigator.clipboard.writeText(input.value);
@@ -96,11 +110,11 @@ async function copyOidcCallback() {
                 throw new Error('Clipboard unavailable');
             }
         }
-        feedback.textContent = 'Redirect URL copied.';
+        feedback.textContent = label + ' copied.';
     } catch (err) {
         input.focus();
         input.select();
-        feedback.textContent = 'Redirect URL selected. Copy it using your browser or keyboard.';
+        feedback.textContent = label + ' selected. Copy it using your browser or keyboard.';
     }
 }
 
@@ -115,6 +129,10 @@ function updateOidcVisibility(authEnabled) {
     enabledSelect.disabled = !authEnabled;
     var oidcOn = authEnabled && enabledSelect.value === 'true';
     details.style.display = oidcOn ? 'block' : 'none';
+    var disableNotice = document.getElementById('oidc-disable-notice');
+    if (disableNotice) {
+        disableNotice.hidden = !authEnabled || enabledSelect.value !== 'false' || enabledSelect.dataset.originalValue !== 'true';
+    }
     OIDC_INPUT_IDS.forEach(function(id) {
         var input = document.getElementById(id);
         if (input) {
@@ -1078,12 +1096,17 @@ function loadSetupData() {
         OIDC_INPUT_IDS.forEach(function(id) {
             fillSecretOrValue(document.getElementById(id), id, basicData, secretHasValue);
         });
+        ['OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP'].forEach(function(id) {
+            var input = document.getElementById(id);
+            if (!input.value.trim()) { input.value = input.placeholder; }
+        });
         var oidcVerifySelect = document.getElementById('OIDC_VERIFY_TLS');
         if (oidcVerifySelect) {
             oidcVerifySelect.value = String(basicData.OIDC_VERIFY_TLS).toLowerCase() === 'false' ? 'false' : 'true';
             oidcVerifySelect.dataset.originalValue = oidcVerifySelect.value;
         }
         oidcAutoCallbackUrl = data.oidc_callback_url || '';
+        oidcAutoLogoutUrl = data.oidc_backchannel_logout_url || '';
         updateOidcCallbackDisplay();
         var visibleAdvancedData = Array.isArray(advancedData)
             ? advancedData.filter(function(f) {
@@ -1662,7 +1685,12 @@ document.getElementById('MEDIASERVER_TYPE').addEventListener('change', updateSer
 document.getElementById('AUTH_ENABLED').addEventListener('change', updateAuthVisibility);
 document.getElementById('OIDC_ENABLED').addEventListener('change', updateAuthVisibility);
 document.getElementById('OIDC_REDIRECT_URI').addEventListener('input', updateOidcCallbackDisplay);
-document.getElementById('oidc-copy-callback').addEventListener('click', copyOidcCallback);
+document.getElementById('oidc-copy-callback').addEventListener('click', function() {
+    copyOidcUrl('oidc-callback-url', 'oidc-copy-feedback', 'Redirect URL');
+});
+document.getElementById('oidc-copy-logout').addEventListener('click', function() {
+    copyOidcUrl('oidc-logout-url', 'oidc-logout-copy-feedback', 'Logout URL');
+});
 document.getElementById('oidc-test-button').addEventListener('click', testOidcProvider);
 ['OIDC_ISSUER_URL', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS', 'OIDC_ENABLED', 'AUTH_ENABLED'].forEach(function(id) {
     document.getElementById(id).addEventListener('input', invalidateOidcTest);

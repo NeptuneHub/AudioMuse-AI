@@ -391,7 +391,8 @@ if not _is_worker:
         # accepts. Valid rows are never rewritten; only retired keys are
         # removed, then every parameter that has no row yet is written with
         # the value this process runs with (environment or config.py default,
-        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only). From the next start on
+        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only, and disabled SSO
+        # provider settings are cleared). From the next start on
         # the database is the only source of those values, so a changed
         # default never flips a setting an installation already has.
         setup_manager.prune_obsolete_config_values(config)

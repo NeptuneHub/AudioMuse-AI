@@ -20,7 +20,7 @@ There are two roles:
 - **Admin**: can do everything, including the configuration and the recurring tasks: **Analysis and Clustering** and the whole **Administration** menu (Setup Wizard, Users, Scheduled Tasks, Cleaning, Backup and Restore, Provider Migration, Manage Plugins).
 - **Normal user**: uses the music features (playlists, searches, song path and so on) but has no access to the configuration or the recurring tasks.
 
-Create users and pick their **Role** in **Administration > Users**. With single sign-on, members of the **Admin group** sign in as admin and everybody else as a normal user.
+Create users and pick their **Role** in **Administration > Users**. With single sign-on, only members of the configured **User group** or **Admin group** can sign in.
 
 ## Calling the API from scripts and cron
 
@@ -70,14 +70,15 @@ On the first setup, enable authentication and create a local admin account. Keep
 
 This setup was tested with authentik 2026.11.1. In this example, authentik is at `https://authentik.example.com` and AudioMuse-AI is at `https://audiomuse.example.com`. Substitute your own addresses.
 
-**1. Copy your redirect URL from AudioMuse-AI**
+**1. Copy your redirect and logout URLs from AudioMuse-AI**
 
-Open **Administration > Setup Wizard > Authentication** using the address you normally use to access AudioMuse-AI. Enable authentication and single sign-on. Click **Copy URL** next to **Redirect URL to register at the provider**.
+Open **Administration > Setup Wizard > Authentication** using the address you normally use to access AudioMuse-AI. Enable authentication and single sign-on. Copy the redirect and back-channel logout URLs shown in the wizard.
 
 For example:
 
 ```text
 https://audiomuse.example.com/auth/oidc/callback
+https://audiomuse.example.com/auth/oidc/backchannel-logout
 ```
 
 **2. Create the application in authentik**
@@ -93,25 +94,26 @@ In the authentik admin interface, open **Applications > Applications > New Appli
 | Authorization flow | `default-provider-authorization-implicit-consent` (or the explicit-consent flow) |
 | Invalidation flow | `default-provider-invalidation-flow` |
 | Redirect URI | Paste the copied URL with the **Strict** matching mode |
-| Logout URI | Leave empty. AudioMuse-AI handles its own session logout |
+| Logout URI | Paste the copied back-channel logout URL |
+| Logout method | Back-channel |
 | Signing key | Select an available RSA or EC signing key (recommended) |
 | Scopes | Keep the default `openid`, `profile` and `email` mappings |
 | Issuer mode | Use the application-specific issuer |
 
 Create the application. Open its provider and copy the generated **Client ID** and **Client Secret**. See the [authentik provider setup guide](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/create-oauth2-provider/).
 
-**3. Restrict application access with two groups (recommended)**
+**3. Create and assign the two access groups**
 
 In authentik, create these groups under **Directory > Groups** and assign your users to the appropriate group.
 
 | Group | Access |
 |---|---|
-| `audiomuse-admins` | Administrator |
-| `audiomuse-users` | Normal user |
+| `audiomuseai-admin` | Administrator |
+| `audiomuseai-users` | Normal user |
 
 Open the AudioMuse-AI application in authentik. Under **Policy / Group / User Bindings**, bind both groups to the application and set its **Policy engine mode** to `Any`.
 
-With these two bindings, membership in either group grants SSO access. Members of neither group are denied access. Without application bindings, authentik allows all its users to access the application. See [authentik application access bindings](https://docs.goauthentik.io/add-secure-apps/applications/manage_apps/#use-bindings-to-control-access).
+With these two bindings, membership in either group grants access at authentik. AudioMuse-AI also checks the two configured groups independently, so unrelated groups cannot grant access even if authentik allows the application. See [authentik application access bindings](https://docs.goauthentik.io/add-secure-apps/applications/manage_apps/#use-bindings-to-control-access).
 
 **4. Paste the settings in AudioMuse-AI**
 
@@ -122,11 +124,12 @@ In the authentik admin interface, go to **Applications > Providers**, click the 
 | Issuer URL | `https://authentik.example.com/application/o/audiomuse/` or paste authentik's full OpenID Configuration URL |
 | Client ID | Copy from authentik |
 | Client secret | Copy from authentik |
-| Admin group | `audiomuse-admins` |
+| User group | `audiomuseai-users` |
+| Admin group | `audiomuseai-admin` |
 
 All the advanced settings are already filled with suitable defaults. Click **Test provider connection**, then **Save**. The test reads the provider configuration and fills in the exact issuer URL. Open the login page and try **Sign in with SSO** to verify the client credentials, redirect URL and user claims.
 
-Authentik controls who can sign in through the application bindings. You can authorize any groups in authentik. All authorized users receive normal access to AudioMuse-AI by default. Only members of the group specified in **Admin group** receive admin access. Leave that field empty to give all SSO users normal access.
+Only members of one of the two groups configured in AudioMuse-AI can sign in, even if the provider authorizes additional users. Membership in **Admin group** grants admin access, including when a user belongs to both groups. Membership in **User group** grants normal access. Both names are required and can be changed to match the groups at your provider. Users outside both groups are denied access before a local account is created.
 
 ### Use a different OpenID Connect provider
 
@@ -134,7 +137,7 @@ Create a web application (authorization code flow with PKCE S256) and register t
 
 AudioMuse-AI uses standard OIDC discovery, signed ID tokens and JSON UserInfo. It supports both asymmetric signing keys and shared-secret HMAC signing. It automatically reads the authorization, token, UserInfo and signing-key endpoints from discovery.
 
-The provider must send a username claim and, if you want SSO admins, a group membership claim. Configure the provider to release those claims and adjust the advanced settings if necessary. For example, with Authelia add `groups` to the default scopes. With Keycloak, configure the group membership mapper if you want group-based admin access. Use the actual claim names and group values returned by your provider.
+The provider must send a username claim and a group membership claim. Configure the provider to release those claims and adjust the advanced settings if necessary. For example, with Authelia add `groups` to the default scopes. With Keycloak, configure a group membership mapper. Enter the actual group names returned by your provider, including a leading slash if the provider includes one. Register the back-channel logout URL if your provider supports OpenID Connect back-channel logout.
 
 ### Advanced provider settings
 
@@ -163,10 +166,16 @@ Skipping certificate verification allows someone on the network path to imperson
 ### How SSO accounts and permissions work
 
 - The first successful SSO login creates the user account. AudioMuse-AI identifies returning users by their provider issuer and subject, even if their provider username changes. If the proposed username is already used by another account, the login is refused.
-- Members of the configured **Admin group** become admins. All other permitted users become normal users. Membership is checked at every SSO login, and the updated role applies to the user's existing sessions too.
+- Members of the configured **Admin group** become admins, and members of the **User group** become normal users. A login outside both groups is rejected and revokes older sessions for that identity. Membership is checked at every SSO login, and the updated role applies to the user's existing sessions too.
 - SSO accounts have no AudioMuse-AI password. Use the local admin to create or delete users and to change local passwords.
 - Signing out of AudioMuse-AI ends its own session. To end your SSO session as well, sign out at the identity provider.
-- To remove a user's access, revoke it at the provider and delete their AudioMuse-AI account under **Administration > Users** to revoke their existing sessions immediately. Otherwise the session can last up to 8 hours. A user still allowed by the provider can create their account again by signing in.
+- To remove a user's access, remove them from both access groups at the provider and revoke their active provider sessions. With back-channel logout configured, AudioMuse-AI immediately rejects the corresponding sessions. You can also delete a user's AudioMuse-AI account using your local admin. An account can only be recreated if the next verified login includes one of the two allowed groups.
+
+Group membership edits alone may not cause the identity provider to send logout notifications. In authentik, terminate the user's active sessions under **Directory > Users > selected user > Sessions** after removing their groups. This sends the back-channel logout notification to AudioMuse-AI. See [authentik single logout](https://docs.goauthentik.io/add-secure-apps/providers/single-logout/).
+
+After upgrading an existing SSO configuration, verify both group names in the wizard, configure the Logout URI at your provider and sign in again. Older SSO session cookies must be renewed to support provider revocation.
+
+Disabling single sign-on in the Setup Wizard deletes the saved provider settings, including the client secret, certificate and group names, and revokes existing SSO sessions. Enabling it again starts with the default settings. Local accounts and SSO user records remain available for administration. Keep a local admin account to sign in after disabling SSO.
 
 ### Troubleshooting
 

@@ -39,6 +39,7 @@ from app_auth import (
     oidc_issuer_from_input,
     oidc_url_problem,
     oidc_auto_callback_url,
+    oidc_auto_backchannel_logout_url,
     provider_certificate_problem,
 )
 from ssrf_guard import validate_outbound_url
@@ -94,6 +95,7 @@ OIDC_FIELDS = [
     "OIDC_SCOPES",
     "OIDC_USERNAME_CLAIM",
     "OIDC_GROUPS_CLAIM",
+    "OIDC_USER_GROUP",
     "OIDC_ADMIN_GROUP",
     "OIDC_BUTTON_LABEL",
     "OIDC_REDIRECT_URI",
@@ -608,8 +610,14 @@ def _oidc_problem(simulated, auth_will_be_enabled):
         return 'Single sign-on needs the client ID registered at your provider (OIDC_CLIENT_ID).'
     if not str(simulated.OIDC_USERNAME_CLAIM or '').strip():
         return 'Single sign-on needs the claim that holds the username (OIDC_USERNAME_CLAIM).'
-    if str(simulated.OIDC_ADMIN_GROUP or '').strip() and not str(simulated.OIDC_GROUPS_CLAIM or '').strip():
-        return 'Single sign-on needs the groups claim (OIDC_GROUPS_CLAIM) when an admin group is configured.'
+    if not str(simulated.OIDC_GROUPS_CLAIM or '').strip():
+        return 'Single sign-on needs the groups claim (OIDC_GROUPS_CLAIM).'
+    user_group = str(simulated.OIDC_USER_GROUP or '').strip()
+    admin_group = str(simulated.OIDC_ADMIN_GROUP or '').strip()
+    if not user_group or not admin_group:
+        return 'Single sign-on needs both a User group (OIDC_USER_GROUP) and an Admin group (OIDC_ADMIN_GROUP).'
+    if user_group == admin_group:
+        return 'The single sign-on User group and Admin group must have different names.'
     problem = oidc_url_problem(issuer, 'single sign-on issuer URL', issuer=True)
     if problem:
         return problem
@@ -818,6 +826,7 @@ def setup_api():
                 'has_admin_user': _has_admin_user(),
                 'model_coverage': model_coverage_levels(),
                 'oidc_callback_url': oidc_auto_callback_url(),
+                'oidc_backchannel_logout_url': oidc_auto_backchannel_logout_url(),
             }
         )
 
@@ -840,6 +849,13 @@ def setup_api():
         return json_error(ERR_INVALID_REQUEST, 'No valid configuration values were provided')
 
     if not is_test_connection:
+        if filtered_values.get('OIDC_ENABLED') is False or filtered_values.get('AUTH_ENABLED') is False:
+            # Disabling the feature must discard even values submitted by an
+            # older wizard which still contains the previous credentials.
+            for key in config._OIDC_PROVIDER_DEFAULTS:
+                filtered_values.pop(key, None)
+            filtered_values['OIDC_ENABLED'] = False
+            clear_oidc_secret = False
         for key, value in filtered_values.items():
             if (key in SECRET_FIELDS or key.endswith('_API_KEY')) and value == SECRET_PLACEHOLDER:
                 return json_error(
@@ -864,6 +880,12 @@ def setup_api():
             if filtered_values.get('OIDC_CLIENT_SECRET'):
                 return json_error(ERR_INVALID_REQUEST, 'Choose either a new client secret or remove the saved secret.')
             filtered_values['OIDC_CLIENT_SECRET'] = ''
+        if filtered_values.get('OIDC_ENABLED') is True and not config.OIDC_ENABLED:
+            # Save the complete fresh provider configuration when enabling.
+            # Otherwise deleted keys could be re-seeded from old environment
+            # values when the process reloads with SSO enabled.
+            for key, default in config._OIDC_PROVIDER_DEFAULTS.items():
+                filtered_values.setdefault(key, default)
 
         prompt_problem = _validate_ai_prompt_values(filtered_values)
         if prompt_problem:
@@ -957,7 +979,7 @@ def setup_api():
         # If auth will remain enabled we need an admin after the save. That
         # admin must either already exist in audiomuse_users or be provided
         # via the form (new_admin_user + new_admin_password).
-        from app_auth import count_admin_users, upsert_admin_user
+        from app_auth import count_admin_users, count_local_admin_users, upsert_admin_user
         from database import get_db
 
         auth_will_be_enabled = not auth_being_disabled
@@ -968,9 +990,17 @@ def setup_api():
         oidc_problem = _oidc_problem(simulated, auth_will_be_enabled)
         if oidc_problem:
             return json_error(ERR_INVALID_REQUEST, oidc_problem)
+        oidc_will_be_enabled = auth_will_be_enabled and (
+            simulated.OIDC_ENABLED is True or str(simulated.OIDC_ENABLED).strip().lower() == 'true'
+        )
+        clear_oidc_config = not oidc_will_be_enabled and (
+            not auth_will_be_enabled or any(key in filtered_values for key in OIDC_FIELDS)
+        )
         if auth_will_be_enabled:
             try:
                 existing_admins = count_admin_users()
+                if clear_oidc_config and config.OIDC_ENABLED and count_local_admin_users() <= 0:
+                    return json_error(ERR_INVALID_REQUEST, 'Create a local administrator account before disabling single sign-on.')
             except Exception as exc:
                 app.logger.exception('Failed to count admin users during setup save')
                 return json_exception(exc, ERR_DB_QUERY)
@@ -1047,7 +1077,10 @@ def setup_api():
                 ),
             )
 
-        setup_manager.save_config_values(filtered_values)
+        if clear_oidc_config:
+            setup_manager.save_config_values(filtered_values, clear_oidc_config=True)
+        else:
+            setup_manager.save_config_values(filtered_values)
         config.refresh_config()
 
         # The configuration is already durable at this point.  A publish return

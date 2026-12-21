@@ -21,7 +21,10 @@ Main Features:
   and PS keys come from the JWKS, HS keys from the client secret (authentik
   without a signing key), and the token's alg picks exactly one, so the two
   can never be confused. It reads userinfo only when a needed claim is missing,
-  then maps the username and admin group through ``app_auth.sso_login_user``.
+  then permits only members of the configured user or admin group and maps
+  their account through ``app_auth.sso_login_user``.
+* ``/auth/oidc/backchannel-logout`` verifies provider-signed logout tokens and
+  records revocations in PostgreSQL so all workers reject revoked sessions.
 * Success sets the normal ``audiomuse_jwt`` cookie and answers a page that
   refreshes to the dashboard: a 302 at the end of the provider's cross-site
   redirect chain would not carry that SameSite=Strict cookie. Both routes answer
@@ -67,6 +70,7 @@ _FLOW_SECONDS = 600
 _HTTP_TIMEOUT = (5, 10)
 _CACHE_SECONDS = 3600
 _CLOCK_SKEW_SECONDS = 120
+_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout'
 _HMAC_ALGORITHMS = ('HS256', 'HS384', 'HS512')
 _ASYMMETRIC_ALGORITHMS = (
     'RS256', 'RS384', 'RS512',
@@ -85,6 +89,7 @@ _SSO_REFUSAL_MESSAGES = {
         'Sign in with a local admin account.'
     ),
     app_auth.SSO_INVALID_USERNAME: 'The provider did not send a usable username.',
+    app_auth.SSO_SESSION_REVOKED: 'Your provider session was revoked. Please sign in again.',
 }
 
 _cache_lock = threading.Lock()
@@ -93,10 +98,11 @@ _jwks_clients = {}
 
 
 class OidcError(Exception):
-    def __init__(self, reason, user_message=None, keep_flow=False):
+    def __init__(self, reason, user_message=None, keep_flow=False, retryable=False):
         super().__init__(reason)
         self.user_message = user_message or GENERIC_LOGIN_ERROR
         self.keep_flow = keep_flow
+        self.retryable = retryable
 
 
 def sso_enabled():
@@ -110,7 +116,8 @@ def _normalized_issuer(url):
 def _json_object(response, what, user_message=None):
     if response.status_code != 200:
         raise OidcError(
-            f'{what} answered HTTP {response.status_code}', user_message
+            f'{what} answered HTTP {response.status_code}', user_message,
+            retryable=response.status_code >= 500 or response.status_code == 429,
         )
     try:
         data = response.json()
@@ -388,8 +395,11 @@ class _ProviderJwksClient(pyjwt.PyJWKClient):
                 _provider_request('GET', self.uri, self.settings, headers={'Accept': 'application/json'}),
                 'The JWKS endpoint',
             )
-        except (requests.RequestException, OidcError) as exc:
-            raise pyjwt.PyJWKClientError(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
+        except requests.RequestException as exc:
+            raise pyjwt.PyJWKClientConnectionError(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
+        except OidcError as exc:
+            error_type = pyjwt.PyJWKClientConnectionError if exc.retryable else pyjwt.PyJWKClientError
+            raise error_type(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
         if self.jwk_set_cache is not None:
             self.jwk_set_cache.put(data)
         return data
@@ -433,42 +443,66 @@ def _verification_key(document, id_token, alg):
         return client.get_signing_key_from_jwt(id_token).key
     except pyjwt.PyJWKClientError as exc:
         raise OidcError(
-            f'no JWKS key at {document.get("jwks_uri")!r} verifies the id_token ({str(exc)!r})'
+            f'no JWKS key at {document.get("jwks_uri")!r} verifies the token ({str(exc)!r})',
+            retryable=isinstance(exc, pyjwt.PyJWKClientConnectionError),
         ) from None
 
 
-def _verify_id_token(document, id_token, nonce):
+def _verify_provider_token(document, token, required_claims):
     try:
-        alg = pyjwt.get_unverified_header(id_token).get('alg')
+        alg = pyjwt.get_unverified_header(token).get('alg')
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(f'the id_token is malformed ({exc})') from exc
     advertised = document.get('id_token_signing_alg_values_supported')
     if advertised is not None and (not isinstance(advertised, list) or alg not in advertised):
         raise OidcError('the id_token signing algorithm is not advertised by the provider')
-    key = _verification_key(document, id_token, alg)
+    key = _verification_key(document, token, alg)
     try:
         claims = pyjwt.decode(
-            id_token,
+            token,
             key,
             algorithms=[alg],
             audience=config.OIDC_CLIENT_ID,
             issuer=document['issuer'],
             leeway=_CLOCK_SKEW_SECONDS,
-            options={'require': ['exp', 'iat', 'iss', 'aud', 'sub']},
+            options={'require': required_claims},
         )
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(f'the id_token failed verification ({exc})') from exc
-    if not isinstance(claims.get('nonce'), str) or not secrets.compare_digest(
-        claims['nonce'].encode('utf-8'), nonce.encode('utf-8')
-    ):
-        raise OidcError('the id_token nonce does not match this sign-in')
     audience = claims.get('aud')
     if isinstance(audience, list) and any(value != config.OIDC_CLIENT_ID for value in audience):
         raise OidcError('the id_token has an untrusted additional audience')
     if 'azp' in claims and claims['azp'] != config.OIDC_CLIENT_ID:
         raise OidcError(f"the id_token was issued to {claims['azp']!r}, not this client")
+    return claims
+
+
+def _verify_id_token(document, id_token, nonce):
+    claims = _verify_provider_token(document, id_token, ['exp', 'iat', 'iss', 'aud', 'sub'])
+    if not isinstance(claims.get('nonce'), str) or not secrets.compare_digest(
+        claims['nonce'].encode('utf-8'), nonce.encode('utf-8')
+    ):
+        raise OidcError('the id_token nonce does not match this sign-in')
     if not isinstance(claims.get('sub'), str) or not claims['sub']:
         raise OidcError('the id_token has no subject')
+    if 'sid' in claims and (not isinstance(claims['sid'], str) or not claims['sid']):
+        raise OidcError('the id_token has an invalid session identifier')
+    return claims
+
+
+def _verify_logout_token(document, token):
+    claims = _verify_provider_token(document, token, ['iss', 'aud', 'iat', 'jti', 'events'])
+    events = claims.get('events')
+    if not isinstance(events, dict) or not isinstance(events.get(_LOGOUT_EVENT), dict) or 'nonce' in claims:
+        raise OidcError('the token is not an OIDC back-channel logout token')
+    for field in ('sub', 'sid', 'jti'):
+        if field in claims and (not isinstance(claims[field], str) or not claims[field]):
+            raise OidcError(f'the logout token has an invalid {field} claim')
+    if not claims.get('sub') and not claims.get('sid'):
+        raise OidcError('the logout token has neither a subject nor a session identifier')
+    # Older events can no longer affect any currently valid local session.
+    if time.time() - int(claims['iat']) > app_auth.OIDC_REVOCATION_SECONDS:
+        raise OidcError('the logout token is too old')
     return claims
 
 
@@ -476,7 +510,7 @@ def _missing_claims(claims):
     missing = []
     if config.OIDC_USERNAME_CLAIM not in claims:
         missing.append(config.OIDC_USERNAME_CLAIM)
-    if (config.OIDC_ADMIN_GROUP or '').strip() and config.OIDC_GROUPS_CLAIM not in claims:
+    if config.OIDC_GROUPS_CLAIM not in claims:
         missing.append(config.OIDC_GROUPS_CLAIM)
     return missing
 
@@ -502,21 +536,17 @@ def _with_userinfo(document, access_token, claims):
     return merged
 
 
-def _wants_admin(claims, username):
-    group = (config.OIDC_ADMIN_GROUP or '').strip()
-    if not group:
-        return False
+def _authorized_role(claims, user_group, admin_group):
     groups = claims.get(config.OIDC_GROUPS_CLAIM)
     if isinstance(groups, str):
         groups = [groups]
     if not isinstance(groups, list):
-        logger.warning(
-            "Single sign-on: the provider sent no %r claim for %r, so the account is a "
-            "normal user. Add the groups scope or claim at the provider to sign admins in.",
-            config.OIDC_GROUPS_CLAIM, username,
-        )
-        return False
-    return group in groups
+        return None
+    if admin_group in groups:
+        return app_auth.USER_ROLE_ADMIN
+    if user_group in groups:
+        return app_auth.USER_ROLE_USER
+    return None
 
 
 def _complete_login(secret):
@@ -540,7 +570,25 @@ def _complete_login(secret):
         raise OidcError('the authorization response names a different issuer')
     tokens = _exchange_code(document, code, flow['redirect_uri'], flow['verifier'])
     claims = _verify_id_token(document, tokens['id_token'], flow['nonce'])
+    user_group = (config.OIDC_USER_GROUP or '').strip()
+    admin_group = (config.OIDC_ADMIN_GROUP or '').strip()
+    if not user_group or not admin_group or user_group == admin_group:
+        raise OidcError('two distinct OIDC access groups must be configured',
+                        'Ask your administrator to configure the User group and Admin group in the Setup Wizard.')
+    marker = app_auth.sso_password_marker(document['issuer'], claims['sub'])
+    oidc_session = {
+        'issuer': document['issuer'], 'client_id': config.OIDC_CLIENT_ID,
+        'marker': marker, 'sid': claims.get('sid', ''), 'iat': int(claims['iat']),
+        'user_group': user_group, 'admin_group': admin_group,
+    }
     claims = _with_userinfo(document, tokens.get('access_token'), claims)
+    role = _authorized_role(claims, user_group, admin_group)
+    if role is None:
+        # A newly verified identity without either allowed group must also
+        # lose its existing sessions. Never provision an unauthorized user.
+        app_auth.record_oidc_logout(document['issuer'], config.OIDC_CLIENT_ID, claims['sub'], '', oidc_session['iat'])
+        raise OidcError(f'the provider did not send either allowed group in {config.OIDC_GROUPS_CLAIM!r}',
+                        'You are not a member of an authorized AudioMuse-AI group. Ask your administrator.')
     username = claims.get(config.OIDC_USERNAME_CLAIM)
     if not isinstance(username, str) or not username.strip():
         raise OidcError(
@@ -548,14 +596,24 @@ def _complete_login(secret):
             _SSO_REFUSAL_MESSAGES[app_auth.SSO_INVALID_USERNAME],
         )
     username = username.strip()
-    marker = app_auth.sso_password_marker(document['issuer'], claims['sub'])
-    account, role, refusal = app_auth.sso_login_user(username, marker, _wants_admin(claims, username))
+    account, role, refusal = app_auth.sso_login_user(
+        username, marker, role == app_auth.USER_ROLE_ADMIN, oidc_session=oidc_session,
+    )
     if refusal:
+        if refusal == app_auth.SSO_LAST_ADMIN:
+            # The last-admin guard keeps the setup barrier closed, but it
+            # must never let a user whose provider removed admin membership
+            # keep using previously issued admin sessions.
+            app_auth.record_oidc_logout(document['issuer'], config.OIDC_CLIENT_ID, claims['sub'], '', oidc_session['iat'])
         raise OidcError(
             f'the account mapping for {username!r} was refused ({refusal})',
             _SSO_REFUSAL_MESSAGES.get(refusal),
         )
-    return account, role
+    row = app_auth.get_session_user(account)
+    if row is None or row.get('sso_marker') != marker:
+        raise OidcError('the SSO account changed while signing in')
+    oidc_session['user_id'] = row['id']
+    return account, role, oidc_session
 
 
 def _login_failure(message, keep_flow=False):
@@ -647,8 +705,9 @@ def oidc_callback():
     summary: Provider redirect target; verifies the login and sets the session cookie.
     description: |
       Exchanges the authorization code, verifies the ID token, then signs the
-      user in, creating the account on the first login. An account is an admin
-      when the provider lists it in the configured admin group. A username that
+      user in only if the provider lists them in either configured group,
+      creating the account on the first login. Admin-group membership grants
+      admin access. A username that
       belongs to a local account or to another provider identity is refused.
     parameters:
       - name: code
@@ -670,7 +729,7 @@ def oidc_callback():
         return redirect(url_for('login_page'))
     secret = app_auth._jwt_secret()
     try:
-        username, role = _complete_login(secret)
+        username, role, oidc_session = _complete_login(secret)
     except OidcError as exc:
         logger.exception('Single sign-on login refused')
         return _login_failure(exc.user_message, exc.keep_flow)
@@ -681,9 +740,67 @@ def oidc_callback():
     response = make_response(
         app_auth.render_login(sso_redirect=url_for('dashboard_bp.dashboard_page'))
     )
-    app_auth._set_session_cookie(response, app_auth._issue_session_token(username, role, secret))
+    app_auth._set_session_cookie(response, app_auth._issue_session_token(
+        username, role, secret, oidc_session=oidc_session,
+    ))
     response.delete_cookie(FLOW_COOKIE, **_flow_cookie_args())
     return response
+
+
+@_private_page
+def oidc_backchannel_logout():
+    """
+    Accept an OpenID Connect provider's back-channel logout notification.
+    ---
+    tags:
+      - Auth
+    summary: Verify a signed logout token and revoke the corresponding SSO sessions.
+    requestBody:
+      required: true
+      content:
+        application/x-www-form-urlencoded:
+          schema:
+            type: object
+            required: [logout_token]
+            properties:
+              logout_token: { type: string }
+    responses:
+      200:
+        description: The provider session is revoked (including repeated notifications).
+      400:
+        description: Invalid logout token.
+      404:
+        description: Single sign-on is disabled.
+      503:
+        description: Provider or session storage temporarily unavailable.
+    """
+    if not sso_enabled():
+        return '', 404
+    tokens = request.form.getlist('logout_token')
+    if len(tokens) != 1 or not tokens[0] or len(tokens[0]) > 65536:
+        return '', 400
+    try:
+        document = discover(config.OIDC_ISSUER_URL)
+        claims = _verify_logout_token(document, tokens[0])
+    except OidcError as exc:
+        if exc.retryable:
+            logger.warning('Single sign-on could not verify provider logout: %s', exc)
+            return '', 503
+        logger.warning('Single sign-on rejected an invalid back-channel logout token')
+        return '', 400
+    except (pyjwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+        logger.warning('Single sign-on rejected an invalid back-channel logout token')
+        return '', 400
+    except requests.RequestException:
+        logger.exception('Single sign-on could not reach the provider to verify logout')
+        return '', 503
+    try:
+        app_auth.record_oidc_logout(document['issuer'], config.OIDC_CLIENT_ID,
+                                    claims.get('sub'), claims.get('sid'), int(claims['iat']))
+    except Exception:
+        logger.exception('Single sign-on could not record provider logout')
+        return '', 503
+    return '', 200
 
 
 def setup_oidc_test_api():
@@ -765,6 +882,12 @@ def init_app(app):
         endpoint='oidc_callback',
         view_func=oidc_callback,
         methods=['GET'],
+    )
+    app.add_url_rule(
+        app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH,
+        endpoint='oidc_backchannel_logout',
+        view_func=oidc_backchannel_logout,
+        methods=['POST'],
     )
     app.add_url_rule(
         SETUP_TEST_PATH,

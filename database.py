@@ -200,6 +200,14 @@ USERS_PASSWORD_CHANGED_AT_DDL = (
     "ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP"
 )
 
+# Shared logout decisions survive worker restarts and apply to every JWT issued
+# for a revoked OIDC session. Expired entries are removed on the next logout.
+OIDC_REVOCATIONS_DDL = (
+    "CREATE TABLE IF NOT EXISTS audiomuse_oidc_revocations ("
+    "scope_key TEXT PRIMARY KEY, revoked_before BIGINT NOT NULL, "
+    "expires_at TIMESTAMPTZ NOT NULL)"
+)
+
 MAP_PROJECTION_CACHE = None
 
 _embedded_server = None
@@ -1990,6 +1998,7 @@ def init_db():
                 "ALTER TABLE audiomuse_users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'"
             )
             cur.execute(USERS_PASSWORD_CHANGED_AT_DDL)
+            cur.execute(OIDC_REVOCATIONS_DDL)
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS dashboard_stats ("
                 "id INTEGER PRIMARY KEY, "

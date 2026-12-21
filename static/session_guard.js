@@ -21,12 +21,15 @@
  *   the page (bfcache, or the HTTP cache, which never asks the server), and on the
  *   first click or key press after a quiet minute, so an expired session is caught
  *   before the user fills a form
+ * - SSO pages also probe periodically while visible so provider-initiated
+ *   logout returns idle users to the login page
  * - A 401 from anywhere else (another origin, a proxy in front, a media server
  *   error with its own code) is passed through untouched
  */
 (function () {
     var UNAUTHORIZED = 1005;
     var CHECK_INTERVAL_MS = 60000;
+    var oidcSession = document.currentScript && document.currentScript.dataset.sso === 'true';
     var loginPath = window.appUrl('/login');
     var leaving = false;
     var lastCheck = Date.now();
@@ -98,4 +101,9 @@
     window.addEventListener('focus', function () { check(false); });
     window.addEventListener('pointerdown', function () { check(false); }, true);
     window.addEventListener('keydown', function () { check(false); }, true);
+    if (oidcSession) {
+        window.setInterval(function () {
+            if (document.visibilityState === 'visible') { check(true); }
+        }, 15000);
+    }
 })();

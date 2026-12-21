@@ -74,7 +74,7 @@ class FakeProvider:
             'userinfo_endpoint': 'https://idp.example.test/application/o/userinfo/',
             'jwks_uri': 'https://idp.example.test/application/o/audiomuse/jwks/',
         }
-        self.claims = {'sub': 'subject-1', 'preferred_username': 'alice', 'groups': ['audiomuse-users']}
+        self.claims = {'sub': 'subject-1', 'preferred_username': 'alice', 'groups': ['audiomuseai-users']}
         self.alg = 'RS256'
         self.raw_id_token = None
         self.userinfo = {'sub': 'subject-1'}
@@ -135,7 +135,8 @@ def provider(monkeypatch):
         'OIDC_SCOPES': 'profile email',
         'OIDC_USERNAME_CLAIM': 'preferred_username',
         'OIDC_GROUPS_CLAIM': 'groups',
-        'OIDC_ADMIN_GROUP': 'audiomuse-admins',
+        'OIDC_USER_GROUP': 'audiomuseai-users',
+        'OIDC_ADMIN_GROUP': 'audiomuseai-admin',
         'OIDC_BUTTON_LABEL': 'Sign in with authentik',
         'OIDC_REDIRECT_URI': '',
         'OIDC_VERIFY_TLS': True,
@@ -150,15 +151,19 @@ def provider(monkeypatch):
 @pytest.fixture
 def logins(monkeypatch):
     calls = []
-    outcome = {'refusal': None, 'stored_name': None}
+    outcome = {'refusal': None, 'stored_name': None, 'revocations': []}
 
-    def fake_sso_login_user(username, marker, want_admin):
+    def fake_sso_login_user(username, marker, want_admin, oidc_session=None):
         calls.append((username, marker, want_admin))
         if outcome['refusal']:
             return None, None, outcome['refusal']
         return (outcome['stored_name'] or username), ('admin' if want_admin else 'user'), None
 
     monkeypatch.setattr(app_auth, 'sso_login_user', fake_sso_login_user)
+    monkeypatch.setattr(app_auth, 'get_session_user', lambda username: {
+        'id': 42, 'username': username, 'sso_marker': calls[-1][1],
+    })
+    monkeypatch.setattr(app_auth, 'record_oidc_logout', lambda *args: outcome['revocations'].append(args))
     return calls, outcome
 
 
@@ -259,21 +264,46 @@ class TestRoundTrip:
 
     def test_admin_group_member_is_mapped_to_admin(self, app, provider, logins):
         calls, _ = logins
-        provider.claims['groups'] = ['audiomuse-users', 'audiomuse-admins']
+        provider.claims['groups'] = ['audiomuseai-admin']
         client = app.test_client()
         _, query = _start(client, provider)
         _callback(client, query)
         assert calls[0][2] is True
         assert _session_payload(client)['role'] == 'admin'
 
-    def test_blank_admin_group_never_asks_for_admin(self, app, provider, logins, monkeypatch):
+    def test_blank_admin_group_refuses_login(self, app, provider, logins, monkeypatch):
         calls, _ = logins
         monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', '')
-        provider.claims['groups'] = ['audiomuse-admins']
+        provider.claims['groups'] = ['audiomuseai-admin']
+        client = app.test_client()
+        _, query = _start(client, provider)
+        response = _callback(client, query)
+        assert 'configure the User group and Admin group' in response.get_data(as_text=True)
+        assert calls == []
+        assert client.get_cookie('audiomuse_jwt') is None
+
+    @pytest.mark.parametrize('groups', [[], ['authentik Admins'], ['unrelated'], ['audiomuseai-users-extra']])
+    def test_only_the_two_configured_groups_can_sign_in(self, app, provider, logins, groups):
+        calls, outcome = logins
+        provider.claims['groups'] = groups
+        client = app.test_client()
+        _, query = _start(client, provider)
+        response = _callback(client, query)
+        assert 'not a member of an authorized AudioMuse-AI group' in response.get_data(as_text=True)
+        assert calls == []
+        assert client.get_cookie('audiomuse_jwt') is None
+        assert outcome['revocations'][0][:4] == (ISSUER, CLIENT_ID, 'subject-1', '')
+
+    @pytest.mark.parametrize('groups,role', [(['music-listeners'], 'user'), (['music-admins'], 'admin'),
+                                             (['music-listeners', 'music-admins'], 'admin')])
+    def test_custom_user_and_admin_group_names_are_enforced(self, app, provider, logins, monkeypatch, groups, role):
+        monkeypatch.setattr(config, 'OIDC_USER_GROUP', 'music-listeners')
+        monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', 'music-admins')
+        provider.claims['groups'] = groups
         client = app.test_client()
         _, query = _start(client, provider)
         _callback(client, query)
-        assert calls[0][2] is False
+        assert _session_payload(client)['role'] == role
 
     def test_issuer_configured_without_trailing_slash_matches(self, app, provider, logins, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', ISSUER.rstrip('/'))
@@ -497,13 +527,21 @@ class TestRefusals:
         assert 'already belongs to another' in body
         assert client.get_cookie('audiomuse_jwt') is None
 
+    def test_last_admin_demotion_refusal_revokes_the_previous_admin_session(self, app, provider, logins):
+        _, outcome = logins
+        outcome['refusal'] = app_auth.SSO_LAST_ADMIN
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query))
+        assert outcome['revocations'][0][:4] == (ISSUER, CLIENT_ID, 'subject-1', '')
+
 
 class TestUserinfo:
     def test_missing_claims_are_read_from_userinfo(self, app, provider, logins):
         calls, _ = logins
         provider.claims.pop('preferred_username')
         provider.claims.pop('groups')
-        provider.userinfo = {'sub': 'subject-1', 'preferred_username': 'bob', 'groups': ['audiomuse-admins']}
+        provider.userinfo = {'sub': 'subject-1', 'preferred_username': 'bob', 'groups': ['audiomuseai-admin']}
         client = app.test_client()
         _, query = _start(client, provider)
         _callback(client, query)
@@ -513,7 +551,7 @@ class TestUserinfo:
     def test_signed_id_token_claims_win_over_userinfo(self, app, provider, logins):
         calls, _ = logins
         provider.claims.pop('preferred_username')
-        provider.userinfo = {'sub': 'subject-1', 'preferred_username': 'bob', 'groups': ['audiomuse-admins']}
+        provider.userinfo = {'sub': 'subject-1', 'preferred_username': 'bob', 'groups': ['audiomuseai-admin']}
         client = app.test_client()
         _, query = _start(client, provider)
         _callback(client, query)
@@ -554,16 +592,76 @@ class TestUserinfo:
         assert client.get_cookie('audiomuse_jwt') is None
         assert not any('Single sign-on login failed' in record.getMessage() for record in caplog.records)
 
-    def test_missing_groups_claim_signs_in_as_user_with_a_warning(self, app, provider, logins, caplog):
+    def test_missing_groups_claim_denies_login(self, app, provider, logins, caplog):
         calls, _ = logins
         provider.claims.pop('groups')
         client = app.test_client()
         _, query = _start(client, provider)
         with caplog.at_level('WARNING', logger='app_oidc'):
-            _callback(client, query)
+            response = _callback(client, query)
         assert provider.userinfo_calls == 1
-        assert calls[0][2] is False
-        assert any("'groups' claim" in record.getMessage() for record in caplog.records)
+        assert calls == []
+        assert 'not a member of an authorized AudioMuse-AI group' in response.get_data(as_text=True)
+        assert client.get_cookie('audiomuse_jwt') is None
+
+
+def _logout_token(**overrides):
+    claims = {
+        'iss': ISSUER, 'aud': CLIENT_ID, 'iat': int(time.time()), 'jti': 'test-logout',
+        'sub': 'subject-1', 'sid': 'provider-session',
+        'events': {app_oidc._LOGOUT_EVENT: {}},
+    }
+    claims.update(overrides)
+    claims = {key: value for key, value in claims.items() if value is not None}
+    return pyjwt.encode(claims, _RSA_KEY, algorithm='RS256', headers={'kid': 'k1', 'typ': 'logout+jwt'})
+
+
+class TestBackchannelLogout:
+    def test_sso_cookie_carries_the_provider_identity_and_session(self, app, provider, logins):
+        provider.claims['sid'] = 'provider-session'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        session = _session_payload(client)['oidc']
+        assert session['sid'] == 'provider-session'
+        assert session['marker'] == app_auth.sso_password_marker(ISSUER, 'subject-1')
+        assert session['user_id'] == 42
+
+    @pytest.mark.parametrize('subject,sid', [('subject-1', 'provider-session'), ('subject-1', None), (None, 'provider-session')])
+    def test_verified_logout_is_recorded_without_a_browser_session(self, app, provider, logins, subject, sid):
+        _, outcome = logins
+        response = app.test_client().post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH,
+                                          data={'logout_token': _logout_token(sub=subject, sid=sid)})
+        assert response.status_code == 200
+        assert outcome['revocations'][0][:4] == (ISSUER, CLIENT_ID, subject, sid)
+
+    @pytest.mark.parametrize('overrides', [
+        {'iss': 'https://other.example.test/'}, {'aud': 'other-client'}, {'jti': None},
+        {'events': {}}, {'events': {app_oidc._LOGOUT_EVENT: []}}, {'nonce': 'forbidden'},
+        {'sub': None, 'sid': None}, {'iat': 1},
+    ])
+    def test_invalid_logout_token_does_not_revoke_anything(self, app, provider, logins, overrides):
+        _, outcome = logins
+        response = app.test_client().post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH,
+                                          data={'logout_token': _logout_token(**overrides)})
+        assert response.status_code == 400
+        assert outcome['revocations'] == []
+
+    def test_an_id_token_cannot_be_used_as_a_logout_token(self, app, provider, logins):
+        _, outcome = logins
+        response = app.test_client().post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH,
+                                          data={'logout_token': provider.id_token()})
+        assert response.status_code == 400
+        assert outcome['revocations'] == []
+
+    def test_logout_storage_error_is_retryable(self, app, provider, logins, monkeypatch):
+        def db_down(*args):
+            raise RuntimeError('database unavailable')
+
+        monkeypatch.setattr(app_auth, 'record_oidc_logout', db_down)
+        response = app.test_client().post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH,
+                                          data={'logout_token': _logout_token()})
+        assert response.status_code == 503
 
 
 class TestClientAuthAndUrls:

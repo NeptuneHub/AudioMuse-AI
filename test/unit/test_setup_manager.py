@@ -881,6 +881,25 @@ class TestPersistMissingConfigValues:
 
         self.mgr.get_connection.assert_not_called()
 
+    def test_disabled_oidc_settings_are_deleted_and_never_reseeded(self):
+        self.cursor.fetchall.return_value = [('OIDC_ENABLED',), ('OIDC_ISSUER_URL',)]
+        self.cursor.fetchone.return_value = ('False',)
+        cfg = _cfg(OIDC_ENABLED=False, OIDC_ISSUER_URL='https://old-idp/', OIDC_CLIENT_SECRET='old-secret',
+                   CLAP_ENABLED=True, _OIDC_PROVIDER_DEFAULTS={'OIDC_ISSUER_URL': '', 'OIDC_CLIENT_SECRET': ''})
+        written = self.mgr.persist_missing_config_values(cfg)
+        assert written == {'CLAP_ENABLED': True}
+        assert self._inserts() == [('CLAP_ENABLED', 'True')]
+        assert any(call.args[0].startswith('DELETE FROM app_config') and call.args[1] == (['OIDC_ISSUER_URL', 'OIDC_CLIENT_SECRET'],)
+                   for call in self.cursor.execute.call_args_list)
+
+    def test_stale_disabled_startup_does_not_delete_newly_enabled_provider_settings(self):
+        self.cursor.fetchall.return_value = [('OIDC_ENABLED',), ('OIDC_ISSUER_URL',), ('OIDC_CLIENT_SECRET',)]
+        self.cursor.fetchone.return_value = ('True',)
+        cfg = _cfg(OIDC_ENABLED=False, OIDC_ISSUER_URL='', OIDC_CLIENT_SECRET='',
+                   _OIDC_PROVIDER_DEFAULTS={'OIDC_ISSUER_URL': '', 'OIDC_CLIENT_SECRET': ''})
+        assert self.mgr.persist_missing_config_values(cfg) == {}
+        assert not any(call.args[0].startswith('DELETE') for call in self.cursor.execute.call_args_list)
+
 
 class TestPlaceholderFieldsRejectAllServers:
     def setup_method(self):

@@ -1042,12 +1042,27 @@ class TestSsoAccountsUnit:
         row['sso'] = sso
         monkeypatch.setattr(app_auth, 'get_session_user', lambda u: row)
         secret = 'unit-secret'
-        token = _token(secret, sub='alice')
+        if sso:
+            monkeypatch.setattr(config, 'OIDC_ENABLED', True)
+            monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp/')
+            monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
+            monkeypatch.setattr(config, 'OIDC_USER_GROUP', 'audiomuse-users')
+            monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', 'audiomuse-admins')
+            row.update(id=1, sso_marker='oidc:marker')
+            monkeypatch.setattr(app_auth, '_get_db', lambda: MagicMock())
+            monkeypatch.setattr(app_auth, '_oidc_session_revoked', lambda *args: False)
+            token = _token(secret, sub='alice', oidc={
+                'issuer': 'https://idp/', 'client_id': 'client', 'marker': 'oidc:marker',
+                'sid': 'session', 'iat': 1, 'user_id': 1,
+                'user_group': 'audiomuse-users', 'admin_group': 'audiomuse-admins',
+            })
+        else:
+            token = _token(secret, sub='alice')
         with app.test_request_context('/api/foo', headers={'Cookie': f'audiomuse_jwt={token}'}):
             assert app_auth.check_auth_needed(secret) is None
             assert g.auth_sso is sso
 
-    @pytest.mark.parametrize('path', ['/auth/oidc/start', '/auth/oidc/callback'])
+    @pytest.mark.parametrize('path', ['/auth/oidc/start', '/auth/oidc/callback', '/auth/oidc/backchannel-logout'])
     def test_barrier_leaves_the_sso_routes_open(self, app, monkeypatch, path):
         monkeypatch.setattr(app_auth, 'setup_status', lambda: (False, None))
         monkeypatch.setattr(

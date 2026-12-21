@@ -1869,32 +1869,49 @@ JWT_SECRET = os.environ.get("JWT_SECRET", "")
 AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "True").lower() == "true"
 
 # --- Single sign-on (OIDC) ---
+# Keep the provider defaults together so disabling SSO can forget every saved
+# provider value and the wizard can start from a clean configuration again.
+_OIDC_PROVIDER_DEFAULTS = {
+    'OIDC_ISSUER_URL': '',
+    'OIDC_CLIENT_ID': '',
+    'OIDC_CLIENT_SECRET': '',
+    'OIDC_SCOPES': 'openid profile email',
+    'OIDC_USERNAME_CLAIM': 'preferred_username',
+    'OIDC_GROUPS_CLAIM': 'groups',
+    'OIDC_USER_GROUP': 'audiomuseai-users',
+    'OIDC_ADMIN_GROUP': 'audiomuseai-admin',
+    'OIDC_BUTTON_LABEL': 'Sign in with SSO',
+    'OIDC_REDIRECT_URI': '',
+    'OIDC_CA_CERT': '',
+    'OIDC_VERIFY_TLS': True,
+}
 # Optional login through an external OpenID Connect provider (authentik, Authelia,
 # Keycloak...). Only used when AUTH_ENABLED is True; local password login stays.
 OIDC_ENABLED = os.environ.get("OIDC_ENABLED", "False").lower() == "true"
 # Issuer URL of the provider, e.g. https://auth.example.com/application/o/audiomuse/
-OIDC_ISSUER_URL = os.environ.get("OIDC_ISSUER_URL", "")
+OIDC_ISSUER_URL = os.environ.get("OIDC_ISSUER_URL", _OIDC_PROVIDER_DEFAULTS['OIDC_ISSUER_URL'])
 # Client ID registered at the provider for AudioMuse-AI.
-OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", "")
+OIDC_CLIENT_ID = os.environ.get("OIDC_CLIENT_ID", _OIDC_PROVIDER_DEFAULTS['OIDC_CLIENT_ID'])
 # Client secret; blank for a public client.
-OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", "")
+OIDC_CLIENT_SECRET = os.environ.get("OIDC_CLIENT_SECRET", _OIDC_PROVIDER_DEFAULTS['OIDC_CLIENT_SECRET'])
 # Space-separated scopes requested at login.
-OIDC_SCOPES = os.environ.get("OIDC_SCOPES", "openid profile email")
+OIDC_SCOPES = os.environ.get("OIDC_SCOPES", _OIDC_PROVIDER_DEFAULTS['OIDC_SCOPES'])
 # Claim that becomes the AudioMuse-AI username.
-OIDC_USERNAME_CLAIM = os.environ.get("OIDC_USERNAME_CLAIM", "preferred_username")
+OIDC_USERNAME_CLAIM = os.environ.get("OIDC_USERNAME_CLAIM", _OIDC_PROVIDER_DEFAULTS['OIDC_USERNAME_CLAIM'])
 # Claim that lists the user's groups.
-OIDC_GROUPS_CLAIM = os.environ.get("OIDC_GROUPS_CLAIM", "groups")
-# Members of this group sign in as admin; blank means SSO users are never admin.
-OIDC_ADMIN_GROUP = os.environ.get("OIDC_ADMIN_GROUP", "")
+OIDC_GROUPS_CLAIM = os.environ.get("OIDC_GROUPS_CLAIM", _OIDC_PROVIDER_DEFAULTS['OIDC_GROUPS_CLAIM'])
+# Only members of either configured group may sign in through OIDC.
+OIDC_USER_GROUP = os.environ.get("OIDC_USER_GROUP", _OIDC_PROVIDER_DEFAULTS['OIDC_USER_GROUP'])
+OIDC_ADMIN_GROUP = os.environ.get("OIDC_ADMIN_GROUP", _OIDC_PROVIDER_DEFAULTS['OIDC_ADMIN_GROUP'])
 # Text of the SSO button on the login page.
-OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", "Sign in with SSO")
+OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", _OIDC_PROVIDER_DEFAULTS['OIDC_BUTTON_LABEL'])
 # Callback URL registered at the provider; blank means built from the request.
-OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", "")
+OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", _OIDC_PROVIDER_DEFAULTS['OIDC_REDIRECT_URI'])
 # PEM certificate of an https provider with a self-signed or private-CA certificate;
 # when set, only this certificate is trusted for the provider, whatever its host name.
-OIDC_CA_CERT = os.environ.get("OIDC_CA_CERT", "")
+OIDC_CA_CERT = os.environ.get("OIDC_CA_CERT", _OIDC_PROVIDER_DEFAULTS['OIDC_CA_CERT'])
 # Check the provider's HTTPS certificate. False accepts any certificate: last resort only.
-OIDC_VERIFY_TLS = os.environ.get("OIDC_VERIFY_TLS", "True").lower() == "true"
+OIDC_VERIFY_TLS = os.environ.get("OIDC_VERIFY_TLS", str(_OIDC_PROVIDER_DEFAULTS['OIDC_VERIFY_TLS'])).lower() == "true"
 
 # True once the database overrides and the default music server were projected
 # onto these globals. False means this process is running on env values only.
@@ -1992,6 +2009,11 @@ def _apply_db_overrides():
         # env-only values and a later refresh_config() can still heal it.
         import logging
         logging.getLogger(__name__).warning("Could not load config overrides from DB", exc_info=True)
+    finally:
+        # A disabled provider must remain cleared even if old environment
+        # settings or legacy database overrides are present.
+        if not OIDC_ENABLED:
+            globals().update(_OIDC_PROVIDER_DEFAULTS)
 
 
 _apply_db_overrides()

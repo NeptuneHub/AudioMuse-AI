@@ -71,6 +71,9 @@ def saved(monkeypatch):
     monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', '')
     monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', True)
     monkeypatch.setattr(config, 'OIDC_CA_CERT', '')
+    monkeypatch.setattr(config, 'OIDC_USER_GROUP', 'audiomuseai-users')
+    monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', 'audiomuseai-admin')
+    monkeypatch.setattr(config, 'OIDC_GROUPS_CLAIM', 'groups')
     monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
     monkeypatch.setattr(config, 'MEDIASERVER_OBSOLETE_FIELDS_BY_TYPE', {'jellyfin': []})
     monkeypatch.setattr(config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
@@ -82,6 +85,7 @@ def saved(monkeypatch):
     save = MagicMock()
     monkeypatch.setattr(app_setup.setup_manager, 'save_config_values', save)
     monkeypatch.setattr(app_auth, 'count_admin_users', lambda: 1)
+    monkeypatch.setattr(app_auth, 'count_local_admin_users', lambda: 1)
     monkeypatch.setattr(registry, 'save_default_server_settings', MagicMock())
     monkeypatch.setattr(app_setup.restart_manager, 'publish_restart_request', MagicMock(return_value=True))
     monkeypatch.setattr(app_setup.restart_manager, 'schedule_flask_restart', MagicMock(return_value=True))
@@ -109,6 +113,12 @@ class TestCatalog:
             assert re.search(r'id="%s" name="%s"' % (name, name), page), name + ' has no wizard input'
             assert '| `%s`' % name in parameters, name + ' has no PARAMETERS.md row'
 
+    def test_default_access_group_names_are_prefilled(self):
+        page = _read('templates', 'setup.html')
+        for name, default in [('OIDC_USER_GROUP', 'audiomuseai-users'), ('OIDC_ADMIN_GROUP', 'audiomuseai-admin')]:
+            assert config._OIDC_PROVIDER_DEFAULTS[name] == default
+            assert re.search(r'id="%s"[^>]+placeholder="%s"' % (name, default), page)
+
 
 class TestSave:
     @pytest.mark.parametrize('values,fragment', [
@@ -122,6 +132,12 @@ class TestSave:
           'OIDC_REDIRECT_URI': 'ftp://x/cb'}, 'redirect URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_CA_CERT': 'not a certificate'}, 'OIDC_CA_CERT'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_USER_GROUP': ''}, 'OIDC_USER_GROUP'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_ADMIN_GROUP': ''}, 'OIDC_ADMIN_GROUP'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
+          'OIDC_USER_GROUP': 'music', 'OIDC_ADMIN_GROUP': 'music'}, 'different names'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_VERIFY_TLS': 'false',
           'OIDC_CA_CERT': '-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n'}, 'private key'),
@@ -137,22 +153,58 @@ class TestSave:
         post, save = saved
         status, _ = post({'AUTH_ENABLED': 'false', 'OIDC_ENABLED': 'true'})
         assert status == 200
-        save.assert_called_once()
+        assert save.call_args[0][0]['OIDC_ENABLED'] is False
+        assert save.call_args.kwargs['clear_oidc_config'] is True
 
-    def test_a_complete_sso_setup_saves_and_keeps_a_blank_secret(self, saved):
+    def test_a_complete_sso_setup_saves_and_keeps_a_blank_secret(self, saved, monkeypatch):
         post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/application/o/audiomuse/')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
         status, body = post({
             'OIDC_ENABLED': 'true',
             'OIDC_ISSUER_URL': 'https://idp.example.test/application/o/audiomuse/',
             'OIDC_CLIENT_ID': 'client',
             'OIDC_CLIENT_SECRET': '',
-            'OIDC_ADMIN_GROUP': 'audiomuse-admins',
+            'OIDC_USER_GROUP': 'music-listeners',
+            'OIDC_ADMIN_GROUP': 'music-admins',
         })
         assert status == 200, body
         stored = save.call_args[0][0]
         assert stored['OIDC_ENABLED'] is True
-        assert stored['OIDC_ADMIN_GROUP'] == 'audiomuse-admins'
+        assert stored['OIDC_USER_GROUP'] == 'music-listeners'
+        assert stored['OIDC_ADMIN_GROUP'] == 'music-admins'
         assert 'OIDC_CLIENT_SECRET' not in stored, 'a blank secret must keep the stored one'
+
+    def test_disabling_sso_discards_provider_settings_even_if_submitted(self, saved, monkeypatch):
+        post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
+        status, _ = post({'OIDC_ENABLED': 'false', 'OIDC_CLIENT_SECRET': '********',
+                          'OIDC_ISSUER_URL': 'https://old-idp.example.test/'})
+        assert status == 200
+        assert save.call_args[0][0] == {'OIDC_ENABLED': False}
+        assert save.call_args.kwargs == {'clear_oidc_config': True}
+
+    def test_disabling_sso_requires_a_local_admin_when_authentication_remains_enabled(self, saved, monkeypatch):
+        post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
+        monkeypatch.setattr(app_auth, 'count_local_admin_users', lambda: 0)
+        status, body = post({'OIDC_ENABLED': 'false'})
+        assert status == 400
+        assert 'local administrator' in body['error']
+        save.assert_not_called()
+
+    def test_reenabling_sso_writes_clean_defaults_and_does_not_inherit_the_old_secret(self, saved):
+        post, save = saved
+        status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://new-idp.example.test/',
+                          'OIDC_CLIENT_ID': 'new-client'})
+        assert status == 200
+        stored = save.call_args[0][0]
+        assert stored['OIDC_CLIENT_SECRET'] == ''
+        assert stored['OIDC_CA_CERT'] == ''
+        assert stored['OIDC_USER_GROUP'] == 'audiomuseai-users'
+        assert stored['OIDC_ADMIN_GROUP'] == 'audiomuseai-admin'
+        assert set(config._OIDC_PROVIDER_DEFAULTS).issubset(stored)
 
     def test_a_provider_certificate_and_the_check_switch_are_saved(self, saved):
         post, save = saved
@@ -185,6 +237,7 @@ class TestSave:
     ])
     def test_another_provider_or_client_never_inherits_the_stored_secret(self, saved, monkeypatch, field, new_value):
         post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/application/o/audiomuse/')
         monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
         values = {
@@ -206,6 +259,7 @@ class TestSave:
 
     def test_explicitly_clearing_a_saved_secret_supports_public_clients(self, saved, monkeypatch):
         post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/')
         monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
         status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_CLIENT_SECRET': ''}, clear_oidc_client_secret=True)
@@ -222,6 +276,7 @@ class TestSave:
 
     def test_pasted_discovery_url_for_the_same_issuer_keeps_the_secret(self, saved, monkeypatch):
         post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/application/o/audiomuse/')
         monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
         status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL':
@@ -249,6 +304,7 @@ class TestCallbackUrlAndProviderTest:
         ):
             body = app_setup.setup_api().get_json()
         assert body['oidc_callback_url'] == 'https://music.example.test/am/auth/oidc/callback'
+        assert body['oidc_backchannel_logout_url'] == 'https://music.example.test/am/auth/oidc/backchannel-logout'
 
     def test_get_never_carries_a_secret_value(self, monkeypatch):
         monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
