@@ -561,12 +561,14 @@ class TestSetupBarrierAllowsSetupApiSubtree:
         with app.test_request_context('/dashboard'):
             page = app_auth.auth_setup_barrier()
 
-        assert status == 503 and body['error_code'] == 4001, (
+        assert status == 503, (
             'a database outage used to answer every API call with 403 "Setup required" and '
             'send every page to the setup wizard, as if the install had been wiped'
         )
+        assert body['error_code'] == 4001
         assert 'server closed' not in str(body)
-        assert page.status_code == 503 and page.mimetype == 'text/plain'
+        assert page.status_code == 503
+        assert page.mimetype == 'text/plain'
 
     @pytest.mark.parametrize('path', ['/chat/api/chatPlaylist', '/external/get_score'])
     def test_a_lost_database_answers_json_on_every_json_api_prefix(self, app, monkeypatch, path):
@@ -577,10 +579,11 @@ class TestSetupBarrierAllowsSetupApiSubtree:
             response, status = app_auth.auth_setup_barrier()
             body = response.get_json()
 
-        assert status == 503 and body['error_code'] == 4001, (
+        assert status == 503, (
             'the chat page and external integrations call response.json(); a text/plain '
             '503 hid the structured outage from them'
         )
+        assert body['error_code'] == 4001
 
     def test_the_outage_comes_back_from_the_same_call_that_saw_it(self, monkeypatch):
         operational_error = type('OperationalError', (Exception,), {'__module__': 'psycopg2'})
@@ -1010,8 +1013,11 @@ class TestSsoAccountsUnit:
             lambda u, p: pytest.fail('an SSO account has no password to verify'),
         )
         with app.test_request_context('/api/users'):
-            g.auth_user, g.auth_method, g.auth_sso = 'alice', 'session', True
-            err = app_auth._confirm_password_error({'current_password': 'x'})
+            with monkeypatch.context() as patch:
+                patch.setattr(g, 'auth_user', 'alice', raising=False)
+                patch.setattr(g, 'auth_method', 'session', raising=False)
+                patch.setattr(g, 'auth_sso', True, raising=False)
+                err = app_auth._confirm_password_error({'current_password': 'x'})
         assert err == app_auth.SSO_NO_PASSWORD_MESSAGE
 
     def test_password_change_is_refused_for_an_sso_account(self, app, monkeypatch):
@@ -1028,8 +1034,11 @@ class TestSsoAccountsUnit:
             '/api/users/5/password', method='PUT',
             json={'password': 'new', 'current_password': 'right-pw'},
         ):
-            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
-            result = app_auth.update_user_password_endpoint(5)
+            with monkeypatch.context() as patch:
+                patch.setattr(g, 'auth_role', 'admin', raising=False)
+                patch.setattr(g, 'auth_user', 'root', raising=False)
+                patch.setattr(g, 'auth_method', 'session', raising=False)
+                result = app_auth.update_user_password_endpoint(5)
         assert _status(result) == 400
         assert 'SSO' in result[0].get_json()['error']
 
@@ -1055,6 +1064,7 @@ class TestSsoAccountsUnit:
                 'issuer': 'https://idp/', 'client_id': 'client', 'marker': 'oidc:marker',
                 'sid': 'session', 'iat': 1, 'user_id': 1,
                 'user_group': 'audiomuse-users', 'admin_group': 'audiomuse-admins',
+                'config_fingerprint': app_auth.oidc_config_fingerprint(secret),
             })
         else:
             token = _token(secret, sub='alice')
@@ -1090,6 +1100,84 @@ class TestSsoAccountsUnit:
         sql, params = cur.execute.call_args[0]
         assert 'password_hash LIKE %s AS sso' in sql
         assert params == ('oidc:%',)
+
+
+class TestBrowserOriginChecks:
+    def _app(self):
+        app = Flask(__name__)
+        app.add_url_rule('/login', 'login_page', lambda: 'login')
+        app.add_url_rule('/auth', 'auth_endpoint', app_auth.auth_endpoint, methods=['POST'])
+        app.add_url_rule('/logout', 'logout_endpoint', app_auth.logout_endpoint, methods=['POST'])
+        dash = Blueprint('dashboard_bp', __name__)
+        dash.add_url_rule('/dashboard', 'dashboard_page', lambda: 'dash')
+        app.register_blueprint(dash)
+        return app
+
+    @pytest.mark.parametrize('path', ['/auth', '/logout'])
+    @pytest.mark.parametrize('headers', [
+        {'Origin': 'http://evil.example.test'},
+        {'Origin': 'null'},
+        {'Referer': 'https://evil.example.test/page'},
+    ])
+    def test_cross_site_browser_posts_are_refused(self, path, headers):
+        client = self._app().test_client()
+        response = client.post(path, data={'user': 'alice', 'password': 'pw'}, headers=headers)
+        assert response.status_code == 403
+
+    @pytest.mark.parametrize('request_url,headers', [
+        ('http://192.168.3.201:8000', {'Origin': 'http://192.168.3.201:8000'}),
+        ('https://192.168.3.201:8000', {
+            'Origin': 'https://192.168.3.201:8000',
+            'Referer': 'https://192.168.3.201:8000/login',
+        }),
+        ('http://192.168.3.201:8000', {}),
+    ])
+    def test_same_origin_ip_http_https_and_direct_posts_are_allowed(self, request_url, headers):
+        client = self._app().test_client()
+        response = client.post('/logout', base_url=request_url, headers=headers)
+        assert response.status_code == 302
+
+    def test_same_origin_login_on_an_ip_is_allowed(self, monkeypatch):
+        import config
+
+        monkeypatch.setattr(config, 'AUTH_ENABLED', True)
+        monkeypatch.setattr(app_auth, 'count_admin_users', lambda: 1)
+        monkeypatch.setattr(app_auth, 'verify_additional_user', lambda user, pw: 'admin')
+        monkeypatch.setattr(app_auth, '_jwt_secret_getter', lambda: 'secret')
+        client = self._app().test_client()
+        response = client.post(
+            '/auth', data={'user': 'admin', 'password': 'pw'},
+            base_url='http://192.168.3.201:8000',
+            headers={'Origin': 'http://192.168.3.201:8000'},
+        )
+        assert response.status_code == 302
+        assert response.headers['Location'].endswith('/dashboard')
+
+    def test_https_reverse_proxy_origin_is_allowed(self):
+        client = self._app().test_client()
+        assert client.post('/logout', base_url='http://music.test', headers={
+            'Origin': 'https://music.test', 'X-Forwarded-Proto': 'https',
+        }).status_code == 302
+
+    def test_https_reverse_proxy_forwarded_host_is_allowed(self):
+        client = self._app().test_client()
+        assert client.post('/logout', base_url='http://127.0.0.1:8000', headers={
+            'Origin': 'https://music.test', 'X-Forwarded-Proto': 'https',
+            'X-Forwarded-Host': 'music.test',
+        }).status_code == 302
+
+    def test_reverse_proxy_forwarded_host_does_not_allow_another_origin(self):
+        client = self._app().test_client()
+        assert client.post('/logout', base_url='http://127.0.0.1:8000', headers={
+            'Origin': 'https://evil.example.test', 'X-Forwarded-Proto': 'https',
+            'X-Forwarded-Host': 'music.test',
+        }).status_code == 403
+
+    def test_same_host_different_scheme_is_cross_origin(self):
+        client = self._app().test_client()
+        assert client.post('/logout', base_url='https://music.test', headers={
+            'Origin': 'http://music.test',
+        }).status_code == 403
 
 
 class TestLogAndUrlHygiene:
@@ -1128,7 +1216,9 @@ class TestLogAndUrlHygiene:
                 assert '\n' in app_auth.request.path
                 app_auth.auth_setup_barrier()
         messages = [record.getMessage() for record in caplog.records if 'setup is still required' in record.getMessage()]
-        assert messages and all('\n' not in m and '\r' not in m for m in messages)
+        assert messages
+        assert all('\n' not in m for m in messages)
+        assert all('\r' not in m for m in messages)
 
     def test_a_forged_path_cannot_add_a_log_line_for_a_normal_user(self, app, monkeypatch, caplog):
         import config
@@ -1137,7 +1227,10 @@ class TestLogAndUrlHygiene:
         with caplog.at_level('WARNING'):
             with app.test_request_context('/api/setup/x%0A[INFO]-forged'):
                 assert '\n' in app_auth.request.path
-                g.auth_role, g.auth_user = 'user', 'bob'
-                app_auth.check_admin_needed()
+                with monkeypatch.context() as patch:
+                    patch.setattr(g, 'auth_role', 'user', raising=False)
+                    patch.setattr(g, 'auth_user', 'bob', raising=False)
+                    app_auth.check_admin_needed()
         messages = [record.getMessage() for record in caplog.records if 'denied access' in record.getMessage()]
-        assert messages and all('\n' not in m for m in messages)
+        assert messages
+        assert all('\n' not in m for m in messages)

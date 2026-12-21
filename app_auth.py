@@ -27,7 +27,7 @@ Main Features:
 * Sessions validated against the users table on every request: deleting a
   user or changing a password revokes that user's live JWT sessions, and the
   row's role is authoritative over token claims. SSO sessions additionally
-  check the shared back-channel logout revocation table.
+  check revocation rows stored in app_config.
 * User creation, password changes, and user deletion require the acting
   session user to confirm with their own password (bearer-token callers
   exempt).
@@ -42,6 +42,7 @@ Main Features:
 
 import datetime
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -50,6 +51,8 @@ import ssl
 import unicodedata
 from urllib.parse import urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from flask import (
     current_app,
     g,
@@ -121,6 +124,7 @@ SSO_RETRY = 'retry'
 SSO_ERROR = 'error'
 SSO_INVALID_USERNAME = 'invalid_username'
 SSO_SESSION_REVOKED = 'session_revoked'
+SSO_STALE_LOGIN = 'stale_login'
 SESSION_SECONDS = 8 * 3600
 OIDC_REVOCATION_SECONDS = SESSION_SECONDS + 15 * 60
 
@@ -162,6 +166,7 @@ def _new_username_has_case_twin(cur, username):
 OIDC_START_PATH = '/auth/oidc/start'
 OIDC_CALLBACK_PATH = '/auth/oidc/callback'
 OIDC_BACKCHANNEL_LOGOUT_PATH = '/auth/oidc/backchannel-logout'
+OIDC_FLOW_COOKIE = 'audiomuse_oidc_flow'
 PROVIDER_CERTIFICATE_HINT = (
     'The provider certificate (OIDC_CA_CERT) must be one or more PEM certificates, '
     'each starting with -----BEGIN CERTIFICATE-----.'
@@ -212,6 +217,8 @@ def oidc_url_problem(url, what, *, issuer=False):
     if problem:
         return problem
     parts = urlsplit(url)
+    if '\\' in url or '|' in url or parts.port == 0:
+        return f'The {what} contains an invalid URL character or port.'
     if parts.username is not None or parts.password is not None or '#' in url:
         return f'The {what} must not contain credentials or a fragment.'
     if issuer and '?' in url:
@@ -220,9 +227,15 @@ def oidc_url_problem(url, what, *, issuer=False):
 
 
 def pinned_certificate_context(certificate):
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    certs = x509.load_pem_x509_certificates(certificate.strip().encode('ascii'))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # NOSONAR(S5527) - CA and bundle pins keep hostname checking; a single pinned certificate is matched by its exact fingerprint
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.check_hostname = False  # NOSONAR(S5527) - the pasted provider certificate is the pinned trust anchor, whatever the host name
+    # A single pasted certificate may be an exact server certificate, even
+    # when it has CA extensions. The HTTPS connection checks the certificate
+    # fingerprint or the endpoint hostname after the verified handshake.
+    if len(certs) == 1:
+        context.check_hostname = False  # NOSONAR(S5527) - a single pin matches the exact certificate fingerprint; any other leaf must match the hostname
+        context.oidc_pin = certs[0].fingerprint(hashes.SHA256())
     context.verify_flags |= getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0)
     context.load_verify_locations(cadata=certificate)
     if not context.cert_store_stats().get('x509'):
@@ -246,6 +259,23 @@ def provider_certificate_problem(certificate):
 def sso_password_marker(issuer, subject):
     digest = hashlib.sha256(f'{issuer}|{subject}'.encode('utf-8')).hexdigest()
     return SSO_PASSWORD_PREFIX + digest
+
+
+def oidc_config_values():
+    import config as cfg
+
+    return {
+        key: getattr(cfg, key) for key in cfg._OIDC_PROVIDER_DEFAULTS
+        if key != 'OIDC_BUTTON_LABEL'
+    }
+
+
+def oidc_config_fingerprint(secret, values=None):
+    """Bind SSO cookies to the provider and its authorization policy."""
+    values = dict(values) if values is not None else oidc_config_values()
+    values['OIDC_ISSUER_URL'] = oidc_issuer_from_input(values['OIDC_ISSUER_URL']).rstrip('/')
+    data = json.dumps(values, sort_keys=True, ensure_ascii=True).encode('ascii')
+    return hmac.new(secret.encode('utf-8'), b'oidc-config\0' + data, hashlib.sha256).hexdigest()
 
 
 def _is_sso_hash(stored):
@@ -426,14 +456,14 @@ def create_additional_user(username, password, role=USER_ROLE_USER):
     return True, None
 
 
-def _locked_admin_count(cur):
+def _locked_admins(cur):
     # To avoid deadlocks when two admin changes race (delete, SSO demotion),
     # acquire the admin-group lock first in a stable order.
     cur.execute(
-        "SELECT id FROM audiomuse_users WHERE role = %s ORDER BY id FOR UPDATE",
-        (USER_ROLE_ADMIN,),
+        "SELECT id, password_hash LIKE %s FROM audiomuse_users WHERE role = %s ORDER BY id FOR UPDATE",
+        (_SSO_HASH_PATTERN, USER_ROLE_ADMIN),
     )
-    return len(cur.fetchall())
+    return cur.fetchall()
 
 
 def _oidc_revocation_key(issuer, client_id, marker, sid):
@@ -453,37 +483,49 @@ def _oidc_revocation_keys(session):
     return subject_key, session_keys
 
 
+def _oidc_revocation_db_key(scope_key):
+    import config as _cfg
+
+    return _cfg.OIDC_REVOCATION_KEY_PREFIX + scope_key
+
+
 def _oidc_session_revoked(cur, session, lock=False):
     subject_key, session_keys = _oidc_revocation_keys(session)
     if lock:
-        # Serialize provisioning with a concurrent logout for this subject or
-        # session. The caller commits or rolls back the transaction.
         for key in sorted([subject_key] + session_keys):
             cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
+    subject_db_key = _oidc_revocation_db_key(subject_key)
+    session_db_keys = [_oidc_revocation_db_key(key) for key in session_keys]
     cur.execute(
-        'SELECT 1 FROM audiomuse_oidc_revocations WHERE expires_at > CURRENT_TIMESTAMP '
-        'AND ((scope_key = %s AND revoked_before >= %s) OR scope_key = ANY(%s)) LIMIT 1',
-        (subject_key, session['iat'], session_keys),
+        'SELECT 1 FROM app_config '
+        "WHERE updated_at + (%s * INTERVAL '1 second') > CURRENT_TIMESTAMP "
+        'AND ((key = %s AND value::bigint >= %s) OR key = ANY(%s)) LIMIT 1',
+        (OIDC_REVOCATION_SECONDS, subject_db_key, session['iat'], session_db_keys),
     )
     return cur.fetchone() is not None
 
 
 def record_oidc_logout(issuer, client_id, subject, sid, issued_at):
-    """Record a verified provider logout, scoped to a session or subject."""
+    import config as _cfg
+
     marker = sso_password_marker(issuer, subject) if subject else ''
-    key = _oidc_revocation_key(issuer, client_id, marker, sid or '')
+    scope_key = _oidc_revocation_key(issuer, client_id, marker, sid or '')
+    key = _oidc_revocation_db_key(scope_key)
     db = _get_db()
     try:
         with db.cursor() as cur:
-            cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
-            cur.execute('DELETE FROM audiomuse_oidc_revocations WHERE expires_at <= CURRENT_TIMESTAMP')
+            cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (scope_key,))
             cur.execute(
-                'INSERT INTO audiomuse_oidc_revocations (scope_key, revoked_before, expires_at) '
-                "VALUES (%s, %s, CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')) "
-                'ON CONFLICT (scope_key) DO UPDATE SET '
-                'revoked_before = GREATEST(audiomuse_oidc_revocations.revoked_before, EXCLUDED.revoked_before), '
-                'expires_at = GREATEST(audiomuse_oidc_revocations.expires_at, EXCLUDED.expires_at)',
-                (key, issued_at, OIDC_REVOCATION_SECONDS),
+                "DELETE FROM app_config WHERE key LIKE %s "
+                "AND updated_at + (%s * INTERVAL '1 second') <= CURRENT_TIMESTAMP",
+                (_cfg.OIDC_REVOCATION_KEY_PREFIX + '%', OIDC_REVOCATION_SECONDS),
+            )
+            cur.execute(
+                "INSERT INTO app_config (key, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP) "
+                "ON CONFLICT (key) DO UPDATE SET "
+                "value = GREATEST(app_config.value::bigint, EXCLUDED.value::bigint)::text, "
+                "updated_at = GREATEST(app_config.updated_at, EXCLUDED.updated_at)",
+                (key, str(int(issued_at))),
             )
         db.commit()
     except Exception:
@@ -496,6 +538,7 @@ def sso_login_user(username, marker, want_admin, oidc_session=None):
         return None, None, SSO_INVALID_USERNAME
     username = username.strip()
     role = USER_ROLE_ADMIN if want_admin else USER_ROLE_USER
+    verified_at = oidc_session['iat'] if oidc_session is not None else None
     db = _get_db()
     try:
         with db.cursor() as cur:
@@ -504,7 +547,7 @@ def sso_login_user(username, marker, want_admin, oidc_session=None):
                 return None, None, SSO_SESSION_REVOKED
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (marker,))
             cur.execute(
-                "SELECT username, role FROM audiomuse_users WHERE password_hash = %s ORDER BY id LIMIT 1",
+                "SELECT username, role, oidc_role_iat, id FROM audiomuse_users WHERE password_hash = %s ORDER BY id LIMIT 1",
                 (marker,),
             )
             row = cur.fetchone()
@@ -513,29 +556,40 @@ def sso_login_user(username, marker, want_admin, oidc_session=None):
                     db.rollback()
                     return None, None, SSO_USERNAME_TAKEN
                 cur.execute(
-                    f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "  # nosec B608 - literal SQL; values are bound params
-                    f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s) "
+                    f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at, oidc_role_iat) "  # nosec B608 - literal SQL; values are bound params
+                    f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s, %s) "
                     f"ON CONFLICT (username) DO NOTHING RETURNING id",
-                    (username, marker, role, _password_stamp()),
+                    (username, marker, role, _password_stamp(), verified_at),
                 )
-                if cur.fetchone() is None:
+                inserted = cur.fetchone()
+                if inserted is None:
                     db.rollback()
                     return None, None, SSO_USERNAME_TAKEN
+                user_id = inserted[0]
             else:
                 username = row[0]
                 current_role = _normalize_role(row[1]) or USER_ROLE_USER
+                last_verified, user_id = row[2:]
+                if (verified_at is not None and last_verified is not None and current_role != role
+                        and (verified_at < last_verified or (verified_at == last_verified and want_admin))):
+                    db.rollback()
+                    return None, None, SSO_STALE_LOGIN
                 if current_role != role:
-                    if current_role == USER_ROLE_ADMIN and _locked_admin_count(cur) <= 1:
+                    if current_role == USER_ROLE_ADMIN and len(_locked_admins(cur)) <= 1:
                         db.rollback()
                         return None, None, SSO_LAST_ADMIN
+                if current_role != role or verified_at is not None:
                     cur.execute(
-                        "UPDATE audiomuse_users SET role = %s WHERE username = %s AND password_hash = %s",
-                        (role, username, marker),
+                        "UPDATE audiomuse_users SET role = %s, oidc_role_iat = GREATEST(oidc_role_iat, %s) "
+                        "WHERE id = %s AND password_hash = %s",
+                        (role, verified_at, user_id, marker),
                     )
                     if cur.rowcount != 1:
                         db.rollback()
                         return None, None, SSO_RETRY
         db.commit()
+        if oidc_session is not None:
+            oidc_session['user_id'] = user_id
         return username, role, None
     except Exception:
         try:
@@ -568,19 +622,23 @@ def delete_additional_user_safe(user_id):
     db = _get_db()
     try:
         with db.cursor() as cur:
+            admins = _locked_admins(cur)
             cur.execute(
-                "SELECT role FROM audiomuse_users WHERE id = %s",
-                (user_id,),
+                "SELECT role, password_hash LIKE %s FROM audiomuse_users WHERE id = %s FOR UPDATE",
+                (_SSO_HASH_PATTERN, user_id),
             )
             row = cur.fetchone()
             if row is None:
                 db.rollback()
                 return "not_found", None
-            target_role = row[0]
+            target_role, target_sso = row
             if target_role == USER_ROLE_ADMIN:
-                if _locked_admin_count(cur) <= 1:
+                if len(admins) <= 1:
                     db.rollback()
                     return "last_admin", None
+                if not target_sso and sum(not sso for _, sso in admins) <= 1:
+                    db.rollback()
+                    return "last_admin", "At least one local administrator account must remain."
             cur.execute("DELETE FROM audiomuse_users WHERE id = %s", (user_id,))
             deleted = cur.rowcount
         db.commit()
@@ -922,7 +980,8 @@ def _session_from_token(token, jwt_secret):
     if not token or not jwt_secret:
         return None
     try:
-        payload = pyjwt.decode(token, jwt_secret, algorithms=['HS256'])
+        payload = pyjwt.decode(token, jwt_secret, algorithms=['HS256'],
+                               options={'require': ['sub', 'iat', 'exp']})
     except pyjwt.InvalidTokenError:
         return None
     username = payload.get('sub')
@@ -955,6 +1014,7 @@ def _session_from_token(token, jwt_secret):
             or not isinstance(oidc_session.get('iat'), int)
             or oidc_session.get('user_group') != (_cfg.OIDC_USER_GROUP or '').strip()
             or oidc_session.get('admin_group') != (_cfg.OIDC_ADMIN_GROUP or '').strip()
+            or oidc_session.get('config_fingerprint') != oidc_config_fingerprint(jwt_secret)
         ):
             return None
         try:
@@ -983,7 +1043,12 @@ def _session_from_token(token, jwt_secret):
             return None
         if issued_at < changed_at:
             return None
-    return row['username'], row['role'], bool(row.get('sso'))
+    role = row['role']
+    if row.get('sso') and payload.get('role') != USER_ROLE_ADMIN:
+        # A session issued with ordinary-user privileges cannot gain admin
+        # access simply because another browser signs in as the same user.
+        role = USER_ROLE_USER
+    return row['username'], role, bool(row.get('sso'))
 
 
 def _issue_session_token(username, role, secret, *, oidc_session=None):
@@ -995,7 +1060,7 @@ def _issue_session_token(username, role, secret, *, oidc_session=None):
         'exp': now + datetime.timedelta(seconds=SESSION_SECONDS),
     }
     if oidc_session is not None:
-        payload['oidc'] = oidc_session
+        payload['oidc'] = {'config_fingerprint': oidc_config_fingerprint(secret), **oidc_session}
     return pyjwt.encode(payload, secret, algorithm='HS256')
 
 
@@ -1274,7 +1339,7 @@ def render_login(login_error=None, sso_redirect=None):
         login_error=login_error,
         sso_redirect=sso_redirect,
         oidc_enabled=bool(_cfg.AUTH_ENABLED and _cfg.OIDC_ENABLED),
-        oidc_label=(_cfg.OIDC_BUTTON_LABEL or '').strip() or 'Sign in with SSO',
+        oidc_label=(_cfg.OIDC_BUTTON_LABEL or '').strip() or _cfg._OIDC_PROVIDER_DEFAULTS['OIDC_BUTTON_LABEL'],
     )
 
 
@@ -1298,6 +1363,32 @@ def login_page():
     if _session_from_token(request.cookies.get('audiomuse_jwt'), _jwt_secret()) is not None:
         return redirect(url_for('dashboard_bp.dashboard_page'))
     return render_login()
+
+
+def _cross_site_browser_request():
+    scheme = 'https' if _original_request_is_https() else 'http'
+
+    def origin(value):
+        parts = urlsplit(value)
+        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
+            return None
+        return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == 'https' else 80)
+
+    expected = origin(f'{scheme}://{request.host}')
+    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
+    if forwarded_host:
+        expected = origin(f'{scheme}://{forwarded_host}')
+    for header in ('Origin', 'Referer'):
+        value = request.headers.get(header)
+        if not value:
+            continue
+        try:
+            received = origin(value.strip())
+        except ValueError:
+            return True
+        if not received or received != expected:
+            return True
+    return False
 
 
 def auth_endpoint():
@@ -1345,6 +1436,8 @@ def auth_endpoint():
     """
     import config as _cfg
 
+    if _cross_site_browser_request():
+        return json_error(ERR_FORBIDDEN, "Cross-site request refused", http_status=403)
     if not _cfg.AUTH_ENABLED:
         return json_error(ERR_NOT_FOUND, "Auth not configured")
     try:
@@ -1395,6 +1488,8 @@ def auth_endpoint():
     else:
         resp = make_response(redirect(url_for('dashboard_bp.dashboard_page')))
     _set_session_cookie(resp, token)
+    resp.delete_cookie(OIDC_FLOW_COOKIE, path='/', httponly=True, samesite='Lax',
+                       secure=_original_request_is_https())
     return resp
 
 
@@ -1411,12 +1506,16 @@ def logout_endpoint():
       302:
         description: Browser logout - redirect to /login.
     """
+    if _cross_site_browser_request():
+        return json_error(ERR_FORBIDDEN, "Cross-site request refused", http_status=403)
     is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
     if is_ajax:
         resp = make_response(jsonify({"status": "logged_out"}), 200)
     else:
         resp = make_response(redirect(url_for('login_page')))
     resp.delete_cookie('audiomuse_jwt', path='/', samesite='Strict')
+    resp.delete_cookie(OIDC_FLOW_COOKIE, path='/', httponly=True, samesite='Lax',
+                       secure=_original_request_is_https())
     return resp
 
 
@@ -1599,7 +1698,7 @@ def delete_user_endpoint(user_id):
     if status == "not_found":
         return json_error(ERR_NOT_FOUND, "User not found.")
     if status == "last_admin":
-        return json_error(ERR_INVALID_REQUEST, "At least one admin account must remain.")
+        return json_error(ERR_INVALID_REQUEST, err or "At least one admin account must remain.")
     if status == "invalid_id":
         return json_error(ERR_INVALID_REQUEST, err or "Invalid user id.")
     # status == "error"

@@ -124,6 +124,7 @@ class FakeProvider:
 def provider(monkeypatch):
     fake = FakeProvider()
     app_oidc._discovery_cache.clear()
+    app_oidc._discovery_failures.clear()
     app_oidc._jwks_clients.clear()
     monkeypatch.setattr(app_oidc, '_provider_request', fake.request)
     for name, value in {
@@ -145,6 +146,7 @@ def provider(monkeypatch):
         monkeypatch.setattr(config, name, value)
     yield fake
     app_oidc._discovery_cache.clear()
+    app_oidc._discovery_failures.clear()
     app_oidc._jwks_clients.clear()
 
 
@@ -157,6 +159,7 @@ def logins(monkeypatch):
         calls.append((username, marker, want_admin))
         if outcome['refusal']:
             return None, None, outcome['refusal']
+        oidc_session['user_id'] = 42
         return (outcome['stored_name'] or username), ('admin' if want_admin else 'user'), None
 
     monkeypatch.setattr(app_auth, 'sso_login_user', fake_sso_login_user)
@@ -204,6 +207,18 @@ def _session_payload(client):
 
 
 class TestRoundTrip:
+    @pytest.mark.parametrize('matches', [True, False])
+    def test_access_token_hash_is_verified_before_using_userinfo(self, app, provider, logins, matches):
+        provider.claims.pop('preferred_username')
+        provider.userinfo['preferred_username'] = 'alice'
+        access_token = b'at-1' if matches else b'different-token'
+        provider.claims['at_hash'] = _b64url(hashlib.sha256(access_token).digest()[:16])
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert (client.get_cookie('audiomuse_jwt') is not None) is matches
+        assert provider.userinfo_calls == int(matches)
+
     def test_rs256_login_sets_the_session_and_refreshes_to_the_dashboard(self, app, provider, logins):
         calls, _ = logins
         client = app.test_client()
@@ -215,16 +230,17 @@ class TestRoundTrip:
         assert query['code_challenge_method'] == 'S256'
         assert query['redirect_uri'] == 'http://localhost/auth/oidc/callback'
         flow_header = [h for h in start.headers.getlist('Set-Cookie') if h.startswith('audiomuse_oidc_flow=')]
-        assert flow_header and 'SameSite=Lax' in flow_header[0] and 'HttpOnly' in flow_header[0], (
-            'the flow cookie must survive the cross-site redirect back from the provider'
-        )
+        assert flow_header, 'the flow cookie must survive the cross-site redirect back from the provider'
+        assert 'SameSite=Lax' in flow_header[0]
+        assert 'HttpOnly' in flow_header[0]
 
         response = _callback(client, query)
         body = response.get_data(as_text=True)
 
         assert response.status_code == 200
-        assert 'http-equiv="refresh"' in body and '/dashboard' in body, (
-            'a 302 would end the cross-site redirect chain and lose the Strict session cookie'
+        assert 'window.location.replace' in body
+        assert '/dashboard' in body, (
+            'the callback page must navigate same-site so the Strict session cookie is kept'
         )
         assert _session_payload(client)['sub'] == 'alice'
         assert client.get_cookie('audiomuse_oidc_flow') is None
@@ -259,7 +275,7 @@ class TestRoundTrip:
         client = app.test_client()
         _, query = _start(client, provider)
         response = _callback(client, query)
-        assert 'http-equiv="refresh"' in response.get_data(as_text=True)
+        assert 'window.location.replace' in response.get_data(as_text=True)
         assert _session_payload(client)['sub'] == 'alice'
 
     def test_admin_group_member_is_mapped_to_admin(self, app, provider, logins):
@@ -334,16 +350,48 @@ class TestRoundTrip:
         _callback(client, query)
         jwks = app_oidc._jwks_client(provider.document)
         jwks.jwk_set_cache.put(None)
+        jwks._last_attempt = None
         provider.jwks = {'keys': [dict(provider.jwks['keys'][0], kid='new-key')]}
+        token = provider.id_token()
         with pytest.raises(app_oidc.OidcError):
-            app_oidc._verification_key(provider.document, provider.id_token(), 'RS256')
+            app_oidc._verification_key(provider.document, token, 'RS256')
 
 
 class TestRefusals:
+    def test_successful_local_login_cancels_pending_sso(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(app_auth, 'count_admin_users', lambda: 1)
+        monkeypatch.setattr(app_auth, 'verify_additional_user', lambda username, password: 'admin')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        assert client.post('/auth', data={'user': 'local', 'password': 'password'}).status_code == 302
+        assert client.get_cookie(app_oidc.FLOW_COOKIE) is None
+        self._refused(_callback(client, query))
+        assert provider.token_requests == []
+        assert _session_payload(client)['sub'] == 'local'
+
+    @pytest.mark.parametrize('key,value', [
+        ('OIDC_GROUPS_CLAIM', 'other_groups'),
+        ('OIDC_VERIFY_TLS', False),
+        ('OIDC_CLIENT_SECRET', 'different-secret'),
+    ])
+    def test_security_configuration_change_invalidates_inflight_login(self, app, provider, logins, monkeypatch, key, value):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        monkeypatch.setattr(config, key, value)
+        self._refused(_callback(client, query))
+        assert provider.token_requests == []
+
+    def test_changed_token_endpoint_invalidates_inflight_login(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        provider.document['token_endpoint'] += 'changed'
+        self._refused(_callback(client, query))
+        assert provider.token_requests == []
+
     def _refused(self, response):
         body = response.get_data(as_text=True)
         assert response.status_code == 200
-        assert 'http-equiv="refresh"' not in body
+        assert 'window.location.replace' not in body
         assert 'login-error' in body
         return body
 
@@ -413,9 +461,36 @@ class TestRefusals:
         with caplog.at_level('ERROR', logger='app_oidc'):
             self._refused(_callback(client, query, error='access_denied\r\nmore', error_description=forged + 'y' * 2000))
         logged = [str(record.exc_info[1]) for record in caplog.records if record.exc_info]
-        assert logged and all('\n' not in text and '\r' not in text for text in logged)
+        assert logged
+        assert all('\n' not in text for text in logged)
+        assert all('\r' not in text for text in logged)
         assert all(len(text) < 900 for text in logged)
         assert provider.token_requests == []
+
+    def test_a_crafted_flow_cookie_cannot_forge_a_log_line(self, app, provider, caplog):
+        now = int(time.time())
+        header = _b64url(json.dumps({
+            'alg': 'HS256', 'typ': 'JWT', 'crit': ['x\n[INFO]-FORGED'],
+        }).encode())
+        payload = _b64url(json.dumps({
+            'aud': app_oidc._FLOW_AUDIENCE, 'iat': now, 'exp': now + 600,
+            'state': 's', 'nonce': 'n', 'verifier': 'v', 'redirect_uri': 'https://am.test/cb',
+            'issuer': ISSUER, 'client_id': CLIENT_ID,
+        }).encode())
+        cookie = f'{header}.{payload}.AAAA'
+        client = app.test_client()
+        with caplog.at_level('ERROR', logger='app_oidc'):
+            response = client.get(
+                '/auth/oidc/callback?code=x&state=s',
+                headers={'Cookie': f'{app_oidc.FLOW_COOKIE}={cookie}'},
+            )
+        assert response.status_code == 200
+        assert 'login-error' in response.get_data(as_text=True)
+        failures = [record.exc_info[1] for record in caplog.records if record.exc_info]
+        assert failures
+        assert all('\n' not in str(exc) for exc in failures)
+        assert all('\r' not in str(exc) for exc in failures)
+        assert all(exc.__cause__ is None for exc in failures)
 
     @pytest.mark.parametrize('claim,value', [
         ('nonce', 'other-nonce'),
@@ -469,6 +544,7 @@ class TestRefusals:
         monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', False)
         app_oidc.discover(ISSUER)
         assert provider.tls_seen == [(True, ''), (False, '')]
+
 
     def test_id_token_algorithm_must_be_advertised_when_metadata_specifies_it(self, app, provider, logins):
         provider.document['id_token_signing_alg_values_supported'] = ['RS256']
@@ -535,6 +611,50 @@ class TestRefusals:
         assert outcome['revocations'][0][:4] == (ISSUER, CLIENT_ID, 'subject-1', '')
 
 
+class TestProviderCallLimits:
+    def test_a_failed_discovery_is_not_retried_on_every_request(self, provider, monkeypatch):
+        clock = [100.0]
+        calls = []
+        monkeypatch.setattr(app_oidc.time, 'monotonic', lambda: clock[0])
+
+        def unavailable(*args, **kwargs):
+            calls.append(args)
+            return _Resp(500, {'error': 'down'})
+
+        monkeypatch.setattr(app_oidc, '_provider_request', unavailable)
+        with pytest.raises(app_oidc.OidcError) as first:
+            app_oidc.discover(ISSUER)
+        with pytest.raises(app_oidc.OidcError) as second:
+            app_oidc.discover(ISSUER)
+        assert len(calls) == 1
+        assert first.value.retryable is True
+        assert second.value.retryable is True
+        clock[0] += app_oidc._DISCOVERY_FAILURE_SECONDS + 1
+        with pytest.raises(app_oidc.OidcError):
+            app_oidc.discover(ISSUER)
+        assert len(calls) == 2
+
+    def test_jwks_refreshes_are_throttled(self, provider, monkeypatch):
+        clock = [100.0]
+        calls = []
+        monkeypatch.setattr(app_oidc.time, 'monotonic', lambda: clock[0])
+
+        def signing_keys(*args, **kwargs):
+            calls.append(args)
+            return _Resp(200, provider.jwks)
+
+        monkeypatch.setattr(app_oidc, '_provider_request', signing_keys)
+        client = app_oidc._ProviderJwksClient(provider.document['jwks_uri'], (True, ''))
+        assert client.fetch_data() == provider.jwks
+        assert client.fetch_data() == provider.jwks
+        with pytest.raises(pyjwt.PyJWKClientConnectionError):
+            client.fetch_data()
+        assert len(calls) == 2
+        clock[0] += app_oidc._JWKS_REFRESH_SECONDS + 1
+        assert client.fetch_data() == provider.jwks
+        assert len(calls) == 3
+
+
 class TestUserinfo:
     def test_missing_claims_are_read_from_userinfo(self, app, provider, logins):
         calls, _ = logins
@@ -545,7 +665,8 @@ class TestUserinfo:
         _, query = _start(client, provider)
         _callback(client, query)
         assert provider.userinfo_calls == 1
-        assert calls[0][0] == 'bob' and calls[0][2] is True
+        assert calls[0][0] == 'bob'
+        assert calls[0][2] is True
 
     def test_signed_id_token_claims_win_over_userinfo(self, app, provider, logins):
         calls, _ = logins
@@ -554,7 +675,8 @@ class TestUserinfo:
         client = app.test_client()
         _, query = _start(client, provider)
         _callback(client, query)
-        assert calls[0][0] == 'bob' and calls[0][2] is False
+        assert calls[0][0] == 'bob'
+        assert calls[0][2] is False
 
     def test_userinfo_subject_mismatch_is_refused(self, app, provider, logins):
         calls, _ = logins
@@ -737,7 +859,7 @@ class TestPrivateHeaders:
         start, query = _start(client, provider)
         _assert_private(start)
         response = _callback(client, query)
-        assert 'http-equiv="refresh"' in response.get_data(as_text=True)
+        assert 'window.location.replace' in response.get_data(as_text=True)
         _assert_private(response)
 
     def test_refused_page_is_never_cached_and_sends_no_referrer(self, app, provider, logins):
@@ -787,7 +909,8 @@ class TestSwitchedOff:
     def test_login_page_shows_the_button_only_when_enabled(self, app, provider, monkeypatch):
         client = app.test_client()
         body = client.get('/login').get_data(as_text=True)
-        assert 'Sign in with authentik' in body and '/auth/oidc/start' in body
+        assert 'Sign in with authentik' in body
+        assert '/auth/oidc/start' in body
         monkeypatch.setattr(config, 'OIDC_ENABLED', False)
         body = client.get('/login').get_data(as_text=True)
         assert '/auth/oidc/start' not in body

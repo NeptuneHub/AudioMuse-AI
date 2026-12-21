@@ -161,23 +161,23 @@ Use the automatic redirect URL unless you need to override it. The URL must matc
 
 If authentik uses its own certificate (for example on port 9443), configure it as the web certificate in **System > Brands > Edit > Other global settings > Web Certificate**. Under **System > Certificates**, download the certificate and paste the PEM text into **Advanced provider settings > Provider certificate (PEM)**. Keep **Check the provider certificate** enabled.
 
-Use a hostname in the issuer URL, such as `https://auth.home:9443/application/o/audiomuse/`. A bare IP may cause authentik to serve a different certificate. Paste only a certificate from a trusted source. The configured certificate is used as the trust anchor for the provider's endpoints, including endpoints reached via an IP address with a different certificate hostname. Prefer the actual provider certificate when using an internal CA shared with other services.
+Use a hostname in the issuer URL, such as `https://auth.home:9443/application/o/audiomuse/`. A bare IP may cause authentik to serve a different certificate. Paste only a certificate from a trusted source. A single pasted certificate allows a hostname mismatch only when the server presents that exact certificate. Certificates issued by a pasted CA, and certificates verified against a PEM bundle, must match the endpoint hostname or IP address.
 
 Skipping certificate verification allows someone on the network path to impersonate the provider, including issuing admin identities. Plain HTTP also exposes credentials and tokens in transit.
 
 ### How SSO accounts and permissions work
 
 - The first successful SSO login creates the user account. AudioMuse-AI identifies returning users by their provider issuer and subject, even if their provider username changes. If the proposed username is already used by another account, the login is refused.
-- Members of the configured **Admin group** become admins, and members of the **User group** become normal users. A login outside both groups is rejected and revokes older sessions for that identity. Membership is checked at every SSO login, and the updated role applies to the user's existing sessions too.
+- Members of the configured **Admin group** become admins, and members of the **User group** become normal users. A login outside both groups is rejected and revokes older sessions for that identity. Membership is checked at every SSO login. Demotion reduces the privileges of existing sessions, and a session created as a normal user requires a fresh login to receive admin privileges.
 - SSO accounts have no AudioMuse-AI password. Use the local admin to create or delete users and to change local passwords.
 - Signing out of AudioMuse-AI ends its own session. To end your SSO session as well, sign out at the identity provider.
 - To remove a user's access, remove them from both access groups at the provider and revoke their active provider sessions. With back-channel logout configured, AudioMuse-AI immediately rejects the corresponding sessions. You can also delete a user's AudioMuse-AI account using your local admin. An account can only be recreated if the next verified login includes one of the two allowed groups.
 
 Group membership edits alone may not cause the identity provider to send logout notifications. In authentik, terminate the user's active sessions under **Directory > Users > selected user > Sessions** after removing their groups. This sends the back-channel logout notification to AudioMuse-AI. See [authentik single logout](https://docs.goauthentik.io/add-secure-apps/providers/single-logout/).
 
-After upgrading an existing SSO configuration, verify both group names in the wizard, configure the Logout URI at your provider and sign in again. Older SSO session cookies must be renewed to support provider revocation.
+After upgrading an existing SSO configuration, verify both group names in the wizard, configure the Logout URI at your provider and sign in again. Existing SSO sessions also require reauthentication when security-sensitive provider settings change, including the TLS settings, client credentials or group claims.
 
-Disabling single sign-on in the Setup Wizard deletes the saved provider settings, including the client secret, certificate and group names, and revokes existing SSO sessions. Enabling it again starts with the default settings. Local accounts and SSO user records remain available for administration. Keep a local admin account to sign in after disabling SSO.
+Disabling single sign-on in the Setup Wizard deletes the saved provider settings, including the client secret, certificate and group names, and revokes existing SSO sessions. Enabling it again starts with the default settings. Local accounts and SSO user records remain available for administration. AudioMuse-AI protects the last local administrator account so local access remains available.
 
 ### Troubleshooting
 

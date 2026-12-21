@@ -328,6 +328,20 @@ class SetupManager:
                         )
                         row = cur.fetchone()
                         disabled = row is not None and not self.cast_value(False, row[0])
+                        if 'AUTH_ENABLED' in values:
+                            cur.execute(
+                                f"SELECT value FROM {DEFAULT_CONFIG_TABLE} WHERE key = %s FOR UPDATE",  # nosec B608 - table name is a module constant; values are bound params
+                                ('AUTH_ENABLED',),
+                            )
+                            auth_row = cur.fetchone()
+                            auth_enabled = (self.cast_config_value('AUTH_ENABLED', True, auth_row[0])
+                                            if auth_row else config_module.AUTH_ENABLED)
+                            if not auth_enabled and not disabled:
+                                cur.execute(
+                                    f"UPDATE {DEFAULT_CONFIG_TABLE} SET value = %s WHERE key = %s",  # nosec B608 - table name is a module constant; values are bound params
+                                    ('False', 'OIDC_ENABLED'),
+                                )
+                                disabled = True
                         if disabled:
                             cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))  # nosec B608 - table name is a module constant; values are bound params
                         if disabled or not config_module.OIDC_ENABLED:
@@ -381,16 +395,27 @@ class SetupManager:
             | set(getattr(config_module, 'APP_CONFIG_RUNTIME_KEYS', set()))
             | {'AUDIOMUSE_USER', 'AUDIOMUSE_PASSWORD'}
         )
+        runtime_prefixes = [
+            prefix + '%'
+            for prefix in getattr(config_module, 'APP_CONFIG_RUNTIME_KEY_PREFIXES', ())
+        ]
 
         self.ensure_table()
         try:
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
-                        "WHERE NOT (key = ANY(%s)) RETURNING key",
-                        (valid_keys,),
-                    )
+                    if runtime_prefixes:
+                        cur.execute(
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
+                            "WHERE NOT (key = ANY(%s)) AND NOT (key LIKE ANY(%s)) RETURNING key",
+                            (valid_keys, runtime_prefixes),
+                        )
+                    else:
+                        cur.execute(
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
+                            "WHERE NOT (key = ANY(%s)) RETURNING key",
+                            (valid_keys,),
+                        )
                     removed_keys = sorted(row[0] for row in cur.fetchall())
                     unset_keys = sorted(key for key, value in config_values.items() if value is None)
                     if unset_keys:
@@ -436,6 +461,11 @@ class SetupManager:
                 return default_value
         return stored_value
 
+    def cast_config_value(self, key, default_value, stored_value):
+        if key in ('AUTH_ENABLED', 'OIDC_VERIFY_TLS'):
+            return str(stored_value).strip().lower() not in ('0', 'false', 'no', 'off')
+        return self.cast_value(default_value, stored_value)
+
     def format_value(self, value):
         if isinstance(value, (list, dict)):
             return json.dumps(value)
@@ -451,7 +481,7 @@ class SetupManager:
                 return False
         return False
 
-    def save_config_values(self, values, *, clear_oidc_config=False):
+    def save_config_values(self, values, *, clear_oidc_config=False, invalidate_oidc_sessions=False):
         if not isinstance(values, dict):
             raise TypeError("Expected a dictionary of config values")
         try:
@@ -497,10 +527,11 @@ class SetupManager:
                         )
                     if clear_oidc_config:
                         cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))  # nosec B608 - table name is a module constant; values are bound params
+                    if clear_oidc_config or invalidate_oidc_sessions:
                         cur.execute(
                             "UPDATE audiomuse_users SET password_changed_at = "
                             "GREATEST(password_changed_at, %s) WHERE password_hash LIKE %s",
-                            (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), 'oidc:%'),
+                            (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0), 'oidc:%'),
                         )
                 conn.commit()
         except Exception:
@@ -530,12 +561,20 @@ class SetupManager:
     def get_all_fields(self, config_module):
         raw = self.get_raw_overrides()
         fields = []
+        oidc_defaults = getattr(config_module, '_OIDC_PROVIDER_DEFAULTS', {})
+        oidc_disabled = not getattr(config_module, 'OIDC_ENABLED', False)
         for name, default_value in sorted(vars(config_module).items()):
             if not name.isupper() or name.startswith("_"):
                 continue
             value = raw.get(name, None)
-            if value is not None:
-                value = self.cast_value(default_value, value)
+            if oidc_disabled and name in oidc_defaults:
+                default_value = value = oidc_defaults[name]
+                overridden = False
+            elif name == 'OIDC_ENABLED' and oidc_disabled:
+                value = False
+                overridden = name in raw
+            elif value is not None:
+                value = self.cast_config_value(name, default_value, value)
                 overridden = True
             else:
                 value = default_value

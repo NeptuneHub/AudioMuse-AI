@@ -106,12 +106,12 @@ async function copyOidcUrl(inputId, feedbackId, label) {
             await navigator.clipboard.writeText(input.value);
         } else {
             input.select();
-            if (!document.execCommand('copy')) {
+            if (!document.execCommand('copy')) { // NOSONAR(S1874) - fallback for plain HTTP/IP hosts where the Clipboard API is unavailable
                 throw new Error('Clipboard unavailable');
             }
         }
         feedback.textContent = label + ' copied.';
-    } catch (err) {
+    } catch {
         input.focus();
         input.select();
         feedback.textContent = label + ' selected. Copy it using your browser or keyboard.';
@@ -137,7 +137,7 @@ function updateOidcVisibility(authEnabled) {
         var input = document.getElementById(id);
         if (input) {
             input.disabled = !oidcOn;
-            input.required = oidcOn && OIDC_REQUIRED_IDS.indexOf(id) !== -1;
+            input.required = oidcOn && OIDC_REQUIRED_IDS.includes(id);
         }
     });
     var testButton = document.getElementById('oidc-test-button');
@@ -235,7 +235,7 @@ function updateAuthVisibility() {
         apiTokenInput.required = false;
         var label = document.querySelector('label[for="API_TOKEN"]');
         if (label) {
-            // Update only the leading text node so the info-tooltip span is preserved.
+            // Update only the leading text node so the info-tooltip element is preserved.
             var newText = authEnabled ? 'API token (optional) ' : 'API token ';
             if (label.firstChild && label.firstChild.nodeType === Node.TEXT_NODE) {
                 label.firstChild.nodeValue = newText;

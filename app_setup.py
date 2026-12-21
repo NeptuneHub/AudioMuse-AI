@@ -842,6 +842,13 @@ def setup_api():
             continue
         filtered_values[key] = _normalize_config_value(key, value)
 
+    for key in ('AUTH_ENABLED', 'OIDC_ENABLED', 'OIDC_VERIFY_TLS'):
+        if key in filtered_values and not isinstance(filtered_values[key], bool):
+            return json_error(ERR_INVALID_REQUEST, f'{key} must be true or false.')
+    for key in config._OIDC_PROVIDER_DEFAULTS:
+        if key != 'OIDC_VERIFY_TLS' and key in filtered_values and not isinstance(filtered_values[key], str):
+            return json_error(ERR_INVALID_REQUEST, f'{key} must be a string.')
+
     is_test_connection = bool(data.get('test_connection', False))
     navidrome_auth_mode = _normalize_navidrome_auth_mode(data.get('navidrome_auth_mode'))
     clear_oidc_secret = data.get('clear_oidc_client_secret') is True and 'OIDC_CLIENT_SECRET' in allowed_setup_keys
@@ -1079,6 +1086,13 @@ def setup_api():
 
         if clear_oidc_config:
             setup_manager.save_config_values(filtered_values, clear_oidc_config=True)
+        elif oidc_will_be_enabled and (
+            not config.OIDC_ENABLED or any(
+                key in filtered_values and filtered_values[key] != getattr(config, key)
+                for key in config._OIDC_PROVIDER_DEFAULTS if key != 'OIDC_BUTTON_LABEL'
+            )
+        ):
+            setup_manager.save_config_values(filtered_values, invalidate_oidc_sessions=True)
         else:
             setup_manager.save_config_values(filtered_values)
         config.refresh_config()

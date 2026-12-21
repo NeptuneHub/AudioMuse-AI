@@ -14,8 +14,9 @@ OpenSSL exactly as they do against a self-hosted provider reached by its IP.
 
 Main Features:
 * Default rule: a self-signed provider is refused.
-* A pasted certificate is trusted even on an IP it does not name, a different
-  one is refused, and a private CA or the bare server certificate both work.
+* A single pasted leaf or self-signed certificate is trusted even on an IP it
+  does not name, a different one is refused, and a private CA or bundle
+  requires a hostname it signed.
 * The switch that turns the check off accepts any certificate and warns.
 * Discovery, token, userinfo and the JWKS download all follow the same rule,
   also through an HTTPS proxy from the environment, and a CA bundle from the
@@ -25,6 +26,7 @@ Main Features:
 
 import datetime
 import http.server
+import ipaddress
 import json
 import logging
 import select
@@ -51,7 +53,7 @@ _KEY = ec.generate_private_key(ec.SECP256R1())
 _JWKS = {'keys': [dict(json.loads(ECAlgorithm.to_jwk(_KEY.public_key())), kid='k1', use='sig')]}
 
 
-def _certificate(common_name, key, signer=None, ca=False):
+def _certificate(common_name, key, signer=None, ca=False, ip=False, key_usage=True):
     now = datetime.datetime.now(datetime.timezone.utc)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
     issuer_cert, issuer_key = signer if signer else (None, key)
@@ -66,8 +68,22 @@ def _certificate(common_name, key, signer=None, ca=False):
         .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
     )
     if not ca:
+        name = x509.IPAddress(ipaddress.ip_address(common_name)) if ip else x509.DNSName(common_name)
+        builder = builder.add_extension(x509.SubjectAlternativeName([name]), critical=False)
+    if ca and key_usage:
         builder = builder.add_extension(
-            x509.SubjectAlternativeName([x509.DNSName(common_name)]), critical=False
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
         )
     return builder.sign(issuer_key, hashes.SHA256())
 
@@ -93,6 +109,7 @@ class _ProviderHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         base = self.server.base
         self.server.paths.append(self.path)
+        self.server.authorization_headers.append(self.headers.get('Authorization'))
         if self.path == '/.well-known/openid-configuration':
             return self._answer({
                 'issuer': base,
@@ -172,7 +189,7 @@ class _ConnectProxy(socketserver.ThreadingTCPServer):
 @pytest.fixture(autouse=True)
 def clean(monkeypatch):
     for name in (
-        'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
+        'HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
         'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE',
     ):
         monkeypatch.delenv(name, raising=False)
@@ -184,9 +201,11 @@ def clean(monkeypatch):
     monkeypatch.setattr(config, 'OIDC_ADMIN_GROUP', '')
     monkeypatch.setattr(config, 'OIDC_ISSUER_URL', '')
     app_oidc._discovery_cache.clear()
+    app_oidc._discovery_failures.clear()
     app_oidc._jwks_clients.clear()
     yield
     app_oidc._discovery_cache.clear()
+    app_oidc._discovery_failures.clear()
     app_oidc._jwks_clients.clear()
 
 
@@ -194,22 +213,25 @@ def clean(monkeypatch):
 def serve(tmp_path):
     servers = []
 
-    def start(cert, key, chain=()):
-        cert_file = tmp_path / f'server{len(servers)}.pem'
-        key_file = tmp_path / f'server{len(servers)}.key'
-        cert_file.write_text(_pem(cert) + ''.join(_pem(c) for c in chain), encoding='ascii')
-        key_file.write_bytes(key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ))
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(str(cert_file), str(key_file))
+    def start(cert=None, key=None, chain=()):
         server = _ProviderServer(('127.0.0.1', 0), _ProviderHandler)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        server.base = f'https://127.0.0.1:{server.server_address[1]}'
+        if cert is not None:
+            cert_file = tmp_path / f'server{len(servers)}.pem'
+            key_file = tmp_path / f'server{len(servers)}.key'
+            cert_file.write_text(_pem(cert) + ''.join(_pem(c) for c in chain), encoding='ascii')
+            key_file.write_bytes(key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ))
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(str(cert_file), str(key_file))
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        scheme = 'https' if cert is not None else 'http'
+        server.base = f'{scheme}://127.0.0.1:{server.server_address[1]}'
         server.paths = []
+        server.authorization_headers = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         servers.append(server)
         return server
@@ -240,6 +262,21 @@ class TestSettings:
     def test_the_check_stays_on_unless_it_is_clearly_turned_off(self, values, expected):
         assert app_oidc.tls_settings(values) == expected
 
+    @pytest.mark.parametrize('value,expected', [
+        ('1', True), ('yes', True), ('on', True), ('true', True), ('TRUE', True),
+        ('false', False), ('0', False), ('no', False), ('off', False), ('FALSE', False),
+        (' maybe ', True),
+    ])
+    def test_environment_flags_are_enabled_unless_clearly_turned_off(self, monkeypatch, value, expected):
+        monkeypatch.setenv('OIDC_VERIFY_TLS', value)
+        assert config._env_flag('OIDC_VERIFY_TLS', True) is expected
+
+    def test_a_missing_environment_flag_keeps_its_default(self, monkeypatch):
+        monkeypatch.delenv('OIDC_VERIFY_TLS', raising=False)
+        monkeypatch.delenv('AUTH_ENABLED', raising=False)
+        assert config._env_flag('OIDC_VERIFY_TLS', True) is True
+        assert config._env_flag('AUTH_ENABLED', True) is True
+
     def test_missing_wizard_values_fall_back_to_the_saved_ones(self, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_CA_CERT', 'saved-pem')
         assert app_oidc.tls_settings({'OIDC_ISSUER_URL': 'x'}) == (True, 'saved-pem')
@@ -269,6 +306,36 @@ class TestSettings:
 
 
 class TestProviderOnAnIp:
+    def test_http_ip_provider_remains_supported_without_ambient_netrc_auth(self, serve, tmp_path, monkeypatch):
+        server = serve()
+        netrc = tmp_path / 'netrc'
+        netrc.write_text('machine 127.0.0.1 login unrelated password unrelated', encoding='ascii')
+        monkeypatch.setenv('NETRC', str(netrc))
+        document = app_oidc.discover(server.base, tls=(True, ''))
+        assert document['issuer'] == server.base
+        claims = app_oidc._with_userinfo(document, 'at-1', {'sub': 'subject-1'})
+        assert claims['preferred_username'] == 'alice'
+        assert server.authorization_headers == [None, 'Bearer at-1']
+
+    def test_dns_rebinding_cannot_connect_to_metadata(self, monkeypatch):
+        calls = []
+
+        def rebind(host, *args, **kwargs):
+            calls.append(host)
+            address = '127.0.0.1' if len(calls) == 1 else '169.254.169.254'
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (address, 80))]
+
+        monkeypatch.setattr(socket, 'getaddrinfo', rebind)
+        with pytest.raises(requests.exceptions.ConnectionError, match='disallowed IP address'):
+            app_oidc._provider_request('GET', 'http://rebind.test/config', (True, ''))
+        assert calls == ['rebind.test', 'rebind.test']
+
+    def test_self_signed_server_with_ca_extensions_can_be_pinned_exactly(self, serve):
+        key = ec.generate_private_key(ec.SECP256R1())
+        cert = _certificate('self-signed-provider', key, ca=True)
+        server = serve(cert, key)
+        assert app_oidc.discover(server.base, tls=(True, _pem(cert)))['issuer'] == server.base
+
     def test_a_self_signed_provider_is_refused_by_default(self, homelab):
         server, _ = homelab
         with pytest.raises(requests.exceptions.SSLError):
@@ -282,18 +349,56 @@ class TestProviderOnAnIp:
     def test_another_certificate_is_refused(self, homelab):
         server, _ = homelab
         other, _ = _self_signed('idp.homelab.test')
+        other_pem = _pem(other)
         with pytest.raises(requests.exceptions.SSLError):
-            app_oidc.discover(server.base, tls=(True, _pem(other)))
+            app_oidc.discover(server.base, tls=(True, other_pem))
 
-    def test_a_private_ca_or_only_the_server_certificate_can_be_pasted(self, serve):
+    def test_a_pasted_server_certificate_is_pinned_even_when_a_ca_signed_it(self, serve):
+        if not getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0):
+            pytest.skip('VERIFY_X509_PARTIAL_CHAIN is unavailable')
         ca_key = ec.generate_private_key(ec.SECP256R1())
         ca = _certificate('Homelab CA', ca_key, ca=True)
         leaf_key = ec.generate_private_key(ec.SECP256R1())
         leaf = _certificate('idp.homelab.test', leaf_key, signer=(ca, ca_key))
         server = serve(leaf, leaf_key)
-        assert app_oidc.discover(server.base, tls=(True, _pem(ca)))['issuer'] == server.base
-        if getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0):
-            assert app_oidc.discover(server.base, tls=(True, _pem(leaf)))['issuer'] == server.base
+        leaf_pem = _pem(leaf)
+        assert app_oidc.discover(server.base, tls=(True, leaf_pem))['issuer'] == server.base
+
+    def test_a_private_ca_requires_a_hostname_it_signed(self, serve):
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca = _certificate('Homelab CA', ca_key, ca=True)
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        leaf = _certificate('idp.homelab.test', leaf_key, signer=(ca, ca_key))
+        server = serve(leaf, leaf_key)
+        ca_pem = _pem(ca)
+        with pytest.raises(requests.exceptions.SSLError):
+            app_oidc.discover(server.base, tls=(True, ca_pem))
+
+    def test_a_single_self_signed_certificate_with_the_openssl_ca_flag_is_still_pinned(self, serve):
+        key = ec.generate_private_key(ec.SECP256R1())
+        cert = _certificate('idp.homelab.test', key, ca=True, key_usage=False)
+        server = serve(cert, key)
+        cert_pem = _pem(cert)
+        assert app_oidc.discover(server.base, tls=(True, cert_pem))['issuer'] == server.base
+
+    def test_a_private_ca_accepts_a_matching_ip_certificate(self, serve):
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca = _certificate('Homelab CA', ca_key, ca=True)
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        leaf = _certificate('127.0.0.1', leaf_key, signer=(ca, ca_key), ip=True)
+        server = serve(leaf, leaf_key)
+        ca_pem = _pem(ca)
+        assert app_oidc.discover(server.base, tls=(True, ca_pem))['issuer'] == server.base
+
+    def test_a_certificate_bundle_requires_a_matching_hostname(self, serve):
+        ca_key = ec.generate_private_key(ec.SECP256R1())
+        ca = _certificate('Homelab CA', ca_key, ca=True)
+        leaf_key = ec.generate_private_key(ec.SECP256R1())
+        leaf = _certificate('idp.homelab.test', leaf_key, signer=(ca, ca_key))
+        server = serve(leaf, leaf_key)
+        bundle = _pem(ca) + _pem(leaf)
+        with pytest.raises(requests.exceptions.SSLError):
+            app_oidc.discover(server.base, tls=(True, bundle))
 
     def test_turning_the_check_off_accepts_any_certificate_and_warns(self, homelab, caplog):
         server, _ = homelab
@@ -325,18 +430,22 @@ class TestProviderOnAnIp:
         env_ca_key = ec.generate_private_key(ec.SECP256R1())
         env_ca = _certificate('Environment CA', env_ca_key, ca=True)
         leaf_key = ec.generate_private_key(ec.SECP256R1())
-        leaf = _certificate('somewhere.else.test', leaf_key, signer=(env_ca, env_ca_key))
+        leaf = _certificate('127.0.0.1', leaf_key, signer=(env_ca, env_ca_key), ip=True)
         server = serve(leaf, leaf_key)
-        assert app_oidc.discover(server.base, tls=(True, _pem(env_ca)))['issuer'] == server.base, (
-            'precondition: a context holding the environment CA would accept this server'
-        )
         bundle = tmp_path / 'bundle.pem'
         bundle.write_text(_pem(env_ca), encoding='ascii')
+        checked = requests.get(
+            server.base + '/.well-known/openid-configuration',
+            verify=str(bundle),
+            timeout=5,
+        )
+        assert checked.status_code == 200
         monkeypatch.setenv('REQUESTS_CA_BUNDLE', str(bundle))
         monkeypatch.setenv('CURL_CA_BUNDLE', str(bundle))
         pinned, _ = _self_signed('idp.homelab.test')
+        pinned_pem = _pem(pinned)
         with pytest.raises(requests.exceptions.SSLError):
-            app_oidc.discover(server.base, tls=(True, _pem(pinned)))
+            app_oidc.discover(server.base, tls=(True, pinned_pem))
 
 
 class TestEveryProviderCall:
@@ -348,8 +457,9 @@ class TestEveryProviderCall:
                         jwks_uri=server.base + '/redirect-jwks')
         with pytest.raises(app_oidc.OidcError):
             app_oidc._exchange_code(document, 'code-1', 'https://am.test/cb', 'verifier')
+        jwks = app_oidc._jwks_client(document)
         with pytest.raises(pyjwt.PyJWKClientError):
-            app_oidc._jwks_client(document).fetch_data()
+            jwks.fetch_data()
         assert server.paths == ['/.well-known/openid-configuration', '/redirect-token', '/redirect-jwks']
 
     def test_token_userinfo_and_jwks_use_the_saved_certificate(self, homelab, monkeypatch):
@@ -379,8 +489,9 @@ class TestEveryProviderCall:
             app_oidc._exchange_code(document, 'code-1', 'https://am.test/cb', 'verifier')
         with pytest.raises(requests.exceptions.SSLError):
             app_oidc._with_userinfo(document, 'at-1', {'sub': 'subject-1'})
+        jwks = app_oidc._jwks_client(document)
         with pytest.raises(pyjwt.PyJWKClientError):
-            app_oidc._jwks_client(document).fetch_data()
+            jwks.fetch_data()
         assert server.paths == ['/.well-known/openid-configuration']
 
     def test_an_unusable_saved_certificate_fails_with_the_curated_message(self, homelab, monkeypatch):
@@ -401,12 +512,14 @@ class TestEveryProviderCall:
             monkeypatch.setenv('https_proxy', f'http://127.0.0.1:{proxy.server_address[1]}')
             assert app_oidc.discover(server.base, tls=(True, pem))['issuer'] == server.base
             other, _ = _self_signed('idp.homelab.test')
+            other_pem = _pem(other)
             with pytest.raises(requests.exceptions.SSLError):
-                app_oidc.discover(server.base, tls=(True, _pem(other)))
+                app_oidc.discover(server.base, tls=(True, other_pem))
         finally:
             proxy.shutdown()
             proxy.server_close()
-        assert len(proxy.targets) == 2 and set(proxy.targets) == {server.base[len('https://'):]}
+        assert len(proxy.targets) == 2
+        assert set(proxy.targets) == {server.base[len('https://'):]}
 
 
 class TestWizardTest:
@@ -429,7 +542,8 @@ class TestWizardTest:
         server, _ = homelab
         status, body = self._probe({'OIDC_ISSUER_URL': server.base, 'OIDC_CA_CERT': '', 'OIDC_VERIFY_TLS': 'true'})
         assert status == 400
-        assert 'not trusted' in body['error'] and 'paste it' in body['error']
+        assert 'not trusted' in body['error']
+        assert 'paste it' in body['error']
 
     def test_a_link_local_issuer_is_refused_before_a_request(self):
         status, body = self._probe({
@@ -451,5 +565,6 @@ class TestWizardTest:
     def test_a_bad_certificate_is_refused_without_a_request(self, homelab, certificate, fragment):
         server, _ = homelab
         status, body = self._probe({'OIDC_ISSUER_URL': server.base, 'OIDC_CA_CERT': certificate})
-        assert status == 400 and fragment in body['error']
+        assert status == 400
+        assert fragment in body['error']
         assert server.paths == []

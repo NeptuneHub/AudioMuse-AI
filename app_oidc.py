@@ -33,9 +33,9 @@ Main Features:
 * Discovery documents and JWKS sets are cached in-process for an hour, with
   discovery cache entries separated by issuer and TLS settings.
 * Every call to the provider (discovery, token, userinfo, JWKS) follows one
-  TLS rule: the system CAs by default; only the pasted OIDC_CA_CERT when set,
-  whatever host name or IP the provider is reached by; no check at all when
-  OIDC_VERIFY_TLS is False, logged as a warning on every use.
+  TLS rule: the system CAs by default; only the pasted OIDC_CA_CERT when set.
+  A hostname mismatch is allowed only for an exact single-certificate pin.
+  OIDC_VERIFY_TLS=False skips verification and logs a warning on every use.
 * ``/api/setup/oidc/test`` backs the Setup Wizard's Test button; it sits under
   /api/setup, so the barrier keeps it admin-only like the rest of the wizard.
 """
@@ -45,7 +45,9 @@ import datetime
 import functools
 import hashlib
 import logging
+import math
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -53,23 +55,32 @@ from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 import jwt as pyjwt
 import requests
+from cryptography.hazmat.primitives.asymmetric.ed448 import Ed448PublicKey
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+from urllib3.exceptions import NewConnectionError, ConnectTimeoutError
+from urllib3.util.connection import create_connection
+from urllib3.util.ssl_match_hostname import match_hostname
 from flask import jsonify, make_response, redirect, request, url_for
 
 import app_auth
 import config
 from error.error_dictionary import ERR_CONFIG_INVALID, ERR_INVALID_REQUEST
 from error.responses import json_error
-from ssrf_guard import validate_outbound_url
+from ssrf_guard import resolve_outbound_addresses, validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
 SETUP_TEST_PATH = '/api/setup/oidc/test'
-FLOW_COOKIE = 'audiomuse_oidc_flow'
+FLOW_COOKIE = app_auth.OIDC_FLOW_COOKIE
 _FLOW_AUDIENCE = 'audiomuse-oidc-flow'
 _FLOW_SECONDS = 600
 _HTTP_TIMEOUT = (5, 10)
 _CACHE_SECONDS = 3600
+_DISCOVERY_FAILURE_SECONDS = 30
+_JWKS_REFRESH_SECONDS = 30
+_JSON_ACCEPT = 'application/json'
 _CLOCK_SKEW_SECONDS = 120
 _LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout'  # NOSONAR(S5332) - registered OIDC logout event URI, not a request
 _HMAC_ALGORITHMS = ('HS256', 'HS384', 'HS512')
@@ -91,10 +102,12 @@ _SSO_REFUSAL_MESSAGES = {
     ),
     app_auth.SSO_INVALID_USERNAME: 'The provider did not send a usable username.',
     app_auth.SSO_SESSION_REVOKED: 'Your provider session was revoked. Please sign in again.',
+    app_auth.SSO_STALE_LOGIN: 'Your provider permissions changed during sign-in. Please sign in again.',
 }
 
 _cache_lock = threading.Lock()
 _discovery_cache = {}
+_discovery_failures = {}
 _jwks_clients = {}
 
 
@@ -129,27 +142,111 @@ def _json_object(response, what, user_message=None):
     return data
 
 
+class _GuardedConnection:
+    def _new_conn(self):
+        # A configured proxy resolves the destination itself. For direct
+        # connections, use only validated numeric addresses so a second DNS
+        # lookup cannot rebind the destination to a blocked address.
+        if self.proxy:
+            return super()._new_conn()
+        addresses, reason = resolve_outbound_addresses(self._dns_host, self.port)
+        if addresses is None:
+            raise NewConnectionError(self, reason)
+        last_error = None
+        for _, _, _, _, address in addresses:
+            try:
+                return create_connection((address[0], self.port), self.timeout,
+                                         source_address=self.source_address, socket_options=self.socket_options)
+            except OSError as exc:
+                last_error = exc
+        if isinstance(last_error, socket.timeout):
+            raise ConnectTimeoutError(self, 'Connection to the provider timed out') from last_error
+        raise NewConnectionError(self, 'Could not connect to a validated provider address') from last_error
+
+
+class _CheckProviderCertificate:
+    def connect(self):
+        super().connect()
+        # OpenSSL verified the chain. For a single pasted certificate, allow
+        # a hostname mismatch only if the server presented that exact cert.
+        pin = getattr(self.ssl_context, 'oidc_pin', None)
+        if pin is None:
+            return
+        try:
+            if hashlib.sha256(self.sock.getpeercert(binary_form=True)).digest() != pin:
+                hostname = self.server_hostname or self._tunnel_host or self.host
+                match_hostname(self.sock.getpeercert(), hostname.rstrip('.').strip('[]'))
+        except (ValueError, ssl.SSLError) as exc:
+            self.close()
+            raise ssl.SSLError('The provider certificate does not match the endpoint hostname or pinned certificate') from exc
+
+
+class _ProviderHttpConnection(_GuardedConnection, HTTPConnection):
+    pass
+
+
+class _ProviderHttpsConnection(_CheckProviderCertificate, _GuardedConnection, HTTPSConnection):
+    pass
+
+
+class _ProviderHttpPool(HTTPConnectionPool):
+    ConnectionCls = _ProviderHttpConnection
+
+
+class _ProviderHttpsPool(HTTPSConnectionPool):
+    ConnectionCls = _ProviderHttpsConnection
+
+
 class _ProviderTlsAdapter(HTTPAdapter):
     def __init__(self, ssl_context):
         self._provider_context = ssl_context
-        self._provider_verify = ssl_context.verify_mode != ssl.CERT_NONE
+        self._provider_verify = ssl_context is None or ssl_context.verify_mode != ssl.CERT_NONE
         super().__init__()
 
+    def _pool_options(self):
+        if self._provider_context is None:
+            return {}
+        options = {'ssl_context': self._provider_context}
+        if not self._provider_context.check_hostname:
+            options['assert_hostname'] = False
+        return options
+
     def init_poolmanager(self, *args, **kwargs):
-        kwargs.update(ssl_context=self._provider_context, assert_hostname=False)
-        return super().init_poolmanager(*args, **kwargs)
+        kwargs.update(self._pool_options())
+        super().init_poolmanager(*args, **kwargs)
+        self._use_provider_pools(self.poolmanager)
+
+    def _use_provider_pools(self, manager):
+        pools = dict(manager.pool_classes_by_scheme)
+        if pools['http'] is HTTPConnectionPool:
+            pools['http'] = _ProviderHttpPool
+        if pools['https'] is HTTPSConnectionPool:
+            pools['https'] = _ProviderHttpsPool
+        elif getattr(self._provider_context, 'oidc_pin', None) is not None:
+            # Preserve a SOCKS proxy's transport implementation while adding
+            # the same post-handshake certificate check to its connection.
+            pool = pools['https']
+            if not issubclass(pool.ConnectionCls, _CheckProviderCertificate):
+                connection = type('_ProviderProxyConnection', (_CheckProviderCertificate, pool.ConnectionCls), {})
+                pools['https'] = type('_ProviderProxyPool', (pool,), {'ConnectionCls': connection})
+        manager.pool_classes_by_scheme = pools
 
     def proxy_manager_for(self, proxy, **proxy_kwargs):
-        proxy_kwargs.update(ssl_context=self._provider_context, assert_hostname=False)
-        return super().proxy_manager_for(proxy, **proxy_kwargs)
+        proxy_kwargs.update(self._pool_options())
+        manager = super().proxy_manager_for(proxy, **proxy_kwargs)
+        self._use_provider_pools(manager)
+        return manager
 
     def cert_verify(self, conn, url, verify, cert):
+        if self._provider_context is None:
+            return super().cert_verify(conn, url, verify, cert)
         super().cert_verify(conn, url, self._provider_verify, cert)
         conn.ca_certs = None
         conn.ca_cert_dir = None
 
     def send(self, request, **kwargs):
-        kwargs['verify'] = self._provider_verify
+        if self._provider_context is not None:
+            kwargs['verify'] = self._provider_verify
         return super().send(request, **kwargs)
 
 
@@ -176,7 +273,7 @@ def _tls_context(settings):
             '(OIDC_VERIFY_TLS is False): anyone on the network path can pose as the provider '
             'and sign in as any user. Paste the provider certificate in OIDC_CA_CERT instead.'
         )
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # NOSONAR(S5527) - verification is explicitly disabled below (OIDC_VERIFY_TLS=False)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False  # NOSONAR(S5527) - verification is explicitly disabled below (OIDC_VERIFY_TLS=False)
         context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) - explicit admin opt-out (OIDC_VERIFY_TLS=False), warning logged above
@@ -192,6 +289,9 @@ def _tls_context(settings):
 
 
 def _provider_request(method, url, settings, **kwargs):
+    problem = app_auth.oidc_url_problem(url, 'provider endpoint')
+    if problem:
+        raise OidcError(problem, problem)
     allowed, reason = validate_outbound_url(url)
     if not allowed:
         raise OidcError(
@@ -200,8 +300,11 @@ def _provider_request(method, url, settings, **kwargs):
         )
     context = _tls_context(settings)
     with requests.Session() as session:
-        if context is not None:
-            session.mount('https://', _ProviderTlsAdapter(context))
+        # An ambient .netrc entry must not replace the UserInfo bearer token
+        # or add unrelated credentials to public-client/discovery requests.
+        session.auth = lambda prepared: prepared
+        session.mount('http://', _ProviderTlsAdapter(None))
+        session.mount('https://', _ProviderTlsAdapter(context))
         # A redirect can forward secrets (in particular a 307/308 token POST)
         # or downgrade TLS. Use the actual endpoints published in discovery.
         return session.request(method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, **kwargs)
@@ -211,7 +314,7 @@ def _fetch_discovery(key, issuer_url, settings):
     url = key + '/.well-known/openid-configuration'
     unusable = 'The provider did not answer a usable discovery document at this issuer URL.'
     document = _json_object(
-        _provider_request('GET', url, settings, headers={'Accept': 'application/json'}),
+        _provider_request('GET', url, settings, headers={'Accept': _JSON_ACCEPT}),
         f'The discovery document {url!r}',
         unusable,
     )
@@ -253,6 +356,16 @@ def _fetch_discovery(key, issuer_url, settings):
     return document
 
 
+def _repeat_discovery_failure(failure):
+    error_type, message, user_message, retryable = failure[1:]
+    if issubclass(error_type, OidcError):
+        return OidcError(message, user_message, retryable=retryable)
+    try:
+        return error_type(message)
+    except Exception:
+        return OidcError(message, retryable=retryable)
+
+
 def discover(issuer_url, tls=None):
     issuer_from_input = app_auth.oidc_issuer_from_input(issuer_url)
     key = _normalized_issuer(issuer_from_input)
@@ -268,11 +381,23 @@ def discover(issuer_url, tls=None):
     now = time.monotonic()
     with _cache_lock:
         cached = _discovery_cache.get(cache_key)
-    if cached and now - cached[0] < _CACHE_SECONDS:
-        return cached[1]
-    document = _fetch_discovery(key, issuer_url, settings)
+        if cached and now - cached[0] < _CACHE_SECONDS:
+            return cached[1]
+        failed = _discovery_failures.get(cache_key)
+        if failed and now - failed[0] < _DISCOVERY_FAILURE_SECONDS:
+            raise _repeat_discovery_failure(failed)
+    try:
+        document = _fetch_discovery(key, issuer_url, settings)
+    except (OidcError, requests.RequestException) as exc:
+        with _cache_lock:
+            _discovery_failures[cache_key] = (
+                time.monotonic(), type(exc), str(exc),
+                getattr(exc, 'user_message', None), bool(getattr(exc, 'retryable', False)),
+            )
+        raise
     with _cache_lock:
         _discovery_cache[cache_key] = (now, document)
+        _discovery_failures.pop(cache_key, None)
     return document
 
 
@@ -322,10 +447,11 @@ def _decode_flow(token, secret):
                             options={'require': ['iat', 'exp', 'aud']})
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(
-            f'the sign-in cookie is invalid or expired ({exc})',
+            f'the sign-in cookie is invalid or expired ({str(exc)[:300]!r})',
             'Your single sign-on attempt expired. Please try again.',
-        ) from exc
-    for field in ('state', 'nonce', 'verifier', 'redirect_uri', 'issuer', 'client_id'):
+        ) from None
+    for field in ('state', 'nonce', 'verifier', 'redirect_uri', 'issuer', 'client_id',
+                  'config_fingerprint', 'token_endpoint'):
         if not isinstance(flow.get(field), str) or not flow[field]:
             raise OidcError(f'the sign-in cookie has no {field}')
     return flow
@@ -340,7 +466,7 @@ def _flow_cookie_args():
     }
 
 
-def _exchange_code(document, code, redirect_uri, verifier):
+def _exchange_code(document, code, redirect_uri, verifier, provider_values=None):
     data = {
         'grant_type': 'authorization_code',
         'code': code,
@@ -348,8 +474,10 @@ def _exchange_code(document, code, redirect_uri, verifier):
         'code_verifier': verifier,
     }
     auth = None
-    client_id = config.OIDC_CLIENT_ID
-    client_secret = config.OIDC_CLIENT_SECRET
+    provider_values = provider_values if provider_values is not None else app_auth.oidc_config_values()
+    client_id = provider_values['OIDC_CLIENT_ID']
+    client_secret = provider_values['OIDC_CLIENT_SECRET']
+    settings = tls_settings(provider_values)
     methods = document.get('token_endpoint_auth_methods_supported')
     if methods is not None and not isinstance(methods, list):
         raise OidcError('the provider sent invalid token endpoint authentication methods')
@@ -368,10 +496,10 @@ def _exchange_code(document, code, redirect_uri, verifier):
         return _provider_request(
             'POST',
             document['token_endpoint'],
-            tls_settings(),
+            settings,
             data=data,
             auth=auth,
-            headers={'Accept': 'application/json'},
+            headers={'Accept': _JSON_ACCEPT},
         )
 
     response = exchange()
@@ -396,21 +524,37 @@ class _ProviderJwksClient(pyjwt.PyJWKClient):
     def __init__(self, uri, settings):
         super().__init__(uri, lifespan=_CACHE_SECONDS)
         self.settings = settings
+        self._fetch_lock = threading.Lock()
+        self._last_attempt = None
+        self._last_refresh = None
 
     def fetch_data(self):
-        try:
-            data = _json_object(
-                _provider_request('GET', self.uri, self.settings, headers={'Accept': 'application/json'}),
-                'The JWKS endpoint',
-            )
-        except requests.RequestException as exc:
-            raise pyjwt.PyJWKClientConnectionError(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
-        except OidcError as exc:
-            error_type = pyjwt.PyJWKClientConnectionError if exc.retryable else pyjwt.PyJWKClientError
-            raise error_type(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
-        if self.jwk_set_cache is not None:
-            self.jwk_set_cache.put(data)
-        return data
+        with self._fetch_lock:
+            now = time.monotonic()
+            cached = self.jwk_set_cache is not None and self.jwk_set_cache.get() is not None
+            previous = self._last_refresh if cached else self._last_attempt
+            if previous is not None and now - previous < _JWKS_REFRESH_SECONDS:
+                raise pyjwt.PyJWKClientConnectionError(
+                    'The provider signing keys were requested moments ago; try again shortly.'
+                )
+            self._last_attempt = now
+            if cached:
+                # Permit an immediate first refresh after a successful initial
+                # fetch. Providers can rotate keys between login and logout.
+                self._last_refresh = now
+            try:
+                data = _json_object(
+                    _provider_request('GET', self.uri, self.settings, headers={'Accept': _JSON_ACCEPT}),
+                    'The JWKS endpoint',
+                )
+            except requests.RequestException as exc:
+                raise pyjwt.PyJWKClientConnectionError(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
+            except OidcError as exc:
+                error_type = pyjwt.PyJWKClientConnectionError if exc.retryable else pyjwt.PyJWKClientError
+                raise error_type(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
+            if self.jwk_set_cache is not None:
+                self.jwk_set_cache.put(data)
+            return data
 
 
 def _jwks_client(document):
@@ -442,13 +586,16 @@ def _verification_key(document, id_token, alg):
         )
     try:
         client = _jwks_client(document)
-        if pyjwt.get_unverified_header(id_token).get('kid') is None:
+        kid = pyjwt.get_unverified_header(id_token).get('kid')
+        if kid is None:
             # A key ID is optional when a provider publishes a single signing key.
             keys = [key for key in client.get_jwk_set().keys if key.public_key_use in (None, 'sig')]
             if len(keys) != 1:
                 raise OidcError('the id_token has no key ID and the provider does not publish exactly one signing key')
             return keys[0].key
-        return client.get_signing_key_from_jwt(id_token).key
+        if not isinstance(kid, str) or not kid:
+            raise OidcError('the provider token has an invalid key ID')
+        return client.get_signing_key(kid).key
     except pyjwt.PyJWKClientError as exc:
         raise OidcError(
             f'no JWKS key at {document.get("jwks_uri")!r} verifies the token ({str(exc)!r})',
@@ -460,7 +607,7 @@ def _verify_provider_token(document, token, required_claims):
     try:
         alg = pyjwt.get_unverified_header(token).get('alg')  # NOSONAR(S5659) - reads the alg header only; the token is verified below with the JWKS key
     except pyjwt.InvalidTokenError as exc:
-        raise OidcError(f'the id_token is malformed ({exc})') from exc
+        raise OidcError(f'the id_token is malformed ({str(exc)[:300]!r})') from None
     advertised = document.get('id_token_signing_alg_values_supported')
     if advertised is not None and (not isinstance(advertised, list) or alg not in advertised):
         raise OidcError('the id_token signing algorithm is not advertised by the provider')
@@ -476,17 +623,24 @@ def _verify_provider_token(document, token, required_claims):
             options={'require': required_claims},
         )
     except pyjwt.InvalidTokenError as exc:
-        raise OidcError(f'the id_token failed verification ({exc})') from exc
+        raise OidcError(f'the id_token failed verification ({str(exc)[:300]!r})') from None
     audience = claims.get('aud')
     if isinstance(audience, list) and any(value != config.OIDC_CLIENT_ID for value in audience):
         raise OidcError('the id_token has an untrusted additional audience')
     if 'azp' in claims and claims['azp'] != config.OIDC_CLIENT_ID:
         raise OidcError(f"the id_token was issued to {claims['azp']!r}, not this client")
-    return claims
+    issued = claims['iat']
+    if type(issued) not in (int, float) or not math.isfinite(issued) or issued <= 0:
+        raise OidcError('the provider token has an invalid issue time')
+    if 'exp' in claims:
+        expiry = claims['exp']
+        if type(expiry) not in (int, float) or not math.isfinite(expiry) or expiry < issued:
+            raise OidcError('the provider token has an invalid expiry time')
+    return claims, alg, key
 
 
-def _verify_id_token(document, id_token, nonce):
-    claims = _verify_provider_token(document, id_token, ['exp', 'iat', 'iss', 'aud', 'sub'])
+def _verify_id_token(document, id_token, nonce, access_token=None):
+    claims, alg, key = _verify_provider_token(document, id_token, ['exp', 'iat', 'iss', 'aud', 'sub'])
     if not isinstance(claims.get('nonce'), str) or not secrets.compare_digest(
         claims['nonce'].encode('utf-8'), nonce.encode('utf-8')
     ):
@@ -495,11 +649,28 @@ def _verify_id_token(document, id_token, nonce):
         raise OidcError('the id_token has no subject')
     if 'sid' in claims and (not isinstance(claims['sid'], str) or not claims['sid']):
         raise OidcError('the id_token has an invalid session identifier')
+    if 'at_hash' in claims:
+        # If the provider binds the access token to the signed ID token,
+        # verify that binding before using the token for UserInfo.
+        if not isinstance(access_token, str) or not access_token or not isinstance(claims['at_hash'], str):
+            raise OidcError('the token response has an invalid access token hash')
+        try:
+            token_bytes = access_token.encode('ascii')
+        except UnicodeEncodeError as exc:
+            raise OidcError('the access token is malformed') from exc
+        if alg == 'EdDSA':
+            digest = (hashlib.shake_256(token_bytes).digest(114) if isinstance(key, Ed448PublicKey)
+                      else hashlib.sha512(token_bytes).digest())
+        else:
+            digest = hashlib.new('sha' + alg[-3:], token_bytes).digest()
+        if not secrets.compare_digest(_b64url(digest[:len(digest) // 2]).encode('ascii'),
+                                      claims['at_hash'].encode('utf-8')):
+            raise OidcError('the access token does not match the id_token hash')
     return claims
 
 
 def _verify_logout_token(document, token):
-    claims = _verify_provider_token(document, token, ['iss', 'aud', 'iat', 'jti', 'events'])
+    claims, _, _ = _verify_provider_token(document, token, ['iss', 'aud', 'iat', 'jti', 'events'])
     events = claims.get('events')
     if not isinstance(events, dict) or not isinstance(events.get(_LOGOUT_EVENT), dict) or 'nonce' in claims:
         raise OidcError('the token is not an OIDC back-channel logout token')
@@ -523,17 +694,17 @@ def _missing_claims(claims):
     return missing
 
 
-def _with_userinfo(document, access_token, claims):
+def _with_userinfo(document, access_token, claims, settings=None):
     missing = _missing_claims(claims)
     endpoint = document.get('userinfo_endpoint')
-    if not missing or not isinstance(endpoint, str) or not endpoint or not access_token:
+    if not missing or not isinstance(endpoint, str) or not endpoint or not isinstance(access_token, str) or not access_token:
         return claims
     info = _json_object(
         _provider_request(
             'GET',
             endpoint,
-            tls_settings(),
-            headers={'Authorization': f'Bearer {access_token}', 'Accept': 'application/json'},
+            tls_settings() if settings is None else settings,
+            headers={'Authorization': f'Bearer {access_token}', 'Accept': _JSON_ACCEPT},
         ),
         'The userinfo endpoint',
     )
@@ -562,6 +733,10 @@ def _complete_login(secret):
     state = request.args.get('state') or ''
     if not secrets.compare_digest(state.encode('utf-8'), flow['state'].encode('utf-8')):
         raise OidcError('the state does not match this browser sign-in', keep_flow=True)
+    fingerprint = flow['config_fingerprint']
+    provider_values = app_auth.oidc_config_values()
+    if fingerprint != app_auth.oidc_config_fingerprint(secret, provider_values):
+        raise OidcError('the provider configuration changed during sign-in')
     error = request.args.get('error')
     if error:
         description = request.args.get('error_description') or ''
@@ -570,14 +745,18 @@ def _complete_login(secret):
     if not code:
         raise OidcError('the provider sent no authorization code')
     document = discover(config.OIDC_ISSUER_URL)
-    if flow['issuer'] != document['issuer'] or flow['client_id'] != config.OIDC_CLIENT_ID:
+    if (flow['issuer'] != document['issuer'] or flow['client_id'] != config.OIDC_CLIENT_ID
+            or flow['token_endpoint'] != document['token_endpoint']
+            or fingerprint != app_auth.oidc_config_fingerprint(secret)):
         raise OidcError('the provider configuration changed during sign-in')
     response_issuer = request.args.get('iss')
     has_response_issuer = response_issuer is not None or document.get('authorization_response_iss_parameter_supported') is True
     if has_response_issuer and response_issuer != flow['issuer']:
         raise OidcError('the authorization response names a different issuer')
-    tokens = _exchange_code(document, code, flow['redirect_uri'], flow['verifier'])
-    claims = _verify_id_token(document, tokens['id_token'], flow['nonce'])
+    tokens = _exchange_code(document, code, flow['redirect_uri'], flow['verifier'], provider_values)
+    if fingerprint != app_auth.oidc_config_fingerprint(secret):
+        raise OidcError('the provider configuration changed during sign-in')
+    claims = _verify_id_token(document, tokens['id_token'], flow['nonce'], tokens.get('access_token'))
     user_group = (config.OIDC_USER_GROUP or '').strip()
     admin_group = (config.OIDC_ADMIN_GROUP or '').strip()
     if not user_group or not admin_group or user_group == admin_group:
@@ -588,8 +767,11 @@ def _complete_login(secret):
         'issuer': document['issuer'], 'client_id': config.OIDC_CLIENT_ID,
         'marker': marker, 'sid': claims.get('sid', ''), 'iat': int(claims['iat']),
         'user_group': user_group, 'admin_group': admin_group,
+        'config_fingerprint': fingerprint,
     }
-    claims = _with_userinfo(document, tokens.get('access_token'), claims)
+    claims = _with_userinfo(document, tokens.get('access_token'), claims, tls_settings(provider_values))
+    if fingerprint != app_auth.oidc_config_fingerprint(secret):
+        raise OidcError('the provider configuration changed during sign-in')
     role = _authorized_role(claims, user_group, admin_group)
     if role is None:
         # A newly verified identity without either allowed group must also
@@ -617,10 +799,6 @@ def _complete_login(secret):
             f'the account mapping for {username!r} was refused ({refusal})',
             _SSO_REFUSAL_MESSAGES.get(refusal),
         )
-    row = app_auth.get_session_user(account)
-    if row is None or row.get('sso_marker') != marker:
-        raise OidcError('the SSO account changed while signing in')
-    oidc_session['user_id'] = row['id']
     return account, role, oidc_session
 
 
@@ -666,6 +844,7 @@ def oidc_start():
         secret = app_auth._jwt_secret()
         if not secret:
             raise OidcError('the server has no JWT secret to sign the sign-in cookie')
+        fingerprint = app_auth.oidc_config_fingerprint(secret)
         document = discover(config.OIDC_ISSUER_URL)
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
@@ -689,9 +868,12 @@ def oidc_start():
         )
         flow = _encode_flow(
             {'state': state, 'nonce': nonce, 'verifier': verifier, 'redirect_uri': redirect_uri,
-             'issuer': document['issuer'], 'client_id': config.OIDC_CLIENT_ID},
+             'issuer': document['issuer'], 'client_id': config.OIDC_CLIENT_ID,
+             'config_fingerprint': fingerprint, 'token_endpoint': document['token_endpoint']},
             secret,
         )
+        if fingerprint != app_auth.oidc_config_fingerprint(secret):
+            raise OidcError('the provider configuration changed during sign-in')
     except OidcError as exc:
         logger.exception('Single sign-on could not start')
         return _login_failure(exc.user_message)
@@ -796,7 +978,7 @@ def oidc_backchannel_logout():
             return '', 503
         logger.warning('Single sign-on rejected an invalid back-channel logout token')
         return '', 400
-    except (pyjwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+    except (pyjwt.PyJWTError, ValueError, TypeError, OverflowError):
         logger.warning('Single sign-on rejected an invalid back-channel logout token')
         return '', 400
     except requests.RequestException:

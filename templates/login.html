@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{ title }}</title>
     {% if sso_redirect %}
-    <meta http-equiv="refresh" content="0;url={{ sso_redirect }}">
+    <script>window.location.replace({{ sso_redirect | tojson }});</script>
     {% endif %}
     <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='images/favicon-32x32.ico') }}" sizes="32x32">
     <!-- Prevent Flash of Unstyled Content (FOUC) for dark mode -->

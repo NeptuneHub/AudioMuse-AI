@@ -187,6 +187,9 @@ APP_CONFIG_RUNTIME_KEYS = {
     'global_cancel_epoch',
 }
 
+OIDC_REVOCATION_KEY_PREFIX = 'oidc-revocation:'
+APP_CONFIG_RUNTIME_KEY_PREFIXES = (OIDC_REVOCATION_KEY_PREFIX,)
+
 SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
     'DATABASE_URL',
     'POSTGRES_USER',
@@ -200,6 +203,8 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
     'MEDIASERVER_CONFIG_KEYS',
     'APP_VERSION',
     'APP_CONFIG_RUNTIME_KEYS',
+    'OIDC_REVOCATION_KEY_PREFIX',
+    'APP_CONFIG_RUNTIME_KEY_PREFIXES',
     # Admin identity lives in audiomuse_users only. Never mirror it into
     # app_config - stale rows there cause deleted admins to resurrect.
     'AUDIOMUSE_USER',
@@ -1864,9 +1869,16 @@ API_TOKEN = os.environ.get("API_TOKEN", "")
 # Note: the warning for missing JWT_SECRET is emitted in app.py after logging is configured
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 
+def _env_flag(name, default):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
 # Enable or disable authentication independently of whether credentials are set.
 # Default is True to preserve the current secure behavior.
-AUTH_ENABLED = os.environ.get("AUTH_ENABLED", "True").lower() == "true"
+AUTH_ENABLED = _env_flag("AUTH_ENABLED", True)
 
 # --- Single sign-on (OIDC) ---
 # Keep the provider defaults together so disabling SSO can forget every saved
@@ -1908,10 +1920,11 @@ OIDC_BUTTON_LABEL = os.environ.get("OIDC_BUTTON_LABEL", _OIDC_PROVIDER_DEFAULTS[
 # Callback URL registered at the provider; blank means built from the request.
 OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", _OIDC_PROVIDER_DEFAULTS['OIDC_REDIRECT_URI'])
 # PEM certificate of an https provider with a self-signed or private-CA certificate;
-# when set, only this certificate is trusted for the provider, whatever its host name.
+# a single certificate is pinned even on an IP it does not name, while a private
+# CA certificate or bundle requires the provider hostname to match.
 OIDC_CA_CERT = os.environ.get("OIDC_CA_CERT", _OIDC_PROVIDER_DEFAULTS['OIDC_CA_CERT'])
 # Check the provider's HTTPS certificate. False accepts any certificate: last resort only.
-OIDC_VERIFY_TLS = os.environ.get("OIDC_VERIFY_TLS", str(_OIDC_PROVIDER_DEFAULTS['OIDC_VERIFY_TLS'])).lower() == "true"
+OIDC_VERIFY_TLS = _env_flag("OIDC_VERIFY_TLS", bool(_OIDC_PROVIDER_DEFAULTS['OIDC_VERIFY_TLS']))
 
 # True once the database overrides and the default music server were projected
 # onto these globals. False means this process is running on env values only.
@@ -1967,7 +1980,7 @@ def _apply_db_overrides():
                 _unusable_rows.append(_key)
                 continue
             # Read the value from the db and override the variable
-            globals()[_key] = _setup_manager.cast_value(globals()[_key], _value)
+            globals()[_key] = _setup_manager.cast_config_value(_key, globals()[_key], _value)
         if _unusable_rows:
             import logging
             logging.getLogger(__name__).warning(
@@ -2012,6 +2025,8 @@ def _apply_db_overrides():
     finally:
         # A disabled provider must remain cleared even if old environment
         # settings or legacy database overrides are present.
+        if not AUTH_ENABLED:
+            globals()['OIDC_ENABLED'] = False
         if not OIDC_ENABLED:
             globals().update(_OIDC_PROVIDER_DEFAULTS)
 

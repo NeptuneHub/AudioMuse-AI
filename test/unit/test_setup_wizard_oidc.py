@@ -99,6 +99,15 @@ def saved(monkeypatch):
 
 
 class TestCatalog:
+    def test_oidc_dependencies_match_across_cpu_variants(self):
+        common = set(_read('requirements', 'common.txt').splitlines())
+        noavx2 = set(_read('requirements', 'common-noavx2.txt').splitlines())
+        for package in ('PyJWT', 'cryptography'):
+            prefix = package + '=='
+            expected = {line for line in common if line.startswith(prefix)}
+            assert len(expected) == 1
+            assert {line for line in noavx2 if line.startswith(prefix)} == expected
+
     def test_every_oidc_field_is_a_basic_auth_field_with_a_default(self):
         for name in app_setup.OIDC_FIELDS:
             assert name in app_setup.BASIC_FIELDS, name
@@ -121,6 +130,23 @@ class TestCatalog:
 
 
 class TestSave:
+    def test_security_setting_change_revokes_existing_sessions(self, saved, monkeypatch):
+        post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
+        status, _ = post({'OIDC_GROUPS_CLAIM': 'new_groups'})
+        assert status == 200
+        assert save.call_args.kwargs == {'invalidate_oidc_sessions': True}
+
+    @pytest.mark.parametrize('value', ['typo', '', None, 0, []])
+    def test_invalid_tls_flag_cannot_disable_verification(self, saved, value):
+        post, save = saved
+        status, body = post({'OIDC_VERIFY_TLS': value})
+        assert status == 400
+        assert 'OIDC_VERIFY_TLS' in body['error']
+        save.assert_not_called()
+
     @pytest.mark.parametrize('values,fragment', [
         ({'OIDC_ENABLED': 'true', 'OIDC_CLIENT_ID': 'c'}, 'OIDC_ISSUER_URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/'}, 'OIDC_CLIENT_ID'),
@@ -310,6 +336,7 @@ class TestCallbackUrlAndProviderTest:
         monkeypatch.setattr(config, 'MEDIASERVER_TYPE', 'jellyfin')
         monkeypatch.setattr(config, 'MEDIASERVER_FIELDS_BY_TYPE', {'jellyfin': []})
         monkeypatch.setattr(config, 'MUSIC_LIBRARIES', '')
+        monkeypatch.setattr(config, 'OIDC_ENABLED', True)
         monkeypatch.setattr(config, 'OIDC_CLIENT_SECRET', 'dummy-live-secret')
         monkeypatch.setattr(
             app_setup.setup_manager, 'get_raw_overrides',
@@ -323,8 +350,11 @@ class TestCallbackUrlAndProviderTest:
             response = app_setup.setup_api()
         text = response.get_data(as_text=True)
         secret = next(f for f in response.get_json()['basic_fields'] if f['name'] == 'OIDC_CLIENT_SECRET')
-        assert secret['has_value'] is True and secret['value'] == '' and secret['default'] == ''
-        assert 'dummy-live-secret' not in text and 'dummy-stored-secret' not in text
+        assert secret['has_value'] is True
+        assert secret['value'] == ''
+        assert secret['default'] == ''
+        assert 'dummy-live-secret' not in text
+        assert 'dummy-stored-secret' not in text
 
     def _probe(self, values):
         with app_setup.app.test_request_context(app_oidc.SETUP_TEST_PATH, method='POST', json={'config': values}):

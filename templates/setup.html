@@ -714,10 +714,10 @@
                     <div class="field-row">
                         <label for="OIDC_ENABLED" class="label-with-tooltip">
                             Enable single sign-on
-                            <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                            <button type="button" class="info-tooltip" aria-label="More info">
                                 <span class="info-icon"></span>
                                 <span class="tooltip-text">Add a login button for your OpenID Connect (OIDC) provider. Keep a local admin account for recovery. See docs/AUTH.md for the setup guide.</span>
-                            </span>
+                            </button>
                         </label>
                         <select id="OIDC_ENABLED" name="OIDC_ENABLED">
                             <option value="false">Disabled</option>
@@ -730,60 +730,60 @@
                     <div class="field-row">
                         <label for="oidc-callback-url" class="label-with-tooltip">
                             Redirect URL to register at the provider
-                            <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                            <button type="button" class="info-tooltip" aria-label="More info">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">In authentik, paste this in Redirect URIs/Origins and select Strict. Other providers call this the callback or redirect URI. It must match exactly.</span>
-                            </span>
+                                <span class="tooltip-text">Paste this exact URL in the provider's redirect URI (or callback URL) field and select strict matching. It must match exactly.</span>
+                            </button>
                         </label>
                         <div class="oidc-copy-row">
                             <input id="oidc-callback-url" type="text" readonly>
                             <button id="oidc-copy-callback" type="button">Copy URL</button>
                         </div>
-                        <small id="oidc-copy-feedback" role="status">Use this exact URL when creating the application at your provider.</small>
+                        <output id="oidc-copy-feedback">Use this exact URL when creating the application at your provider.</output>
                     </div>
                     <div class="field-row">
                         <label for="oidc-logout-url" class="label-with-tooltip">
                             Back-channel logout URL to register at the provider
-                            <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                            <button type="button" class="info-tooltip" aria-label="More info">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">In authentik, paste this in Logout URI and select Back-channel. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
-                            </span>
+                                <span class="tooltip-text">Register this URL as the provider's back-channel logout URI. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
+                            </button>
                         </label>
                         <div class="oidc-copy-row">
                             <input id="oidc-logout-url" type="text" readonly>
                             <button id="oidc-copy-logout" type="button">Copy URL</button>
                         </div>
-                        <small id="oidc-logout-copy-feedback" role="status">Register this URL for provider-initiated session revocation.</small>
+                        <output id="oidc-logout-copy-feedback">Register this URL for provider-initiated session revocation.</output>
                     </div>
                     <div class="field-grid">
                         <div>
                             <label for="OIDC_ISSUER_URL" class="required-label label-with-tooltip">
                                 Issuer URL
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
-                                    <span class="tooltip-text">Paste either the issuer or the full OpenID Configuration URL from your provider. In authentik use the application-specific issuer under /application/o/your-app-slug/.</span>
-                                </span>
+                                    <span class="tooltip-text">Paste either the issuer or the full OpenID Configuration URL from your provider. Use the application-specific issuer URL.</span>
+                                </button>
                             </label>
-                            <input id="OIDC_ISSUER_URL" name="OIDC_ISSUER_URL" type="text" placeholder="https://authentik.example.com/application/o/audiomuse/">
-                            <small class="oidc-help">In authentik, open Applications &gt; Providers &gt; your provider &gt; Overview and copy the OpenID Configuration URL. Use HTTPS.</small>
+                            <input id="OIDC_ISSUER_URL" name="OIDC_ISSUER_URL" type="text" placeholder="https://sso.example.com/application/o/audiomuse/">
+                            <small class="oidc-help">Open the provider application's overview and copy its OpenID Configuration URL. Use HTTPS.</small>
                         </div>
                         <div>
                             <label for="OIDC_CLIENT_ID" class="required-label label-with-tooltip">
                                 Client ID
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The client ID your provider shows for the AudioMuse-AI application.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_CLIENT_ID" name="OIDC_CLIENT_ID" type="text" placeholder="client-id">
                         </div>
                         <div>
                             <label for="OIDC_CLIENT_SECRET" class="label-with-tooltip">
                                 Client secret
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Copy the secret from your confidential client in the provider. A public client uses PKCE and has no secret. If you change the issuer or client ID, enter the new secret.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_CLIENT_SECRET" name="OIDC_CLIENT_SECRET" type="password" placeholder="client-secret" autocomplete="new-password">
                             <small class="oidc-help">Required for confidential clients (recommended). The saved secret is kept for the same issuer and client ID. Clear it to switch to a public client.</small>
@@ -791,20 +791,20 @@
                         <div>
                             <label for="OIDC_USER_GROUP" class="required-label label-with-tooltip">
                                 User group
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Exact name of the provider group whose members receive normal AudioMuse-AI access.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_USER_GROUP" name="OIDC_USER_GROUP" type="text" placeholder="audiomuseai-users">
                         </div>
                         <div>
                             <label for="OIDC_ADMIN_GROUP" class="required-label label-with-tooltip">
                                 Admin group
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Exact name of the provider group whose members receive administrator access. Users outside both configured groups are denied access.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_ADMIN_GROUP" name="OIDC_ADMIN_GROUP" type="text" placeholder="audiomuseai-admin">
                             <small class="oidc-help">Only members of either configured group can sign in. Users in both groups receive admin access.</small>
@@ -812,75 +812,75 @@
                     </div>
                     <details id="oidc-advanced" class="advanced-section">
                         <summary>Advanced provider settings</summary>
-                        <p class="subtitle">The defaults work with authentik. Change these if your provider requires different claims or scopes, or if you use a custom certificate or reverse proxy.</p>
+                        <p class="subtitle">The defaults work with most OIDC providers. Change these if your provider requires different claims or scopes, or if you use a custom certificate or reverse proxy.</p>
                         <div class="field-grid">
                         <div>
                             <label for="OIDC_SCOPES" class="label-with-tooltip">
                                 Scopes
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
-                                    <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. authentik sends groups with the profile scope. Change this only if your provider needs extra scopes to release the username or group claims.</span>
-                                </span>
+                                    <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. Leave the defaults unless your provider needs extra scopes to release the username or group claims.</span>
+                                </button>
                             </label>
                             <input id="OIDC_SCOPES" name="OIDC_SCOPES" type="text" placeholder="openid profile email">
                         </div>
                         <div>
                             <label for="OIDC_USERNAME_CLAIM" class="label-with-tooltip">
                                 Username claim
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The claim that becomes the AudioMuse-AI username. The account is created at the first login. A username that already belongs to a local account is refused, never merged.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_USERNAME_CLAIM" name="OIDC_USERNAME_CLAIM" type="text" placeholder="preferred_username">
                         </div>
                         <div>
                             <label for="OIDC_GROUPS_CLAIM" class="label-with-tooltip">
                                 Groups claim
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The claim that lists the user's groups. Required to verify membership in one of the two allowed groups.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_GROUPS_CLAIM" name="OIDC_GROUPS_CLAIM" type="text" placeholder="groups">
                         </div>
                         <div>
                             <label for="OIDC_BUTTON_LABEL" class="label-with-tooltip">
                                 Button label
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The text of the single sign-on button on the login page.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_BUTTON_LABEL" name="OIDC_BUTTON_LABEL" type="text" placeholder="Sign in with SSO">
                         </div>
                         <div>
                             <label for="OIDC_REDIRECT_URI" class="label-with-tooltip">
                                 Redirect URL override
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Leave blank to use the automatically generated redirect URL shown above. Set this only if that URL is wrong or you need a fixed public URL.</span>
-                                </span>
+                                </button>
                             </label>
                             <input id="OIDC_REDIRECT_URI" name="OIDC_REDIRECT_URI" type="text" placeholder="https://audiomuse.example.com/auth/oidc/callback">
                         </div>
                         <div>
                             <label for="OIDC_CA_CERT" class="label-with-tooltip">
                                 Provider certificate (PEM)
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">For a provider with a self-signed or private-CA certificate, paste the trusted certificate (BEGIN CERTIFICATE through END CERTIFICATE). Leave blank for normal public HTTPS certificates.</span>
-                                </span>
+                                </button>
                             </label>
                             <textarea id="OIDC_CA_CERT" name="OIDC_CA_CERT" rows="6" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
                         </div>
                         <div>
                             <label for="OIDC_VERIFY_TLS" class="label-with-tooltip">
                                 Check the provider certificate
-                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
+                                <button type="button" class="info-tooltip" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Keep verification enabled. Skipping verification lets anyone on the network path impersonate the provider and sign in as any user, including an admin.</span>
-                                </span>
+                                </button>
                             </label>
                             <select id="OIDC_VERIFY_TLS" name="OIDC_VERIFY_TLS">
                                 <option value="true">Verify (recommended)</option>
@@ -893,7 +893,7 @@
                         <button id="oidc-test-button" type="button">Test provider connection</button>
                     </div>
                     <div class="field-row">
-                        <p id="oidc-test-feedback" role="status" class="inline-feedback" style="display:none; margin:0; width:100%;"></p>
+                        <output id="oidc-test-feedback" class="inline-feedback" style="display:none; margin:0; width:100%;"></output>
                     </div>
                     <small>Save, then sign in with SSO to verify your client credentials and user permissions.</small>
                     </div>

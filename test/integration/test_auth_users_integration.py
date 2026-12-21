@@ -46,7 +46,7 @@ _USERS_DDL = (
     "username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, "
     "role TEXT NOT NULL DEFAULT 'user', "
     "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
-    "password_changed_at TIMESTAMP)"
+    "password_changed_at TIMESTAMP, oidc_role_iat BIGINT)"
 )
 
 
@@ -79,15 +79,16 @@ def pg_dsn():
 
 @pytest.fixture
 def users_db(pg_dsn, monkeypatch):
-    from database import OIDC_REVOCATIONS_DDL
-
     conn = psycopg2.connect(pg_dsn)
     conn.autocommit = False
     with conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS audiomuse_users CASCADE")
-        cur.execute("DROP TABLE IF EXISTS audiomuse_oidc_revocations")
+        cur.execute("DROP TABLE IF EXISTS app_config")
         cur.execute(_USERS_DDL)
-        cur.execute(OIDC_REVOCATIONS_DDL)
+        cur.execute(
+            "CREATE TABLE app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+            "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+        )
     conn.commit()
     import app_auth
 
@@ -141,6 +142,15 @@ class TestCreateAndVerifyUserRealDb:
 
 @pytest.mark.integration
 class TestDeleteLastAdminGateRealDb:
+    def test_refuses_to_delete_last_local_admin_when_sso_admin_exists(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'subject')
+        assert app_auth.sso_login_user('sso-admin', marker, True)[2] is None
+        status, message = app_auth.delete_additional_user_safe(_user_id(conn, 'local-admin'))
+        assert status == 'last_admin'
+        assert 'local administrator' in message
+        assert app_auth.count_local_admin_users() == 1
     def test_refuses_to_delete_last_admin(self, users_db):
         conn, app_auth = users_db
         app_auth.create_additional_user('only-admin', 'pw', 'admin')
@@ -319,6 +329,47 @@ class TestSsoLoginRealDb:
 
 @pytest.mark.integration
 class TestOidcRevocationRealDb:
+    def test_session_policy_changes_and_privilege_escalation_require_new_login(self, users_db, monkeypatch):
+        _, app_auth = users_db
+        import config
+
+        issuer = 'https://idp/'
+        marker = app_auth.sso_password_marker(issuer, 'subject')
+        secret = 'a' * 48
+        for key, value in {
+            'OIDC_ENABLED': True, 'OIDC_ISSUER_URL': issuer, 'OIDC_CLIENT_ID': 'client',
+            'OIDC_USER_GROUP': 'users', 'OIDC_ADMIN_GROUP': 'admins', 'OIDC_GROUPS_CLAIM': 'groups',
+            'OIDC_VERIFY_TLS': True,
+        }.items():
+            monkeypatch.setattr(config, key, value)
+        session = {'issuer': issuer, 'client_id': 'client', 'marker': marker, 'sid': '',
+                   'iat': int(time.time()), 'user_group': 'users', 'admin_group': 'admins'}
+        assert app_auth.sso_login_user('alice', marker, False, session)[2] is None
+        token = app_auth._issue_session_token('alice', 'user', secret, oidc_session=session)
+        assert app_auth._session_from_token(token, secret) == ('alice', 'user', True)
+        assert app_auth.sso_login_user('alice', marker, True, dict(session, iat=session['iat'] + 1))[2] is None
+        assert app_auth._session_from_token(token, secret) == ('alice', 'user', True)
+        monkeypatch.setattr(config, 'OIDC_GROUPS_CLAIM', 'other_groups')
+        assert app_auth._session_from_token(token, secret) is None
+        monkeypatch.setattr(config, 'OIDC_GROUPS_CLAIM', 'groups')
+        monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', False)
+        assert app_auth._session_from_token(token, secret) is None
+
+    def test_older_provider_claims_cannot_restore_revoked_admin_role(self, users_db):
+        _, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        issuer = 'https://idp/'
+        marker = app_auth.sso_password_marker(issuer, 'subject')
+        now = int(time.time())
+        session = {'issuer': issuer, 'client_id': 'client', 'marker': marker, 'sid': '', 'iat': now}
+        assert app_auth.sso_login_user('alice', marker, True, session)[2] is None
+        assert session['user_id'] == app_auth.get_session_user('alice')['id']
+        assert app_auth.sso_login_user('alice', marker, False, dict(session, iat=now + 1))[2] is None
+        for stale in (now, now + 1):
+            assert app_auth.sso_login_user('alice', marker, True, dict(session, iat=stale))[2] == app_auth.SSO_STALE_LOGIN
+        assert app_auth.get_session_user('alice')['role'] == 'user'
+        assert app_auth.sso_login_user('alice', marker, True, dict(session, iat=now + 2))[2] is None
+
     def test_provider_logout_revokes_matching_sessions_and_prevents_recreation(self, users_db, monkeypatch):
         conn, app_auth = users_db
         import config
@@ -362,7 +413,7 @@ class TestOidcRevocationRealDb:
         assert app_auth._session_from_token(fresh, secret) == ('alice', 'user', True)
         assert app_auth._session_from_token(second, secret) is None
         with conn.cursor() as cur:
-            cur.execute('SELECT COUNT(*) FROM audiomuse_oidc_revocations')
+            cur.execute("SELECT COUNT(*) FROM app_config WHERE key LIKE 'oidc-revocation:%'")
             assert cur.fetchone()[0] == 2
         app_auth.record_oidc_logout(issuer, client_id, subject, None, now)
         assert app_auth._session_from_token(fresh, secret) == ('alice', 'user', True)
@@ -386,6 +437,7 @@ class TestOidcRevocationRealDb:
         assert app_auth.create_additional_user('local-admin', 'password', 'admin') == (True, None)
         assert app_auth.count_local_admin_users() == 1
         old_local = app_auth.get_session_user('local-admin')['password_changed_at']
+        _age_password_stamp(conn, 'alice')
         old_sso = app_auth.get_session_user('alice')['password_changed_at']
         manager.save_config_values({'OIDC_ENABLED': False}, clear_oidc_config=True)
         stored = manager.get_raw_overrides()
@@ -404,6 +456,33 @@ class TestOidcRevocationRealDb:
         stale.OIDC_ENABLED = False
         manager.persist_missing_config_values(stale)
         assert manager.get_raw_overrides()['OIDC_CLIENT_SECRET'] == 'new-secret'
+
+    def test_policy_change_persists_session_revocation(self, users_db, pg_dsn, monkeypatch):
+        conn, app_auth = users_db
+        import config
+        from tasks.setup_manager import SetupManager
+
+        monkeypatch.setattr(config, 'refresh_config', lambda: None)
+        manager = SetupManager(pg_dsn)
+        marker = app_auth.sso_password_marker('https://idp/', 'subject')
+        assert app_auth.sso_login_user('alice', marker, False)[2] is None
+        _age_password_stamp(conn, 'alice')
+        before = app_auth.get_session_user('alice')['password_changed_at']
+        manager.save_config_values({'OIDC_GROUPS_CLAIM': 'new-groups'}, invalidate_oidc_sessions=True)
+        changed = app_auth.get_session_user('alice')['password_changed_at']
+        assert changed > before
+        assert changed.microsecond == 0
+
+
+def _age_password_stamp(conn, username):
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE audiomuse_users SET password_changed_at = "
+            "date_trunc('second', CURRENT_TIMESTAMP) - INTERVAL '60 seconds' "
+            "WHERE username = %s",
+            (username,),
+        )
+    conn.commit()
 
 
 def _usernames(conn):
@@ -425,7 +504,8 @@ class TestUsernameCaseTwinsRealDb:
         conn, app_auth = users_db
         app_auth.create_additional_user('admin', 'pw', 'admin')
         ok, err = app_auth.create_additional_user('admin', 'pw', 'user')
-        assert ok is False and 'already exists' in err
+        assert ok is False
+        assert 'already exists' in err
 
     def test_sso_cannot_create_a_twin_of_a_local_account(self, users_db):
         conn, app_auth = users_db

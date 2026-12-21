@@ -133,6 +133,22 @@ class TestCastValue:
     def setup_method(self):
         self.mgr = _mgr()
 
+    @pytest.mark.parametrize('key', ['AUTH_ENABLED', 'OIDC_VERIFY_TLS'])
+    @pytest.mark.parametrize('stored,expected', [('typo', True), ('', True), ('false', False), ('0', False)])
+    def test_security_flags_require_explicit_false(self, key, stored, expected):
+        assert self.mgr.cast_config_value(key, True, stored) is expected
+
+    def test_disabled_oidc_fields_do_not_reveal_stale_overrides(self):
+        self.mgr.get_raw_overrides = MagicMock(return_value={
+            'OIDC_ENABLED': 'True', 'OIDC_CLIENT_SECRET': 'stale-secret', 'OIDC_VERIFY_TLS': 'False',
+        })
+        cfg = _cfg(OIDC_ENABLED=False, OIDC_CLIENT_SECRET='', OIDC_VERIFY_TLS=True,
+                   _OIDC_PROVIDER_DEFAULTS={'OIDC_CLIENT_SECRET': '', 'OIDC_VERIFY_TLS': True})
+        fields = {field['name']: field for field in self.mgr.get_all_fields(cfg)}
+        assert fields['OIDC_ENABLED']['value'] == 'False'
+        assert fields['OIDC_CLIENT_SECRET']['value'] == ''
+        assert fields['OIDC_VERIFY_TLS']['value'] == 'True'
+
     @pytest.mark.parametrize("stored", ["true", "True", "TRUE", "1", "yes", "on"])
     def test_bool_truthy(self, stored):
         assert self.mgr.cast_value(True, stored) is True
@@ -622,6 +638,24 @@ class TestPruneObsoleteConfigValues:
         )
         assert "APP_CONFIG_RUNTIME_KEYS" not in params[0]
 
+    def test_preserves_declared_runtime_key_prefixes(self):
+        self._install_connection()
+        self.cursor.fetchall.return_value = []
+        cfg = _cfg(
+            ACTIVE_PARAMETER=42,
+            APP_CONFIG_RUNTIME_KEY_PREFIXES=("oidc-revocation:",),
+            SETUP_BOOTSTRAP_EXCLUDED_KEYS={"APP_CONFIG_RUNTIME_KEY_PREFIXES"},
+        )
+
+        self.mgr.prune_obsolete_config_values(cfg)
+
+        sql, params = self.cursor.execute.call_args.args
+        assert "key LIKE ANY(%s)" in sql
+        assert params == (
+            ["ACTIVE_PARAMETER", "AUDIOMUSE_PASSWORD", "AUDIOMUSE_USER"],
+            ["oidc-revocation:%"],
+        )
+
     def test_valid_rows_are_not_updated_when_nothing_is_obsolete(self):
         self._install_connection()
         self.cursor.fetchall.return_value = []
@@ -690,7 +724,7 @@ def test_config_import_ignores_rows_that_cannot_replace_their_value_instead_of_t
 
     assert "if not _setup_manager.is_persistable_value(globals()[_key])" in block
     assert "globals()[_key] is None and _value == 'None'" in block
-    assert block.index("is_persistable_value") < block.index("_setup_manager.cast_value(globals()[_key], _value)")
+    assert block.index("is_persistable_value") < block.index("_setup_manager.cast_config_value(_key, globals()[_key], _value)")
 
 
 class TestPruneRepairsLeftoverNoneRows:
@@ -1190,3 +1224,9 @@ def test_the_global_cancel_epoch_row_survives_the_startup_prune():
     import database
 
     assert database.GLOBAL_CANCEL_EPOCH_KEY in config.APP_CONFIG_RUNTIME_KEYS
+
+
+def test_the_oidc_revocation_prefix_survives_the_startup_prune():
+    import config
+
+    assert config.OIDC_REVOCATION_KEY_PREFIX in config.APP_CONFIG_RUNTIME_KEY_PREFIXES

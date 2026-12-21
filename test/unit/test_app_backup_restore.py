@@ -388,7 +388,8 @@ class TestPgConnectionArgs:
         monkeypatch.setitem(
             sys.modules,
             'database',
-            types.SimpleNamespace(USERS_PASSWORD_CHANGED_AT_DDL='ALTER TABLE users ADD x int'),
+            types.SimpleNamespace(USERS_PASSWORD_CHANGED_AT_DDL='ALTER TABLE users ADD x int',
+                                  OIDC_ROLE_IAT_DDL='ALTER TABLE users ADD y int'),
         )
 
         assert app_backup._run_restore_runner(str(dump_file), str(log_file)) == 2
