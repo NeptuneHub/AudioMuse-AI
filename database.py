@@ -200,8 +200,6 @@ USERS_PASSWORD_CHANGED_AT_DDL = (
     "ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP"
 )
 
-# Shared logout decisions survive worker restarts and apply to every JWT issued
-# for a revoked OIDC session. Expired entries are removed on the next logout.
 OIDC_REVOCATIONS_DDL = (
     "CREATE TABLE IF NOT EXISTS audiomuse_oidc_revocations ("
     "scope_key TEXT PRIMARY KEY, revoked_before BIGINT NOT NULL, "

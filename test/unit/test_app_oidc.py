@@ -333,7 +333,6 @@ class TestRoundTrip:
         _, query = _start(client, provider)
         _callback(client, query)
         jwks = app_oidc._jwks_client(provider.document)
-        # Simulate the set expiring while the process is still running.
         jwks.jwk_set_cache.put(None)
         provider.jwks = {'keys': [dict(provider.jwks['keys'][0], kid='new-key')]}
         with pytest.raises(app_oidc.OidcError):

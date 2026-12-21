@@ -221,7 +221,8 @@ def oidc_url_problem(url, what, *, issuer=False):
 
 def pinned_certificate_context(certificate):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = False  # NOSONAR(S5527) - the pasted provider certificate is the pinned trust anchor, whatever the host name
     context.verify_flags |= getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0)
     context.load_verify_locations(cadata=certificate)
     if not context.cert_store_stats().get('x509'):
@@ -512,7 +513,7 @@ def sso_login_user(username, marker, want_admin, oidc_session=None):
                     db.rollback()
                     return None, None, SSO_USERNAME_TAKEN
                 cur.execute(
-                    f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "
+                    f"INSERT INTO audiomuse_users (username, password_hash, role, created_at, password_changed_at) "  # nosec B608 - literal SQL; values are bound params
                     f"VALUES (%s, %s, %s, {UTC_NOW_SQL}, %s) "
                     f"ON CONFLICT (username) DO NOTHING RETURNING id",
                     (username, marker, role, _password_stamp()),

@@ -714,7 +714,7 @@
                     <div class="field-row">
                         <label for="OIDC_ENABLED" class="label-with-tooltip">
                             Enable single sign-on
-                            <span class="info-tooltip" tabindex="0">
+                            <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                 <span class="info-icon"></span>
                                 <span class="tooltip-text">Add a login button for your OpenID Connect (OIDC) provider. Keep a local admin account for recovery. See docs/AUTH.md for the setup guide.</span>
                             </span>
@@ -730,7 +730,7 @@
                     <div class="field-row">
                         <label for="oidc-callback-url" class="label-with-tooltip">
                             Redirect URL to register at the provider
-                            <span class="info-tooltip" tabindex="0">
+                            <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                 <span class="info-icon"></span>
                                 <span class="tooltip-text">In authentik, paste this in Redirect URIs/Origins and select Strict. Other providers call this the callback or redirect URI. It must match exactly.</span>
                             </span>
@@ -744,7 +744,7 @@
                     <div class="field-row">
                         <label for="oidc-logout-url" class="label-with-tooltip">
                             Back-channel logout URL to register at the provider
-                            <span class="info-tooltip" tabindex="0">
+                            <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                 <span class="info-icon"></span>
                                 <span class="tooltip-text">In authentik, paste this in Logout URI and select Back-channel. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
                             </span>
@@ -759,7 +759,7 @@
                         <div>
                             <label for="OIDC_ISSUER_URL" class="required-label label-with-tooltip">
                                 Issuer URL
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Paste either the issuer or the full OpenID Configuration URL from your provider. In authentik use the application-specific issuer under /application/o/your-app-slug/.</span>
                                 </span>
@@ -770,7 +770,7 @@
                         <div>
                             <label for="OIDC_CLIENT_ID" class="required-label label-with-tooltip">
                                 Client ID
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The client ID your provider shows for the AudioMuse-AI application.</span>
                                 </span>
@@ -780,7 +780,7 @@
                         <div>
                             <label for="OIDC_CLIENT_SECRET" class="label-with-tooltip">
                                 Client secret
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Copy the secret from your confidential client in the provider. A public client uses PKCE and has no secret. If you change the issuer or client ID, enter the new secret.</span>
                                 </span>
@@ -791,7 +791,7 @@
                         <div>
                             <label for="OIDC_USER_GROUP" class="required-label label-with-tooltip">
                                 User group
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Exact name of the provider group whose members receive normal AudioMuse-AI access.</span>
                                 </span>
@@ -801,7 +801,7 @@
                         <div>
                             <label for="OIDC_ADMIN_GROUP" class="required-label label-with-tooltip">
                                 Admin group
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Exact name of the provider group whose members receive administrator access. Users outside both configured groups are denied access.</span>
                                 </span>
@@ -817,7 +817,7 @@
                         <div>
                             <label for="OIDC_SCOPES" class="label-with-tooltip">
                                 Scopes
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. authentik sends groups with the profile scope. Change this only if your provider needs extra scopes to release the username or group claims.</span>
                                 </span>
@@ -827,7 +827,7 @@
                         <div>
                             <label for="OIDC_USERNAME_CLAIM" class="label-with-tooltip">
                                 Username claim
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The claim that becomes the AudioMuse-AI username. The account is created at the first login. A username that already belongs to a local account is refused, never merged.</span>
                                 </span>
@@ -837,7 +837,7 @@
                         <div>
                             <label for="OIDC_GROUPS_CLAIM" class="label-with-tooltip">
                                 Groups claim
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The claim that lists the user's groups. Required to verify membership in one of the two allowed groups.</span>
                                 </span>
@@ -847,7 +847,7 @@
                         <div>
                             <label for="OIDC_BUTTON_LABEL" class="label-with-tooltip">
                                 Button label
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">The text of the single sign-on button on the login page.</span>
                                 </span>
@@ -857,7 +857,7 @@
                         <div>
                             <label for="OIDC_REDIRECT_URI" class="label-with-tooltip">
                                 Redirect URL override
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Leave blank to use the automatically generated redirect URL shown above. Set this only if that URL is wrong or you need a fixed public URL.</span>
                                 </span>
@@ -867,7 +867,7 @@
                         <div>
                             <label for="OIDC_CA_CERT" class="label-with-tooltip">
                                 Provider certificate (PEM)
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">For a provider with a self-signed or private-CA certificate, paste the trusted certificate (BEGIN CERTIFICATE through END CERTIFICATE). Leave blank for normal public HTTPS certificates.</span>
                                 </span>
@@ -877,7 +877,7 @@
                         <div>
                             <label for="OIDC_VERIFY_TLS" class="label-with-tooltip">
                                 Check the provider certificate
-                                <span class="info-tooltip" tabindex="0">
+                                <span class="info-tooltip" tabindex="0" role="button" aria-label="More info">
                                     <span class="info-icon"></span>
                                     <span class="tooltip-text">Keep verification enabled. Skipping verification lets anyone on the network path impersonate the provider and sign in as any user, including an admin.</span>
                                 </span>

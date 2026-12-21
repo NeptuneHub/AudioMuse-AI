@@ -315,24 +315,21 @@ class SetupManager:
                     oidc_keys = list(getattr(config_module, '_OIDC_PROVIDER_DEFAULTS', {}))
                     oidc_flag_seeded = False
                     if oidc_keys and 'OIDC_ENABLED' in values:
-                        # The flag is the lock shared with wizard saves. A
-                        # starting process with stale config cannot restore
-                        # credentials just deleted by another process.
                         if 'OIDC_ENABLED' in missing:
                             cur.execute(
-                                f"INSERT INTO {DEFAULT_CONFIG_TABLE} (key, value) VALUES (%s, %s) "
+                                f"INSERT INTO {DEFAULT_CONFIG_TABLE} (key, value) VALUES (%s, %s) "  # nosec B608 - table name is a module constant; values are bound params
                                 "ON CONFLICT (key) DO NOTHING",
                                 ('OIDC_ENABLED', self.format_value(missing['OIDC_ENABLED'])),
                             )
                             oidc_flag_seeded = True
                         cur.execute(
-                            f"SELECT value FROM {DEFAULT_CONFIG_TABLE} WHERE key = %s FOR UPDATE",
+                            f"SELECT value FROM {DEFAULT_CONFIG_TABLE} WHERE key = %s FOR UPDATE",  # nosec B608 - table name is a module constant; values are bound params
                             ('OIDC_ENABLED',),
                         )
                         row = cur.fetchone()
                         disabled = row is not None and not self.cast_value(False, row[0])
                         if disabled:
-                            cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))
+                            cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))  # nosec B608 - table name is a module constant; values are bound params
                         if disabled or not config_module.OIDC_ENABLED:
                             missing = {key: value for key, value in missing.items() if key not in oidc_keys}
                     for key, value in missing.items():
@@ -471,7 +468,6 @@ class SetupManager:
             values = {k: v for k, v in values.items() if k not in oidc_keys}
             values['OIDC_ENABLED'] = False
         if 'OIDC_ENABLED' in values:
-            # Lock/update this row first, in the same order as startup seeding.
             values = {'OIDC_ENABLED': values['OIDC_ENABLED'], **values}
         if not values:
             return
@@ -500,9 +496,7 @@ class SetupManager:
                             (key, self.format_value(value)),
                         )
                     if clear_oidc_config:
-                        cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))
-                        # Preserve the accounts, but reject cookies from before
-                        # this disable even if the same provider is re-enabled.
+                        cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))  # nosec B608 - table name is a module constant; values are bound params
                         cur.execute(
                             "UPDATE audiomuse_users SET password_changed_at = "
                             "GREATEST(password_changed_at, %s) WHERE password_hash LIKE %s",

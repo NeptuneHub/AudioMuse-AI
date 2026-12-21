@@ -1686,10 +1686,10 @@ document.getElementById('AUTH_ENABLED').addEventListener('change', updateAuthVis
 document.getElementById('OIDC_ENABLED').addEventListener('change', updateAuthVisibility);
 document.getElementById('OIDC_REDIRECT_URI').addEventListener('input', updateOidcCallbackDisplay);
 document.getElementById('oidc-copy-callback').addEventListener('click', function() {
-    copyOidcUrl('oidc-callback-url', 'oidc-copy-feedback', 'Redirect URL');
+    void copyOidcUrl('oidc-callback-url', 'oidc-copy-feedback', 'Redirect URL');
 });
 document.getElementById('oidc-copy-logout').addEventListener('click', function() {
-    copyOidcUrl('oidc-logout-url', 'oidc-logout-copy-feedback', 'Logout URL');
+    void copyOidcUrl('oidc-logout-url', 'oidc-logout-copy-feedback', 'Logout URL');
 });
 document.getElementById('oidc-test-button').addEventListener('click', testOidcProvider);
 ['OIDC_ISSUER_URL', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS', 'OIDC_ENABLED', 'AUTH_ENABLED'].forEach(function(id) {

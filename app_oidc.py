@@ -60,6 +60,7 @@ import app_auth
 import config
 from error.error_dictionary import ERR_CONFIG_INVALID, ERR_INVALID_REQUEST
 from error.responses import json_error
+from ssrf_guard import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,7 @@ _FLOW_SECONDS = 600
 _HTTP_TIMEOUT = (5, 10)
 _CACHE_SECONDS = 3600
 _CLOCK_SKEW_SECONDS = 120
-_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout'
+_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout'  # NOSONAR(S5332) - registered OIDC logout event URI, not a request
 _HMAC_ALGORITHMS = ('HS256', 'HS384', 'HS512')
 _ASYMMETRIC_ALGORITHMS = (
     'RS256', 'RS384', 'RS512',
@@ -176,8 +177,9 @@ def _tls_context(settings):
             'and sign in as any user. Paste the provider certificate in OIDC_CA_CERT instead.'
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.check_hostname = False  # NOSONAR(S5527) - verification is explicitly disabled below (OIDC_VERIFY_TLS=False)
+        context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) - explicit admin opt-out (OIDC_VERIFY_TLS=False), warning logged above
         return context
     if not certificate:
         return None
@@ -190,6 +192,12 @@ def _tls_context(settings):
 
 
 def _provider_request(method, url, settings, **kwargs):
+    allowed, reason = validate_outbound_url(url)
+    if not allowed:
+        raise OidcError(
+            f'the provider endpoint {url!r} cannot be used ({reason})',
+            f'The provider endpoint cannot be used: {reason}.',
+        )
     context = _tls_context(settings)
     with requests.Session() as session:
         if context is not None:
@@ -450,7 +458,7 @@ def _verification_key(document, id_token, alg):
 
 def _verify_provider_token(document, token, required_claims):
     try:
-        alg = pyjwt.get_unverified_header(token).get('alg')
+        alg = pyjwt.get_unverified_header(token).get('alg')  # NOSONAR(S5659) - reads the alg header only; the token is verified below with the JWKS key
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(f'the id_token is malformed ({exc})') from exc
     advertised = document.get('id_token_signing_alg_values_supported')
@@ -856,7 +864,9 @@ def setup_oidc_test_api():
         logger.exception('Single sign-on provider test failed')
         return json_error(ERR_CONFIG_INVALID, exc.user_message, http_status=400)
     except requests.exceptions.SSLError:
-        logger.exception('Single sign-on provider test could not trust the certificate of %r', issuer)
+        logger.exception(  # NOSONAR(S5145) - issuer already validated (no whitespace/control chars) and logged with %r
+            'Single sign-on provider test could not trust the certificate of %r', issuer
+        )
         return json_error(
             ERR_CONFIG_INVALID,
             'The HTTPS certificate of the provider is not trusted. When it is self-signed or '
@@ -864,7 +874,9 @@ def setup_oidc_test_api():
             http_status=400,
         )
     except requests.RequestException:
-        logger.exception('Single sign-on provider test could not reach %r', issuer)
+        logger.exception(  # NOSONAR(S5145) - issuer already validated (no whitespace/control chars) and logged with %r
+            'Single sign-on provider test could not reach %r', issuer
+        )
         return json_error(
             ERR_CONFIG_INVALID,
             'Could not reach the provider at this issuer URL. The server log has the reason.',

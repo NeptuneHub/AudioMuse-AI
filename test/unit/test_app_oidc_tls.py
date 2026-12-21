@@ -204,6 +204,7 @@ def serve(tmp_path):
             serialization.NoEncryption(),
         ))
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(cert_file), str(key_file))
         server = _ProviderServer(('127.0.0.1', 0), _ProviderHandler)
         server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -301,6 +302,23 @@ class TestProviderOnAnIp:
         assert document['issuer'] == server.base
         assert any('NOT checking the HTTPS certificate' in r.getMessage() for r in caplog.records)
 
+    @pytest.mark.parametrize('url', [
+        'http://169.254.169.254/latest/meta-data/',
+        'http://0.0.0.0/',
+    ])
+    def test_link_local_and_unspecified_targets_are_refused_before_a_request(self, url):
+        with pytest.raises(app_oidc.OidcError) as raised:
+            app_oidc._provider_request('GET', url, (True, ''))
+        assert 'cannot be used' in raised.value.user_message
+
+    def test_a_hostname_resolving_to_link_local_is_refused_before_a_request(self, monkeypatch):
+        monkeypatch.setattr(
+            'ssrf_guard.socket.getaddrinfo',
+            lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('169.254.169.254', 80))],
+        )
+        with pytest.raises(app_oidc.OidcError):
+            app_oidc._provider_request('GET', 'http://metadata.test/latest', (True, ''))
+
     def test_a_ca_bundle_from_the_environment_never_widens_a_pasted_certificate(
         self, serve, tmp_path, monkeypatch
     ):
@@ -345,6 +363,14 @@ class TestEveryProviderCall:
         assert claims['preferred_username'] == 'alice'
         assert jwks == _JWKS
         assert server.paths == ['/.well-known/openid-configuration', '/token', '/userinfo', '/jwks']
+
+    def test_a_discovered_link_local_endpoint_is_refused_before_a_request(self, homelab, monkeypatch):
+        server, pem = homelab
+        monkeypatch.setattr(config, 'OIDC_CA_CERT', pem)
+        document = dict(app_oidc.discover(server.base), token_endpoint='http://169.254.169.254/token')
+        with pytest.raises(app_oidc.OidcError) as raised:
+            app_oidc._exchange_code(document, 'code-1', 'https://am.test/cb', 'verifier')
+        assert 'cannot be used' in raised.value.user_message
 
     def test_token_userinfo_and_jwks_are_refused_without_it(self, homelab):
         server, pem = homelab
@@ -404,6 +430,14 @@ class TestWizardTest:
         status, body = self._probe({'OIDC_ISSUER_URL': server.base, 'OIDC_CA_CERT': '', 'OIDC_VERIFY_TLS': 'true'})
         assert status == 400
         assert 'not trusted' in body['error'] and 'paste it' in body['error']
+
+    def test_a_link_local_issuer_is_refused_before_a_request(self):
+        status, body = self._probe({
+            'OIDC_ISSUER_URL': 'http://169.254.169.254/latest/meta-data/',
+            'OIDC_VERIFY_TLS': 'true',
+        })
+        assert status == 400
+        assert 'cannot be used' in body['error']
 
     def test_the_unsaved_switch_is_used(self, homelab):
         server, _ = homelab

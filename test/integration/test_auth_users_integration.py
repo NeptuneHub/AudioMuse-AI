@@ -358,15 +358,12 @@ class TestOidcRevocationRealDb:
         assert app_auth.delete_additional_user_safe(user_id)[0] == 'deleted'
         assert login('sid-2', now) == app_auth.SSO_SESSION_REVOKED
         assert app_auth.get_session_user('alice') is None
-        # A later login using a new provider session is allowed when the
-        # verified provider identity once again has an authorized group.
         fresh = login('sid-3', now + 1)
         assert app_auth._session_from_token(fresh, secret) == ('alice', 'user', True)
         assert app_auth._session_from_token(second, secret) is None
         with conn.cursor() as cur:
             cur.execute('SELECT COUNT(*) FROM audiomuse_oidc_revocations')
             assert cur.fetchone()[0] == 2
-        # A repeated notification is idempotent and cannot revoke a newer sid.
         app_auth.record_oidc_logout(issuer, client_id, subject, None, now)
         assert app_auth._session_from_token(fresh, secret) == ('alice', 'user', True)
 
@@ -399,14 +396,10 @@ class TestOidcRevocationRealDb:
         assert app_auth.get_session_user('local-admin')['password_changed_at'] == old_local
         assert app_auth.verify_additional_user('local-admin', 'password') == 'admin'
 
-        # A stale startup that still has the old provider credentials must not
-        # restore them while the stored enabled flag is false.
         from types import SimpleNamespace
         stale = SimpleNamespace(**provider_values, _OIDC_PROVIDER_DEFAULTS=config._OIDC_PROVIDER_DEFAULTS)
         manager.persist_missing_config_values(stale)
         assert not any(key in manager.get_raw_overrides() for key in config._OIDC_PROVIDER_DEFAULTS)
-        # Conversely, a concurrent startup running with the disabled snapshot
-        # must not erase a newly enabled provider.
         manager.save_config_values({'OIDC_ENABLED': True, 'OIDC_CLIENT_SECRET': 'new-secret'})
         stale.OIDC_ENABLED = False
         manager.persist_missing_config_values(stale)
