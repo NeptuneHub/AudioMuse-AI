@@ -1885,8 +1885,8 @@ _OIDC_PROVIDER_DEFAULTS = {
     'OIDC_CA_CERT': '',
     'OIDC_VERIFY_TLS': True,
 }
-# Optional login through an external OpenID Connect provider (authentik, Authelia,
-# Keycloak...). Only used when AUTH_ENABLED is True; local password login stays.
+# Optional login through an external OpenID Connect (OIDC) provider. Only used
+# when AUTH_ENABLED is True; local password login stays.
 OIDC_ENABLED = os.environ.get("OIDC_ENABLED", "False").lower() == "true"
 # Issuer URL of the provider, e.g. https://auth.example.com/application/o/audiomuse/
 OIDC_ISSUER_URL = os.environ.get("OIDC_ISSUER_URL", _OIDC_PROVIDER_DEFAULTS['OIDC_ISSUER_URL'])

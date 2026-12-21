@@ -716,7 +716,7 @@
                             Enable single sign-on
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">Add a login button for your OpenID Connect provider (authentik, Authelia, Keycloak…). Keep a local admin account for recovery. See docs/AUTH.md for the setup guide.</span>
+                                <span class="tooltip-text">Add a login button for your OpenID Connect (OIDC) provider. Keep a local admin account for recovery. See docs/AUTH.md for the setup guide.</span>
                             </span>
                         </label>
                         <select id="OIDC_ENABLED" name="OIDC_ENABLED">
@@ -819,7 +819,7 @@
                                 Scopes
                                 <span class="info-tooltip" tabindex="0">
                                     <span class="info-icon"></span>
-                                    <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. authentik sends groups with the profile scope; Authelia needs the groups scope added here.</span>
+                                    <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. authentik sends groups with the profile scope. Change this only if your provider needs extra scopes to release the username or group claims.</span>
                                 </span>
                             </label>
                             <input id="OIDC_SCOPES" name="OIDC_SCOPES" type="text" placeholder="openid profile email">

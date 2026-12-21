@@ -62,7 +62,9 @@ Use the URL, and any reverse-proxy path prefix, you normally open AudioMuse-AI w
 
 ## Login with single sign-on (OIDC)
 
-Single sign-on (SSO) lets you use your existing identity provider, such as authentik, to sign in to AudioMuse-AI. Both the SSO button and the local username and password form are available on the login page.
+Single sign-on (SSO) in AudioMuse-AI uses OpenID Connect (OIDC). Both the SSO button and the local username and password form are available on the login page.
+
+The setup guide and troubleshooting in this section cover **authentik** only. Troubleshooting support is provided for authentik setups. If you use another OIDC provider, adapt AudioMuse-AI to it with the **Advanced provider settings** below; the steps in this guide are written for authentik.
 
 On the first setup, enable authentication and create a local admin account. Keep its credentials handy so you can manage users and sign in if your identity provider is unavailable.
 
@@ -137,15 +139,15 @@ Create a web application (authorization code flow with PKCE S256) and register t
 
 AudioMuse-AI uses standard OIDC discovery, signed ID tokens and JSON UserInfo. It supports both asymmetric signing keys and shared-secret HMAC signing. It automatically reads the authorization, token, UserInfo and signing-key endpoints from discovery.
 
-The provider must send a username claim and a group membership claim. Configure the provider to release those claims and adjust the advanced settings if necessary. For example, with Authelia add `groups` to the default scopes. With Keycloak, configure a group membership mapper. Enter the actual group names returned by your provider, including a leading slash if the provider includes one. Register the back-channel logout URL if your provider supports OpenID Connect back-channel logout.
+The provider must send a username claim and a group membership claim. Configure the provider to release those claims and adjust the **Advanced provider settings** if necessary: request any extra scope your provider needs, map group membership to a claim, and enter the actual group names returned by your provider, including a leading slash if the provider includes one. Register the back-channel logout URL if your provider supports OpenID Connect back-channel logout.
 
 ### Advanced provider settings
 
-For most authentik installations you can leave this section collapsed.
+For most authentik installations you can leave this section collapsed. These fields are how AudioMuse-AI adapts to another OIDC provider when its claims, scopes or configuration differ from the defaults.
 
 | Field | Default | When to change it |
 |---|---|---|
-| Scopes | `openid profile email` | Add a provider-specific scope, such as `groups` for Authelia |
+| Scopes | `openid profile email` | Add a provider-specific scope, such as `groups`, if your provider needs it to release the username or group claims |
 | Username claim | `preferred_username` | The provider supplies the username under a different claim |
 | Groups claim | `groups` | The provider supplies group membership under a different claim |
 | Button label | `Sign in with SSO` | Customize the text on the login page |
@@ -178,6 +180,8 @@ After upgrading an existing SSO configuration, verify both group names in the wi
 Disabling single sign-on in the Setup Wizard deletes the saved provider settings, including the client secret, certificate and group names, and revokes existing SSO sessions. Enabling it again starts with the default settings. Local accounts and SSO user records remain available for administration. Keep a local admin account to sign in after disabling SSO.
 
 ### Troubleshooting
+
+Troubleshooting support in this guide covers authentik setups only. For another OIDC provider, check its OIDC configuration against the **Advanced provider settings** above.
 
 | Problem | Check |
 |---|---|
