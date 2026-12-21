@@ -169,7 +169,8 @@ Skipping certificate verification allows someone on the network path to imperson
 
 - The first successful SSO login creates the user account. AudioMuse-AI identifies returning users by their provider issuer and subject, even if their provider username changes. If the proposed username is already used by another account, the login is refused.
 - Members of the configured **Admin group** become admins, and members of the **User group** become normal users. A login outside both groups is rejected and revokes older sessions for that identity. Membership is checked at every SSO login. Demotion reduces the privileges of existing sessions, and a session created as a normal user requires a fresh login to receive admin privileges.
-- SSO accounts have no AudioMuse-AI password. Use the local admin to create or delete users and to change local passwords.
+- SSO accounts have no AudioMuse-AI password. Use the local admin to create or delete users and to change local passwords. SSO accounts are managed at the provider and cannot be disabled from the Users page.
+- Local accounts (both admin and normal users) can be disabled and re-enabled from **Administration > Users** by any administrator, without a password confirmation. A disabled account cannot sign in, and its active sessions end immediately; the account row stays in place so it can be enabled again. An active local administrator cannot be disabled if it is the last active administrator.
 - Local and SSO administrators have full administrative access, including the Setup Wizard, Backup and Plugin Manager. Installing a plugin runs code on the server, and backup or setup access can expose stored credentials; treat membership in the Admin group as host-level trust.
 - External media-server plugins (Navidrome, Jellyfin, Emby, Lyrion) continue to authenticate with `API_TOKEN`. Enabling OIDC does not replace `API_TOKEN` for those plugins.
 - Signing out of AudioMuse-AI ends its own session. To end your SSO session as well, sign out at the identity provider.
@@ -179,7 +180,7 @@ Group membership edits alone may not cause the identity provider to send logout 
 
 After upgrading an existing SSO configuration, verify both group names in the wizard, configure the Logout URI at your provider and sign in again. Existing SSO sessions also require reauthentication when security-sensitive provider settings change, including the TLS settings, client credentials or group claims.
 
-Disabling single sign-on in the Setup Wizard deletes the saved provider settings, including the client secret, certificate and group names, and revokes existing SSO sessions. Enabling it again starts with the default settings. Local accounts and SSO user records remain available for administration. AudioMuse-AI protects the last local administrator account so local access remains available.
+Disabling single sign-on in the Setup Wizard deletes the saved provider settings, including the client secret, certificate and group names, and revokes existing SSO sessions. Enabling it again starts with the default settings. Local accounts and SSO user records remain available for administration. AudioMuse-AI refuses to delete the last local administrator or turn off single sign-on while no active local administrator exists. You can, however, disable the last local administrator after an active SSO administrator is working; it stays in the users table as a disabled account and can be re-enabled later.
 
 ### Troubleshooting
 
@@ -198,7 +199,7 @@ Look for lines starting with `Single sign-on` in the Flask logs. You can always 
 
 ## Password reset
 
-If you have lost access to all admin accounts, reset admin access by deleting both the legacy admin config entries and all admin rows in `audiomuse_users`. This removes every admin account, whether single sign-on (OIDC) is enabled or not, and sends you back to the Setup Wizard on the next access to create a new admin user and password.
+If you have lost access to all admin accounts, reset admin access by deleting both the legacy admin config entries and all admin rows in `audiomuse_users`. This removes every admin account, whether single sign-on (OIDC) is enabled or not, and also removes disabled administrator rows left by the disable option. It sends you back to the Setup Wizard on the next access to create a new admin user and password. Use this same command if you disabled every local administrator and the SSO provider is unavailable.
 
 From an ubuntu cli you can install the postgresql client if you don't already have it:
 ```

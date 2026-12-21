@@ -53,7 +53,7 @@ _BEARER_TOKEN = 'integration-bearer-token'
 _USERS_DDL = (
     "CREATE TABLE audiomuse_users (id SERIAL PRIMARY KEY, "
     "username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, "
-    "role TEXT NOT NULL DEFAULT 'user', "
+    "role TEXT NOT NULL DEFAULT 'user', disabled BOOLEAN NOT NULL DEFAULT FALSE, "
     "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
     "password_changed_at TIMESTAMP)"
 )
@@ -296,6 +296,39 @@ def _age_password_stamp(conn, username, seconds=60):
 
 @pytest.mark.integration
 class TestSessionRevocation:
+    def test_disabling_a_user_revokes_its_session_and_blocks_login(self, barrier_client):
+        client, conn = barrier_client
+        uid = _row_id(conn, 'plainuser')
+        login = client.post(
+            '/auth',
+            data={'user': 'plainuser', 'password': 'plainpw'},
+            headers={'X-Requested-With': 'XMLHttpRequest'},
+        )
+        assert login.status_code == 200
+        token = login.headers['Set-Cookie'].split('audiomuse_jwt=', 1)[1].split(';', 1)[0]
+        assert client.get('/api/protected').status_code == 200
+        _set_cookie(client, _hs256_token('admin'))
+        resp = client.put(f'/api/users/{uid}/disabled', json={'disabled': True})
+        assert resp.status_code == 200
+        assert resp.get_json() == {'status': 'ok', 'disabled': True}
+        _set_cookie(client, token)
+        assert client.get('/api/protected').status_code == 401
+        login = client.post(
+            '/auth',
+            data={'user': 'plainuser', 'password': 'plainpw'},
+            headers={'X-Requested-With': 'XMLHttpRequest'},
+        )
+        assert login.status_code == 401
+        _set_cookie(client, _hs256_token('admin'))
+        resp = client.put(f'/api/users/{uid}/disabled', json={'disabled': False})
+        assert resp.status_code == 200
+        login = client.post(
+            '/auth',
+            data={'user': 'plainuser', 'password': 'plainpw'},
+            headers={'X-Requested-With': 'XMLHttpRequest'},
+        )
+        assert login.status_code == 200
+
     def test_create_user_needs_admin_password(self, barrier_client):
         client, conn = barrier_client
         _set_cookie(client, _hs256_token('admin'))

@@ -25,9 +25,12 @@ Main Features:
   reads the failure from the call that saw it; ``check_setup_needed`` is the
   plain yes/no for everyone else.
 * Sessions validated against the users table on every request: deleting a
-  user or changing a password revokes that user's live JWT sessions, and the
-  row's role is authoritative over token claims. SSO sessions additionally
-  check revocation rows stored in app_config.
+  user, disabling a local user or changing a password revokes that user's
+  live JWT sessions, and the row's role is authoritative over token claims.
+  SSO sessions additionally check revocation rows stored in app_config.
+* Admins can disable or re-enable local accounts without a password
+  confirmation; disabled local accounts cannot sign in. SSO accounts stay
+  managed at the provider and cannot be disabled here.
 * User creation, password changes, and user deletion require the acting
   session user to confirm with their own password (bearer-token callers
   exempt).
@@ -336,24 +339,24 @@ def _jwt_secret():
 
 
 def list_additional_users(username=None):
-    """Return dicts ``{id, username, role, created_at, sso}`` for user rows.
+    """Return dicts ``{id, username, role, created_at, sso, disabled}`` for user rows.
 
     When ``username`` is provided, the query is scoped to that single row
     so non-admin callers never pull other accounts out of the database.
-    Password hashes are never returned; ``sso`` only says whether the row
-    is an SSO account.
+    Password hashes are never returned; ``sso`` says whether the row is an
+    SSO account and ``disabled`` whether a local account is disabled.
     """
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         if username is None:
             cur.execute(
-                "SELECT id, username, role, created_at, password_hash LIKE %s AS sso "
+                "SELECT id, username, role, created_at, password_hash LIKE %s AS sso, disabled "
                 "FROM audiomuse_users ORDER BY username ASC",
                 (_SSO_HASH_PATTERN,),
             )
         else:
             cur.execute(
-                "SELECT id, username, role, created_at, password_hash LIKE %s AS sso "
+                "SELECT id, username, role, created_at, password_hash LIKE %s AS sso, disabled "
                 "FROM audiomuse_users WHERE username = %s",
                 (_SSO_HASH_PATTERN, username),
             )
@@ -367,6 +370,7 @@ def list_additional_users(username=None):
                 'role': row['role'] or USER_ROLE_USER,
                 'created_at': to_local_str(row['created_at']),
                 'sso': bool(row['sso']),
+                'disabled': bool(row['disabled']) if 'disabled' in row else False,
             }
         )
     return out
@@ -388,7 +392,8 @@ def count_local_admin_users():
     db = _get_db()
     with db.cursor() as cur:
         cur.execute(
-            'SELECT COUNT(*) FROM audiomuse_users WHERE role = %s AND password_hash NOT LIKE %s',
+            'SELECT COUNT(*) FROM audiomuse_users '
+            'WHERE role = %s AND password_hash NOT LIKE %s AND NOT disabled',
             (USER_ROLE_ADMIN, _SSO_HASH_PATTERN),
         )
         row = cur.fetchone()
@@ -396,7 +401,7 @@ def count_local_admin_users():
 
 
 def get_additional_user_by_id(user_id):
-    """Return ``{id, username, role, sso}`` for a given row id, or None."""
+    """Return ``{id, username, role, sso, disabled}`` for a given row id, or None."""
     try:
         user_id = int(user_id)
     except (TypeError, ValueError):
@@ -404,7 +409,7 @@ def get_additional_user_by_id(user_id):
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         cur.execute(
-            "SELECT id, username, role, password_hash LIKE %s AS sso "
+            "SELECT id, username, role, password_hash LIKE %s AS sso, disabled "
             "FROM audiomuse_users WHERE id = %s",
             (_SSO_HASH_PATTERN, user_id),
         )
@@ -416,6 +421,7 @@ def get_additional_user_by_id(user_id):
         'username': row['username'],
         'role': row['role'] or USER_ROLE_USER,
         'sso': bool(row['sso']),
+        'disabled': bool(row['disabled']) if 'disabled' in row else False,
     }
 
 
@@ -475,7 +481,8 @@ def _locked_admins(cur):
     # To avoid deadlocks when two admin changes race (delete, SSO demotion),
     # acquire the admin-group lock first in a stable order.
     cur.execute(
-        "SELECT id, password_hash LIKE %s FROM audiomuse_users WHERE role = %s ORDER BY id FOR UPDATE",
+        "SELECT id, password_hash LIKE %s, disabled FROM audiomuse_users "
+        "WHERE role = %s ORDER BY id FOR UPDATE",
         (_SSO_HASH_PATTERN, USER_ROLE_ADMIN),
     )
     return cur.fetchall()
@@ -590,7 +597,9 @@ def sso_login_user(username, marker, want_admin, oidc_session=None):
                     db.rollback()
                     return None, None, SSO_STALE_LOGIN
                 if current_role != role:
-                    if current_role == USER_ROLE_ADMIN and len(_locked_admins(cur)) <= 1:
+                    if current_role == USER_ROLE_ADMIN and sum(
+                        1 for _, _, disabled in _locked_admins(cur) if not disabled
+                    ) <= 1:
                         db.rollback()
                         return None, None, SSO_LAST_ADMIN
                 if current_role != role or verified_at is not None:
@@ -613,6 +622,72 @@ def sso_login_user(username, marker, want_admin, oidc_session=None):
             pass
         logger.exception(f"Failed to sign in SSO user {username!r}")
         return None, None, SSO_ERROR
+
+
+def set_local_user_disabled(user_id, disabled):
+    """Atomically disable or re-enable a local account.
+
+    Returns ``(status, error)`` where ``status`` is one of:
+    - ``"ok"``: the account state was updated (or already matched)
+    - ``"not_found"``: no user with that id
+    - ``"sso"``: the account is managed at the SSO provider
+    - ``"last_admin"``: refused because it would leave no active admin
+    - ``"invalid_id"`` / ``"invalid_disabled"``: bad input
+    - ``"error"``: a database error occurred
+    """
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return "invalid_id", "Invalid user id."
+    if not isinstance(disabled, bool):
+        return "invalid_disabled", "disabled must be true or false."
+    db = _get_db()
+    try:
+        with db.cursor() as cur:
+            admins = _locked_admins(cur)
+            cur.execute(
+                "SELECT role, password_hash LIKE %s, disabled FROM audiomuse_users "
+                "WHERE id = %s FOR UPDATE",
+                (_SSO_HASH_PATTERN, user_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                db.rollback()
+                return "not_found", None
+            target_role, target_sso, target_disabled = row
+            if target_sso:
+                db.rollback()
+                return "sso", "SSO accounts are managed at the identity provider."
+            if bool(target_disabled) == disabled:
+                db.rollback()
+                return "ok", None
+            if disabled and target_role == USER_ROLE_ADMIN and sum(
+                1 for _, _, admin_disabled in admins if not admin_disabled
+            ) <= 1:
+                db.rollback()
+                return "last_admin", "At least one active administrator account must remain."
+            if disabled:
+                cur.execute(
+                    "UPDATE audiomuse_users SET disabled = TRUE, password_changed_at = %s WHERE id = %s",
+                    (_password_stamp(), user_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE audiomuse_users SET disabled = FALSE WHERE id = %s",
+                    (user_id,),
+                )
+            updated = cur.rowcount
+        db.commit()
+        if not updated:
+            return "not_found", None
+        return "ok", None
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.exception(f"Failed to update disabled state for user {user_id}")
+        return "error", "Database error while updating user status."
 
 
 def delete_additional_user_safe(user_id):
@@ -639,19 +714,25 @@ def delete_additional_user_safe(user_id):
         with db.cursor() as cur:
             admins = _locked_admins(cur)
             cur.execute(
-                "SELECT role, password_hash LIKE %s FROM audiomuse_users WHERE id = %s FOR UPDATE",
+                "SELECT role, password_hash LIKE %s, disabled FROM audiomuse_users WHERE id = %s FOR UPDATE",
                 (_SSO_HASH_PATTERN, user_id),
             )
             row = cur.fetchone()
             if row is None:
                 db.rollback()
                 return "not_found", None
-            target_role, target_sso = row
+            target_role, target_sso, target_disabled = row
             if target_role == USER_ROLE_ADMIN:
-                if len(admins) <= 1:
+                remaining_active_admins = sum(
+                    1 for _, _, admin_disabled in admins if not admin_disabled
+                ) - (0 if target_disabled else 1)
+                if remaining_active_admins <= 0:
                     db.rollback()
                     return "last_admin", None
-                if not target_sso and sum(not sso for _, sso in admins) <= 1:
+                if not target_sso and not target_disabled and sum(
+                    1 for _, sso, admin_disabled in admins
+                    if not sso and not admin_disabled
+                ) <= 1:
                     db.rollback()
                     return "last_admin", "At least one local administrator account must remain."
             cur.execute("DELETE FROM audiomuse_users WHERE id = %s", (user_id,))
@@ -714,17 +795,21 @@ def verify_additional_user(username, password):
     db = _get_db()
     with db.cursor() as cur:
         cur.execute(
-            "SELECT password_hash, role FROM audiomuse_users WHERE username = %s",
+            "SELECT password_hash, role, disabled FROM audiomuse_users WHERE username = %s",
             (username,),
         )
         row = cur.fetchone()
-    stored, role = (row[0], row[1]) if row else (None, None)
+    if row is None:
+        stored, role, disabled = None, None, False
+    else:
+        stored, role = row[0], row[1]
+        disabled = bool(row[2]) if len(row) > 2 else False
     try:
         import argon2
     except ImportError:
         logger.exception("argon2 is not installed")
         return None
-    usable = isinstance(stored, str) and bool(stored) and not _is_sso_hash(stored)
+    usable = isinstance(stored, str) and bool(stored) and not _is_sso_hash(stored) and not disabled
     try:
         hasher = _get_password_hasher()
         if not usable:
@@ -746,7 +831,7 @@ def get_session_user(username):
     db = _get_db()
     with db.cursor(cursor_factory=DictCursor) as cur:
         cur.execute(
-            "SELECT id, username, role, password_changed_at, "
+            "SELECT id, username, role, password_changed_at, disabled, "
             "CASE WHEN password_hash LIKE %s THEN password_hash END AS sso_marker "
             "FROM audiomuse_users WHERE username = %s",
             (_SSO_HASH_PATTERN, username),
@@ -759,6 +844,7 @@ def get_session_user(username):
         'username': row['username'],
         'role': _normalize_role(row['role']) or USER_ROLE_USER,
         'password_changed_at': row['password_changed_at'],
+        'disabled': bool(row['disabled']) if 'disabled' in row else False,
         'sso': bool(row['sso_marker']),
         'sso_marker': row['sso_marker'],
     }
@@ -1009,6 +1095,8 @@ def _session_from_token(token, jwt_secret):
         logger.exception("Failed to load session user for token validation")
         return None
     if row is None:
+        return None
+    if row.get('disabled'):
         return None
     oidc_session = payload.get('oidc')
     if row.get('sso'):
@@ -1723,6 +1811,75 @@ def delete_user_endpoint(user_id):
     )
 
 
+def set_user_disabled_endpoint(user_id):
+    """
+    Disable or re-enable a local user account.
+    ---
+    tags:
+      - Users
+    summary: Admin-only. Disable or enable a local account without a password confirmation.
+    description: |
+      SSO accounts are managed at the identity provider and are refused here.
+      Disabling revokes the target's active sessions immediately; an admin
+      cannot disable their own account or the last active administrator.
+      `disabled` defaults to true when omitted.
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema: { type: integer }
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              disabled:
+                type: boolean
+                default: true
+    responses:
+      200:
+        description: Account state updated.
+      400:
+        description: Invalid input, SSO account, self-disable or last active admin.
+      403:
+        description: Caller is not an admin.
+      404:
+        description: Auth disabled or user not found.
+      500:
+        description: Database error.
+    """
+    import config as _cfg
+
+    if not _cfg.AUTH_ENABLED:
+        return json_error(ERR_NOT_FOUND, "Auth not configured")
+    if getattr(g, 'auth_role', None) != 'admin':
+        return json_error(ERR_FORBIDDEN, "Forbidden")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    disabled = data.get('disabled', True)
+    if not isinstance(disabled, bool):
+        return json_error(ERR_INVALID_REQUEST, "disabled must be true or false.")
+    target = get_additional_user_by_id(user_id)
+    if not target:
+        return json_error(ERR_NOT_FOUND, "User not found.")
+    current_username = getattr(g, 'auth_user', None)
+    if disabled and current_username and target['username'] == current_username:
+        return json_error(ERR_INVALID_REQUEST, "You cannot disable your own account.")
+    status, err = set_local_user_disabled(user_id, disabled)
+    if status == "ok":
+        return jsonify({"status": "ok", "disabled": disabled})
+    if status == "not_found":
+        return json_error(ERR_NOT_FOUND, "User not found.")
+    if status in ("sso", "last_admin", "invalid_id", "invalid_disabled"):
+        return json_error(ERR_INVALID_REQUEST, err or "Could not update user status.")
+    return json_error(
+        ERR_DB_QUERY, err or "Could not update user status; please try again.", http_status=500
+    )
+
+
 def update_user_password_endpoint(user_id):
     """
     Change a user's password.
@@ -1837,6 +1994,12 @@ def init_app(app, setup_manager, jwt_secret_getter):
         endpoint='delete_user_endpoint',
         view_func=delete_user_endpoint,
         methods=['DELETE'],
+    )
+    app.add_url_rule(
+        '/api/users/<int:user_id>/disabled',
+        endpoint='set_user_disabled_endpoint',
+        view_func=set_user_disabled_endpoint,
+        methods=['PUT'],
     )
     app.add_url_rule(
         '/api/users/<int:user_id>/password',

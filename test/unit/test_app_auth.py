@@ -44,11 +44,12 @@ def _token(secret, sub='alice', role='user', iat_offset_seconds=0, **extra):
     return pyjwt.encode(payload, secret, algorithm='HS256')
 
 
-def _session_row(username='alice', role='user', password_changed_at=None):
+def _session_row(username='alice', role='user', password_changed_at=None, disabled=False):
     return {
         'username': username,
         'role': role,
         'password_changed_at': password_changed_at,
+        'disabled': disabled,
     }
 
 
@@ -163,6 +164,23 @@ class TestCheckAuthNeededJwt:
         monkeypatch.setattr(config, 'AUTH_ENABLED', True)
         monkeypatch.setattr(config, 'API_TOKEN', '')
         monkeypatch.setattr(app_auth, 'get_session_user', lambda u: None)
+        secret = 'unit-secret'
+        token = _token(secret)
+        with app.test_request_context('/api/foo', headers={'Cookie': f'audiomuse_jwt={token}'}):
+            result = app_auth.check_auth_needed(secret)
+            assert result is not None
+            assert result[1] == 401
+
+    def test_token_for_disabled_user_rejected(self, app, monkeypatch):
+        import config
+
+        monkeypatch.setattr(config, 'AUTH_ENABLED', True)
+        monkeypatch.setattr(config, 'API_TOKEN', '')
+        monkeypatch.setattr(
+            app_auth,
+            'get_session_user',
+            lambda u: _session_row(username=u, disabled=True),
+        )
         secret = 'unit-secret'
         token = _token(secret)
         with app.test_request_context('/api/foo', headers={'Cookie': f'audiomuse_jwt={token}'}):
@@ -696,7 +714,7 @@ class TestPasswordHashingUnit:
         from argon2 import PasswordHasher
 
         stored = PasswordHasher().hash('correct-horse')
-        db, cur = _fake_db(fetchone=(stored, 'admin'))
+        db, cur = _fake_db(fetchone=(stored, 'admin', False))
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
         assert app_auth.verify_additional_user('alice', 'correct-horse') == 'admin'
 
@@ -704,9 +722,17 @@ class TestPasswordHashingUnit:
         from argon2 import PasswordHasher
 
         stored = PasswordHasher().hash('correct-horse')
-        db, cur = _fake_db(fetchone=(stored, 'admin'))
+        db, cur = _fake_db(fetchone=(stored, 'admin', False))
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
         assert app_auth.verify_additional_user('alice', 'wrong') is None
+
+    def test_verify_rejects_a_disabled_local_user_even_with_the_correct_password(self, monkeypatch):
+        from argon2 import PasswordHasher
+
+        stored = PasswordHasher().hash('correct-horse')
+        db, cur = _fake_db(fetchone=(stored, 'admin', True))
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        assert app_auth.verify_additional_user('alice', 'correct-horse') is None
 
     def test_verify_unknown_user_returns_none(self, monkeypatch):
         db, cur = _fake_db(fetchone=None)
@@ -959,6 +985,105 @@ class TestCreateUserConfirmation:
         assert _status(result) == 201
 
 
+class TestSetUserDisabledEndpoint:
+    def _setup(self, monkeypatch, target=None, core_result=("ok", None)):
+        _install_endpoint_mocks(monkeypatch)
+        if target is None:
+            target = {
+                'id': 5, 'username': 'bob', 'role': 'user', 'sso': False, 'disabled': False,
+            }
+        monkeypatch.setattr(app_auth, 'get_additional_user_by_id', lambda user_id: target)
+        calls = []
+
+        def fake_set_disabled(user_id, disabled):
+            calls.append((user_id, disabled))
+            return core_result
+
+        monkeypatch.setattr(app_auth, 'set_local_user_disabled', fake_set_disabled)
+        monkeypatch.setattr(
+            app_auth,
+            '_confirm_password_error',
+            lambda data: pytest.fail('disabling a user must not ask for a password'),
+        )
+        return calls
+
+    @pytest.mark.parametrize('is_sso', [False, True])
+    def test_an_admin_can_disable_a_local_account_without_a_password(self, app, monkeypatch, is_sso):
+        calls = self._setup(monkeypatch)
+        with app.test_request_context(
+            '/api/users/5/disabled', method='PUT', json={'disabled': True}
+        ):
+            g.auth_role = 'admin'
+            g.auth_user = 'root-sso' if is_sso else 'root'
+            g.auth_method = 'session'
+            g.auth_sso = is_sso
+            result = app_auth.set_user_disabled_endpoint(5)
+        assert _status(result) == 200
+        assert result.get_json() == {'status': 'ok', 'disabled': True}
+        assert calls == [(5, True)]
+
+    def test_disabling_defaults_true_and_enabling_passes_false(self, app, monkeypatch):
+        calls = self._setup(monkeypatch)
+        for body, expected in (({}, True), ({'disabled': False}, False)):
+            with app.test_request_context(
+                '/api/users/5/disabled', method='PUT', json=body
+            ):
+                g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+                result = app_auth.set_user_disabled_endpoint(5)
+            assert _status(result) == 200
+            assert calls[-1] == (5, expected)
+
+    def test_a_non_boolean_flag_is_refused_before_the_database(self, app, monkeypatch):
+        calls = self._setup(monkeypatch)
+        with app.test_request_context(
+            '/api/users/5/disabled', method='PUT', json={'disabled': 'yes'}
+        ):
+            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+            result = app_auth.set_user_disabled_endpoint(5)
+        assert _status(result) == 400
+        assert calls == []
+
+    def test_non_admin_cannot_disable_a_user(self, app, monkeypatch):
+        calls = self._setup(monkeypatch)
+        with app.test_request_context(
+            '/api/users/5/disabled', method='PUT', json={'disabled': True}
+        ):
+            g.auth_role, g.auth_user, g.auth_method = 'user', 'mallory', 'session'
+            result = app_auth.set_user_disabled_endpoint(5)
+        assert _status(result) == 403
+        assert calls == []
+
+    def test_an_admin_cannot_disable_their_own_account(self, app, monkeypatch):
+        target = {'id': 5, 'username': 'root', 'role': 'admin', 'sso': False, 'disabled': False}
+        calls = self._setup(monkeypatch, target=target)
+        with app.test_request_context(
+            '/api/users/5/disabled', method='PUT', json={'disabled': True}
+        ):
+            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+            result = app_auth.set_user_disabled_endpoint(5)
+        assert _status(result) == 400
+        assert 'own account' in result[0].get_json()['error'].lower()
+        assert calls == []
+
+    @pytest.mark.parametrize('status,message', [
+        ('sso', 'SSO accounts are managed at the identity provider.'),
+        ('last_admin', 'At least one active administrator account must remain.'),
+    ])
+    def test_sso_and_last_admin_refusals_are_reported_as_bad_requests(
+        self, app, monkeypatch, status, message
+    ):
+        calls = self._setup(monkeypatch, core_result=(status, message))
+        with app.test_request_context(
+            '/api/users/5/disabled', method='PUT', json={'disabled': True}
+        ):
+            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root-sso', 'session'
+            g.auth_sso = True
+            result = app_auth.set_user_disabled_endpoint(5)
+        assert _status(result) == 400
+        assert result[0].get_json()['error'] == message
+        assert calls == [(5, True)]
+
+
 class TestSsoAccountsUnit:
     def test_marker_is_prefixed_and_bound_to_issuer_and_subject(self):
         marker = app_auth.sso_password_marker('https://idp/', 'sub-1')
@@ -978,7 +1103,7 @@ class TestSsoAccountsUnit:
 
     def test_password_login_refuses_an_sso_row_and_never_verifies_the_marker(self, monkeypatch):
         marker = app_auth.sso_password_marker('https://idp/', 's')
-        db, cur = _fake_db(fetchone=(marker, 'admin'))
+        db, cur = _fake_db(fetchone=(marker, 'admin', False))
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
         hasher = _RecordingHasher()
         monkeypatch.setattr(app_auth, '_get_password_hasher', lambda: hasher)
@@ -987,12 +1112,13 @@ class TestSsoAccountsUnit:
         assert app_auth.verify_additional_user('alice', 'oidc:anything') is None
         assert marker not in hasher.verified, 'an SSO marker is not an argon2 hash and must never be verified'
 
-    @pytest.mark.parametrize('account', ['unknown', 'sso', 'local'])
+    @pytest.mark.parametrize('account', ['unknown', 'sso', 'disabled', 'local'])
     def test_every_refused_login_costs_exactly_one_password_check(self, monkeypatch, account):
         rows = {
             'unknown': None,
-            'sso': (app_auth.sso_password_marker('https://idp/', 's'), 'admin'),
-            'local': (_RecordingHasher.STORED, 'user'),
+            'sso': (app_auth.sso_password_marker('https://idp/', 's'), 'admin', False),
+            'disabled': (_RecordingHasher.STORED, 'user', True),
+            'local': (_RecordingHasher.STORED, 'user', False),
         }
         db, cur = _fake_db(fetchone=rows[account])
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
@@ -1118,17 +1244,21 @@ class TestSsoAccountsUnit:
         cur.__enter__ = lambda self: self
         cur.__exit__ = lambda self, *a: None
         cur.fetchall.return_value = [
-            {'id': 1, 'username': 'alice', 'role': 'admin', 'created_at': created, 'sso': False},
-            {'id': 2, 'username': 'bob', 'role': 'user', 'created_at': created, 'sso': True},
+            {'id': 1, 'username': 'alice', 'role': 'admin', 'created_at': created,
+             'sso': False, 'disabled': True},
+            {'id': 2, 'username': 'bob', 'role': 'user', 'created_at': created,
+             'sso': True, 'disabled': False},
         ]
         db = MagicMock()
         db.cursor.return_value = cur
         monkeypatch.setattr(app_auth, '_get_db', lambda: db)
         users = app_auth.list_additional_users()
         assert [u['sso'] for u in users] == [False, True]
+        assert [u['disabled'] for u in users] == [True, False]
         assert all('password_hash' not in u for u in users)
         sql, params = cur.execute.call_args[0]
         assert 'password_hash LIKE %s AS sso' in sql
+        assert 'disabled' in sql
         assert params == ('oidc:%',)
 
 

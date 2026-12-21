@@ -1009,7 +1009,10 @@ def setup_api():
             try:
                 existing_admins = count_admin_users()
                 if clear_oidc_config and config.OIDC_ENABLED and count_local_admin_users() <= 0:
-                    return json_error(ERR_INVALID_REQUEST, 'Create a local administrator account before disabling single sign-on.')
+                    return json_error(
+                        ERR_INVALID_REQUEST,
+                        'Create an active local administrator account before disabling single sign-on.',
+                    )
             except Exception as exc:
                 app.logger.exception('Failed to count admin users during setup save')
                 return json_exception(exc, ERR_DB_QUERY)

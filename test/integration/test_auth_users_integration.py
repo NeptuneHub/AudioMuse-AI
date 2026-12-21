@@ -44,7 +44,7 @@ except Exception:  # pragma: no cover - psycopg2 is in test/requirements.txt
 _USERS_DDL = (
     "CREATE TABLE audiomuse_users (id SERIAL PRIMARY KEY, "
     "username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, "
-    "role TEXT NOT NULL DEFAULT 'user', "
+    "role TEXT NOT NULL DEFAULT 'user', disabled BOOLEAN NOT NULL DEFAULT FALSE, "
     "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
     "password_changed_at TIMESTAMP, oidc_role_iat BIGINT)"
 )
@@ -167,6 +167,62 @@ class TestDeleteLastAdminGateRealDb:
         status, err = app_auth.delete_additional_user_safe(uid)
         assert status == 'deleted'
         assert app_auth.count_admin_users() == 1
+
+
+@pytest.mark.integration
+class TestLocalUserDisableRealDb:
+    def test_disabling_local_user_blocks_password_login_and_stamps_session_revocation(self, users_db):
+        _, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        app_auth.create_additional_user('bob', 'bob-pw', 'user')
+        conn = users_db[0]
+        uid = _user_id(conn, 'bob')
+        before = _age_stamp(conn, 'bob')
+        assert app_auth.set_local_user_disabled(uid, True) == ('ok', None)
+        row = app_auth.get_session_user('bob')
+        assert row['disabled'] is True
+        assert row['password_changed_at'] > before
+        assert app_auth.verify_additional_user('bob', 'bob-pw') is None
+        listed = {u['username']: u for u in app_auth.list_additional_users()}
+        assert listed['bob']['disabled'] is True
+        assert app_auth.set_local_user_disabled(uid, False) == ('ok', None)
+        assert app_auth.get_session_user('bob')['disabled'] is False
+        assert app_auth.verify_additional_user('bob', 'bob-pw') == 'user'
+
+    def test_last_local_admin_can_be_disabled_only_when_another_active_admin_exists(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        uid = _user_id(conn, 'local-admin')
+        status, message = app_auth.set_local_user_disabled(uid, True)
+        assert status == 'last_admin'
+        assert 'active administrator' in message
+        assert app_auth.list_additional_users()[0]['disabled'] is False
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-admin')
+        assert app_auth.sso_login_user('root-sso', marker, True)[2] is None
+        assert app_auth.count_local_admin_users() == 1
+        assert app_auth.set_local_user_disabled(uid, True) == ('ok', None)
+        assert app_auth.count_local_admin_users() == 0
+        assert app_auth.count_admin_users() == 2
+        assert app_auth.sso_login_user('root-sso', marker, True)[2] is None
+        sso_id = _user_id(conn, 'root-sso')
+        assert app_auth.set_local_user_disabled(sso_id, True)[0] == 'sso'
+        assert app_auth.verify_additional_user('local-admin', 'pw') is None
+        assert app_auth.delete_additional_user_safe(sso_id)[0] == 'last_admin'
+        assert app_auth.delete_additional_user_safe(uid) == ('deleted', None)
+
+    def test_the_documented_recovery_delete_removes_disabled_admin_rows(self, users_db):
+        conn, app_auth = users_db
+        app_auth.create_additional_user('local-admin', 'pw', 'admin')
+        marker = app_auth.sso_password_marker('https://idp/', 'sub-admin')
+        assert app_auth.sso_login_user('root-sso', marker, True)[2] is None
+        uid = _user_id(conn, 'local-admin')
+        assert app_auth.set_local_user_disabled(uid, True)[0] == 'ok'
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM audiomuse_users WHERE role = 'admin'")
+            assert cur.rowcount == 2
+        conn.commit()
+        assert app_auth.get_session_user('local-admin') is None
+        assert app_auth.count_admin_users() == 0
 
 
 def _age_stamp(conn, username, seconds=60):

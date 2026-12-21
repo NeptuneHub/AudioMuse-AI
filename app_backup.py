@@ -563,7 +563,11 @@ def _run_restore_steps(dump_file, log_file):
 
         if ret == 0:
             try:
-                from database import USERS_PASSWORD_CHANGED_AT_DDL, OIDC_ROLE_IAT_DDL
+                from database import (
+                    USERS_PASSWORD_CHANGED_AT_DDL,
+                    OIDC_ROLE_IAT_DDL,
+                    USERS_DISABLED_DDL,
+                )
 
                 invalidate_sso_sql = (
                     "UPDATE audiomuse_users SET password_changed_at = "
@@ -574,7 +578,7 @@ def _run_restore_steps(dump_file, log_file):
                 ensure_cmd = _pg_cmd(
                     'psql', '-v', 'ON_ERROR_STOP=1',
                     '-c', USERS_PASSWORD_CHANGED_AT_DDL + '; ' + OIDC_ROLE_IAT_DDL + '; '
-                    + invalidate_sso_sql,
+                    + USERS_DISABLED_DDL + '; ' + invalidate_sso_sql,
                 )
                 ensure_ret = -1
                 for attempt in (1, 2):
