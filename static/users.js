@@ -14,9 +14,9 @@
     const table = document.getElementById('additional-users-table');
     if (!tbody || !table) return;
 
-    const currentUser = table.getAttribute('data-current-user') || '';
-    const isAdmin = (table.getAttribute('data-is-admin') || 'false') === 'true';
-    const isSso = (table.getAttribute('data-is-sso') || 'false') === 'true';
+    const currentUser = table.dataset.currentUser || '';
+    const isAdmin = (table.dataset.isAdmin || 'false') === 'true';
+    const isSso = (table.dataset.isSso || 'false') === 'true';
 
     const pwPanel = document.getElementById('change-password-panel');
     const pwTarget = document.getElementById('change-password-target');

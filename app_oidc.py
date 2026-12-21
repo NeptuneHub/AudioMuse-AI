@@ -28,8 +28,9 @@ Main Features:
 * Success sets the normal ``audiomuse_jwt`` cookie and answers a page that
   refreshes to the dashboard: a 302 at the end of the provider's cross-site
   redirect chain would not carry that SameSite=Strict cookie. Both routes answer
-  ``Cache-Control: no-store`` and ``Referrer-Policy: no-referrer``, so the code
-  in the callback URL is never cached or sent on as a referrer.
+  ``Cache-Control: no-store`` and ``Referrer-Policy: no-referrer``, except that
+  a rendered login failure page sends ``Referrer-Policy: origin`` so a browser
+  form POST still carries its real Origin header instead of ``null``.
 * Discovery documents and JWKS sets are cached in-process for an hour, with
   discovery cache entries separated by issuer and TLS settings.
 * Every call to the provider (discovery, token, userinfo, JWKS) follows one
@@ -76,7 +77,7 @@ SETUP_TEST_PATH = '/api/setup/oidc/test'
 FLOW_COOKIE = app_auth.OIDC_FLOW_COOKIE
 _FLOW_AUDIENCE = 'audiomuse-oidc-flow'
 _FLOW_SECONDS = 600
-_HTTP_TIMEOUT = (5, 10)
+_HTTP_TIMEOUT = (config.OIDC_HTTP_CONNECT_TIMEOUT, config.OIDC_HTTP_READ_TIMEOUT)
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _CACHE_SECONDS = 3600
 _DISCOVERY_FAILURE_SECONDS = 30
@@ -308,7 +309,7 @@ def _provider_request(method, url, settings, **kwargs):
         session.mount('https://', _ProviderTlsAdapter(context))
         # A redirect can forward secrets (in particular a 307/308 token POST)
         # or downgrade TLS. Use the actual endpoints published in discovery.
-        response = session.request(
+        response = session.request(  # codeql[py/full-ssrf]
             method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, stream=True, **kwargs
         )
         try:
@@ -668,6 +669,23 @@ def _verify_provider_token(document, token, required_claims):
     return claims, alg, key
 
 
+def _verify_at_hash(claims, access_token, alg, key):
+    if not isinstance(access_token, str) or not access_token or not isinstance(claims['at_hash'], str):
+        raise OidcError('the token response has an invalid access token hash')
+    try:
+        token_bytes = access_token.encode('ascii')
+    except UnicodeEncodeError as exc:
+        raise OidcError('the access token is malformed') from exc
+    if alg == 'EdDSA':
+        digest = (hashlib.shake_256(token_bytes).digest(114) if isinstance(key, Ed448PublicKey)
+                  else hashlib.sha512(token_bytes).digest())
+    else:
+        digest = hashlib.new('sha' + alg[-3:], token_bytes).digest()
+    if not secrets.compare_digest(_b64url(digest[:len(digest) // 2]).encode('ascii'),
+                                  claims['at_hash'].encode('utf-8')):
+        raise OidcError('the access token does not match the id_token hash')
+
+
 def _verify_id_token(document, id_token, nonce, access_token=None):
     claims, alg, key = _verify_provider_token(document, id_token, ['exp', 'iat', 'iss', 'aud', 'sub'])
     if not isinstance(claims.get('nonce'), str) or not secrets.compare_digest(
@@ -679,22 +697,7 @@ def _verify_id_token(document, id_token, nonce, access_token=None):
     if 'sid' in claims and (not isinstance(claims['sid'], str) or not claims['sid']):
         raise OidcError('the id_token has an invalid session identifier')
     if 'at_hash' in claims:
-        # If the provider binds the access token to the signed ID token,
-        # verify that binding before using the token for UserInfo.
-        if not isinstance(access_token, str) or not access_token or not isinstance(claims['at_hash'], str):
-            raise OidcError('the token response has an invalid access token hash')
-        try:
-            token_bytes = access_token.encode('ascii')
-        except UnicodeEncodeError as exc:
-            raise OidcError('the access token is malformed') from exc
-        if alg == 'EdDSA':
-            digest = (hashlib.shake_256(token_bytes).digest(114) if isinstance(key, Ed448PublicKey)
-                      else hashlib.sha512(token_bytes).digest())
-        else:
-            digest = hashlib.new('sha' + alg[-3:], token_bytes).digest()
-        if not secrets.compare_digest(_b64url(digest[:len(digest) // 2]).encode('ascii'),
-                                      claims['at_hash'].encode('utf-8')):
-            raise OidcError('the access token does not match the id_token hash')
+        _verify_at_hash(claims, access_token, alg, key)
     return claims
 
 
@@ -833,6 +836,7 @@ def _complete_login(secret):
 
 def _login_failure(message, keep_flow=False):
     response = make_response(app_auth.render_login(login_error=message))
+    response.headers['Referrer-Policy'] = 'origin'
     if not keep_flow:
         response.delete_cookie(FLOW_COOKIE, **_flow_cookie_args())
     return response
@@ -843,7 +847,8 @@ def _private_page(view):
     def wrapper(*args, **kwargs):
         response = make_response(view(*args, **kwargs))
         response.headers['Cache-Control'] = 'no-store'
-        response.headers['Referrer-Policy'] = 'no-referrer'
+        if 'Referrer-Policy' not in response.headers:
+            response.headers['Referrer-Policy'] = 'no-referrer'
         return response
 
     return wrapper

@@ -57,7 +57,7 @@ var OIDC_INPUT_IDS = [
     'OIDC_USERNAME_CLAIM', 'OIDC_GROUPS_CLAIM', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP', 'OIDC_BUTTON_LABEL',
     'OIDC_REDIRECT_URI', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS'
 ];
-var OIDC_REQUIRED_IDS = ['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP'];
+var OIDC_REQUIRED_IDS = new Set(['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP']);
 var oidcAutoCallbackUrl = '';
 var oidcAutoLogoutUrl = '';
 var oidcTestRevision = 0;
@@ -137,7 +137,7 @@ function updateOidcVisibility(authEnabled) {
         var input = document.getElementById(id);
         if (input) {
             input.disabled = !oidcOn;
-            input.required = oidcOn && OIDC_REQUIRED_IDS.includes(id);
+            input.required = oidcOn && OIDC_REQUIRED_IDS.has(id);
         }
     });
     var testButton = document.getElementById('oidc-test-button');

@@ -67,6 +67,8 @@ The **mandatory** parameter that you need to change from the example are this:
 | `OIDC_REDIRECT_URI`     | Callback URL registered at the provider; blank builds it from the request (`/auth/oidc/callback`) | `""` |
 | `OIDC_CA_CERT`     | PEM certificate of an `https://` provider with a self-signed or private-CA certificate; a hostname mismatch is allowed only if the server presents the exact single pasted certificate. CA-issued certificates and bundles require a matching endpoint name | `""` |
 | `OIDC_VERIFY_TLS`     | Check the provider's HTTPS certificate. `false` accepts any certificate: last resort only, see [AUTH](AUTH.md#login-with-single-sign-on-oidc) | `true` |
+| `OIDC_HTTP_CONNECT_TIMEOUT`     | Connect timeout in seconds for provider discovery, token, JWKS and userinfo calls. Raise it for a slow or lossy self-hosted network | `10` |
+| `OIDC_HTTP_READ_TIMEOUT`     | Read timeout in seconds for provider discovery, token, JWKS and userinfo calls. Raise it if a self-hosted provider answers slowly | `30` |
 
 
 These parameters can be left as-is:

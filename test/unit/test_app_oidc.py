@@ -860,6 +860,11 @@ def _assert_private(response):
     assert response.headers.get('Referrer-Policy') == 'no-referrer'
 
 
+def _assert_login_failure_page(response):
+    assert response.headers.get('Cache-Control') == 'no-store'
+    assert response.headers.get('Referrer-Policy') == 'origin'
+
+
 class TestPrivateHeaders:
     def test_success_page_is_never_cached_and_sends_no_referrer(self, app, provider, logins):
         client = app.test_client()
@@ -869,21 +874,23 @@ class TestPrivateHeaders:
         assert 'window.location.replace' in response.get_data(as_text=True)
         _assert_private(response)
 
-    def test_refused_page_is_never_cached_and_sends_no_referrer(self, app, provider, logins):
+    def test_refused_page_keeps_the_login_form_usable_and_uncached(self, app, provider, logins):
         client = app.test_client()
         _, query = _start(client, provider)
         response = _callback(client, query, state='forged')
         assert 'login-error' in response.get_data(as_text=True)
-        _assert_private(response)
+        _assert_login_failure_page(response)
 
-    def test_unreachable_provider_page_is_never_cached(self, app, provider, logins, monkeypatch):
+    def test_unreachable_provider_page_is_never_cached_and_keeps_the_form_usable(
+        self, app, provider, logins, monkeypatch
+    ):
         def unreachable(*args, **kwargs):
             raise RuntimeError('the provider is down')
 
         monkeypatch.setattr(app_oidc, 'discover', unreachable)
         response = app.test_client().get('/auth/oidc/start')
         assert response.status_code == 200
-        _assert_private(response)
+        _assert_login_failure_page(response)
 
     def test_switched_off_redirects_carry_the_headers_too(self, app, provider, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_ENABLED', False)

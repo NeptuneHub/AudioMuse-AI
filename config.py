@@ -1925,6 +1925,11 @@ OIDC_REDIRECT_URI = os.environ.get("OIDC_REDIRECT_URI", _OIDC_PROVIDER_DEFAULTS[
 OIDC_CA_CERT = os.environ.get("OIDC_CA_CERT", _OIDC_PROVIDER_DEFAULTS['OIDC_CA_CERT'])
 # Check the provider's HTTPS certificate. False accepts any certificate: last resort only.
 OIDC_VERIFY_TLS = _env_flag("OIDC_VERIFY_TLS", bool(_OIDC_PROVIDER_DEFAULTS['OIDC_VERIFY_TLS']))
+# Provider HTTP timeouts (seconds) for OIDC discovery, token, JWKS and userinfo calls.
+# Self-hosted providers on slow hardware or a lossy network can need several seconds
+# just to complete the TCP handshake; raise these instead of disabling certificate checks.
+OIDC_HTTP_CONNECT_TIMEOUT = float(os.environ.get("OIDC_HTTP_CONNECT_TIMEOUT", "10"))
+OIDC_HTTP_READ_TIMEOUT = float(os.environ.get("OIDC_HTTP_READ_TIMEOUT", "30"))
 
 # True once the database overrides and the default music server were projected
 # onto these globals. False means this process is running on env values only.
