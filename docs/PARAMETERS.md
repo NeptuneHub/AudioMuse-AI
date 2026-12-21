@@ -55,7 +55,7 @@ The **mandatory** parameter that you need to change from the example are this:
 | `API_TOKEN`     | Bearer token for API/worker requests | *(N/A - from Secret)* |
 | `JWT_SECRET`     | HMAC key used to sign session JWTs | *from Secret OR automatically created if blank* |
 | `OIDC_ENABLED`     | Show a single sign-on button that logs in through an OpenID Connect provider (only with `AUTH_ENABLED`). See [AUTH](AUTH.md) | `false` |
-| `OIDC_ISSUER_URL`     | Issuer URL of the provider (discovery is read from `/.well-known/openid-configuration` below it) | `""` |
+| `OIDC_ISSUER_URL`     | Issuer URL of the provider. You can also paste its full OpenID Configuration URL (`/.well-known/openid-configuration`). | `""` |
 | `OIDC_CLIENT_ID`     | Client ID registered at the provider | `""` |
 | `OIDC_CLIENT_SECRET`     | Client secret; blank for a public client | `""` |
 | `OIDC_SCOPES`     | Space-separated scopes asked at login (`openid` is always added) | `openid profile email` |

@@ -22,72 +22,151 @@ There are two roles:
 
 Create users and pick their **Role** in **Administration > Users**. With single sign-on, members of the **Admin group** sign in as admin and everybody else as a normal user.
 
+## Calling the API from scripts and cron
+
+The **API token** works as an admin credential on every endpoint. Send it on each request as `Authorization: Bearer <token>`; when authentication is disabled no header is needed. The token is admin-equivalent, so keep it out of command lines and world-readable files: a `curl` config file readable only by the cron user does that.
+
+Create `~/.config/audiomuse.curlrc` with `chmod 600`:
+
+```ini
+header = "Authorization: Bearer <token>"
+```
+
+The interactive API reference is at `/apidocs/`. For example, this clears the **No voice songs** list, the same action as the button on the dashboard card:
+
+```bash
+curl -fsS --config ~/.config/audiomuse.curlrc \
+  -X POST "http://audiomuse.local:8000/api/analysis/no_voice/clear" \
+  -H "Content-Type: application/json" \
+  -d '{"confirmation":"I want to clean the no voice list. This action is not reversible"}'
+```
+
+The confirmation phrase is the exact text the page asks for; a missing or different phrase answers `400`. On success the response is `{"success": true, "deleted": 123}`. The songs stay in the library and the next analysis (the scheduled **Analysis** task or a manual run) looks for their lyrics again. To start that analysis immediately from the same job as well, call:
+
+```bash
+curl -fsS --config ~/.config/audiomuse.curlrc \
+  -X POST "http://audiomuse.local:8000/api/analysis/start" \
+  -H "Content-Type: application/json" \
+  -d '{"num_recent_albums": 0}'
+```
+
+`num_recent_albums: 0` scans every album; without a body the call uses the configured `NUM_RECENT_ALBUMS` and `TOP_N_MOODS`. If another analysis or clustering is already running the call answers `409`; in that case skip it, because the next analysis picks the cleared songs up anyway.
+
+A crontab line that clears the list on the first day of every month at 04:00:
+
+```cron
+0 4 1 * * curl -fsS --config /home/audiomuse/.config/audiomuse.curlrc -X POST "http://audiomuse.local:8000/api/analysis/no_voice/clear" -H "Content-Type: application/json" -d '{"confirmation":"I want to clean the no voice list. This action is not reversible"}' >/dev/null 2>&1
+```
+
+Use the URL, and any reverse-proxy path prefix, you normally open AudioMuse-AI with. The same endpoint works from a systemd timer, Windows Task Scheduler, or your NAS scheduler.
+
 ## Login with single sign-on (OIDC)
 
-Single sign-on adds a button to the login page; the username and password login keeps working. **Enable authentication** must be `True`.
+Single sign-on (SSO) lets you use your existing identity provider, such as authentik, to sign in to AudioMuse-AI. Both the SSO button and the local username and password form are available on the login page.
 
-The Setup Wizard always requires one local admin username and password, even when single sign-on is enabled. Single sign-on accounts are created on their first SSO login, so they cannot be used to complete the first setup. You can enable single sign-on in the same wizard; keep the local admin as a fallback for when the provider is unavailable.
+On the first setup, enable authentication and create a local admin account. Keep its credentials handy so you can manage users and sign in if your identity provider is unavailable.
 
-SSO accounts have no AudioMuse-AI password. The Users page shows them as `admin (SSO)` or `user (SSO)` and offers no password change. An SSO admin cannot create or delete users or change passwords, because those actions must be confirmed with your own password: use the local admin for user management.
+### Quick setup with authentik
 
-Role changes at the provider (moving a user into or out of **Admin group**) apply at the user's next SSO login. An open session keeps its old role until it expires (up to 8 hours); delete the account in **Administration > Users** to end its sessions immediately. Deleting an SSO account does not block the user for long: if the provider still allows them, their next SSO login creates the account again.
+This setup was tested with authentik 2026.11.1. In this example, authentik is at `https://authentik.example.com` and AudioMuse-AI is at `https://audiomuse.example.com`. Substitute your own addresses.
 
-The [Password reset](#password-reset) command also removes SSO admin accounts. A user still in the provider's **Admin group** gets an admin account again at their next SSO login; to remove SSO admin access, remove the user from that group at the provider.
+**1. Copy your redirect URL from AudioMuse-AI**
 
-### Settings
+Open **Administration > Setup Wizard > Authentication** using the address you normally use to access AudioMuse-AI. Enable authentication and single sign-on. Click **Copy URL** next to **Redirect URL to register at the provider**.
 
-| Field | What to enter |
+For example:
+
+```text
+https://audiomuse.example.com/auth/oidc/callback
+```
+
+**2. Create the application in authentik**
+
+In the authentik admin interface, open **Applications > Applications > New Application** to create the application and its provider together. Use these settings.
+
+| Setting | Value |
 |---|---|
-| Enable single sign-on | `True` |
-| Issuer URL | The issuer of your provider |
-| Client ID | From the provider |
-| Client secret | From the provider; blank for a public client |
-| Scopes | Default `openid profile email`; add `groups` for Authelia |
-| Username claim | Default `preferred_username` |
-| Groups claim | Default `groups` |
-| Admin group | Provider group whose members become admin; blank = nobody |
-| Button label | Text of the login button |
-| Redirect URL override | Blank, unless a reverse proxy shows the wrong address below |
-| Provider certificate (PEM) | Only for an `https://` provider with a self-signed or own-CA certificate: paste that certificate |
-| Check the provider certificate | `True`. `False` accepts any certificate: last resort only |
+| Name | `AudioMuse-AI` |
+| Slug | `audiomuse` |
+| Provider type | OAuth2/OpenID Connect |
+| Client type | Confidential |
+| Authorization flow | `default-provider-authorization-implicit-consent` (or the explicit-consent flow) |
+| Invalidation flow | `default-provider-invalidation-flow` |
+| Redirect URI | Paste the copied URL with the **Strict** matching mode |
+| Signing key | Select an available RSA or EC signing key (recommended) |
+| Scopes | Keep the default `openid`, `profile` and `email` mappings |
+| Issuer mode | Use the application-specific issuer |
 
-Then:
-1. Register **Redirect URL to register at the provider** at your provider, exactly as shown. Never use a wildcard or regex.
-2. Click **Test provider** and wait for "Provider found".
-3. Click **Save**.
+Create the application. Open its provider and copy the generated **Client ID** and **Client Secret**. See the [authentik provider setup guide](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/create-oauth2-provider/).
 
-### Step by step: authentik
+**3. Paste the settings in AudioMuse-AI**
 
-Example: authentik at `https://authentik.example.com`, AudioMuse-AI at `https://audiomuse.example.com`.
+| Wizard field | Value |
+|---|---|
+| Issuer URL | `https://authentik.example.com/application/o/audiomuse/` or paste authentik's full OpenID Configuration URL |
+| Client ID | Copy from authentik |
+| Client secret | Copy from authentik |
+| Admin group | Optional. Leave blank for normal SSO users only |
 
-1. **Directory > Groups > New Group**: create `audiomuse-admins` and `audiomuse-users`.
-2. **Directory > Users**: open each user, **Groups** tab, **Add to existing group**, and add them to one of the two groups.
-3. **Applications > Providers > New Provider > OAuth2/OpenID Provider**:
-   - **Provider Name**: `AudioMuse-AI`
-   - **Client Type**: `Confidential`; copy the **Client ID** and **Client Secret**
-   - **Redirect URIs/Origins**: **Add entry**, keep `Strict`, enter `https://audiomuse.example.com/auth/oidc/callback` (the value shown in the AudioMuse-AI wizard)
-   - leave everything else as it is and click **Create**
-4. **Applications > Applications**, arrow next to **New Application > with Existing Provider...**:
-   - **Name**: `AudioMuse-AI`
-   - **Slug**: `audiomuse`
-   - **Provider**: `AudioMuse-AI`
-   - click **Create Application**
-5. Open the application, **Policy / Group / User Bindings > Create or bind... > Bind a group**: bind `audiomuse-admins`, then `audiomuse-users`.
-6. In the AudioMuse-AI wizard:
-   - **Enable single sign-on**: `True`
-   - **Issuer URL**: `https://authentik.example.com/application/o/audiomuse/`
-   - **Client ID** and **Client secret**: from step 3
-   - **Admin group**: `audiomuse-admins`
-   - **Button label**: `Sign in with authentik`
-   - click **Test provider**, then **Save**
-7. Open the login page and click **Sign in with authentik**.
+All the advanced settings are already filled with suitable defaults. Click **Test provider connection**, then **Save**. The test reads the provider configuration and fills in the exact issuer URL. Open the login page and try **Sign in with SSO** to verify the client credentials, redirect URL and user claims.
 
-**authentik with its own self-signed certificate (port 9443):**
-1. **System > Brands**, **Edit** the default brand, **Other global settings > Web Certificate**: `authentik Self-signed Certificate`, **Save Changes**.
-2. **System > Certificates**, expand `authentik Self-signed Certificate`, **Download Certificate**, and paste the file into **Provider certificate (PEM)**.
-3. Use a host name in the issuer URL, for example `https://auth.home:9443/application/o/audiomuse/`, not a bare IP: on a bare IP authentik answers with a temporary certificate.
+**4. Optional admin access through authentik**
 
-If single sign-on fails, the reason is in the Flask log on lines starting with `Single sign-on`.
+Create an authentik group named `audiomuse-admins` under **Directory > Groups**, add the users who should administer AudioMuse-AI, and enter `audiomuse-admins` in **Admin group** in the wizard.
+
+To restrict who can sign in, configure application access under the authentik application's **Policy / Group / User Bindings**. For example, create an additional `audiomuse-users` group, add the normal users to it, and bind both groups to the application with an `Any` policy engine mode. The **Admin group** setting only controls the AudioMuse-AI role. The identity provider controls which users may sign in.
+
+### Use a different OpenID Connect provider
+
+Create a web application (authorization code flow with PKCE S256) and register the exact redirect URL shown by AudioMuse-AI. Choose a confidential client using `client_secret_basic` or `client_secret_post`, or a public client if supported. Copy the issuer, client ID and, for confidential clients, the client secret into the wizard. When switching an existing client to public, clear the client secret and save.
+
+AudioMuse-AI uses standard OIDC discovery, signed ID tokens and JSON UserInfo. It supports both asymmetric signing keys and shared-secret HMAC signing. It automatically reads the authorization, token, UserInfo and signing-key endpoints from discovery.
+
+The provider must send a username claim and, if you want SSO admins, a group membership claim. Configure the provider to release those claims and adjust the advanced settings if necessary. For example, with Authelia add `groups` to the default scopes. With Keycloak, configure the group membership mapper if you want group-based admin access. Use the actual claim names and group values returned by your provider.
+
+### Advanced provider settings
+
+For most authentik installations you can leave this section collapsed.
+
+| Field | Default | When to change it |
+|---|---|---|
+| Scopes | `openid profile email` | Add a provider-specific scope, such as `groups` for Authelia |
+| Username claim | `preferred_username` | The provider supplies the username under a different claim |
+| Groups claim | `groups` | The provider supplies group membership under a different claim |
+| Button label | `Sign in with SSO` | Customize the text on the login page |
+| Redirect URL override | Empty | The automatic URL is wrong, for example behind a reverse proxy |
+| Provider certificate (PEM) | Empty | The HTTPS provider uses a private or self-signed certificate |
+| Check the provider certificate | Verify | Keep verification enabled |
+
+Use the automatic redirect URL unless you need to override it. The URL must match the provider's registration exactly, including the scheme, port and path. Use HTTPS for both the provider and AudioMuse-AI.
+
+### Self-signed HTTPS certificate
+
+If authentik uses its own certificate (for example on port 9443), configure it as the web certificate in **System > Brands > Edit > Other global settings > Web Certificate**. Under **System > Certificates**, download the certificate and paste the PEM text into **Advanced provider settings > Provider certificate (PEM)**. Keep **Check the provider certificate** enabled.
+
+Use a hostname in the issuer URL, such as `https://auth.home:9443/application/o/audiomuse/`. A bare IP may cause authentik to serve a different certificate. Paste only a certificate from a trusted source. The configured certificate is used as the trust anchor for the provider's endpoints, including endpoints reached via an IP address with a different certificate hostname. Prefer the actual provider certificate when using an internal CA shared with other services.
+
+Skipping certificate verification allows someone on the network path to impersonate the provider, including issuing admin identities. Plain HTTP also exposes credentials and tokens in transit.
+
+### How SSO accounts and permissions work
+
+- The first successful SSO login creates the user account. AudioMuse-AI identifies returning users by their provider issuer and subject, even if their provider username changes. If the proposed username is already used by another account, the login is refused.
+- Members of the configured **Admin group** become admins. All other permitted users become normal users. Membership is checked at every SSO login, and the updated role applies to the user's existing sessions too.
+- SSO accounts have no AudioMuse-AI password. Use the local admin to create or delete users and to change local passwords.
+- Signing out of AudioMuse-AI ends its own session. To end your SSO session as well, sign out at the identity provider.
+- To remove a user's access, revoke it at the provider and delete their AudioMuse-AI account under **Administration > Users** to revoke their existing sessions immediately. Otherwise the session can last up to 8 hours. A user still allowed by the provider can create their account again by signing in.
+
+### Troubleshooting
+
+| Problem | Check |
+|---|---|
+| Provider test fails | Issuer URL, reachability from the AudioMuse-AI server, and the provider certificate |
+| Provider rejects the redirect URL | Copy the exact URL displayed in the wizard and register it with strict matching |
+| Provider found, but sign-in fails | Client ID, client secret, authorization code flow, PKCE and signing settings |
+| User signs in with the wrong role | Admin group spelling, scopes and groups claim. Sign in again after changing group membership |
+| Username is missing or already in use | Username claim and existing local or SSO accounts |
+
+Look for lines starting with `Single sign-on` in the Flask logs. You can always use your local admin credentials to return to the wizard and correct the settings.
 
 ## Password reset
 

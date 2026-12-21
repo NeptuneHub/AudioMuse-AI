@@ -87,8 +87,8 @@ def saved(monkeypatch):
     monkeypatch.setattr(app_setup.restart_manager, 'schedule_flask_restart', MagicMock(return_value=True))
     monkeypatch.setattr(app_helper, 'stop_plugin_tasks_before_restart', MagicMock())
 
-    def post(values):
-        with app_setup.app.test_request_context('/api/setup', method='POST', json={'config': values}):
+    def post(values, **options):
+        with app_setup.app.test_request_context('/api/setup', method='POST', json={'config': values, **options}):
             return _status_and_body(app_setup.setup_api())
 
     return post, save
@@ -117,6 +117,7 @@ class TestSave:
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'idp.example', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://[incomplete', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp:port/', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
+        ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/?query=1', 'OIDC_CLIENT_ID': 'c'}, 'issuer URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
           'OIDC_REDIRECT_URI': 'ftp://x/cb'}, 'redirect URL'),
         ({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': 'https://idp/', 'OIDC_CLIENT_ID': 'c',
@@ -180,6 +181,7 @@ class TestSave:
     @pytest.mark.parametrize('field,new_value', [
         ('OIDC_ISSUER_URL', 'https://other-idp.example.test/'),
         ('OIDC_CLIENT_ID', 'other-client'),
+        ('OIDC_CLIENT_ID', 'client/'),
     ])
     def test_another_provider_or_client_never_inherits_the_stored_secret(self, saved, monkeypatch, field, new_value):
         post, save = saved
@@ -201,6 +203,32 @@ class TestSave:
         )
         status, body = post(dict(values, **{field: new_value, 'OIDC_CLIENT_SECRET': 'new-secret'}))
         assert save.call_args[0][0]['OIDC_CLIENT_SECRET'] == 'new-secret'
+
+    def test_explicitly_clearing_a_saved_secret_supports_public_clients(self, saved, monkeypatch):
+        post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
+        status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_CLIENT_SECRET': ''}, clear_oidc_client_secret=True)
+        assert status == 200
+        assert save.call_args[0][0]['OIDC_CLIENT_SECRET'] == ''
+
+    def test_pasted_client_id_and_claim_names_are_trimmed(self, saved):
+        post, save = saved
+        status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL': ' https://idp.example.test/ ',
+                          'OIDC_CLIENT_ID': ' client ', 'OIDC_USERNAME_CLAIM': ' preferred_username '})
+        assert status == 200
+        assert save.call_args[0][0]['OIDC_CLIENT_ID'] == 'client'
+        assert save.call_args[0][0]['OIDC_USERNAME_CLAIM'] == 'preferred_username'
+
+    def test_pasted_discovery_url_for_the_same_issuer_keeps_the_secret(self, saved, monkeypatch):
+        post, save = saved
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/application/o/audiomuse/')
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'client')
+        status, _ = post({'OIDC_ENABLED': 'true', 'OIDC_ISSUER_URL':
+                          'https://idp.example.test/application/o/audiomuse/.well-known/openid-configuration'})
+        assert status == 200
+        assert save.call_args[0][0]['OIDC_ISSUER_URL'] == 'https://idp.example.test/application/o/audiomuse'
+        assert 'OIDC_CLIENT_SECRET' not in save.call_args[0][0]
 
 
 class TestCallbackUrlAndProviderTest:
@@ -322,4 +350,10 @@ class TestCallbackUrlAndProviderTest:
         monkeypatch.setattr(config, 'OIDC_ISSUER_URL', '')
         monkeypatch.setattr(app_oidc, 'discover', lambda *a, **k: pytest.fail('no request expected'))
         status, _ = self._probe({'OIDC_ISSUER_URL': issuer})
+        assert status == 400
+
+    def test_an_explicitly_empty_issuer_does_not_test_the_saved_provider(self, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', 'https://idp.example.test/')
+        monkeypatch.setattr(app_oidc, 'discover', lambda *a, **k: pytest.fail('no request expected'))
+        status, _ = self._probe({'OIDC_ISSUER_URL': ''})
         assert status == 400

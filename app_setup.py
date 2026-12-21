@@ -36,7 +36,8 @@ from tasks import instrumental_manager, naming_preview
 from tasks.ai import prompts as ai_prompts
 from app_auth import (
     check_setup_needed,
-    http_url_problem,
+    oidc_issuer_from_input,
+    oidc_url_problem,
     oidc_auto_callback_url,
     provider_certificate_problem,
 )
@@ -391,6 +392,10 @@ TEST_CONFIG_KEYS = set(BASIC_SERVER_FIELDS + ['MUSIC_LIBRARIES'])
 
 def _normalize_config_value(key, value):
     if isinstance(value, str) and hasattr(config, key):
+        if key in OIDC_FIELDS and key not in ('OIDC_CLIENT_SECRET', 'OIDC_CA_CERT'):
+            value = value.strip()
+        if key == 'OIDC_ISSUER_URL':
+            value = oidc_issuer_from_input(value)
         default_value = getattr(config, key)
         if isinstance(default_value, bool):
             normalized = value.strip().lower()
@@ -580,8 +585,12 @@ def _oidc_client_changed(values):
     for key in ('OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'):
         if key not in values:
             continue
-        stored = str(getattr(config, key, '') or '').strip().rstrip('/')
-        if stored and str(values[key] or '').strip().rstrip('/') != stored:
+        stored = str(getattr(config, key, '') or '').strip()
+        incoming = str(values[key] or '').strip()
+        if key == 'OIDC_ISSUER_URL':
+            stored = oidc_issuer_from_input(stored).rstrip('/')
+            incoming = oidc_issuer_from_input(incoming).rstrip('/')
+        if incoming != stored and stored:
             return True
     return False
 
@@ -599,12 +608,14 @@ def _oidc_problem(simulated, auth_will_be_enabled):
         return 'Single sign-on needs the client ID registered at your provider (OIDC_CLIENT_ID).'
     if not str(simulated.OIDC_USERNAME_CLAIM or '').strip():
         return 'Single sign-on needs the claim that holds the username (OIDC_USERNAME_CLAIM).'
-    problem = http_url_problem(issuer, 'single sign-on issuer URL')
+    if str(simulated.OIDC_ADMIN_GROUP or '').strip() and not str(simulated.OIDC_GROUPS_CLAIM or '').strip():
+        return 'Single sign-on needs the groups claim (OIDC_GROUPS_CLAIM) when an admin group is configured.'
+    problem = oidc_url_problem(issuer, 'single sign-on issuer URL', issuer=True)
     if problem:
         return problem
     redirect_uri = str(simulated.OIDC_REDIRECT_URI or '').strip()
     if redirect_uri:
-        problem = http_url_problem(redirect_uri, 'single sign-on redirect URL')
+        problem = oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
         if problem:
             return problem
     certificate = str(simulated.OIDC_CA_CERT or '').strip()
@@ -718,7 +729,8 @@ def setup_api():
 
       The POST body should contain `{key: value}` pairs for the keys returned
       by GET. Empty strings on secret fields keep the previously stored value;
-      a literal `********` placeholder also preserves the stored value.
+      use `clear_oidc_client_secret: true` at the top level to explicitly
+      remove a saved OIDC client secret when switching to a public client.
     requestBody:
       required: false
       content:
@@ -823,7 +835,8 @@ def setup_api():
 
     is_test_connection = bool(data.get('test_connection', False))
     navidrome_auth_mode = _normalize_navidrome_auth_mode(data.get('navidrome_auth_mode'))
-    if not filtered_values and not is_test_connection:
+    clear_oidc_secret = data.get('clear_oidc_client_secret') is True and 'OIDC_CLIENT_SECRET' in allowed_setup_keys
+    if not filtered_values and not is_test_connection and not clear_oidc_secret:
         return json_error(ERR_INVALID_REQUEST, 'No valid configuration values were provided')
 
     if not is_test_connection:
@@ -846,6 +859,10 @@ def setup_api():
                 if value is None or (isinstance(value, str) and not value.strip()):
                     del filtered_values[key]
         if 'OIDC_CLIENT_SECRET' not in filtered_values and _oidc_client_changed(filtered_values):
+            filtered_values['OIDC_CLIENT_SECRET'] = ''
+        if clear_oidc_secret:
+            if filtered_values.get('OIDC_CLIENT_SECRET'):
+                return json_error(ERR_INVALID_REQUEST, 'Choose either a new client secret or remove the saved secret.')
             filtered_values['OIDC_CLIENT_SECRET'] = ''
 
         prompt_problem = _validate_ai_prompt_values(filtered_values)

@@ -168,6 +168,17 @@ def oidc_auto_callback_url():
     return f'{scheme}://{request.host}{request.script_root}{OIDC_CALLBACK_PATH}'
 
 
+def oidc_issuer_from_input(value):
+    """Accept the issuer or the full OpenID configuration URL copied from a provider."""
+    if not isinstance(value, str):
+        return ''
+    value = value.strip()
+    suffix = '/.well-known/openid-configuration'
+    if value.rstrip('/').endswith(suffix):
+        return value.rstrip('/').removesuffix(suffix)
+    return value
+
+
 def http_url_problem(url, what):
     try:
         parts = urlsplit(url)
@@ -183,6 +194,18 @@ def http_url_problem(url, what):
     except ValueError:
         valid = False
     return None if valid else f'The {what} must be a full http:// or https:// URL.'
+
+
+def oidc_url_problem(url, what, *, issuer=False):
+    problem = http_url_problem(url, what)
+    if problem:
+        return problem
+    parts = urlsplit(url)
+    if parts.username is not None or parts.password is not None or '#' in url:
+        return f'The {what} must not contain credentials or a fragment.'
+    if issuer and '?' in url:
+        return f'The {what} must not contain a query string.'
+    return None
 
 
 def pinned_certificate_context(certificate):
@@ -1135,7 +1158,7 @@ def render_login(login_error=None, sso_redirect=None):
         login_error=login_error,
         sso_redirect=sso_redirect,
         oidc_enabled=bool(_cfg.AUTH_ENABLED and _cfg.OIDC_ENABLED),
-        oidc_label=_cfg.OIDC_BUTTON_LABEL,
+        oidc_label=(_cfg.OIDC_BUTTON_LABEL or '').strip() or 'Sign in with SSO',
     )
 
 

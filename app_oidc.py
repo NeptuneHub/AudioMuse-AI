@@ -27,7 +27,8 @@ Main Features:
   redirect chain would not carry that SameSite=Strict cookie. Both routes answer
   ``Cache-Control: no-store`` and ``Referrer-Policy: no-referrer``, so the code
   in the callback URL is never cached or sent on as a referrer.
-* Discovery documents and JWKS clients are cached in-process for an hour.
+* Discovery documents and JWKS sets are cached in-process for an hour, with
+  discovery cache entries separated by issuer and TLS settings.
 * Every call to the provider (discovery, token, userinfo, JWKS) follows one
   TLS rule: the system CAs by default; only the pasted OIDC_CA_CERT when set,
   whatever host name or IP the provider is reached by; no check at all when
@@ -45,7 +46,7 @@ import secrets
 import ssl
 import threading
 import time
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
 
 import jwt as pyjwt
 import requests
@@ -109,7 +110,7 @@ def _normalized_issuer(url):
 def _json_object(response, what, user_message=None):
     if response.status_code != 200:
         raise OidcError(
-            f'{what} answered HTTP {response.status_code}: {response.text[:300]!r}', user_message
+            f'{what} answered HTTP {response.status_code}', user_message
         )
     try:
         data = response.json()
@@ -186,7 +187,9 @@ def _provider_request(method, url, settings, **kwargs):
     with requests.Session() as session:
         if context is not None:
             session.mount('https://', _ProviderTlsAdapter(context))
-        return session.request(method, url, timeout=_HTTP_TIMEOUT, **kwargs)
+        # A redirect can forward secrets (in particular a 307/308 token POST)
+        # or downgrade TLS. Use the actual endpoints published in discovery.
+        return session.request(method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, **kwargs)
 
 
 def _fetch_discovery(key, issuer_url, settings):
@@ -197,33 +200,64 @@ def _fetch_discovery(key, issuer_url, settings):
         f'The discovery document {url!r}',
         unusable,
     )
-    if _normalized_issuer(document.get('issuer')) != key:
+    discovered_issuer = document.get('issuer')
+    if (not isinstance(discovered_issuer, str)
+            or app_auth.oidc_url_problem(discovered_issuer, 'provider issuer', issuer=True)
+            or _normalized_issuer(discovered_issuer) != key):
         raise OidcError(
             f"the discovery document names issuer {document.get('issuer')!r}, "
             f"not {issuer_url!r}",
-            f"The provider's issuer is {document.get('issuer')!r}: set the issuer URL to "
-            f"exactly that value.",
+            f"The provider's issuer is {document.get('issuer')!r}. Check the issuer URL. "
+            "In authentik, use the application-specific issuer mode.",
         )
-    for field in ('authorization_endpoint', 'token_endpoint'):
-        if not isinstance(document.get(field), str) or not document[field]:
-            raise OidcError(f'the discovery document has no {field}', unusable)
+    for field in ('authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'jwks_uri'):
+        endpoint = document.get(field)
+        if endpoint is None and field in ('userinfo_endpoint', 'jwks_uri'):
+            continue
+        if not isinstance(endpoint, str) or app_auth.oidc_url_problem(endpoint, field):
+            raise OidcError(f'the discovery document has an invalid {field}', unusable)
+        if urlsplit(key).scheme == 'https' and urlsplit(endpoint).scheme != 'https':
+            raise OidcError(f'the discovery document has an insecure {field}',
+                            'The HTTPS provider advertises an HTTP endpoint. Check its public URL and proxy settings.')
+    response_types = document.get('response_types_supported')
+    if response_types is not None and (not isinstance(response_types, list) or 'code' not in response_types):
+        raise OidcError('the provider does not advertise an authorization code flow',
+                        'Enable the authorization code flow at your provider.')
+    pkce_methods = document.get('code_challenge_methods_supported')
+    if pkce_methods is not None and (not isinstance(pkce_methods, list) or 'S256' not in pkce_methods):
+        raise OidcError('the provider does not advertise PKCE S256', 'The provider must support PKCE (S256).')
+    algorithms = document.get('id_token_signing_alg_values_supported')
+    if algorithms is not None:
+        if not isinstance(algorithms, list) or not any(
+            alg in _HMAC_ALGORITHMS + _ASYMMETRIC_ALGORITHMS for alg in algorithms
+        ):
+            raise OidcError('the provider offers no supported ID token signature algorithm',
+                            'Configure your provider to issue signed ID tokens (for example RS256).')
+        if not document.get('jwks_uri') and not any(alg in _HMAC_ALGORITHMS for alg in algorithms):
+            raise OidcError('the provider advertises asymmetric signatures without signing keys', unusable)
     return document
 
 
 def discover(issuer_url, tls=None):
-    key = _normalized_issuer(issuer_url)
+    issuer_from_input = app_auth.oidc_issuer_from_input(issuer_url)
+    key = _normalized_issuer(issuer_from_input)
     if not key:
         raise OidcError('no issuer URL is configured', 'No single sign-on issuer URL is configured.')
+    problem = app_auth.oidc_url_problem(issuer_from_input, 'single sign-on issuer URL', issuer=True)
+    if problem:
+        raise OidcError(problem, problem)
     if tls is not None:
         return _fetch_discovery(key, issuer_url, tls)
+    settings = tls_settings()
+    cache_key = (key, settings)
     now = time.monotonic()
     with _cache_lock:
-        cached = _discovery_cache.get(key)
+        cached = _discovery_cache.get(cache_key)
     if cached and now - cached[0] < _CACHE_SECONDS:
         return cached[1]
-    document = _fetch_discovery(key, issuer_url, tls_settings())
+    document = _fetch_discovery(key, issuer_url, settings)
     with _cache_lock:
-        _discovery_cache[key] = (now, document)
+        _discovery_cache[cache_key] = (now, document)
     return document
 
 
@@ -240,7 +274,8 @@ def _scopes():
 
 def _with_query(url, params):
     parts = urlsplit(url)
-    query = parse_qsl(parts.query, keep_blank_values=True) + list(params.items())
+    query = [(name, value) for name, value in parse_qsl(parts.query, keep_blank_values=True) if name not in params]
+    query.extend(params.items())
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
@@ -268,13 +303,14 @@ def _decode_flow(token, secret):
             'Your single sign-on attempt expired. Please try again.',
         )
     try:
-        flow = pyjwt.decode(token, secret, algorithms=['HS256'], audience=_FLOW_AUDIENCE)
+        flow = pyjwt.decode(token, secret, algorithms=['HS256'], audience=_FLOW_AUDIENCE,
+                            options={'require': ['iat', 'exp', 'aud']})
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(
             f'the sign-in cookie is invalid or expired ({exc})',
             'Your single sign-on attempt expired. Please try again.',
         ) from exc
-    for field in ('state', 'nonce', 'verifier', 'redirect_uri'):
+    for field in ('state', 'nonce', 'verifier', 'redirect_uri', 'issuer', 'client_id'):
         if not isinstance(flow.get(field), str) or not flow[field]:
             raise OidcError(f'the sign-in cookie has no {field}')
     return flow
@@ -299,28 +335,64 @@ def _exchange_code(document, code, redirect_uri, verifier):
     auth = None
     client_id = config.OIDC_CLIENT_ID
     client_secret = config.OIDC_CLIENT_SECRET
-    methods = document.get('token_endpoint_auth_methods_supported') or ['client_secret_basic']
+    methods = document.get('token_endpoint_auth_methods_supported')
+    if methods is not None and not isinstance(methods, list):
+        raise OidcError('the provider sent invalid token endpoint authentication methods')
     if not client_secret:
         data['client_id'] = client_id
-    elif 'client_secret_basic' in methods or 'client_secret_post' not in methods:
-        auth = (quote(client_id, safe=''), quote(client_secret, safe=''))
-    else:
+    elif methods is None or 'client_secret_basic' in methods:
+        auth = (quote_plus(client_id, safe=''), quote_plus(client_secret, safe=''))
+    elif 'client_secret_post' in methods:
         data['client_id'] = client_id
         data['client_secret'] = client_secret
-    tokens = _json_object(
-        _provider_request(
+    else:
+        raise OidcError('the provider offers no supported client secret authentication method',
+                        'Configure client_secret_basic or client_secret_post at your provider.')
+
+    def exchange():
+        return _provider_request(
             'POST',
             document['token_endpoint'],
             tls_settings(),
             data=data,
             auth=auth,
             headers={'Accept': 'application/json'},
-        ),
-        'The token endpoint',
-    )
+        )
+
+    response = exchange()
+    # Discovery advertises server-wide capabilities. A particular confidential
+    # client may be registered for POST even when Basic is also supported.
+    if auth and methods and 'client_secret_post' in methods and response.status_code in (400, 401):
+        try:
+            error = response.json()
+        except ValueError:
+            error = None
+        if isinstance(error, dict) and error.get('error') == 'invalid_client':
+            auth = None
+            data.update(client_id=client_id, client_secret=client_secret)
+            response = exchange()
+    tokens = _json_object(response, 'The token endpoint')
     if not isinstance(tokens.get('id_token'), str) or not tokens['id_token']:
         raise OidcError('the token endpoint returned no id_token: is the openid scope allowed?')
     return tokens
+
+
+class _ProviderJwksClient(pyjwt.PyJWKClient):
+    def __init__(self, uri, settings):
+        super().__init__(uri, lifespan=_CACHE_SECONDS)
+        self.settings = settings
+
+    def fetch_data(self):
+        try:
+            data = _json_object(
+                _provider_request('GET', self.uri, self.settings, headers={'Accept': 'application/json'}),
+                'The JWKS endpoint',
+            )
+        except (requests.RequestException, OidcError) as exc:
+            raise pyjwt.PyJWKClientError(f'Could not fetch the provider signing keys: {str(exc)!r}') from None
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(data)
+        return data
 
 
 def _jwks_client(document):
@@ -331,13 +403,9 @@ def _jwks_client(document):
     with _cache_lock:
         client = _jwks_clients.get((jwks_uri, settings))
         if client is None:
-            client = pyjwt.PyJWKClient(
-                jwks_uri,
-                cache_keys=True,
-                lifespan=_CACHE_SECONDS,
-                timeout=_HTTP_TIMEOUT[1],
-                ssl_context=_tls_context(settings),
-            )
+            # Only cache the JWKS set, with its expiration. The optional
+            # per-key cache would keep retired keys indefinitely.
+            client = _ProviderJwksClient(jwks_uri, settings)
             _jwks_clients[(jwks_uri, settings)] = client
     return client
 
@@ -355,11 +423,18 @@ def _verification_key(document, id_token, alg):
             f'this image does not have it'
         )
     try:
-        return _jwks_client(document).get_signing_key_from_jwt(id_token).key
+        client = _jwks_client(document)
+        if pyjwt.get_unverified_header(id_token).get('kid') is None:
+            # A key ID is optional when a provider publishes a single signing key.
+            keys = [key for key in client.get_jwk_set().keys if key.public_key_use in (None, 'sig')]
+            if len(keys) != 1:
+                raise OidcError('the id_token has no key ID and the provider does not publish exactly one signing key')
+            return keys[0].key
+        return client.get_signing_key_from_jwt(id_token).key
     except pyjwt.PyJWKClientError as exc:
         raise OidcError(
-            f'no JWKS key at {document.get("jwks_uri")!r} verifies the id_token ({exc})'
-        ) from exc
+            f'no JWKS key at {document.get("jwks_uri")!r} verifies the id_token ({str(exc)!r})'
+        ) from None
 
 
 def _verify_id_token(document, id_token, nonce):
@@ -367,6 +442,9 @@ def _verify_id_token(document, id_token, nonce):
         alg = pyjwt.get_unverified_header(id_token).get('alg')
     except pyjwt.InvalidTokenError as exc:
         raise OidcError(f'the id_token is malformed ({exc})') from exc
+    advertised = document.get('id_token_signing_alg_values_supported')
+    if advertised is not None and (not isinstance(advertised, list) or alg not in advertised):
+        raise OidcError('the id_token signing algorithm is not advertised by the provider')
     key = _verification_key(document, id_token, alg)
     try:
         claims = pyjwt.decode(
@@ -385,8 +463,8 @@ def _verify_id_token(document, id_token, nonce):
     ):
         raise OidcError('the id_token nonce does not match this sign-in')
     audience = claims.get('aud')
-    if isinstance(audience, list) and len(audience) > 1 and 'azp' not in claims:
-        raise OidcError('the id_token has several audiences and no azp')
+    if isinstance(audience, list) and any(value != config.OIDC_CLIENT_ID for value in audience):
+        raise OidcError('the id_token has an untrusted additional audience')
     if 'azp' in claims and claims['azp'] != config.OIDC_CLIENT_ID:
         raise OidcError(f"the id_token was issued to {claims['azp']!r}, not this client")
     if not isinstance(claims.get('sub'), str) or not claims['sub']:
@@ -454,6 +532,12 @@ def _complete_login(secret):
     if not code:
         raise OidcError('the provider sent no authorization code')
     document = discover(config.OIDC_ISSUER_URL)
+    if flow['issuer'] != document['issuer'] or flow['client_id'] != config.OIDC_CLIENT_ID:
+        raise OidcError('the provider configuration changed during sign-in')
+    response_issuer = request.args.get('iss')
+    has_response_issuer = response_issuer is not None or document.get('authorization_response_iss_parameter_supported') is True
+    if has_response_issuer and response_issuer != flow['issuer']:
+        raise OidcError('the authorization response names a different issuer')
     tokens = _exchange_code(document, code, flow['redirect_uri'], flow['verifier'])
     claims = _verify_id_token(document, tokens['id_token'], flow['nonce'])
     claims = _with_userinfo(document, tokens.get('access_token'), claims)
@@ -521,6 +605,9 @@ def oidc_start():
         nonce = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(64)
         redirect_uri = oidc_callback_url()
+        problem = app_auth.oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
+        if problem:
+            raise OidcError(problem, problem)
         target = _with_query(
             document['authorization_endpoint'],
             {
@@ -535,7 +622,8 @@ def oidc_start():
             },
         )
         flow = _encode_flow(
-            {'state': state, 'nonce': nonce, 'verifier': verifier, 'redirect_uri': redirect_uri},
+            {'state': state, 'nonce': nonce, 'verifier': verifier, 'redirect_uri': redirect_uri,
+             'issuer': document['issuer'], 'client_id': config.OIDC_CLIENT_ID},
             secret,
         )
     except OidcError as exc:
@@ -635,13 +723,14 @@ def setup_oidc_test_api():
     values = data.get('config') if isinstance(data, dict) else None
     if not isinstance(values, dict):
         values = {}
-    issuer = str(values.get('OIDC_ISSUER_URL') or config.OIDC_ISSUER_URL or '').strip()
-    problem = app_auth.http_url_problem(issuer, 'single sign-on issuer URL') if issuer else (
+    issuer = str(values.get('OIDC_ISSUER_URL', config.OIDC_ISSUER_URL) or '').strip()
+    problem = app_auth.oidc_url_problem(issuer, 'single sign-on issuer URL', issuer=True) if issuer else (
         'Enter the issuer URL of your provider first.'
     )
     tls = tls_settings(values)
-    if not problem and tls[1]:
-        problem = app_auth.provider_certificate_problem(tls[1])
+    certificate = str(values.get('OIDC_CA_CERT', config.OIDC_CA_CERT) or '').strip()
+    if not problem and certificate:
+        problem = app_auth.provider_certificate_problem(certificate)
     if problem:
         return json_error(ERR_INVALID_REQUEST, problem)
     try:
@@ -654,7 +743,7 @@ def setup_oidc_test_api():
         return json_error(
             ERR_CONFIG_INVALID,
             'The HTTPS certificate of the provider is not trusted. When it is self-signed or '
-            'from your own CA, paste it in the provider certificate field.',
+            'from your own CA, paste it in Advanced provider settings > Provider certificate (PEM).',
             http_status=400,
         )
     except requests.RequestException:

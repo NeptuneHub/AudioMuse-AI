@@ -103,6 +103,11 @@ class _ProviderHandler(http.server.BaseHTTPRequestHandler):
             })
         if self.path == '/jwks':
             return self._answer(_JWKS)
+        if self.path == '/redirect-jwks':
+            self.send_response(307)
+            self.send_header('Location', base + '/jwks')
+            self.end_headers()
+            return
         if self.path == '/userinfo':
             return self._answer({'sub': 'subject-1', 'preferred_username': 'alice'})
         self.send_error(404)
@@ -112,6 +117,11 @@ class _ProviderHandler(http.server.BaseHTTPRequestHandler):
         self.server.paths.append(self.path)
         if self.path == '/token':
             return self._answer({'access_token': 'at-1', 'id_token': 'h.p.s'})
+        if self.path == '/redirect-token':
+            self.send_response(307)
+            self.send_header('Location', self.server.base + '/token')
+            self.end_headers()
+            return
         self.send_error(404)
 
     def log_message(self, *args):
@@ -312,6 +322,18 @@ class TestProviderOnAnIp:
 
 
 class TestEveryProviderCall:
+    def test_redirects_do_not_forward_credentials_or_signing_key_requests(self, homelab, monkeypatch):
+        server, pem = homelab
+        monkeypatch.setattr(config, 'OIDC_CA_CERT', pem)
+        document = app_oidc.discover(server.base)
+        document = dict(document, token_endpoint=server.base + '/redirect-token',
+                        jwks_uri=server.base + '/redirect-jwks')
+        with pytest.raises(app_oidc.OidcError):
+            app_oidc._exchange_code(document, 'code-1', 'https://am.test/cb', 'verifier')
+        with pytest.raises(pyjwt.PyJWKClientError):
+            app_oidc._jwks_client(document).fetch_data()
+        assert server.paths == ['/.well-known/openid-configuration', '/redirect-token', '/redirect-jwks']
+
     def test_token_userinfo_and_jwks_use_the_saved_certificate(self, homelab, monkeypatch):
         server, pem = homelab
         monkeypatch.setattr(config, 'OIDC_CA_CERT', pem)

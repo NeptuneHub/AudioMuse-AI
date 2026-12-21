@@ -59,6 +59,7 @@ var OIDC_INPUT_IDS = [
 ];
 var OIDC_REQUIRED_IDS = ['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'];
 var oidcAutoCallbackUrl = '';
+var oidcTestRevision = 0;
 
 function fillSecretOrValue(input, name, basicData, secretHasValue) {
     if (!input) {
@@ -80,6 +81,27 @@ function updateOidcCallbackDisplay() {
     }
     var typed = override ? override.value.trim() : '';
     out.value = typed || oidcAutoCallbackUrl;
+    document.getElementById('oidc-copy-feedback').textContent = 'Use this exact URL when creating the application at your provider.';
+}
+
+async function copyOidcCallback() {
+    var input = document.getElementById('oidc-callback-url');
+    var feedback = document.getElementById('oidc-copy-feedback');
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(input.value);
+        } else {
+            input.select();
+            if (!document.execCommand('copy')) {
+                throw new Error('Clipboard unavailable');
+            }
+        }
+        feedback.textContent = 'Redirect URL copied.';
+    } catch (err) {
+        input.focus();
+        input.select();
+        feedback.textContent = 'Redirect URL selected. Copy it using your browser or keyboard.';
+    }
 }
 
 function updateOidcVisibility(authEnabled) {
@@ -113,10 +135,11 @@ function testOidcProvider() {
     var issuer = issuerInput ? issuerInput.value.trim() : '';
     var certificateInput = document.getElementById('OIDC_CA_CERT');
     var verifySelect = document.getElementById('OIDC_VERIFY_TLS');
+    var revision = ++oidcTestRevision;
     button.disabled = true;
     feedback.className = 'status-pending inline-feedback';
     feedback.style.display = 'block';
-    feedback.textContent = 'Testing provider...';
+    feedback.textContent = 'Checking provider discovery...';
     fetch('/api/setup/oidc/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -133,14 +156,25 @@ function testOidcProvider() {
             return data;
         });
     }).then(function(data) {
+        if (revision !== oidcTestRevision) { return; }
+        issuerInput.value = data.issuer;
         feedback.className = 'status-success inline-feedback';
-        feedback.textContent = 'Provider found: ' + data.issuer + '. Register the redirect URL above at the provider, then save.';
+        feedback.textContent = 'Provider found: ' + data.issuer + '. Save and try an SSO login to verify the client credentials and permissions.';
     }).catch(function(err) {
+        if (revision !== oidcTestRevision) { return; }
         feedback.className = 'status-failure inline-feedback';
         feedback.textContent = 'Provider test failed: ' + err.message;
     }).finally(function() {
-        button.disabled = false;
+        if (revision === oidcTestRevision) {
+            button.disabled = document.getElementById('AUTH_ENABLED').value !== 'true' || document.getElementById('OIDC_ENABLED').value !== 'true';
+        }
     });
+}
+
+function invalidateOidcTest() {
+    oidcTestRevision++;
+    document.getElementById('oidc-test-feedback').style.display = 'none';
+    updateOidcVisibility(document.getElementById('AUTH_ENABLED').value === 'true');
 }
 
 function updateAuthVisibility() {
@@ -1565,6 +1599,10 @@ setupForm.addEventListener('submit', function(event) {
         config.MUSIC_LIBRARIES = mlValue;
     }
     var payload = { config: config };
+    var oidcSecret = document.getElementById('OIDC_CLIENT_SECRET');
+    if (!oidcSecret.disabled && oidcSecret.dataset.originalValue === '********' && oidcSecret.value === '') {
+        payload.clear_oidc_client_secret = true;
+    }
     if (document.getElementById('MEDIASERVER_TYPE').value === 'navidrome') {
         payload.navidrome_auth_mode = getNavidromeAuthMode();
     }
@@ -1624,7 +1662,11 @@ document.getElementById('MEDIASERVER_TYPE').addEventListener('change', updateSer
 document.getElementById('AUTH_ENABLED').addEventListener('change', updateAuthVisibility);
 document.getElementById('OIDC_ENABLED').addEventListener('change', updateAuthVisibility);
 document.getElementById('OIDC_REDIRECT_URI').addEventListener('input', updateOidcCallbackDisplay);
+document.getElementById('oidc-copy-callback').addEventListener('click', copyOidcCallback);
 document.getElementById('oidc-test-button').addEventListener('click', testOidcProvider);
+['OIDC_ISSUER_URL', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS', 'OIDC_ENABLED', 'AUTH_ENABLED'].forEach(function(id) {
+    document.getElementById(id).addEventListener('input', invalidateOidcTest);
+});
 
 // Advisory-only admin password length recommendation (never blocks saving).
 const RECOMMENDED_ADMIN_PASSWORD_LENGTH = 15;

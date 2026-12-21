@@ -26,7 +26,6 @@ import hashlib
 import hmac
 import json
 import os
-import ssl
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -103,6 +102,8 @@ class FakeProvider:
             self.userinfo_calls += 1
             assert headers['Authorization'] == 'Bearer at-1'
             return _Resp(200, self.userinfo)
+        if url == self.document['jwks_uri']:
+            return _Resp(200, self.jwks)
         raise AssertionError('unexpected GET ' + url)
 
     def request(self, method, url, settings, **kwargs):
@@ -125,7 +126,6 @@ def provider(monkeypatch):
     app_oidc._discovery_cache.clear()
     app_oidc._jwks_clients.clear()
     monkeypatch.setattr(app_oidc, '_provider_request', fake.request)
-    monkeypatch.setattr(pyjwt.PyJWKClient, 'fetch_data', lambda self: fake.jwks)
     for name, value in {
         'AUTH_ENABLED': True,
         'OIDC_ENABLED': True,
@@ -238,11 +238,7 @@ class TestRoundTrip:
         client = app.test_client()
         _, query = _start(client, provider)
         assert _callback(client, query).status_code == 200
-        assert provider.tls_seen == [(False, '')] * 3, 'discovery, token and userinfo'
-        (jwks_client,) = app_oidc._jwks_clients.values()
-        assert jwks_client.ssl_context.verify_mode == ssl.CERT_NONE, (
-            'the JWKS download is a provider call too and must follow the same TLS rule'
-        )
+        assert provider.tls_seen == [(False, '')] * 4, 'discovery, token, JWKS and userinfo'
 
     def test_the_session_belongs_to_the_stored_account_when_the_provider_renames_it(self, app, provider, logins):
         calls, outcome = logins
@@ -285,6 +281,33 @@ class TestRoundTrip:
         _, query = _start(client, provider)
         _callback(client, query)
         assert _session_payload(client)['sub'] == 'alice'
+
+    def test_pasted_openid_configuration_url_works_as_issuer(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_ISSUER_URL', ISSUER + '.well-known/openid-configuration')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert _session_payload(client)['sub'] == 'alice'
+
+    def test_only_one_signing_key_does_not_require_a_key_id(self, app, provider, logins):
+        provider.jwks['keys'][0].pop('kid')
+        provider.raw_id_token = lambda payload: pyjwt.encode(payload, _RSA_KEY, algorithm='RS256')
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert _session_payload(client)['sub'] == 'alice'
+
+    def test_retired_signing_key_is_not_cached_beyond_the_jwks_lifetime(self, app, provider, logins, monkeypatch):
+        monkeypatch.setattr(app_oidc, '_CACHE_SECONDS', 1)
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        jwks = app_oidc._jwks_client(provider.document)
+        # Simulate the set expiring while the process is still running.
+        jwks.jwk_set_cache.put(None)
+        provider.jwks = {'keys': [dict(provider.jwks['keys'][0], kid='new-key')]}
+        with pytest.raises(app_oidc.OidcError):
+            app_oidc._verification_key(provider.document, provider.id_token(), 'RS256')
 
 
 class TestRefusals:
@@ -368,6 +391,7 @@ class TestRefusals:
     @pytest.mark.parametrize('claim,value', [
         ('nonce', 'other-nonce'),
         ('aud', 'another-client'),
+        ('aud', [CLIENT_ID, 'another-client']),
         ('iss', 'https://evil.example.test/'),
         ('exp', 1000),
         ('azp', 'another-client'),
@@ -390,6 +414,39 @@ class TestRefusals:
         self._refused(_callback(client, query))
         assert calls == []
         assert client.get_cookie('audiomuse_jwt') is None
+
+    def test_changed_client_does_not_receive_a_code_for_the_old_client(self, app, provider, logins, monkeypatch):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        monkeypatch.setattr(config, 'OIDC_CLIENT_ID', 'new-client')
+        self._refused(_callback(client, query))
+        assert provider.token_requests == []
+
+    def test_callback_issuer_mismatch_is_refused_before_token_exchange(self, app, provider, logins):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query, iss='https://other.example.test'))
+        assert provider.token_requests == []
+
+    @pytest.mark.parametrize('endpoint', ['http://idp.example.test/token', 'https://user@idp.example.test/token',
+                                         'https://idp.example.test/token#fragment'])
+    def test_https_discovery_refuses_unsafe_endpoints(self, provider, endpoint):
+        provider.document['token_endpoint'] = endpoint
+        with pytest.raises(app_oidc.OidcError):
+            app_oidc.discover(ISSUER)
+
+    def test_discovery_cache_is_scoped_to_the_tls_settings(self, provider, monkeypatch):
+        app_oidc.discover(ISSUER)
+        monkeypatch.setattr(config, 'OIDC_VERIFY_TLS', False)
+        app_oidc.discover(ISSUER)
+        assert provider.tls_seen == [(True, ''), (False, '')]
+
+    def test_id_token_algorithm_must_be_advertised_when_metadata_specifies_it(self, app, provider, logins):
+        provider.document['id_token_signing_alg_values_supported'] = ['RS256']
+        provider.alg = 'HS256'
+        client = app.test_client()
+        _, query = _start(client, provider)
+        self._refused(_callback(client, query))
 
     def test_hs256_without_a_client_secret(self, app, provider, logins, monkeypatch):
         provider.alg = 'HS256'
@@ -530,6 +587,25 @@ class TestClientAuthAndUrls:
         assert request['data']['client_id'] == CLIENT_ID
         assert 'client_secret' not in request['data']
 
+    def test_post_client_works_when_discovery_advertises_both_methods(self, app, provider, logins, monkeypatch):
+        provider.document['token_endpoint_auth_methods_supported'] = ['client_secret_basic', 'client_secret_post']
+        original_post = provider.post
+        attempted_basic = []
+
+        def post(url, data=None, auth=None, **kwargs):
+            if auth:
+                attempted_basic.append(auth)
+                return _Resp(401, {'error': 'invalid_client'})
+            return original_post(url, data=data, auth=auth, **kwargs)
+
+        monkeypatch.setattr(provider, 'post', post)
+        client = app.test_client()
+        _, query = _start(client, provider)
+        _callback(client, query)
+        assert attempted_basic == [(CLIENT_ID, CLIENT_SECRET)]
+        assert provider.token_requests[0]['data']['client_secret'] == CLIENT_SECRET
+        assert _session_payload(client)['sub'] == 'alice'
+
     def test_redirect_override_is_sent_and_reused_at_the_token_endpoint(self, app, provider, logins, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://music.example.test/am/auth/oidc/callback')
         client = app.test_client()
@@ -537,6 +613,12 @@ class TestClientAuthAndUrls:
         assert query['redirect_uri'] == 'https://music.example.test/am/auth/oidc/callback'
         _callback(client, query)
         assert provider.token_requests[0]['data']['redirect_uri'] == query['redirect_uri']
+
+    def test_invalid_redirect_override_is_refused_even_when_set_outside_the_wizard(self, app, provider, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://music.example.test/callback#fragment')
+        response = app.test_client().get('/auth/oidc/start')
+        assert response.status_code == 200
+        assert 'redirect URL must not contain credentials or a fragment' in response.get_data(as_text=True)
 
     def test_automatic_callback_follows_forwarded_proto_and_script_root(self, app, monkeypatch):
         monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', '')
@@ -613,3 +695,7 @@ class TestSwitchedOff:
         body = client.get('/login').get_data(as_text=True)
         assert '/auth/oidc/start' not in body
         assert 'id="login-form"' in body
+
+    def test_blank_button_label_uses_the_default(self, app, provider, monkeypatch):
+        monkeypatch.setattr(config, 'OIDC_BUTTON_LABEL', '')
+        assert 'Sign in with SSO' in app.test_client().get('/login').get_data(as_text=True)
