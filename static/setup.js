@@ -86,8 +86,6 @@ function updateOidcCallbackDisplay() {
         logoutUrl = callbackUrl.slice(0, -callbackPath.length) + '/auth/oidc/backchannel-logout';
     }
     logout.value = logoutUrl;
-    document.getElementById('oidc-copy-feedback').textContent = 'Copy this exact URL into your provider\'s redirect URI field and select strict matching.';
-    document.getElementById('oidc-logout-copy-feedback').textContent = 'Register this URL for provider-initiated session revocation.';
 }
 
 async function copyOidcUrl(inputId, feedbackId, label) {
