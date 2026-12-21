@@ -457,6 +457,26 @@ class TestProviderOnAnIp:
 
 
 class TestEveryProviderCall:
+    def test_a_connection_timeout_is_retried_before_sending_a_token_post(self, serve, monkeypatch):
+        server = serve()
+        real = app_oidc.create_connection
+        attempts = []
+
+        def flaky(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise socket.timeout('simulated dropped handshake')
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(app_oidc, 'create_connection', flaky)
+        response = app_oidc._provider_request(
+            'POST', server.base + '/token', (True, ''),
+            data={'grant_type': 'authorization_code', 'code': 'code-1'},
+        )
+        assert response.json()['id_token'] == 'h.p.s'
+        assert len(attempts) == 2
+        assert server.paths == ['/token'], 'the failed connect must not send the code before the retry'
+
     def test_redirects_do_not_forward_credentials_or_signing_key_requests(self, homelab, monkeypatch):
         server, pem = homelab
         monkeypatch.setattr(config, 'OIDC_CA_CERT', pem)

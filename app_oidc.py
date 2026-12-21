@@ -78,6 +78,7 @@ FLOW_COOKIE = app_auth.OIDC_FLOW_COOKIE
 _FLOW_AUDIENCE = 'audiomuse-oidc-flow'
 _FLOW_SECONDS = 600
 _HTTP_TIMEOUT = (config.OIDC_HTTP_CONNECT_TIMEOUT, config.OIDC_HTTP_READ_TIMEOUT)
+_HTTP_CONNECT_RETRIES = 2
 _MAX_RESPONSE_BYTES = 1024 * 1024
 _CACHE_SECONDS = 3600
 _DISCOVERY_FAILURE_SECONDS = 30
@@ -309,9 +310,16 @@ def _provider_request(method, url, settings, **kwargs):
         session.mount('https://', _ProviderTlsAdapter(context))
         # A redirect can forward secrets (in particular a 307/308 token POST)
         # or downgrade TLS. Use the actual endpoints published in discovery.
-        response = session.request(  # codeql[py/full-ssrf]
-            method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, stream=True, **kwargs
-        )
+        for attempt in range(_HTTP_CONNECT_RETRIES + 1):
+            try:
+                # codeql[py/full-ssrf]
+                response = session.request(
+                    method, url, timeout=_HTTP_TIMEOUT, allow_redirects=False, stream=True, **kwargs
+                )
+                break
+            except requests.exceptions.ConnectTimeout:
+                if attempt == _HTTP_CONNECT_RETRIES:
+                    raise
         try:
             declared = response.headers.get('Content-Length', '')
             if declared.isdigit() and int(declared) > _MAX_RESPONSE_BYTES:

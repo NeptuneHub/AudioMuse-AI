@@ -190,7 +190,7 @@ Troubleshooting support in this guide covers authentik setups only. For another 
 | Provider test fails | Issuer URL, reachability from the AudioMuse-AI server, and the provider certificate |
 | Provider rejects the redirect URL | Copy the exact URL displayed in the wizard and register it with strict matching |
 | Provider found, but sign-in fails | Client ID, client secret, authorization code flow, PKCE and signing settings |
-| Sign-in fails with a connection timeout to the provider | The browser and AudioMuse-AI reach the provider separately: check that the AudioMuse-AI host can reach the provider on the WAN/LAN path. Raise `OIDC_HTTP_CONNECT_TIMEOUT` (default `10`s) or `OIDC_HTTP_READ_TIMEOUT` (default `30`s) for a slow self-hosted provider or lossy network |
+| Sign-in fails with a connection timeout to the provider | The browser and AudioMuse-AI reach the provider separately: check that the AudioMuse-AI host can reach the provider on the WAN/LAN path. Failed connect attempts are retried twice automatically; raise `OIDC_HTTP_CONNECT_TIMEOUT` (default `10`s) or `OIDC_HTTP_READ_TIMEOUT` (default `30`s) for a slow self-hosted provider or very lossy network |
 | User signs in with the wrong role | Admin group spelling, scopes and groups claim. Sign in again after changing group membership |
 | Username is missing or already in use | Username claim and existing local or SSO accounts |
 

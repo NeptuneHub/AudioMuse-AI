@@ -406,13 +406,13 @@ class SetupManager:
                 with conn.cursor() as cur:
                     if runtime_prefixes:
                         cur.execute(
-                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "  # nosec B608 - table name is a module constant; values are bound params
                             "WHERE NOT (key = ANY(%s)) AND NOT (key LIKE ANY(%s)) RETURNING key",
                             (valid_keys, runtime_prefixes),
                         )
                     else:
                         cur.execute(
-                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "  # nosec B608 - table name is a module constant; values are bound params
                             "WHERE NOT (key = ANY(%s)) RETURNING key",
                             (valid_keys,),
                         )
