@@ -986,6 +986,14 @@ class TestCreateUserConfirmation:
 
 
 class TestSetUserDisabledEndpoint:
+    @staticmethod
+    def _set_auth(monkeypatch, role, user, method, sso=None):
+        monkeypatch.setitem(g.__dict__, 'auth_role', role)
+        monkeypatch.setitem(g.__dict__, 'auth_user', user)
+        monkeypatch.setitem(g.__dict__, 'auth_method', method)
+        if sso is not None:
+            monkeypatch.setitem(g.__dict__, 'auth_sso', sso)
+
     def _setup(self, monkeypatch, target=None, core_result=("ok", None)):
         _install_endpoint_mocks(monkeypatch)
         if target is None:
@@ -1013,10 +1021,7 @@ class TestSetUserDisabledEndpoint:
         with app.test_request_context(
             '/api/users/5/disabled', method='PUT', json={'disabled': True}
         ):
-            g.auth_role = 'admin'
-            g.auth_user = 'root-sso' if is_sso else 'root'
-            g.auth_method = 'session'
-            g.auth_sso = is_sso
+            self._set_auth(monkeypatch, 'admin', 'root-sso' if is_sso else 'root', 'session', is_sso)
             result = app_auth.set_user_disabled_endpoint(5)
         assert _status(result) == 200
         assert result.get_json() == {'status': 'ok', 'disabled': True}
@@ -1028,7 +1033,7 @@ class TestSetUserDisabledEndpoint:
             with app.test_request_context(
                 '/api/users/5/disabled', method='PUT', json=body
             ):
-                g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+                self._set_auth(monkeypatch, 'admin', 'root', 'session')
                 result = app_auth.set_user_disabled_endpoint(5)
             assert _status(result) == 200
             assert calls[-1] == (5, expected)
@@ -1038,7 +1043,7 @@ class TestSetUserDisabledEndpoint:
         with app.test_request_context(
             '/api/users/5/disabled', method='PUT', json={'disabled': 'yes'}
         ):
-            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+            self._set_auth(monkeypatch, 'admin', 'root', 'session')
             result = app_auth.set_user_disabled_endpoint(5)
         assert _status(result) == 400
         assert calls == []
@@ -1048,7 +1053,7 @@ class TestSetUserDisabledEndpoint:
         with app.test_request_context(
             '/api/users/5/disabled', method='PUT', json={'disabled': True}
         ):
-            g.auth_role, g.auth_user, g.auth_method = 'user', 'mallory', 'session'
+            self._set_auth(monkeypatch, 'user', 'mallory', 'session')
             result = app_auth.set_user_disabled_endpoint(5)
         assert _status(result) == 403
         assert calls == []
@@ -1059,7 +1064,7 @@ class TestSetUserDisabledEndpoint:
         with app.test_request_context(
             '/api/users/5/disabled', method='PUT', json={'disabled': True}
         ):
-            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root', 'session'
+            self._set_auth(monkeypatch, 'admin', 'root', 'session')
             result = app_auth.set_user_disabled_endpoint(5)
         assert _status(result) == 400
         assert 'own account' in result[0].get_json()['error'].lower()
@@ -1076,8 +1081,7 @@ class TestSetUserDisabledEndpoint:
         with app.test_request_context(
             '/api/users/5/disabled', method='PUT', json={'disabled': True}
         ):
-            g.auth_role, g.auth_user, g.auth_method = 'admin', 'root-sso', 'session'
-            g.auth_sso = True
+            self._set_auth(monkeypatch, 'admin', 'root-sso', 'session', True)
             result = app_auth.set_user_disabled_endpoint(5)
         assert _status(result) == 400
         assert result[0].get_json()['error'] == message
