@@ -1507,6 +1507,15 @@ def resolve_jwt_secret(setup_manager):
 # and match the names used by existing templates via ``url_for``.
 
 
+def _sso_start_on_redirect_host(redirect_uri):
+    redirect_uri = (redirect_uri or '').strip()
+    if (not redirect_uri.endswith(OIDC_CALLBACK_PATH)
+            or oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
+            or _url_host(redirect_uri) == _url_host(f'//{request.host}')):
+        return None
+    return redirect_uri.removesuffix(OIDC_CALLBACK_PATH) + OIDC_START_PATH
+
+
 def render_login(login_error=None, sso_redirect=None, sso_retry=False):
     import config as _cfg
 
@@ -1516,6 +1525,7 @@ def render_login(login_error=None, sso_redirect=None, sso_retry=False):
         login_error=login_error,
         sso_redirect=sso_redirect,
         sso_retry=sso_retry,
+        sso_start_url=_sso_start_on_redirect_host(_cfg.OIDC_REDIRECT_URI),
         oidc_enabled=bool(_cfg.AUTH_ENABLED and _cfg.OIDC_ENABLED),
         oidc_label=(_cfg.OIDC_BUTTON_LABEL or '').strip() or _cfg._OIDC_PROVIDER_DEFAULTS['OIDC_BUTTON_LABEL'],
     )

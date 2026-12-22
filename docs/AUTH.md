@@ -108,7 +108,7 @@ Deleting the user in **Administration > Users** also signs them out at once, but
 | **Test provider connection** fails | Check the Issuer URL, the certificate, and that the AudioMuse-AI server can reach the provider |
 | The provider refuses the redirect URL | It must be identical in the wizard and at the provider: `http` or `https`, host, port and path |
 | "The single sign-on redirect URL must be a full http:// or https:// URL" | The field is empty. Log in as local admin, open the wizard, check the Redirect URL and save |
-| "Your single sign-on attempt expired" | Open AudioMuse-AI from the same address as the Redirect URL |
+| "Your single sign-on attempt expired" | Click the SSO button again and finish within 10 minutes. Check that cookies are enabled |
 | "This username already belongs to another AudioMuse-AI account" | Delete the other account in **Administration > Users**, or choose another **Username claim** |
 | Wrong role, or "You are not a member of an authorized AudioMuse-AI group" | Check the group names, the scopes and the groups claim, then sign in again |
 | Connection timeout to a slow provider | Raise the environment variables `OIDC_HTTP_CONNECT_TIMEOUT` or `OIDC_HTTP_READ_TIMEOUT` |

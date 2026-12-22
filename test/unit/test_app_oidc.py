@@ -1094,6 +1094,48 @@ class TestPrivateHeaders:
         assert 'Finish a single sign-on login.' in app_oidc.oidc_callback.__doc__
 
 
+def _login_button(client, base_url):
+    body = client.get('/login', base_url=base_url).get_data(as_text=True)
+    return body.split('id="login-sso"', 1)[1].split('href="', 1)[1].split('"', 1)[0]
+
+
+class TestLoginButtonAddress:
+    @pytest.mark.parametrize('redirect_uri', [
+        'http://music.example.test:8000/auth/oidc/callback',
+        'https://music.example.test/auth/oidc/callback',
+        'https://MUSIC.example.test:8443/audiomuse/auth/oidc/callback',
+        '',
+        'https://other.example.test/custom/callback',
+        'https://other.example.test/auth/oidc/callback?tenant=1',
+        'other.example.test/auth/oidc/callback',
+        'ftp://other.example.test/auth/oidc/callback',
+    ])
+    def test_same_host_or_unusual_redirect_url_keeps_the_local_link(self, app, provider, monkeypatch, redirect_uri):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', redirect_uri)
+        assert _login_button(app.test_client(), 'http://music.example.test:8000') == '/auth/oidc/start'
+
+    @pytest.mark.parametrize('redirect_uri, expected', [
+        ('https://music.example.test/auth/oidc/callback', 'https://music.example.test/auth/oidc/start'),
+        (' https://music.example.test:8443/audiomuse/auth/oidc/callback ',
+         'https://music.example.test:8443/audiomuse/auth/oidc/start'),
+    ])
+    def test_other_host_starts_on_the_redirect_host(self, app, provider, monkeypatch, redirect_uri, expected):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', redirect_uri)
+        assert _login_button(app.test_client(), 'http://192.0.2.10:8000') == expected
+
+    @pytest.mark.parametrize('follow_button', [True, False])
+    def test_login_opened_on_another_address(self, app, provider, logins, monkeypatch, follow_button):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', 'https://music.example.test/auth/oidc/callback')
+        client = app.test_client()
+        lan, public = 'http://192.0.2.10:8000', 'https://music.example.test'
+        button = urlsplit(_login_button(client, lan))
+        started_on = f'{button.scheme}://{button.netloc}' if follow_button else lan
+        _, query = _start(client, provider, base_url=started_on)
+        client.get('/auth/oidc/callback', base_url=public, query_string={'code': 'code-1', 'state': query['state']})
+        signed_in = client.get_cookie('audiomuse_jwt', domain='music.example.test') is not None
+        assert signed_in is follow_button
+
+
 class TestSwitchedOff:
     @pytest.mark.parametrize('flag', ['AUTH_ENABLED', 'OIDC_ENABLED'])
     def test_routes_send_back_to_login(self, app, provider, monkeypatch, flag):

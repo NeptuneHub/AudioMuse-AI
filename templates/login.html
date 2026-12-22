@@ -139,7 +139,7 @@
         </form>
         {% if oidc_enabled %}
         <p class="login-divider">or</p>
-        <a id="login-sso" class="login-sso-button" href="{{ url_for('oidc_start') }}">{{ oidc_label }}</a>
+        <a id="login-sso" class="login-sso-button" href="{{ sso_start_url or url_for('oidc_start') }}">{{ oidc_label }}</a>
         {% endif %}
         {% endif %}
     </div>
