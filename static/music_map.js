@@ -9,10 +9,18 @@
  * Draws the Music Map and turns mouse and touch gestures into picked songs. The
  * page owns the data, the selection and every request; this file only draws.
  *
- * Three stacked canvases: a soft genre glow, the songs (regl-scatterplot, WebGL)
- * and a front layer with genre names, song path, search and selection marks. The
- * outer two follow the camera from the library's synchronous `drawing` event, so
- * they move in the same frame as the songs.
+ * Two stacked canvases: the songs (regl-scatterplot, WebGL) and a front layer
+ * with genre names, song path, search and selection marks. The front follows the
+ * camera from the library's synchronous `drawing` event, so it moves in the same
+ * frame as the songs. Both match the screen pixels exactly, or they look blurred.
+ *
+ * Colors follow the light or dark theme of the app and change with it. A genre gets
+ * the next color the first time it is seen and keeps it for every map size. `ink`
+ * draws the path line and all borders: black on white, light on dark.
+ *
+ * Songs are solid, without a border, so neighbours of one genre join into a shape.
+ * Smooth rims are slow on very big maps and dense screens, where nobody sees them:
+ * above SMOOTH_SONGS, counted at 100% screen scaling, the rim is hard.
  *
  * The library keeps its own selection and replaces it on every click, so here it
  * is only the last gesture: it is reported through onPick and cleared at once.
@@ -20,25 +28,19 @@
  * wheel is handled here too, to ease the zoom instead of jumping per notch.
  */
 (function () {
-    const GENRE_COLORS = {
-        'rock': '#ff5c5c', 'classic rock': '#ff8066', 'hard rock': '#f03e3e', 'alternative rock': '#ff8a5c',
-        'indie rock': '#ffa07a', 'progressive rock': '#e8747c', 'alternative': '#ffa94d', 'indie': '#ffc078',
-        'indie pop': '#ffd8a8', 'metal': '#a9b8cf', 'heavy metal': '#8197b8', 'punk': '#ff3d81',
-        'pop': '#ffe066', 'catchy': '#fff3bf', 'happy': '#ffd43b', 'oldies': '#d9b38c',
-        '60s': '#d8a47f', '70s': '#e0b084', '80s': '#f7a8ff', '90s': '#c0a0ff', '00s': '#ffb3c6',
-        'electronic': '#4dabf7', 'electronica': '#74c0fc', 'electro': '#339af0', 'house': '#22b8cf',
-        'dance': '#3bc9db', 'party': '#66d9e8', 'ambient': '#63e6be', 'chillout': '#96f2d7',
-        'chill': '#38d9a9', 'mellow': '#8ce99a', 'easy listening': '#b2f2bb', 'beautiful': '#c3fae8',
-        'jazz': '#b197fc', 'soul': '#e599f7', 'rnb': '#da77f2', 'funk': '#f783ac', 'blues': '#5c7cfa',
-        'sexy': '#ff8fab', 'sad': '#748ffc', 'hip-hop': '#ff922b', 'folk': '#a9e34b', 'country': '#c0eb75',
-        'acoustic': '#d8f5a2', 'guitar': '#94d82d', 'instrumental': '#ced4da', 'experimental': '#9775fa',
-        'female vocalists': '#fcc2d7', 'female vocalist': '#faa2c1', 'male vocalists': '#a5d8ff',
-        'unknown': '#868e96'
+    const THEMES = {
+        light: {
+            back: '#ffffff', text: '#1f2937', ink: '#000000', unknown: '#888888',
+            songs: ['#ff6b6b', '#4ecdc4', '#ffe66d', '#a8e6cf', '#ff8b94', '#ffaaa5', '#88d8b0', '#ffd93d',
+                '#6c5ce7', '#fdcb6e', '#636e72', '#00b894', '#0984e3', '#e84393', '#00cec9']
+        },
+        dark: {
+            back: '#111827', text: '#f3f4f6', ink: '#f3f4f6', unknown: '#9ca3af',
+            songs: ['#ff6b6b', '#5eead4', '#fde047', '#86efac', '#fda4af', '#fca5a5', '#6ee7b7', '#fde047',
+                '#a78bfa', '#fcd34d', '#9ca3af', '#34d399', '#60a5fa', '#f472b6', '#22d3ee']
+        }
     };
-    const GLOW_CELLS = 160;
-    const GLOW_SPAN = 1.3;
-    const GLOW_BLUR = 3;
-    const GLOW_FULL = 0.4;
+    const SMOOTH_SONGS = 60000;
     const MAX_ZOOM = 80;
     const MIN_ZOOM = 0.6;
     const STEP_RADIUS = 10;
@@ -49,14 +51,16 @@
 
     let options = null;
     let host = null;
-    let back = null;
     let songsCanvas = null;
     let front = null;
     let tip = null;
     let plot = null;
     let camera = null;
     let resizeWatch = null;
-    let glow = null;
+    let screenRatio = 0;
+    let theme = THEMES.light;
+    const genrePlaces = new Map();
+    let drawnGenres = [];
     let songs = [];
     let xs = new Float32Array(0);
     let ys = new Float32Array(0);
@@ -78,25 +82,31 @@
     let zoomGoal = null;
     let queue = Promise.resolve();
 
-    function hexFromHue(hue) {
-        const channel = n => {
-            const k = (n + hue / 30) % 12;
-            const value = 0.68 - 0.27 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
-            return Math.round(value * 255).toString(16).padStart(2, '0');
-        };
-        return `#${channel(0)}${channel(8)}${channel(4)}`;
+    function pageTheme() {
+        const dark = [document.body, document.documentElement].some(node => node.classList.contains('dark-mode'));
+        return dark ? THEMES.dark : THEMES.light;
     }
 
     function colorFor(genre) {
-        const key = String(genre || 'unknown').toLowerCase();
-        if (GENRE_COLORS[key]) return GENRE_COLORS[key];
-        let hash = 0;
-        for (const letter of key) hash = (hash * 31 + letter.codePointAt(0)) | 0;
-        return hexFromHue(Math.abs(hash) % 360);
+        const place = genrePlaces.get(genre);
+        return place === undefined || genre === 'unknown' ? theme.unknown : theme.songs[place % theme.songs.length];
     }
 
-    function rgbOf(hex) {
-        return [1, 3, 5].map(at => Number.parseInt(hex.slice(at, at + 2), 16));
+    function plotColors() {
+        return {
+            pointColor: drawnGenres.map(colorFor), pointColorHover: theme.ink, pointColorActive: theme.ink,
+            lassoColor: theme.ink
+        };
+    }
+
+    function followTheme() {
+        const next = pageTheme();
+        if (next === theme) return;
+        theme = next;
+        hideTip();
+        if (plot && drawnGenres.length) plot.set(plotColors());
+        drawLayers();
+        options.onColors();
     }
 
     function toPlot(x, y) {
@@ -166,77 +176,12 @@
         else requestAnimationFrame(easeZoom);
     }
 
-    function blur(values, size) {
-        const pass = (source, step, line) => {
-            const out = new Float32Array(source.length);
-            for (let row = 0; row < size; row++) {
-                for (let at = 0; at < size; at++) {
-                    let total = 0;
-                    for (let near = Math.max(0, at - GLOW_BLUR); near <= Math.min(size - 1, at + GLOW_BLUR); near++) {
-                        total += source[row * line + near * step];
-                    }
-                    out[row * line + at * step] = total / (2 * GLOW_BLUR + 1);
-                }
-            }
-            return out;
-        };
-        let result = values;
-        for (let round = 0; round < 3; round++) result = pass(pass(result, 1, size), size, 1);
-        return result;
-    }
-
-    function buildGlow() {
-        const size = GLOW_CELLS;
-        const layers = [0, 1, 2, 3].map(() => new Float32Array(size * size));
-        const colors = new Map();
-        for (let i = 0; i < songs.length; i++) {
-            if (!visible[i]) continue;
-            const column = Math.floor((xs[i] / GLOW_SPAN + 1) / 2 * size);
-            const row = Math.floor((1 - ys[i] / GLOW_SPAN) / 2 * size);
-            const cell = row * size + column;
-            const genre = songs[i].genre;
-            if (!colors.has(genre)) colors.set(genre, rgbOf(colorFor(genre)));
-            const color = colors.get(genre);
-            layers[0][cell] += color[0];
-            layers[1][cell] += color[1];
-            layers[2][cell] += color[2];
-            layers[3][cell] += 1;
-        }
-        const [red, green, blue, count] = layers.map(layer => blur(layer, size));
-        const full = count.reduce((top, value) => Math.max(top, value), GLOW_FULL);
-        glow = document.createElement('canvas');
-        glow.width = size;
-        glow.height = size;
-        const image = new ImageData(size, size);
-        for (let cell = 0; cell < count.length; cell++) {
-            if (!count[cell]) continue;
-            image.data[cell * 4] = red[cell] / count[cell];
-            image.data[cell * 4 + 1] = green[cell] / count[cell];
-            image.data[cell * 4 + 2] = blue[cell] / count[cell];
-            image.data[cell * 4 + 3] = 150 * (1 - Math.exp(-3 * Math.pow(count[cell] / full, 0.7)));
-        }
-        glow.getContext('2d').putImageData(image, 0, 0);
-    }
-
     function cleared(canvas) {
         const context = canvas.getContext('2d');
         const ratio = window.devicePixelRatio || 1;
         context.setTransform(ratio, 0, 0, ratio, 0, 0);
         context.clearRect(0, 0, width, height);
         return context;
-    }
-
-    function drawGlow() {
-        const context = cleared(back);
-        if (!glow || !plot) return;
-        const strength = 1 - Math.log2(Math.max(1, zoomLevel())) / 2;
-        if (strength <= 0) return;
-        const [left, top] = toScreen(-GLOW_SPAN, GLOW_SPAN);
-        const [right, bottom] = toScreen(GLOW_SPAN, -GLOW_SPAN);
-        context.globalAlpha = strength;
-        context.imageSmoothingQuality = 'high';
-        context.drawImage(glow, left, top, right - left, bottom - top);
-        context.globalAlpha = 1;
     }
 
     function nameSpot(name, half, tall, taken) {
@@ -271,9 +216,9 @@
             taken.push(spot);
             drawn++;
             context.lineWidth = 4;
-            context.strokeStyle = '#050816';
+            context.strokeStyle = theme.back;
             context.strokeText(text, spot.x, spot.y);
-            context.fillStyle = '#f8fafc';
+            context.fillStyle = theme.text;
             context.fillText(text, spot.x, spot.y);
         }
         context.restore();
@@ -289,12 +234,13 @@
 
     function drawSelection(context, steps) {
         const radius = selection.length > 200 ? 4 : 6;
-        const marked = new Set(shown.points ? steps.map(step => `${step.x} ${step.y}`) : []);
+        const covered = [...(shown.points ? steps : []), ...(shown.search && search ? [search] : [])];
+        const marked = new Set(covered.map(point => `${point.x} ${point.y}`));
         for (const point of selection) {
             if (marked.has(`${point.x} ${point.y}`)) continue;
             const [x, y] = toScreen(point.x, point.y);
             if (x < -radius || y < -radius || x > width + radius || y > height + radius) continue;
-            ring(context, x, y, radius, 1.75, 'rgba(255, 255, 255, 0.95)');
+            ring(context, x, y, radius, 1.75, theme.ink);
         }
     }
 
@@ -323,11 +269,8 @@
         context.lineCap = 'round';
         context.beginPath();
         places.forEach(([x, y]) => context.lineTo(x, y));
-        context.lineWidth = 8;
-        context.strokeStyle = 'rgba(255, 214, 102, 0.25)';
-        context.stroke();
-        context.lineWidth = 2.5;
-        context.strokeStyle = 'rgba(255, 236, 179, 0.95)';
+        context.lineWidth = 3;
+        context.strokeStyle = theme.ink;
         context.stroke();
     }
 
@@ -341,7 +284,7 @@
         context.textBaseline = 'middle';
         for (const at of numbered) {
             drawStep(context, places[at], STEP_RADIUS, colorFor(steps[at].genre));
-            context.fillStyle = '#0b1020';
+            context.fillStyle = '#000000';
             context.fillText(String(at + 1), places[at][0], places[at][1] + 0.5);
         }
     }
@@ -352,25 +295,26 @@
         context.fillStyle = color;
         context.fill();
         context.lineWidth = 1.5;
-        context.strokeStyle = '#ffffff';
+        context.strokeStyle = theme.ink;
         context.stroke();
     }
 
     function drawSearch(context) {
         if (!search || !shown.search) return;
         const [x, y] = toScreen(search.x, search.y);
-        ring(context, x, y, 17, 5, 'rgba(255, 235, 59, 0.3)');
-        ring(context, x, y, 11, 3, '#ffeb3b');
+        ring(context, x, y, 11, 3, theme.ink);
+        context.fillStyle = 'rgba(255, 235, 59, 0.35)';
+        context.fill();
     }
 
     function drawTrail(context) {
         if (!lassoTrail || lassoTrail.length < 2) return;
         context.beginPath();
         lassoTrail.forEach(([x, y]) => context.lineTo(x, y));
-        context.fillStyle = 'rgba(77, 171, 247, 0.15)';
+        context.fillStyle = 'rgba(128, 128, 128, 0.2)';
         context.fill();
         context.lineWidth = 2;
-        context.strokeStyle = '#74c0fc';
+        context.strokeStyle = theme.ink;
         context.stroke();
     }
 
@@ -390,8 +334,13 @@
 
     function drawLayers() {
         if (plot && !fitted) return;
-        drawGlow();
         drawFront();
+    }
+
+    function watchScreen(ratio) {
+        screenRatio = ratio;
+        window.matchMedia(`(resolution: ${ratio}dppx)`).addEventListener('change', measure, { once: true });
+        plot?.get('renderer').resize();
     }
 
     function measure() {
@@ -399,12 +348,17 @@
         if (!box.width || !box.height) return;
         const wasFitted = plot && isFitted();
         const ratio = window.devicePixelRatio || 1;
-        width = box.width;
-        height = box.height;
-        for (const canvas of [back, front]) {
-            canvas.width = Math.round(width * ratio);
-            canvas.height = Math.round(height * ratio);
+        const [across, down] = [box.width, box.height].map(side => Math.floor(side * ratio + 0.01));
+        width = (across + 0.01) / ratio;
+        height = (down + 0.01) / ratio;
+        front.width = across;
+        front.height = down;
+        for (const canvas of [songsCanvas, front]) {
+            canvas.style.width = `${width}px`;
+            canvas.style.height = `${height}px`;
         }
+        if (ratio !== screenRatio) watchScreen(ratio);
+        plot?.set({ width, height });
         if (wasFitted) fit();
         drawLayers();
     }
@@ -534,15 +488,12 @@
     function createPlot() {
         plot = window.createScatterplot({
             canvas: songsCanvas,
+            width,
+            height,
             colorBy: 'valueA',
-            opacityBy: 'density',
-            opacityByDensityFill: 0.3,
-            antiAliasing: 1,
-            pointColorHover: [1, 1, 1, 1],
-            pointColorActive: [1, 1, 1, 1],
+            opacity: 1,
             pointOutlineWidth: 2,
             pointSizeMouseDetection: 9,
-            lassoColor: [0.45, 0.75, 0.99, 1],
             deselectOnDblClick: false,
             deselectOnEscape: false,
             actionKeyMap: { lasso: 'shift' }
@@ -572,13 +523,11 @@
         camera = null;
         fitted = null;
         zoomGoal = null;
-        glow = null;
         songs = [];
         if (old) old.destroy();
         if (host) {
             hideTip();
             songsCanvas.getContext('2d').clearRect(0, 0, songsCanvas.width, songsCanvas.height);
-            cleared(back);
             cleared(front);
         }
     }
@@ -589,9 +538,9 @@
     }
 
     function pointSize(count) {
-        if (count < 1500) return 7;
-        if (count < 10000) return 5;
-        return count < 60000 ? 4 : 3;
+        if (count < 1500) return 9.5;
+        if (count < 10000) return 6.8;
+        return count < SMOOTH_SONGS ? 5.4 : 4;
     }
 
     async function applyHidden() {
@@ -600,7 +549,6 @@
             visible[i] = hidden.has(songs[i].genre) ? 0 : 1;
             if (visible[i]) seen.push(i);
         }
-        buildGlow();
         if (seen.length === songs.length) await plot.unfilter({ preventEvent: true });
         else await plot.filter(seen, { preventEvent: true });
         if (plot) drawLayers();
@@ -648,7 +596,12 @@
             const [px, py] = toPlot(x, y);
             return { name, count, x: px, y: py };
         });
-        plot.set({ pointColor: Array.from(codes.keys(), colorFor), pointSize: pointSize(list.length) });
+        drawnGenres = Array.from(codes.keys());
+        plot.set({
+            ...plotColors(),
+            pointSize: pointSize(list.length),
+            antiAliasing: list.length * screenRatio ** 2 < SMOOTH_SONGS ? 0.6 : 0.01
+        });
         await plot.draw(points, { zDataType: 'categorical' });
         if (plot) await applyHidden();
         fit();
@@ -656,6 +609,7 @@
     }
 
     function load(list, genres) {
+        for (const song of list) if (!genrePlaces.has(song.genre)) genrePlaces.set(song.genre, genrePlaces.size);
         const turn = queue.then(() => draw(list, genres));
         queue = turn.catch(() => {});
         return turn;
@@ -718,9 +672,9 @@
     function init(settings) {
         options = settings;
         host = settings.host;
+        theme = pageTheme();
         front = layer('map-front');
         songsCanvas = layer('map-songs');
-        back = layer('map-back');
         tip = document.createElement('div');
         tip.className = 'map-tip';
         tip.hidden = true;
@@ -738,6 +692,8 @@
         resizeWatch = new ResizeObserver(measure);
         resizeWatch.observe(host);
         measure();
+        const themeWatch = new MutationObserver(followTheme);
+        for (const node of [document.body, document.documentElement]) themeWatch.observe(node, { attributes: true, attributeFilter: ['class'] });
     }
 
     window.AudioMuseMap = {

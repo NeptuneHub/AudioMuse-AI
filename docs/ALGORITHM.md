@@ -1690,9 +1690,9 @@ space.
 
 **Workflow**
 
-1. The page loads a subset of the library (25 percent by default) as a dark sky
-   of points, coloured by their top mood or genre, with the genre names written
-   on it.
+1. The page loads a subset of the library (25 percent by default) as points
+   coloured by their top mood or genre, with the genre names written on it. The
+   background is white or dark, like the rest of the app.
 2. Drag moves the map and the mouse wheel zooms. On a phone, one finger moves and
    two fingers zoom.
 3. Buttons switch between 25, 50, 75 and 100 percent. A clickable genre list
@@ -1733,6 +1733,11 @@ pre-gzipped bytes when the client accepts gzip, otherwise the raw JSON. The
 response sets `Cache-Control: no-store` so the browser always gets the current
 data.
 
+After a restart the cache takes some seconds to build (about 20 for 200,000
+songs). Until then the answer has no songs and `building: true`: the page says
+that the map is being prepared, asks again every 2 seconds and draws it as soon
+as it is ready.
+
 Multi-server adds a second cache layer. The shared cache always holds the full
 union in canonical ids. A per-server cache, keyed by server and percentage,
 holds each server's own pre-gzipped bucket with that server's provider ids and
@@ -1743,11 +1748,9 @@ use.
 
 #### Frontend
 
-`static/music_map.js` draws the map in three layers that move together:
+`static/music_map.js` draws the map in two layers that move together:
 
-- **Back**: a soft coloured glow where songs are dense. It fades out as you zoom
-  in, so the songs stay sharp.
-- **Middle**: every song as a point, drawn with WebGL by `regl-scatterplot`.
+- **Back**: every song as a solid point, drawn with WebGL by `regl-scatterplot`.
 - **Front**: genre names, the song path with numbered steps, the search mark and
   a ring around each selected song.
 

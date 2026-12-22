@@ -16,13 +16,18 @@ graphics card and no running stack are needed.
 Main Features:
 * A click adds one song; Shift + drag and the Lasso button add an area; a plain
   drag moves the map and adds nothing; the wheel zooms at the mouse position.
-* The glow behind the songs fades out when zooming in, so the view stays sharp.
+* Songs are solid, have no dark border and match the screen pixels at every
+  scaling and zoom, also when the window moves to another screen.
+* Background, songs, path, marks and genre list follow the light or dark theme of
+  the app, also when it is switched, and a genre keeps its color at every map size.
 * A hidden genre disappears from the map and no gesture can pick its songs.
 * The selection only grows, stops at 1000 songs, and list, map marks and the
   Song Path button always agree after REMOVE, Clear all and a created playlist.
 * Song Path keeps the walked order, is drawn, and its switches hide it.
 * Phones: one finger moves, two fingers zoom, a tap adds, Select area lassos.
 * Search marks a song without moving the map, and Refresh starts over.
+* Opened while the server still prepares the map after a restart, the page says so
+  on the map, asks again and draws it alone; an empty library is not asked again.
 * A song clicked while another map size loads keeps its mark if it is still there.
 * A browser without WebGL gets a plain message and no script error, a lost
   graphics context comes back with Refresh, and the Back button redraws the map.
@@ -84,7 +89,7 @@ class MapPage:
         self.page, self.songs, self.asked, self.playlists, self.problems = page, songs, [], [], []
         self.html = _html()
         self.answers = {'/api/search_tracks': [], '/api/find_path': {'path': []}}
-        self.held = None
+        self.held, self.building = None, False
         page.on('pageerror', lambda error: self.problems.append(str(error)))
         page.on('console', lambda message: self.problems.append(message.text) if message.type == 'error' else None)
         page.route(ORIGIN + '/**', self._serve)
@@ -100,7 +105,9 @@ class MapPage:
         elif url.path == '/api/map':
             self.asked.append(query['percent'])
             body = {'items': self.songs, 'projection': 'precomputed', 'count': len(self.songs), 'genres': _genres(self.songs)}
-            if self.held is None:
+            if self.building:
+                route.fulfill(json={'items': [], 'projection': 'none', 'building': True})
+            elif self.held is None:
                 route.fulfill(json=body)
             else:
                 self.held.append(lambda: route.fulfill(json=body))
@@ -177,6 +184,13 @@ class MapPage:
                 return best;
             }""", [layer, left, top, reach])
 
+    def sharp(self):
+        return self.page.evaluate(
+            """() => Array.from(document.querySelectorAll('.map-layer')).every(canvas => {
+                const box = canvas.getBoundingClientRect();
+                return Math.abs(box.width * devicePixelRatio - canvas.width) < 0.1 && Math.abs(box.height * devicePixelRatio - canvas.height) < 0.1;
+            })""")
+
     def search_mark(self, x, y):
         left, top = self.inside(x, y)
         return self.page.evaluate(
@@ -185,7 +199,7 @@ class MapPage:
                 const ratio = canvas.width / canvas.getBoundingClientRect().width;
                 const data = canvas.getContext('2d').getImageData((x - 14) * ratio, (y - 14) * ratio, 28 * ratio, 28 * ratio).data;
                 for (let i = 0; i < data.length; i += 4)
-                    if (data[i] > 230 && data[i + 1] > 210 && data[i + 2] < 100 && data[i + 3] > 230) return true;
+                    if (data[i] > 230 && data[i + 1] > 210 && data[i + 2] < 100 && data[i + 3] > 60) return true;
                 return false;
             }""", [left, top])
 
@@ -233,9 +247,7 @@ def _ids(prefix):
 def test_songs_are_drawn_in_their_genre_color_and_a_click_adds_one(open_map):
     view = open_map().open()
     assert view.page.text_content('#map-status') == 'Showing 27 songs'
-    red, green, blue, alpha = view.ink('map-songs', 0.6, -0.3)
-    assert alpha > 200
-    assert blue > red > green
+    assert view.ink('map-songs', 0.6, -0.3, reach=1) == [0xff, 0xe6, 0x6d, 255]
     view.page.mouse.click(*view.at('j0'))
     view.settle()
     view.page.mouse.click(*view.at('r4'))
@@ -302,17 +314,83 @@ def test_the_wheel_zooms_around_the_mouse_and_the_page_stays(open_map):
     assert view.selected == ['r4']
 
 
-def test_the_glow_is_gone_when_zoomed_in_and_back_in_the_whole_view(open_map):
-    view = open_map().open()
-    glow = "document.querySelector('.map-back').getContext('2d').getImageData(0, 0, 900, 600).data.some(value => value)"
-    assert view.page.evaluate(glow)
+@pytest.mark.parametrize('scaling', [1, 1.25, 1.5, 2, 3])
+def test_songs_are_solid_and_sharp_at_every_screen_scaling_and_zoom(open_map, scaling):
+    view = open_map(device_scale_factor=scaling).open()
+    assert view.sharp()
+    x, y = view.at('j4')
+    solid = """() => {
+        const canvas = document.querySelector('.map-songs');
+        const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        const count = { solid: 0, soft: 0, dark: 0 };
+        for (let i = 3; i < data.length; i += 4) {
+            if (data[i]) count[data[i] === 255 ? 'solid' : 'soft']++;
+            if (data[i] === 255 && Math.max(data[i - 3], data[i - 2], data[i - 1]) < 150) count.dark++;
+        }
+        return count;
+    }"""
     for _ in range(3):
-        view.page.click('#map-zoom-in')
+        drawn = view.page.evaluate(solid)
+        assert drawn['solid'] > drawn['soft'], drawn
+        assert drawn['dark'] == 0, drawn
+        view.page.mouse.move(x, y)
+        for _ in range(3):
+            view.page.mouse.wheel(0, -120)
+            view.page.wait_for_timeout(60)
         view.page.wait_for_timeout(500)
-    assert not view.page.evaluate(glow)
-    view.page.click('#map-fit')
+    view.page.mouse.click(x, y)
     view.settle()
-    assert view.page.evaluate(glow)
+    assert view.selected == ['j4']
+
+
+def test_the_drawing_follows_a_change_of_screen_scaling(open_map):
+    view = open_map().open()
+    screen = view.page.context.new_cdp_session(view.page)
+    for width, scaling in ((1280, 2), (1024, 1.25), (1024, 1), (1280, 1.5)):
+        screen.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 900, 'deviceScaleFactor': scaling, 'mobile': False})
+        view.page.wait_for_timeout(500)
+        assert view.sharp(), (width, scaling)
+        assert view.ink('map-songs', 0.6, -0.3)[3] == 255
+    view.page.mouse.click(*view.at('j0'))
+    view.settle()
+    assert view.selected == ['j0']
+    assert view.problems == []
+
+
+def test_colors_follow_the_theme_of_the_app_and_stay_with_their_genre(open_map):
+    view = open_map(color_scheme='dark')
+    view.answers['/api/find_path'] = {'path': [SONGS[0], SONGS[-1]]}
+    view.open()
+    paint = "node => [getComputedStyle(document.querySelector('#plot')).backgroundColor, ...Array.from(document.querySelectorAll('.genre-item span'), swatch => swatch.style.background)]"
+    spots = {'rock': (-1.0, 0.7), 'folk': (-0.9, 0.6), 'jazz': (0.6, -0.3)}
+
+    def songs():
+        return ['rgb({}, {}, {})'.format(*view.ink('map-songs', *spot, reach=1)[:3]) for spot in spots.values()]
+
+    dark = ['rgb(255, 107, 107)', 'rgb(94, 234, 212)', 'rgb(253, 224, 71)']
+    light = ['rgb(255, 107, 107)', 'rgb(78, 205, 196)', 'rgb(255, 230, 109)']
+    assert view.page.evaluate(paint) == ['rgb(17, 24, 39)', *dark]
+    assert songs() == dark
+    view.page.evaluate("addToSelection(['r0', 'j8'])")
+    view.page.click('#song-path-btn')
+    view.wait_status('Built')
+    line = (-0.25, 0.175)
+    assert view.ink('map-front', *line, reach=5) == [0xf3, 0xf4, 0xf6, 255]
+    view.page.evaluate("document.getElementById('dark-mode-toggle').click()")
+    view.settle()
+    assert view.page.evaluate(paint) == ['rgb(255, 255, 255)', *light]
+    assert songs() == light
+    assert view.ink('map-front', *line, reach=5) == [0, 0, 0, 255]
+    assert view.selected == ['r0', 'j8']
+    view.songs = SONGS[::-1]
+    view.page.click('#btn-pct-100')
+    view.wait_status('Showing')
+    view.settle()
+    assert songs() == light
+    view.page.evaluate("document.getElementById('dark-mode-toggle').click()")
+    view.settle()
+    assert songs() == dark
+    assert view.problems == []
 
 
 def test_a_hidden_genre_disappears_and_cannot_be_picked(open_map):
@@ -449,7 +527,7 @@ def test_a_map_size_reloads_and_keeps_hidden_genres(open_map):
     view.page.wait_for_function("document.getElementById('map-status').textContent === 'Showing 0 songs'")
     view.settle()
     drawn = "name => document.querySelector(name).getContext('2d').getImageData(0, 0, 900, 600).data.some(value => value)"
-    assert not any(view.page.evaluate(drawn, layer) for layer in ('.map-back', '.map-songs', '.map-front'))
+    assert not any(view.page.evaluate(drawn, layer) for layer in ('.map-songs', '.map-front'))
     view.songs = SONGS
     view.page.click('#btn-pct-75')
     view.page.wait_for_function("document.getElementById('map-status').textContent === 'Showing 18 songs (filtered)'")
@@ -522,6 +600,32 @@ def test_phone_select_area_draws_a_lasso(phone):
     assert set(view.selected) == _ids('j')
     view.page.tap('#map-select-toggle')
     assert view.page.text_content('#map-select-toggle') == 'Select area'
+    assert view.problems == []
+
+
+def test_opened_right_after_a_restart_the_map_waits_and_appears_by_itself(open_map):
+    view = open_map()
+    view.building = True
+    view.page.goto(ORIGIN + '/')
+    message = view.wait_status('The server has just started')
+    assert view.page.inner_text('#map-message') == message
+    view.page.click('#btn-pct-50')
+    view.page.wait_for_function("performance.getEntriesByType('resource').filter(e => e.name.includes('percent=50')).length > 1")
+    assert view.asked[0] == '25' and view.asked.count('50') >= 2
+    view.building = False
+    assert view.wait_status('Showing') == 'Showing 27 songs'
+    view.settle()
+    assert view.page.text_content('#map-message') == ''
+    assert view.ink('map-songs', 0.6, -0.3)[3] > 200
+    asked = list(view.asked)
+    assert asked[1:] == ['50'] * (len(asked) - 1)
+    view.page.wait_for_timeout(2500)
+    assert view.asked == asked
+    view.songs = []
+    view.page.click('#btn-pct-75')
+    view.page.wait_for_function("document.getElementById('map-message').textContent === 'Showing 0 songs'")
+    view.page.wait_for_timeout(2500)
+    assert view.asked == [*asked, '75']
     assert view.problems == []
 
 

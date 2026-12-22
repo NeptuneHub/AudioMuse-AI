@@ -70,6 +70,8 @@ map_bp = Blueprint('map_bp', __name__)
 # Keys: '100','75','50','25' each maps to dict with 'json_bytes' and 'json_gzip_bytes' and 'projection'
 MAP_JSON_CACHE = {}
 
+MAP_FIRST_BUILD_PENDING = True
+
 # Per-server precomputed map buckets, keyed by (server_key, percent). The union
 # MAP_JSON_CACHE above stays in canonical (fp_) ids; this holds each server's OWN
 # provider ids, already serialized and gzipped, so a canonicalized/multi-server
@@ -462,10 +464,13 @@ def _warm_server_buckets():
 
 def init_map_cache():
     """Public initializer that can be called from app startup to build the cache."""
+    global MAP_FIRST_BUILD_PENDING
     try:
         build_map_cache()
     except Exception:
         logging.getLogger(__name__).exception('init_map_cache failed')
+    finally:
+        MAP_FIRST_BUILD_PENDING = False
 
 
 @map_bp.route('/map')
@@ -547,13 +552,13 @@ def map_api():
         description: Legacy parameter - mapped to the nearest available bucket.
     responses:
       200:
-        description: JSON payload with `items` (each having `embedding_2d`, `title`, `author`, `mood_vector`, `other_features`), `projection` name and `genres` (`name`, `count` and the `x`, `y` of its densest spot, biggest first).
+        description: JSON payload with `items` (each having `embedding_2d`, `title`, `author`, `mood_vector`, `other_features`), `projection` name and `genres` (`name`, `count` and the `x`, `y` of its densest spot, biggest first). While the map is still being prepared after a restart, `items` is empty and `building` is true, so ask again shortly.
     """
     # Serve exclusively from the in-memory MAP_JSON_CACHE built at startup.
     # Accept either explicit percent param (?percent=25|50|75|100) or legacy ?n=<count>.
     if not MAP_JSON_CACHE:
         # Cache not built or empty
-        return jsonify({'items': [], 'projection': 'none'})
+        return jsonify({'items': [], 'projection': 'none', 'building': MAP_FIRST_BUILD_PENDING})
 
     pct = None
     pct_param = request.args.get('percent') or request.args.get('p')

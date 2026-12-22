@@ -22,6 +22,8 @@ Main Features:
 * build_map_cache reads the catalogue through a plain client-side cursor with
   no embedding column, fetches embeddings in chunks only for rows the stored
   projection does not cover, and drops a row whose embedding is unreadable
+* /api/map says it is still building only until the first build has ended, also
+  when that build found no songs or failed
 """
 
 import gc
@@ -30,6 +32,8 @@ import json
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
+from flask import Flask
 
 import app_map
 from app_map import (
@@ -328,3 +332,26 @@ class TestBuildMapCacheStreaming:
     def test_empty_catalogue_leaves_an_empty_cache(self, monkeypatch):
         self._run(monkeypatch, [], [], np.zeros((0, 2), dtype=np.float32))
         assert app_map.MAP_JSON_CACHE == {}
+
+
+class TestFirstBuildAfterRestart:
+    @pytest.fixture
+    def ask(self, monkeypatch):
+        monkeypatch.setattr(app_map, 'MAP_JSON_CACHE', {})
+        monkeypatch.setattr(app_map, 'MAP_FIRST_BUILD_PENDING', True)
+        app = Flask(__name__)
+        app.register_blueprint(app_map.map_bp)
+        return lambda: app.test_client().get('/api/map?percent=25').get_json()
+
+    def test_an_empty_answer_says_building_until_the_first_build_ends(self, monkeypatch, ask):
+        during = []
+        monkeypatch.setattr(app_map, 'build_map_cache', lambda: during.append(ask()))
+        assert ask() == {'items': [], 'projection': 'none', 'building': True}
+        app_map.init_map_cache()
+        assert during == [{'items': [], 'projection': 'none', 'building': True}]
+        assert ask() == {'items': [], 'projection': 'none', 'building': False}
+
+    def test_a_failed_first_build_does_not_leave_the_page_waiting(self, monkeypatch, ask):
+        monkeypatch.setattr(app_map, 'build_map_cache', MagicMock(side_effect=RuntimeError('no database')))
+        app_map.init_map_cache()
+        assert ask()['building'] is False
