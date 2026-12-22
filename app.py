@@ -79,6 +79,7 @@ from app_auth import (
     resolve_jwt_secret,
     server_url_for_role,
 )
+from app_oidc import init_app as init_oidc
 
 from error.error_manager import AudioMuseError
 from error.error_dictionary import (
@@ -226,6 +227,7 @@ def inject_globals():
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),
+        is_sso=getattr(g, 'auth_sso', False),
         current_user=current_user,
         plugin_menu_items=plugin_menu_items,
         nav_music_servers=nav_music_servers,
@@ -235,8 +237,10 @@ def inject_globals():
     )
 
 
-# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users).
+# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users),
+# then the optional single sign-on routes (/auth/oidc/start, /auth/oidc/callback).
 init_auth(app, setup_manager, _get_jwt_secret)
+init_oidc(app)
 
 
 @app.before_request
@@ -265,6 +269,7 @@ _STATUS_POLL_PATHS = frozenset({
     '/api/active_tasks',
     '/api/last_task',
     '/api/health',
+    '/api/version',
 })
 _STATUS_POLL_PREFIXES = ('/api/status/',)
 
@@ -388,7 +393,8 @@ if not _is_worker:
         # accepts. Valid rows are never rewritten; only retired keys are
         # removed, then every parameter that has no row yet is written with
         # the value this process runs with (environment or config.py default,
-        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only). From the next start on
+        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only, and disabled SSO
+        # provider settings are cleared). From the next start on
         # the database is the only source of those values, so a changed
         # default never flips a setting an installation already has.
         setup_manager.prune_obsolete_config_values(config)

@@ -802,7 +802,13 @@ def create_media_server_playlist():
         )
 
     # Optional user credentials may be provided by the client (e.g., from the Sonic Fingerprint UI)
-    user_creds = data.get('user_creds') if isinstance(data, dict) else None
+    user_creds = None
+    if isinstance(data, dict) and isinstance(data.get('user_creds'), dict):
+        user_creds = {
+            key: data['user_creds'][key]
+            for key in ('token', 'user_id', 'user_identifier', 'user', 'password', 'api_key')
+            if isinstance(data['user_creds'].get(key), str) and data['user_creds'][key]
+        } or None
 
     from app_server_context import (
         resolve_request_server_id,

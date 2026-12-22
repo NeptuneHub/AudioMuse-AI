@@ -34,7 +34,14 @@ from flask_app import app
 from tasks.setup_manager import setup_manager
 from tasks import instrumental_manager, naming_preview
 from tasks.ai import prompts as ai_prompts
-from app_auth import check_setup_needed
+from app_auth import (
+    check_setup_needed,
+    oidc_issuer_from_input,
+    oidc_url_problem,
+    oidc_auto_callback_url,
+    oidc_auto_backchannel_logout_url,
+    provider_certificate_problem,
+)
 from ssrf_guard import validate_outbound_url
 import restart_manager
 import tasks.mediaserver as mediaserver
@@ -80,10 +87,28 @@ def _plex_pin_headers(client_id):
     }
 
 
-AUTH_FIELDS = ["AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET"]
+OIDC_FIELDS = [
+    "OIDC_ENABLED",
+    "OIDC_ISSUER_URL",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_USER_GROUP",
+    "OIDC_ADMIN_GROUP",
+    "OIDC_BUTTON_LABEL",
+    "OIDC_REDIRECT_URI",
+    "OIDC_VERIFY_TLS",
+    "OIDC_CA_CERT",
+]
+AUTH_FIELDS = [
+    "AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET",
+] + OIDC_FIELDS
 SECRET_FIELDS = {
     "AUDIOMUSE_PASSWORD",
     "API_TOKEN",
+    "OIDC_CLIENT_SECRET",
     "JELLYFIN_TOKEN",
     "EMBY_TOKEN",
     "NAVIDROME_PASSWORD",
@@ -149,6 +174,9 @@ HIDDEN_ADVANCED_FIELDS = {
     'CLAP_SAE_ALPHA_STEPS',
     'MEDIASERVER_CONFIG_KEYS',
     'APP_CONFIG_RUNTIME_KEYS',
+    'OIDC_REVOCATION_KEY_PREFIX',
+    'SESSION_REVOKED_KEY_PREFIX',
+    'APP_CONFIG_RUNTIME_KEY_PREFIXES',
     'QUEUE_CONTROL_ACTION_WINDOW_SECONDS',
     'DB_OVERRIDES_LOADED',
     'DB_DEFAULT_SERVER_PROJECTED',
@@ -369,6 +397,10 @@ TEST_CONFIG_KEYS = set(BASIC_SERVER_FIELDS + ['MUSIC_LIBRARIES'])
 
 def _normalize_config_value(key, value):
     if isinstance(value, str) and hasattr(config, key):
+        if key in OIDC_FIELDS and key not in ('OIDC_CLIENT_SECRET', 'OIDC_CA_CERT'):
+            value = value.strip()
+        if key == 'OIDC_ISSUER_URL':
+            value = oidc_issuer_from_input(value)
         default_value = getattr(config, key)
         if isinstance(default_value, bool):
             normalized = value.strip().lower()
@@ -554,6 +586,56 @@ def _song_demo_seconds_problem(filtered_values):
     return 'The song demo length (SONG_DEMO_SECONDS) must be a number of at least %g seconds.' % MIN_SECONDS
 
 
+def _oidc_client_changed(values):
+    for key in ('OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'):
+        if key not in values:
+            continue
+        stored = str(getattr(config, key, '') or '').strip()
+        incoming = str(values[key] or '').strip()
+        if key == 'OIDC_ISSUER_URL':
+            stored = oidc_issuer_from_input(stored).rstrip('/')
+            incoming = oidc_issuer_from_input(incoming).rstrip('/')
+        if incoming != stored and stored:
+            return True
+    return False
+
+
+def _oidc_problem(simulated, auth_will_be_enabled):
+    enabled = simulated.OIDC_ENABLED
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() == 'true'
+    if not (auth_will_be_enabled and enabled):
+        return None
+    issuer = str(simulated.OIDC_ISSUER_URL or '').strip()
+    if not issuer:
+        return 'Single sign-on needs the issuer URL of your provider (OIDC_ISSUER_URL).'
+    if not str(simulated.OIDC_CLIENT_ID or '').strip():
+        return 'Single sign-on needs the client ID registered at your provider (OIDC_CLIENT_ID).'
+    if not str(simulated.OIDC_USERNAME_CLAIM or '').strip():
+        return 'Single sign-on needs the claim that holds the username (OIDC_USERNAME_CLAIM).'
+    if not str(simulated.OIDC_GROUPS_CLAIM or '').strip():
+        return 'Single sign-on needs the groups claim (OIDC_GROUPS_CLAIM).'
+    user_group = str(simulated.OIDC_USER_GROUP or '').strip()
+    admin_group = str(simulated.OIDC_ADMIN_GROUP or '').strip()
+    if not user_group or not admin_group:
+        return 'Single sign-on needs both a User group (OIDC_USER_GROUP) and an Admin group (OIDC_ADMIN_GROUP).'
+    if user_group == admin_group:
+        return 'The single sign-on User group and Admin group must have different names.'
+    problem = oidc_url_problem(issuer, 'single sign-on issuer URL', issuer=True)
+    if problem:
+        return problem
+    redirect_uri = str(simulated.OIDC_REDIRECT_URI or '').strip()
+    if not redirect_uri:
+        return 'Single sign-on needs the redirect URL to register at your provider (OIDC_REDIRECT_URI).'
+    problem = oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
+    if problem:
+        return problem
+    certificate = str(simulated.OIDC_CA_CERT or '').strip()
+    if certificate:
+        return provider_certificate_problem(certificate)
+    return None
+
+
 def _get_allowed_setup_keys():
     allowed_keys = set()
     for f in setup_manager.get_all_fields(config):
@@ -659,7 +741,8 @@ def setup_api():
 
       The POST body should contain `{key: value}` pairs for the keys returned
       by GET. Empty strings on secret fields keep the previously stored value;
-      a literal `********` placeholder also preserves the stored value.
+      use `clear_oidc_client_secret: true` at the top level to explicitly
+      remove a saved OIDC client secret when switching to a public client.
     requestBody:
       required: false
       content:
@@ -696,6 +779,7 @@ def setup_api():
                 f['secret'] = True
                 f['has_value'] = bool(f.get('value')) and f['name'] not in inactive_server_fields
                 f['value'] = ''
+                f['default'] = ''
             else:
                 f['secret'] = False
                 f['has_value'] = bool(f.get('overridden', False))
@@ -745,6 +829,8 @@ def setup_api():
                 'setup_saved': not check_setup_needed(),
                 'has_admin_user': _has_admin_user(),
                 'model_coverage': model_coverage_levels(),
+                'oidc_callback_url': oidc_auto_callback_url(),
+                'oidc_backchannel_logout_url': oidc_auto_backchannel_logout_url(),
             }
         )
 
@@ -760,12 +846,27 @@ def setup_api():
             continue
         filtered_values[key] = _normalize_config_value(key, value)
 
+    for key in ('AUTH_ENABLED', 'OIDC_ENABLED', 'OIDC_VERIFY_TLS'):
+        if key in filtered_values and not isinstance(filtered_values[key], bool):
+            return json_error(ERR_INVALID_REQUEST, f'{key} must be true or false.')
+    for key in config._OIDC_PROVIDER_DEFAULTS:
+        if key != 'OIDC_VERIFY_TLS' and key in filtered_values and not isinstance(filtered_values[key], str):
+            return json_error(ERR_INVALID_REQUEST, f'{key} must be a string.')
+
     is_test_connection = bool(data.get('test_connection', False))
     navidrome_auth_mode = _normalize_navidrome_auth_mode(data.get('navidrome_auth_mode'))
-    if not filtered_values and not is_test_connection:
+    clear_oidc_secret = data.get('clear_oidc_client_secret') is True and 'OIDC_CLIENT_SECRET' in allowed_setup_keys
+    if not filtered_values and not is_test_connection and not clear_oidc_secret:
         return json_error(ERR_INVALID_REQUEST, 'No valid configuration values were provided')
 
     if not is_test_connection:
+        if filtered_values.get('OIDC_ENABLED') is False or filtered_values.get('AUTH_ENABLED') is False:
+            # Disabling the feature must discard even values submitted by an
+            # older wizard which still contains the previous credentials.
+            for key in config._OIDC_PROVIDER_DEFAULTS:
+                filtered_values.pop(key, None)
+            filtered_values['OIDC_ENABLED'] = False
+            clear_oidc_secret = False
         for key, value in filtered_values.items():
             if (key in SECRET_FIELDS or key.endswith('_API_KEY')) and value == SECRET_PLACEHOLDER:
                 return json_error(
@@ -784,6 +885,18 @@ def setup_api():
                 value = filtered_values[key]
                 if value is None or (isinstance(value, str) and not value.strip()):
                     del filtered_values[key]
+        if 'OIDC_CLIENT_SECRET' not in filtered_values and _oidc_client_changed(filtered_values):
+            filtered_values['OIDC_CLIENT_SECRET'] = ''
+        if clear_oidc_secret:
+            if filtered_values.get('OIDC_CLIENT_SECRET'):
+                return json_error(ERR_INVALID_REQUEST, 'Choose either a new client secret or remove the saved secret.')
+            filtered_values['OIDC_CLIENT_SECRET'] = ''
+        if filtered_values.get('OIDC_ENABLED') is True and not config.OIDC_ENABLED:
+            # Save the complete fresh provider configuration when enabling.
+            # Otherwise deleted keys could be re-seeded from old environment
+            # values when the process reloads with SSO enabled.
+            for key, default in config._OIDC_PROVIDER_DEFAULTS.items():
+                filtered_values.setdefault(key, default)
 
         prompt_problem = _validate_ai_prompt_values(filtered_values)
         if prompt_problem:
@@ -877,7 +990,7 @@ def setup_api():
         # If auth will remain enabled we need an admin after the save. That
         # admin must either already exist in audiomuse_users or be provided
         # via the form (new_admin_user + new_admin_password).
-        from app_auth import count_admin_users, upsert_admin_user
+        from app_auth import count_admin_users, count_local_admin_users, upsert_admin_user
         from database import get_db
 
         auth_will_be_enabled = not auth_being_disabled
@@ -885,9 +998,23 @@ def setup_api():
             auth_will_be_enabled = simulated.AUTH_ENABLED.strip().lower() == 'true'
         else:
             auth_will_be_enabled = bool(simulated.AUTH_ENABLED)
+        oidc_problem = _oidc_problem(simulated, auth_will_be_enabled)
+        if oidc_problem:
+            return json_error(ERR_INVALID_REQUEST, oidc_problem)
+        oidc_will_be_enabled = auth_will_be_enabled and (
+            simulated.OIDC_ENABLED is True or str(simulated.OIDC_ENABLED).strip().lower() == 'true'
+        )
+        clear_oidc_config = not oidc_will_be_enabled and (
+            not auth_will_be_enabled or any(key in filtered_values for key in OIDC_FIELDS)
+        )
         if auth_will_be_enabled:
             try:
                 existing_admins = count_admin_users()
+                if clear_oidc_config and config.OIDC_ENABLED and count_local_admin_users() <= 0:
+                    return json_error(
+                        ERR_INVALID_REQUEST,
+                        'Create an active local administrator account before disabling single sign-on.',
+                    )
             except Exception as exc:
                 app.logger.exception('Failed to count admin users during setup save')
                 return json_exception(exc, ERR_DB_QUERY)
@@ -964,7 +1091,17 @@ def setup_api():
                 ),
             )
 
-        setup_manager.save_config_values(filtered_values)
+        if clear_oidc_config:
+            setup_manager.save_config_values(filtered_values, clear_oidc_config=True)
+        elif oidc_will_be_enabled and (
+            not config.OIDC_ENABLED or any(
+                key in filtered_values and filtered_values[key] != getattr(config, key)
+                for key in config._OIDC_PROVIDER_DEFAULTS if key != 'OIDC_BUTTON_LABEL'
+            )
+        ):
+            setup_manager.save_config_values(filtered_values, invalidate_oidc_sessions=True)
+        else:
+            setup_manager.save_config_values(filtered_values)
         config.refresh_config()
 
         # The configuration is already durable at this point.  A publish return

@@ -36,23 +36,33 @@ def validate_outbound_url(url):
     if not host:
         return False, 'URL host is required'
     try:
-        addrinfo = socket.getaddrinfo(
-            host,
-            parsed.port or (443 if parsed.scheme == 'https' else 80),
-            type=socket.SOCK_STREAM,
-        )
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+    except ValueError:
+        return False, 'Invalid URL port'
+    addresses, reason = resolve_outbound_addresses(host, port)
+    return addresses is not None, reason
+
+
+def resolve_outbound_addresses(host, port):
+    """Resolve once and validate every address before any connection attempt."""
+    try:
+        addrinfo = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except Exception:
-        return False, 'Could not resolve host'
+        return None, 'Could not resolve host'
+    if not addrinfo:
+        return None, 'Could not resolve host'
     for entry in addrinfo:
         try:
             ip_obj = ipaddress.ip_address(entry[4][0])
         except ValueError:
-            return False, 'Resolved host to invalid IP'
+            return None, 'Resolved host to invalid IP'
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
         if (
             ip_obj.is_link_local
             or ip_obj.is_multicast
             or ip_obj.is_reserved
             or ip_obj.is_unspecified
         ):
-            return False, 'Target host resolves to a disallowed IP address'
-    return True, None
+            return None, 'Target host resolves to a disallowed IP address'
+    return addrinfo, None

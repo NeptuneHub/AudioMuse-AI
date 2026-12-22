@@ -200,6 +200,15 @@ USERS_PASSWORD_CHANGED_AT_DDL = (
     "ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP"
 )
 
+OIDC_ROLE_IAT_DDL = (
+    'ALTER TABLE IF EXISTS audiomuse_users ADD COLUMN IF NOT EXISTS oidc_role_iat BIGINT'
+)
+
+USERS_DISABLED_DDL = (
+    "ALTER TABLE IF EXISTS audiomuse_users "
+    "ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE"
+)
+
 MAP_PROJECTION_CACHE = None
 
 _embedded_server = None
@@ -1984,12 +1993,14 @@ def init_db():
                 "ALTER TABLE cron_retry DROP COLUMN IF EXISTS last_attempt_at"
             )
             cur.execute(
-                "CREATE TABLE IF NOT EXISTS audiomuse_users (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+                "CREATE TABLE IF NOT EXISTS audiomuse_users (id SERIAL PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', disabled BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
             )
             cur.execute(
                 "ALTER TABLE audiomuse_users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user'"
             )
             cur.execute(USERS_PASSWORD_CHANGED_AT_DDL)
+            cur.execute(OIDC_ROLE_IAT_DDL)
+            cur.execute(USERS_DISABLED_DDL)
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS dashboard_stats ("
                 "id INTEGER PRIMARY KEY, "

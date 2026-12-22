@@ -817,6 +817,7 @@ class TestStatusPollsNeverStarveTheIdleTrim:
             ('GET', '/api/active_tasks'),
             ('GET', '/api/last_task'),
             ('GET', '/api/health'),
+            ('GET', '/api/version'),
             ('GET', '/api/status/0b6d6f8e-task'),
         ]
         work = [

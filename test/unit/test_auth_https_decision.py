@@ -74,6 +74,18 @@ class TestOriginalRequestIsHttps:
         ):
             assert app_auth._original_request_is_https() is True
 
+    @pytest.mark.parametrize('marked', [True, False])
+    def test_builtin_tls_peer_is_detected_without_a_header(self, app, monkeypatch, marked):
+        import tls_listener
+
+        monkeypatch.setattr(tls_listener, 'is_tls_peer', lambda addr, port: marked)
+        with app.test_request_context(
+            '/auth',
+            base_url='http://example.test',
+            environ_overrides={'REMOTE_ADDR': '127.0.0.1', 'REMOTE_PORT': '51234'},
+        ):
+            assert app_auth._original_request_is_https() is marked
+
 
 class TestBearerTokenCompareDigest:
     def test_unicode_token_does_not_raise(self, app, monkeypatch):

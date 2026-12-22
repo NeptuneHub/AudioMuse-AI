@@ -54,6 +54,21 @@ The **mandatory** parameter that you need to change from the example are this:
 | `AUDIOMUSE_PASSWORD`     | Password for web UI login   | *(N/A - from Secret)* |
 | `API_TOKEN`     | Bearer token for API/worker requests | *(N/A - from Secret)* |
 | `JWT_SECRET`     | HMAC key used to sign session JWTs | *from Secret OR automatically created if blank* |
+| `OIDC_ENABLED`     | Show a single sign-on button that logs in through an OpenID Connect provider (only with `AUTH_ENABLED`). Disabling SSO clears the saved provider configuration. See [AUTH](AUTH.md) | `false` |
+| `OIDC_ISSUER_URL`     | Issuer URL of the provider. You can also paste its full OpenID Configuration URL (`/.well-known/openid-configuration`). | `""` |
+| `OIDC_CLIENT_ID`     | Client ID registered at the provider | `""` |
+| `OIDC_CLIENT_SECRET`     | Client secret; blank for a public client | `""` |
+| `OIDC_SCOPES`     | Space-separated scopes asked at login (`openid` is always added) | `openid profile email` |
+| `OIDC_USERNAME_CLAIM`     | Claim that becomes the AudioMuse-AI username | `preferred_username` |
+| `OIDC_GROUPS_CLAIM`     | Claim that lists the user's groups. Required for SSO group access checks | `groups` |
+| `OIDC_USER_GROUP`     | Required provider group whose members can sign in as normal users | `audiomuseai-users` |
+| `OIDC_ADMIN_GROUP`     | Required provider group whose members can sign in as admins; users outside both groups are denied | `audiomuseai-admin` |
+| `OIDC_BUTTON_LABEL`     | Text of the single sign-on button on the login page | `Sign in with SSO` |
+| `OIDC_REDIRECT_URI`     | Callback URL to register at the provider; required when SSO is enabled and sent verbatim as `redirect_uri` | `""` |
+| `OIDC_CA_CERT`     | PEM certificate of an `https://` provider with a self-signed or private-CA certificate; a hostname mismatch is allowed only if the server presents the exact single pasted certificate. CA-issued certificates and bundles require a matching endpoint name | `""` |
+| `OIDC_VERIFY_TLS`     | Check the provider's HTTPS certificate. `false` accepts any certificate: last resort only, see [AUTH](AUTH.md#login-with-single-sign-on-oidc) | `true` |
+| `OIDC_HTTP_CONNECT_TIMEOUT`     | Connect timeout in seconds for provider discovery, token, JWKS and userinfo calls. Failed connect attempts are retried twice before reporting a timeout. Raise it for a slow or lossy self-hosted network | `10` |
+| `OIDC_HTTP_READ_TIMEOUT`     | Read timeout in seconds for provider discovery, token, JWKS and userinfo calls. Raise it if a self-hosted provider answers slowly | `30` |
 
 
 These parameters can be left as-is:

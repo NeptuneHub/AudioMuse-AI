@@ -18,7 +18,8 @@ mistralai>=1.11.1,<2.0.0
 umap-learn
 av==13.1.0
 psutil
-PyJWT==2.12.1
+PyJWT==2.15.1
+cryptography==50.0.0
 argon2-cffi==25.1.0
 onnx==1.14.1
 resampy

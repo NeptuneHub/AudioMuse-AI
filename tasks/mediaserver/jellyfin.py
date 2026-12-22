@@ -24,7 +24,7 @@ import config
 from . import context
 from config import jellyfin_auth_header
 
-from .helper import detect_path_format, detect_download_extension, is_auth_error
+from .helper import detect_path_format, detect_download_extension, is_auth_error, safe_path_segment
 from .helper import select_best_artist as _select_best_artist
 
 logger = logging.getLogger(__name__)
@@ -291,8 +291,9 @@ def download_track(temp_dir, item):
     try:
         track_id = item['Id']
         file_extension = detect_download_extension(item)
-        download_url = f"{_jellyfin_base_url()}/Items/{track_id}/Download"
-        local_filename = os.path.join(temp_dir, f"{track_id}{file_extension}")
+        safe_id = safe_path_segment(track_id)
+        download_url = f"{_jellyfin_base_url()}/Items/{safe_id}/Download"
+        local_filename = os.path.join(temp_dir, f"{safe_id}{file_extension}")
         with requests.get(
             download_url, headers=_jellyfin_headers_from_creds(), stream=True, timeout=REQUESTS_TIMEOUT
         ) as r:
@@ -497,7 +498,7 @@ def get_all_playlists():
 
 
 def delete_playlist(playlist_id):
-    url = f"{_jellyfin_base_url()}/Items/{playlist_id}"
+    url = f"{_jellyfin_base_url()}/Items/{safe_path_segment(playlist_id)}"
     try:
         r = requests.delete(url, headers=_jellyfin_headers_from_creds(), timeout=REQUESTS_TIMEOUT)
         r.raise_for_status()
@@ -552,7 +553,7 @@ def get_last_played_time(item_id, user_creds=None):
     if not user_id or not token:
         raise ValueError("Jellyfin User ID and Token are required.")
 
-    url = f"{_jellyfin_base_url(user_creds)}/Items/{item_id}"
+    url = f"{_jellyfin_base_url(user_creds)}/Items/{safe_path_segment(item_id)}"
     headers = jellyfin_auth_header(token)
     params = {"userId": user_id, "Fields": "UserData"}
     try:
@@ -568,7 +569,7 @@ def get_last_played_time(item_id, user_creds=None):
 
 def get_lyrics(track_id: str, timeout: float = 2.5):
     try:
-        url = f"{_jellyfin_base_url()}/Audio/{track_id}/Lyrics"
+        url = f"{_jellyfin_base_url()}/Audio/{safe_path_segment(track_id)}/Lyrics"
         r = requests.get(url, headers=_jellyfin_headers_from_creds(), timeout=timeout)
         r.raise_for_status()
         data = r.json()
@@ -619,7 +620,7 @@ def _fetch_playlist_items(playlist_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
     user_id = _jellyfin_user_id(user_creds)
     headers = _jellyfin_headers_from_creds(user_creds)
-    url = f"{_jellyfin_base_url(user_creds)}/Playlists/{playlist_id}/Items"
+    url = f"{_jellyfin_base_url(user_creds)}/Playlists/{safe_path_segment(playlist_id)}/Items"
     params = {"UserId": user_id}
     try:
         r = requests.get(url, headers=headers, params=params, timeout=REQUESTS_TIMEOUT)
@@ -654,7 +655,7 @@ def get_playlist_track_ids(playlist_id, user_creds=None):
 def _remove_playlist_entries(playlist_id, entry_ids):
     if not entry_ids:
         return
-    url = f"{_jellyfin_base_url()}/Playlists/{playlist_id}/Items"
+    url = f"{_jellyfin_base_url()}/Playlists/{safe_path_segment(playlist_id)}/Items"
     for i in range(0, len(entry_ids), JELLYFIN_PLAYLIST_BATCH_SIZE):
         batch = entry_ids[i : i + JELLYFIN_PLAYLIST_BATCH_SIZE]
         params = {"entryIds": ",".join(batch)}
@@ -665,7 +666,7 @@ def _remove_playlist_entries(playlist_id, entry_ids):
 def _add_items_to_playlist(playlist_id, item_ids):
     if not item_ids:
         return True
-    url = f"{_jellyfin_base_url()}/Playlists/{playlist_id}/Items"
+    url = f"{_jellyfin_base_url()}/Playlists/{safe_path_segment(playlist_id)}/Items"
     for i in range(0, len(item_ids), JELLYFIN_PLAYLIST_BATCH_SIZE):
         batch = item_ids[i : i + JELLYFIN_PLAYLIST_BATCH_SIZE]
         params = {"ids": ",".join(batch), "userId": _jellyfin_user_id()}
