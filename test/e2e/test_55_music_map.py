@@ -549,14 +549,16 @@ def test_every_song_path_is_its_own_line_and_a_failed_part_stays_open(open_map):
     assert _numbers(view) == [1, 2]
     build('j6', 'j8')
     assert _numbers(view) == [1, 1, 2, 2]
-    assert line(-0.7, 0.7) > 200 and line(0.7, -0.7) > 200
+    assert line(-0.7, 0.7) > 200
+    assert line(0.7, -0.7) > 200
     assert line(0, 0) == 0
     view.page.click('#refresh-map')
     view.wait_status('Showing')
     assert '(1 failed: ' in build('r0', 'f8', 'j8', 'j2')
     assert view.selected == ['r0', 'f8', 'j8', 'j2']
     assert _numbers(view) == [1, 2, 3, 4]
-    assert line(-0.75, 0.45) > 200 and line(1.0, -0.6) > 200
+    assert line(-0.75, 0.45) > 200
+    assert line(1.0, -0.6) > 200
     assert line(0.25, -0.25) == 0
 
 
@@ -693,7 +695,8 @@ def test_opened_right_after_a_restart_the_map_waits_and_appears_by_itself(open_m
     assert view.page.inner_text('#map-message') == message
     view.page.click('#btn-pct-50')
     view.page.wait_for_function("performance.getEntriesByType('resource').filter(e => e.name.includes('percent=50')).length > 1")
-    assert view.asked[0] == '25' and view.asked.count('50') >= 2
+    assert view.asked[0] == '25'
+    assert view.asked.count('50') >= 2
     view.building = False
     assert view.wait_status('Showing') == 'Showing 27 songs'
     view.settle()
