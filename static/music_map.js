@@ -22,6 +22,14 @@
  * Smooth rims are slow on very big maps and dense screens, where nobody sees them:
  * above SMOOTH_SONGS, counted at 100% screen scaling, the rim is hard.
  *
+ * The library draws on a hidden canvas as big as the window, but never wider than
+ * the screen, and an iPhone held sideways still reports its upright width: songs
+ * were missing at both sides. sizeRenderer gives that canvas the size of the map,
+ * again after every window resize, because the library then sets its own size.
+ *
+ * The library ends a drawing only with its next frame, which never comes once the
+ * plot is destroyed: `interrupted` ends the wait, or no later map would be drawn.
+ *
  * The library keeps its own selection and replaces it on every click, so here it
  * is only the last gesture: it is reported through onPick and cleared at once.
  * The library reads the mouse only, so touch drives its camera directly. The
@@ -73,6 +81,7 @@
     let height = 1;
     let selection = [];
     let paths = [];
+    let steps = [];
     let search = null;
     let shown = { search: true, path: true, points: true };
     let lassoOn = false;
@@ -81,6 +90,8 @@
     let lassoEndedAt = -Infinity;
     let zoomGoal = null;
     let queue = Promise.resolve();
+    let interrupted = null;
+    let interrupt = null;
 
     function pageTheme() {
         const dark = [document.body, document.documentElement].some(node => node.classList.contains('dark-mode'));
@@ -232,7 +243,7 @@
         context.stroke();
     }
 
-    function drawSelection(context, steps) {
+    function drawSelection(context) {
         const radius = selection.length > 200 ? 4 : 6;
         const covered = [...(shown.points ? steps : []), ...(shown.search && search ? [search] : [])];
         const marked = new Set(covered.map(point => `${point.x} ${point.y}`));
@@ -244,37 +255,37 @@
         }
     }
 
-    function pathSteps() {
-        const steps = [];
-        for (const point of paths.flat()) {
-            const last = steps.at(-1);
-            if (!last || last.x !== point.x || last.y !== point.y) steps.push(point);
-        }
-        return steps;
+    function endsFirst({ lines }) {
+        const walked = Array.from(new Map(lines.flat().map(point => [point.step, point])).values());
+        return walked.length > 2 ? [walked[0], walked.at(-1), ...walked.slice(1, -1)] : walked;
     }
 
     function numberedSteps(places) {
         const numbered = [];
-        if (!places.length) return numbered;
-        for (const at of new Set([0, places.length - 1, ...places.keys()])) {
-            const [x, y] = places[at];
+        places.forEach(([x, y], at) => {
             const free = numbered.every(other => Math.hypot(places[other][0] - x, places[other][1] - y) > 2 * STEP_RADIUS + 1);
             if (free) numbered.push(at);
-        }
+        });
         return numbered;
     }
 
-    function drawPathLine(context, places) {
+    function drawPathLines(context) {
         context.lineJoin = 'round';
         context.lineCap = 'round';
         context.beginPath();
-        places.forEach(([x, y]) => context.lineTo(x, y));
+        for (const line of paths.flatMap(path => path.lines)) {
+            line.forEach((point, at) => {
+                const place = toScreen(point.x, point.y);
+                if (at) context.lineTo(...place);
+                else context.moveTo(...place);
+            });
+        }
         context.lineWidth = 3;
         context.strokeStyle = theme.ink;
         context.stroke();
     }
 
-    function drawSteps(context, steps, places, numbered) {
+    function drawSteps(context, places, numbered) {
         const large = new Set(numbered);
         steps.forEach((step, at) => {
             if (!large.has(at)) drawStep(context, places[at], 4, colorFor(step.genre));
@@ -285,7 +296,7 @@
         for (const at of numbered) {
             drawStep(context, places[at], STEP_RADIUS, colorFor(steps[at].genre));
             context.fillStyle = '#000000';
-            context.fillText(String(at + 1), places[at][0], places[at][1] + 0.5);
+            context.fillText(String(steps[at].step), places[at][0], places[at][1] + 0.5);
         }
     }
 
@@ -321,13 +332,12 @@
     function drawFront() {
         const context = cleared(front);
         if (!plot || !fitted) return;
-        const steps = pathSteps();
         const places = steps.map(step => toScreen(step.x, step.y));
         const numbered = shown.points ? numberedSteps(places) : [];
         drawNames(context, numbered.map(at => places[at]));
-        drawSelection(context, steps);
-        if (shown.path && places.length > 1) drawPathLine(context, places);
-        if (shown.points) drawSteps(context, steps, places, numbered);
+        drawSelection(context);
+        if (shown.path) drawPathLines(context);
+        if (shown.points) drawSteps(context, places, numbered);
         drawSearch(context);
         drawTrail(context);
     }
@@ -340,7 +350,13 @@
     function watchScreen(ratio) {
         screenRatio = ratio;
         window.matchMedia(`(resolution: ${ratio}dppx)`).addEventListener('change', measure, { once: true });
-        plot?.get('renderer').resize();
+    }
+
+    function sizeRenderer() {
+        const renderer = plot?.get('renderer');
+        if (!renderer) return;
+        const { canvas } = renderer;
+        if (canvas.width !== front.width || canvas.height !== front.height) renderer.resize(width, height);
     }
 
     function measure() {
@@ -358,6 +374,7 @@
             canvas.style.height = `${height}px`;
         }
         if (ratio !== screenRatio) watchScreen(ratio);
+        sizeRenderer();
         plot?.set({ width, height });
         if (wasFitted) fit();
         drawLayers();
@@ -498,6 +515,9 @@
             deselectOnEscape: false,
             actionKeyMap: { lasso: 'shift' }
         });
+        interrupted = new Promise(resolve => { interrupt = resolve; });
+        sizeRenderer();
+        for (const change of ['resize', 'orientationchange']) window.addEventListener(change, sizeRenderer);
         camera = plot.get('camera');
         camera.config({ isZoom: false });
         plot.get('renderer').canvas.addEventListener('webglcontextlost', () => {
@@ -524,7 +544,11 @@
         fitted = null;
         zoomGoal = null;
         songs = [];
-        if (old) old.destroy();
+        if (old) {
+            for (const change of ['resize', 'orientationchange']) window.removeEventListener(change, sizeRenderer);
+            old.destroy();
+            interrupt();
+        }
         if (host) {
             hideTip();
             songsCanvas.getContext('2d').clearRect(0, 0, songsCanvas.width, songsCanvas.height);
@@ -543,14 +567,18 @@
         return count < SMOOTH_SONGS ? 5.4 : 4;
     }
 
+    function untilDrawn(drawing) {
+        return Promise.race([drawing, interrupted]);
+    }
+
     async function applyHidden() {
         const seen = [];
         for (let i = 0; i < songs.length; i++) {
             visible[i] = hidden.has(songs[i].genre) ? 0 : 1;
             if (visible[i]) seen.push(i);
         }
-        if (seen.length === songs.length) await plot.unfilter({ preventEvent: true });
-        else await plot.filter(seen, { preventEvent: true });
+        if (seen.length === songs.length) await untilDrawn(plot.unfilter({ preventEvent: true }));
+        else await untilDrawn(plot.filter(seen, { preventEvent: true }));
         if (plot) drawLayers();
     }
 
@@ -602,7 +630,7 @@
             pointSize: pointSize(list.length),
             antiAliasing: list.length * screenRatio ** 2 < SMOOTH_SONGS ? 0.6 : 0.01
         });
-        await plot.draw(points, { zDataType: 'categorical' });
+        await untilDrawn(plot.draw(points, { zDataType: 'categorical' }));
         if (plot) await applyHidden();
         fit();
         return Boolean(plot);
@@ -625,7 +653,7 @@
     function placed(points) {
         return points.filter(point => Number.isFinite(point.x) && Number.isFinite(point.y)).map(point => {
             const [x, y] = toPlot(point.x, point.y);
-            return { x, y, genre: point.genre };
+            return { x, y, genre: point.genre, step: point.step };
         });
     }
 
@@ -634,8 +662,14 @@
         if (front) drawFront();
     }
 
-    function addPath(points) {
-        paths.push(placed(points));
+    function addPath(points, walk) {
+        let path = paths.find(known => known.walk === walk);
+        if (!path) {
+            path = { walk, lines: [] };
+            paths.unshift(path);
+        }
+        path.lines.push(placed(points));
+        steps = paths.flatMap(endsFirst);
         drawFront();
     }
 
@@ -653,6 +687,7 @@
     function clearOverlays() {
         selection = [];
         paths = [];
+        steps = [];
         search = null;
         if (front) drawFront();
     }

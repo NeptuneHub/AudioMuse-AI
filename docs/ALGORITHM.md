@@ -1758,7 +1758,8 @@ Hiding a genre filters the points already on the graphics card, so the map is no
 rebuilt and zoom, position and overlays stay. The library reports a click or a
 lasso; the page (`templates/map.html`) keeps the selection and only adds to it.
 The Song Path button calls `/api/find_path` for each consecutive pair and draws
-the segments. If the browser has no WebGL, the page says so.
+the segments. A step number is the song's place in the list, so numbers are
+skipped for songs that the current map size does not show. If the browser has no WebGL, the page says so.
 
 ### 9.3. Environment Variable Configuration
 

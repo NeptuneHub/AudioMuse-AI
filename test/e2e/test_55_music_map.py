@@ -23,14 +23,19 @@ Main Features:
 * A hidden genre disappears from the map and no gesture can pick its songs.
 * The selection only grows, stops at 1000 songs, and list, map marks and the
   Song Path button always agree after REMOVE, Clear all and a created playlist.
-* Song Path keeps the walked order, is drawn, and its switches hide it.
+* Song Path keeps the walked order and its switches hide it. Its numbers are the
+  places in the song list, also when some songs are not on the map; every path is
+  its own line, and a part that failed stays open.
 * Phones: one finger moves, two fingers zoom, a tap adds, Select area lassos.
 * Search marks a song without moving the map, and Refresh starts over.
 * Opened while the server still prepares the map after a restart, the page says so
   on the map, asks again and draws it alone; an empty library is not asked again.
 * A song clicked while another map size loads keeps its mark if it is still there.
 * A browser without WebGL gets a plain message and no script error, a lost
-  graphics context comes back with Refresh, and the Back button redraws the map.
+  graphics context comes back with Refresh, and the Back button redraws the map,
+  also when either happens in the middle of a drawing.
+* On an iPhone held sideways, which reports its upright width, the songs still
+  fill the whole map.
 """
 
 import json
@@ -50,6 +55,31 @@ ENDPOINTS = {
     'ivf_bp.create_media_server_playlist': '/api/create_playlist',
 }
 SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+NUMBERS_ON_THE_MAP = """
+    window.numbers = [];
+    const { clearRect, fillText } = CanvasRenderingContext2D.prototype;
+    CanvasRenderingContext2D.prototype.clearRect = function (...box) {
+        if (this.canvas.matches('.map-front')) window.numbers = [];
+        return clearRect.apply(this, box);
+    };
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...place) {
+        if (/^\\d+$/.test(text)) window.numbers.push(Number(text));
+        return fillText.call(this, text, ...place);
+    };
+"""
+WEBGL_CONTEXTS = """
+    window.contexts = [];
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+        const context = original.call(this, kind, ...rest);
+        if (kind.includes('webgl') && !window.contexts.includes(context)) window.contexts.push(context);
+        return context;
+    };
+"""
+FRAMES_ON_HOLD = """
+    const nextFrame = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = callback => nextFrame(time => (window.onHold ? window.requestAnimationFrame(callback) : callback(time)));
+"""
 pytestmark = pytest.mark.browser
 
 
@@ -116,7 +146,8 @@ class MapPage:
             route.fulfill(json={'message': 'Playlist ready'})
         else:
             answer = self.answers.get(url.path, {})
-            route.fulfill(json=answer(query) if callable(answer) else answer)
+            answer = answer(query) if callable(answer) else answer
+            route.fulfill(json=answer or {'error': 'Nothing found'}, status=404 if answer is None else 200)
 
     def open(self):
         self.page.goto(ORIGIN + '/')
@@ -240,6 +271,14 @@ def phone(open_map):
     return view, fingers
 
 
+def _walked(item_id, genre='rock'):
+    return {'item_id': item_id, 'title': f'Title {item_id}', 'author': f'Artist {item_id}', 'mood_vector': f'{genre}:0.7,sad:0.2'}
+
+
+def _numbers(view):
+    return sorted(view.page.evaluate('window.numbers'))
+
+
 def _ids(prefix):
     return {f'{prefix}{i}' for i in range(9)}
 
@@ -359,7 +398,7 @@ def test_the_drawing_follows_a_change_of_screen_scaling(open_map):
 
 def test_colors_follow_the_theme_of_the_app_and_stay_with_their_genre(open_map):
     view = open_map(color_scheme='dark')
-    view.answers['/api/find_path'] = {'path': [SONGS[0], SONGS[-1]]}
+    view.answers['/api/find_path'] = {'path': [_walked('r0'), _walked('j8')]}
     view.open()
     paint = "node => [getComputedStyle(document.querySelector('#plot')).backgroundColor, ...Array.from(document.querySelectorAll('.genre-item span'), swatch => swatch.style.background)]"
     spots = {'rock': (-1.0, 0.7), 'folk': (-0.9, 0.6), 'jazz': (0.6, -0.3)}
@@ -459,31 +498,26 @@ def test_remove_clear_all_and_a_created_playlist_keep_everything_in_step(open_ma
 
 
 def test_song_path_keeps_the_walked_order_and_its_switches_hide_it(open_map):
-    view = open_map()
-    middle = {'item_id': 'outside', 'title': 'Outside', 'author': 'Someone', 'embedding_2d': [0.1, 0.1], 'mood_vector': 'jazz:0.7,rock:0.2'}
-
-    def walk(query):
-        ends = [next(song for song in SONGS if song['item_id'] == query[key]) for key in ('start_song_id', 'end_song_id')]
-        return {'path': [ends[0], middle, ends[1]]}
-
-    view.answers['/api/find_path'] = walk
+    view = open_map(script=NUMBERS_ON_THE_MAP)
+    walk = ['r0', 'outside1', 'outside2', 'f8', 'outside3', 'j8']
+    view.answers['/api/find_path'] = {'path': [_walked(item_id, 'jazz') for item_id in walk]}
     view.open()
     view.page.mouse.click(*view.at('r0'))
     view.settle()
     view.page.mouse.click(*view.at('j8'))
     view.settle()
     view.page.click('#song-path-btn')
-    assert view.wait_status('Built') == 'Built path with 3 songs from 1 segments'
-    assert view.selected == ['r0', 'outside', 'j8']
-    assert '[jazz] Outside - Someone' in view.page.text_content('#selection-list')
-    line, step = (-0.45, 0.4), (0.1, 0.1)
+    assert view.wait_status('Built') == 'Built path with 6 songs from 1 segments'
+    assert view.selected == walk
+    assert '[jazz] Title outside2 - Artist outside2' in view.page.text_content('#selection-list')
+    line = (0.25, -0.25)
     assert view.ink('map-front', *line, reach=5)[3] > 200
-    assert view.ink('map-front', *step)[3] > 200
+    assert _numbers(view) == [1, 4, 6]
     view.page.click('#overlay-toggle-path')
     assert view.ink('map-front', *line, reach=5)[3] == 0
-    assert view.ink('map-front', *step)[3] > 200
+    assert _numbers(view) == [1, 4, 6]
     view.page.click('#overlay-toggle-points')
-    assert view.ink('map-front', *step)[3] == 0
+    assert _numbers(view) == []
     view.page.click('#overlay-toggle-path')
     assert view.ink('map-front', *line, reach=5)[3] > 200
     view.page.click('#refresh-map')
@@ -491,6 +525,39 @@ def test_song_path_keeps_the_walked_order_and_its_switches_hide_it(open_map):
     assert view.selected == []
     assert view.ink('map-front', *line, reach=5)[3] == 0
     assert view.problems == []
+
+
+def test_every_song_path_is_its_own_line_and_a_failed_part_stays_open(open_map):
+    view = open_map(script=NUMBERS_ON_THE_MAP)
+
+    def walk(query):
+        ends = [query['start_song_id'], query['end_song_id']]
+        return None if ends == ['f8', 'j8'] else {'path': [_walked(item_id) for item_id in ends]}
+
+    def build(*ids):
+        view.page.click('#selection-clear')
+        view.page.evaluate('ids => addToSelection(ids)', list(ids))
+        view.page.click('#song-path-btn')
+        return view.wait_status('Built')
+
+    def line(x, y):
+        return view.ink('map-front', x, y, reach=5)[3]
+
+    view.answers['/api/find_path'] = walk
+    view.open()
+    build('r0', 'r2')
+    assert _numbers(view) == [1, 2]
+    build('j6', 'j8')
+    assert _numbers(view) == [1, 1, 2, 2]
+    assert line(-0.7, 0.7) > 200 and line(0.7, -0.7) > 200
+    assert line(0, 0) == 0
+    view.page.click('#refresh-map')
+    view.wait_status('Showing')
+    assert '(1 failed: ' in build('r0', 'f8', 'j8', 'j2')
+    assert view.selected == ['r0', 'f8', 'j8', 'j2']
+    assert _numbers(view) == [1, 2, 3, 4]
+    assert line(-0.75, 0.45) > 200 and line(1.0, -0.6) > 200
+    assert line(0.25, -0.25) == 0
 
 
 def test_search_marks_the_song_without_moving_the_map(open_map):
@@ -544,6 +611,21 @@ def test_a_window_shorter_than_the_map_still_shows_all_of_it(open_map):
     assert view.page.locator('#plot').bounding_box()['height'] <= 480
     assert view.ink('map-songs', -1.0, 0.7)[3] > 200
     assert view.ink('map-songs', 1.0, -0.7)[3] > 200
+
+
+def test_an_iphone_held_sideways_shows_songs_on_the_whole_map(open_map):
+    songs = [_song(f's{i}', -1 + i / 10, 0.1 * (i % 2), 'rock') for i in range(21)]
+    upright = "Object.defineProperties(Screen.prototype, { availWidth: { get: () => 393 }, availHeight: { get: () => 852 } });"
+    view = open_map(songs, script=upright, viewport={'width': 852, 'height': 393}, has_touch=True, is_mobile=True, device_scale_factor=3).open()
+    for size in (None, {'width': 393, 'height': 852}, {'width': 852, 'height': 393}, {'width': 852, 'height': 360}):
+        if size:
+            view.page.set_viewport_size(size)
+            view.page.wait_for_timeout(400)
+            view.page.evaluate("AudioMuseMap.fit()")
+            view.settle()
+        assert view.sharp()
+        assert [i for i, song in enumerate(songs) if view.ink('map-songs', *song['embedding_2d'])[3] != 255] == [], size
+    assert view.problems == []
 
 
 def test_phone_tap_adds_one_finger_moves_and_two_fingers_zoom(phone):
@@ -650,15 +732,7 @@ def test_songs_clicked_during_a_reload_keep_their_mark_only_if_still_on_the_map(
 
 
 def test_a_lost_graphics_context_and_the_back_button_bring_the_map_back(open_map):
-    view = open_map(script="""
-        window.contexts = [];
-        const original = HTMLCanvasElement.prototype.getContext;
-        HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
-            const context = original.call(this, kind, ...rest);
-            if (kind.includes('webgl') && !window.contexts.includes(context)) window.contexts.push(context);
-            return context;
-        };
-    """).open()
+    view = open_map(script=WEBGL_CONTEXTS).open()
     view.page.evaluate("contexts[contexts.length - 1].getExtension('WEBGL_lose_context').loseContext()")
     assert 'Refresh' in view.wait_status('The browser stopped drawing the map')
     view.page.click('#refresh-map')
@@ -674,6 +748,32 @@ def test_a_lost_graphics_context_and_the_back_button_bring_the_map_back(open_map
     view.page.mouse.click(*view.at('j0'))
     view.settle()
     assert view.selected == ['j0']
+    assert view.problems == []
+
+
+@pytest.mark.parametrize('stage', ['draw', 'hide'])
+@pytest.mark.parametrize('how', ['context lost', 'page left'])
+def test_an_interrupted_drawing_does_not_block_the_next_one(open_map, stage, how):
+    view = open_map(script=WEBGL_CONTEXTS + FRAMES_ON_HOLD).open()
+    view.page.evaluate('window.onHold = true')
+    view.page.click('#btn-pct-50' if stage == 'draw' else '.genre-item[data-genre="folk"]')
+    view.page.wait_for_timeout(500)
+    if how == 'context lost':
+        view.page.evaluate("contexts[contexts.length - 1].getExtension('WEBGL_lose_context').loseContext()")
+        view.wait_status('The browser stopped drawing the map')
+        view.page.evaluate('window.onHold = false')
+        view.settle()
+        assert 'Refresh' in view.page.text_content('#map-status')
+        view.page.click('#refresh-map')
+    else:
+        view.page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))")
+        view.page.evaluate("window.onHold = false; window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))")
+    assert view.wait_status('Showing') == ('Showing 18 songs (filtered)' if (stage, how) == ('hide', 'context lost') else 'Showing 27 songs')
+    view.settle()
+    assert view.ink('map-songs', 0.6, -0.3)[3] > 200
+    view.page.click('#btn-pct-75')
+    view.page.wait_for_function("document.getElementById('map-status').textContent === 'Loading...'")
+    view.wait_status('Showing')
     assert view.problems == []
 
 

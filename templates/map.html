@@ -521,13 +521,14 @@ function registerSongMetadata(songs) {
     }
 }
 
-// Draw a Song Path segment on the map, in the order the server returned it.
-function drawPathOnMap(pathItems) {
+// Draw a Song Path segment on the map, in the order the server returned it. `walk` is
+// the song list of this path: it keeps its segments together and gives the step numbers.
+function drawPathOnMap(pathItems, walk) {
     AudioMuseMap.addPath((pathItems || []).map(it => {
         const known = findPointById(it.item_id) || {};
         const [x, y] = it.embedding_2d || [known.x, known.y];
-        return { x, y, genre: it.mood_vector ? topGenre(it.mood_vector) : known.genre };
-    }));
+        return { x, y, step: walk.indexOf(String(it.item_id)) + 1, genre: it.mood_vector ? topGenre(it.mood_vector) : known.genre };
+    }), walk);
 }
 </script>
 
@@ -656,13 +657,13 @@ function drawPathOnMap(pathItems) {
                         if (run !== mapRun) return;
                         if (segment) {
                             registerSongMetadata(segment);
-                            drawPathOnMap(segment);
                             // The server omits endpoints that do not match the mode.
                             for (const song of segment) {
                                 if (!song || !song.item_id) continue;
                                 const sid = String(song.item_id);
                                 if (!seenIds.has(sid)) { orderedIds.push(sid); seenIds.add(sid); }
                             }
+                            drawPathOnMap(segment, orderedIds);
                         } else if (playable.has(String(b))) {
                             // Keep a playable waypoint even when this segment failed.
                             const sid = String(b);
