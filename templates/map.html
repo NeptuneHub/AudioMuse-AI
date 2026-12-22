@@ -278,17 +278,25 @@ function topGenre(mood_vector) {
 
 const MAP_RETRY_MS = 2000;
 let mapRun = 0;
+
+async function fetchReadyMap(param, run) {
+    let data = await fetchMapParam(param);
+    while (data.building) {
+        if (run !== mapRun) return data;
+        setMapStatus('The server has just started and is still preparing the map. It will appear here by itself.');
+        await new Promise(resolve => setTimeout(resolve, MAP_RETRY_MS));
+        if (run !== mapRun) return data;
+        data = await fetchMapParam(param);
+    }
+    return data;
+}
+
 async function loadAndPlot(n_or_pct) {
     const run = ++mapRun;
     setSelection([]);
     setMapStatus('Loading...');
     try {
-        let data = await fetchMapParam(String(n_or_pct || '25'));
-        while (data.building && run === mapRun) {
-            setMapStatus('The server has just started and is still preparing the map. It will appear here by itself.');
-            await new Promise(resolve => setTimeout(resolve, MAP_RETRY_MS));
-            if (run === mapRun) data = await fetchMapParam(String(n_or_pct || '25'));
-        }
+        const data = await fetchReadyMap(String(n_or_pct || '25'), run);
         if (run !== mapRun) return;
         const genres = data.genres || [];
         const songs = (data.items || []).map(it => ({
