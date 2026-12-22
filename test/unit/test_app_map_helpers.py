@@ -8,8 +8,8 @@
 
 """Coordinate and mood helpers for the song map in app_map.
 
-Covers _pick_top_mood, _round_coord, _sample_items, and _translated_bucket used
-to build and per-server-scope the 2D projection payload sent to the map view.
+Covers _pick_top_mood, _round_coord, _sample_items, _genre_places, and
+_translated_bucket used to build and per-server-scope the 2D projection payload sent to the map view.
 
 Main Features:
 * _pick_top_mood returns the highest-scoring label or "unknown" on bad input
@@ -17,6 +17,8 @@ Main Features:
 * _sample_items samples a deterministic fraction, returning a fresh list
 * _translated_bucket rewrites canonical ids to a server's provider ids, drops
   fp_/unmapped rows, and fails closed on a registry error (never leaks fp_)
+* _genre_places puts each genre on its densest spot, biggest genre first, and
+  every cached or per-server payload counts only the songs it really carries
 * build_map_cache reads the catalogue through a plain client-side cursor with
   no embedding column, fetches embeddings in chunks only for rows the stored
   projection does not cover, and drops a row whose embedding is unreadable
@@ -31,9 +33,11 @@ import numpy as np
 
 import app_map
 from app_map import (
+    _genre_places,
     _pick_top_mood,
     _round_coord,
     _sample_items,
+    _serialize_buckets,
     _translated_bucket,
 )
 
@@ -133,6 +137,64 @@ class TestTranslatedBucket:
 
     def test_empty_entry_returns_none(self):
         assert _translated_bucket({}, None) is None
+
+    def test_genres_describe_only_the_songs_of_that_server(self, monkeypatch):
+        import tasks.mediaserver.registry as reg
+        items = [
+            _placed('fp_a', 'rock', 0.0, 0.0),
+            _placed('fp_b', 'rock', 9.0, 9.0),
+            _placed('fp_c', 'rock', 9.0, 9.0),
+            _placed('fp_d', 'jazz', 5.0, 5.0),
+            _placed('fp_e', 'folk', 7.0, 7.0),
+            _placed('fp_f', 'folk', 7.0, 7.0),
+        ]
+        known = {'fp_a': 'p1', 'fp_e': 'p2', 'fp_f': 'p3'}
+        monkeypatch.setattr(reg, 'translate_ids', lambda ids, server_id=None, conn=None: known)
+        payload = _items_from_bucket(_translated_bucket(_entry_from_items(items), 'one'))
+        assert payload['genres'] == [
+            {'name': 'folk', 'count': 2, 'x': 7.0, 'y': 7.0},
+            {'name': 'rock', 'count': 1, 'x': 0.0, 'y': 0.0},
+        ]
+
+
+def _placed(item_id, genre, x, y):
+    return {'item_id': item_id, 'mood_vector': genre, 'embedding_2d': [x, y]}
+
+
+class TestGenrePlaces:
+    def test_name_sits_on_the_densest_spot_and_not_on_the_average(self):
+        crowd = [_placed(f'c{i}', 'rock', 1.0 + i * 0.001, 2.0) for i in range(11)]
+        far = [_placed(f'f{i}', 'rock', 40.0 + 5 * i, 60.0) for i in range(8)]
+        assert _genre_places(far + crowd) == [{'name': 'rock', 'count': 19, 'x': 1.005, 'y': 2.0}]
+
+    def test_biggest_first_then_by_name(self):
+        items = [_placed(str(i), genre, i, i) for i, genre in enumerate(['soul', 'jazz', 'rock', 'jazz', 'folk'])]
+        assert [(g['name'], g['count']) for g in _genre_places(items)] == [
+            ('jazz', 2), ('folk', 1), ('rock', 1), ('soul', 1),
+        ]
+
+    def test_songs_without_coordinates_are_skipped_and_no_genre_is_unknown(self):
+        items = [{'item_id': 'a', 'mood_vector': 'rock'}, _placed('b', None, 3.0, 4.0), _placed('c', 'rock', 1.0, 1.0)]
+        assert _genre_places(items) == [
+            {'name': 'rock', 'count': 1, 'x': 1.0, 'y': 1.0},
+            {'name': 'unknown', 'count': 1, 'x': 3.0, 'y': 4.0},
+        ]
+
+    def test_nothing_to_place_and_all_songs_on_one_point(self):
+        assert _genre_places([]) == []
+        assert _genre_places([{'item_id': 'a', 'mood_vector': 'rock'}]) == []
+        same = [_placed(str(i), 'rock', 2.5, -1.5) for i in range(3)]
+        assert _genre_places(same) == [{'name': 'rock', 'count': 3, 'x': 2.5, 'y': -1.5}]
+
+    def test_every_cached_size_counts_the_songs_it_carries(self):
+        items = [_placed(str(i), 'rock' if i % 4 else 'jazz', i % 10, i // 10) for i in range(100)]
+        buckets = _serialize_buckets(items, 'precomputed')
+        assert set(buckets) == {'100', '75', '50', '25'}
+        for bucket in buckets.values():
+            payload = _items_from_bucket(bucket)
+            carried = [item['mood_vector'] for item in payload['items']]
+            assert {g['name']: g['count'] for g in payload['genres']} == {g: carried.count(g) for g in set(carried)}
+            assert payload['count'] == len(carried)
 
 
 class TestBuildMapCacheStreaming:

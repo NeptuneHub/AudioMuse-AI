@@ -39,7 +39,6 @@ CODE_EXTENSIONS = (
 )
 
 EXACT_EXCLUDES = {
-    'static/plotly-2.29.1.min.js',
     'lyrics/lyrics_transcriber.py',
 }
 

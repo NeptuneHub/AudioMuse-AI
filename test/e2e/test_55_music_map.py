@@ -1,0 +1,593 @@
+# AudioMuse-AI - https://github.com/NeptuneHub/AudioMuse-AI
+# Copyright (C) 2025 NeptuneHub
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License v3.0. See the LICENSE file
+# in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
+
+"""Browser checks for the Music Map page, drawn for real with a mocked API.
+
+The page is rendered from its own template, layout, styles and scripts, with
+invented songs at known coordinates, so every gesture lands on a known song and
+every drawing check reads real pixels. Chromium runs with software WebGL, so no
+graphics card and no running stack are needed.
+
+Main Features:
+* A click adds one song; Shift + drag and the Lasso button add an area; a plain
+  drag moves the map and adds nothing; the wheel zooms at the mouse position.
+* The glow behind the songs fades out when zooming in, so the view stays sharp.
+* A hidden genre disappears from the map and no gesture can pick its songs.
+* The selection only grows, stops at 1000 songs, and list, map marks and the
+  Song Path button always agree after REMOVE, Clear all and a created playlist.
+* Song Path keeps the walked order, is drawn, and its switches hide it.
+* Phones: one finger moves, two fingers zoom, a tap adds, Select area lassos.
+* Search marks a song without moving the map, and Refresh starts over.
+* A song clicked while another map size loads keeps its mark if it is still there.
+* A browser without WebGL gets a plain message and no script error, a lost
+  graphics context comes back with Refresh, and the Back button redraws the map.
+"""
+
+import json
+import mimetypes
+import urllib.parse
+from pathlib import Path
+
+import pytest
+from jinja2 import Environment, FileSystemLoader
+
+ROOT = Path(__file__).resolve().parents[2]
+ORIGIN = 'http://audiomuse.test'
+ENDPOINTS = {
+    'map_bp.map_api': '/api/map',
+    'ivf_bp.search_tracks_endpoint': '/api/search_tracks',
+    'path_bp.find_path_endpoint': '/api/find_path',
+    'ivf_bp.create_media_server_playlist': '/api/create_playlist',
+}
+SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+pytestmark = pytest.mark.browser
+
+
+def _song(item_id, x, y, genre):
+    return {'item_id': item_id, 'title': f'Title {item_id}', 'artist': f'Artist {item_id}',
+            'embedding_2d': [x, y], 'mood_vector': genre}
+
+
+def _block(prefix, genre, left, top, step=0.2):
+    return [_song(f'{prefix}{i}', round(left + step * (i % 3), 3), round(top - step * (i // 3), 3), genre) for i in range(9)]
+
+
+SONGS = _block('r', 'rock', -1.0, 0.7) + _block('f', 'folk', -0.9, 0.6) + _block('j', 'jazz', 0.6, -0.3)
+
+
+def _genres(songs):
+    grouped = {}
+    for song in songs:
+        grouped.setdefault(song['mood_vector'], []).append(song['embedding_2d'])
+    return [{'name': name, 'count': len(spots), 'x': spots[0][0], 'y': spots[0][1]} for name, spots in grouped.items()]
+
+
+def _html():
+    env = Environment(loader=FileSystemLoader(str(ROOT / 'templates')), autoescape=True)
+    env.globals.update(
+        url_for=lambda name, **kw: f"/static/{kw['filename']}" if name == 'static' else ENDPOINTS.get(name, f'/{name}'),
+        g={}, request={'script_root': ''},
+    )
+    return env.get_template('map.html').render(
+        title='Music Map', active='map', app_version='test', setup_saved=True, vocal_filter_enabled=True,
+        search_page_size=20, search_min_chars=1,
+    )
+
+
+class MapPage:
+    def __init__(self, page, songs):
+        self.page, self.songs, self.asked, self.playlists, self.problems = page, songs, [], [], []
+        self.html = _html()
+        self.answers = {'/api/search_tracks': [], '/api/find_path': {'path': []}}
+        self.held = None
+        page.on('pageerror', lambda error: self.problems.append(str(error)))
+        page.on('console', lambda message: self.problems.append(message.text) if message.type == 'error' else None)
+        page.route(ORIGIN + '/**', self._serve)
+
+    def _serve(self, route):
+        url = urllib.parse.urlsplit(route.request.url)
+        query = dict(urllib.parse.parse_qsl(url.query))
+        if url.path == '/':
+            route.fulfill(content_type='text/html', body=self.html)
+        elif url.path.startswith('/static/'):
+            asset = ROOT / url.path.lstrip('/')
+            route.fulfill(content_type=mimetypes.guess_type(asset.name)[0] or 'text/plain', body=asset.read_bytes())
+        elif url.path == '/api/map':
+            self.asked.append(query['percent'])
+            body = {'items': self.songs, 'projection': 'precomputed', 'count': len(self.songs), 'genres': _genres(self.songs)}
+            if self.held is None:
+                route.fulfill(json=body)
+            else:
+                self.held.append(lambda: route.fulfill(json=body))
+        elif url.path == '/api/create_playlist':
+            self.playlists.append(json.loads(route.request.post_data))
+            route.fulfill(json={'message': 'Playlist ready'})
+        else:
+            answer = self.answers.get(url.path, {})
+            route.fulfill(json=answer(query) if callable(answer) else answer)
+
+    def open(self):
+        self.page.goto(ORIGIN + '/')
+        self.wait_status('Showing')
+        self.page.evaluate("document.getElementById('plot').scrollIntoView({block: 'center'})")
+        return self
+
+    def wait_status(self, start):
+        self.page.wait_for_function("start => document.getElementById('map-status').textContent.startsWith(start)", arg=start)
+        return self.page.text_content('#map-status')
+
+    def settle(self):
+        self.page.wait_for_timeout(250)
+
+    @property
+    def selected(self):
+        return self.page.evaluate('window._plotSelection')
+
+    def inside(self, x, y):
+        box = self.page.locator('#plot').bounding_box()
+        xs, ys = zip(*(song['embedding_2d'] for song in self.songs))
+        half = max(max(xs) - min(xs), max(ys) - min(ys)) / 2
+        across, up = (max(xs) - min(xs)) / 2 / half, (max(ys) - min(ys)) / 2 / half
+        zoom = 0.9 * min(box['width'] / box['height'] / across, 1 / up) * box['height'] / 2
+        return (box['width'] / 2 + (x - (max(xs) + min(xs)) / 2) / half * zoom,
+                box['height'] / 2 - (y - (max(ys) + min(ys)) / 2) / half * zoom)
+
+    def at(self, item_id):
+        song = next(song for song in self.songs if song['item_id'] == item_id)
+        return self.on_screen(*song['embedding_2d'])
+
+    def on_screen(self, x, y):
+        box = self.page.locator('#plot').bounding_box()
+        left, top = self.inside(x, y)
+        return box['x'] + left, box['y'] + top
+
+    def outline(self, left, top, right, bottom):
+        corners = [(left, top), (right, top), (right, bottom), (left, bottom), (left, top + 0.02)]
+        return [self.on_screen(x, y) for x, y in corners]
+
+    def drag(self, points, shift=False):
+        mouse = self.page.mouse
+        if shift:
+            self.page.keyboard.down('Shift')
+        mouse.move(*points[0])
+        mouse.down()
+        for point in points[1:]:
+            mouse.move(*point, steps=8)
+            self.page.wait_for_timeout(20)
+        mouse.up()
+        if shift:
+            self.page.keyboard.up('Shift')
+        self.settle()
+
+    def ink(self, layer, x, y, reach=3):
+        left, top = self.inside(x, y)
+        return self.page.evaluate(
+            """([layer, x, y, reach]) => {
+                const canvas = document.querySelector('.' + layer);
+                const ratio = canvas.width / canvas.getBoundingClientRect().width;
+                const side = Math.ceil(2 * reach * ratio);
+                const data = canvas.getContext('2d').getImageData((x - reach) * ratio, (y - reach) * ratio, side, side).data;
+                let best = [0, 0, 0, 0];
+                for (let i = 0; i < data.length; i += 4) if (data[i + 3] > best[3]) best = Array.from(data.slice(i, i + 4));
+                return best;
+            }""", [layer, left, top, reach])
+
+    def search_mark(self, x, y):
+        left, top = self.inside(x, y)
+        return self.page.evaluate(
+            """([x, y]) => {
+                const canvas = document.querySelector('.map-front');
+                const ratio = canvas.width / canvas.getBoundingClientRect().width;
+                const data = canvas.getContext('2d').getImageData((x - 14) * ratio, (y - 14) * ratio, 28 * ratio, 28 * ratio).data;
+                for (let i = 0; i < data.length; i += 4)
+                    if (data[i] > 230 && data[i + 1] > 210 && data[i + 2] < 100 && data[i + 3] > 230) return true;
+                return false;
+            }""", [left, top])
+
+
+@pytest.fixture(scope='module')
+def map_browser(playwright):
+    browser = playwright.chromium.launch(args=SOFTWARE_WEBGL)
+    yield browser
+    browser.close()
+
+
+@pytest.fixture
+def open_map(map_browser):
+    contexts = []
+
+    def _open(songs=None, script=None, **options):
+        context = map_browser.new_context(**{'viewport': {'width': 1280, 'height': 900}, **options})
+        contexts.append(context)
+        context.set_default_timeout(15000)
+        if script:
+            context.add_init_script(script)
+        return MapPage(context.new_page(), SONGS if songs is None else songs)
+
+    yield _open
+    for context in contexts:
+        context.close()
+
+
+@pytest.fixture
+def phone(open_map):
+    view = open_map(viewport={'width': 393, 'height': 852}, has_touch=True, is_mobile=True, device_scale_factor=2).open()
+    touch = view.page.context.new_cdp_session(view.page)
+
+    def fingers(kind, *points):
+        touch.send('Input.dispatchTouchEvent', {'type': kind, 'touchPoints': [{'x': x, 'y': y, 'id': i} for i, (x, y) in enumerate(points)]})
+        view.page.wait_for_timeout(20)
+
+    return view, fingers
+
+
+def _ids(prefix):
+    return {f'{prefix}{i}' for i in range(9)}
+
+
+def test_songs_are_drawn_in_their_genre_color_and_a_click_adds_one(open_map):
+    view = open_map().open()
+    assert view.page.text_content('#map-status') == 'Showing 27 songs'
+    red, green, blue, alpha = view.ink('map-songs', 0.6, -0.3)
+    assert alpha > 200
+    assert blue > red > green
+    view.page.mouse.click(*view.at('j0'))
+    view.settle()
+    view.page.mouse.click(*view.at('r4'))
+    view.settle()
+    view.page.mouse.click(*view.at('r4'))
+    view.settle()
+    assert view.selected == ['j0', 'r4']
+    assert view.page.locator('.selection-list-item').count() == 2
+    assert view.page.is_enabled('#song-path-btn')
+    assert view.problems == []
+
+
+def test_hover_names_the_song_as_plain_text(open_map):
+    songs = [dict(song) for song in SONGS]
+    songs[0]['title'] = '<img src=x onerror="window.injected=1">'
+    view = open_map(songs).open()
+    view.page.mouse.move(*view.at('r0'), steps=3)
+    view.page.wait_for_selector('.map-tip:not([hidden])')
+    assert view.page.text_content('.map-tip-title') == songs[0]['title']
+    assert view.page.text_content('.map-tip-genre') == 'rock'
+    assert view.page.evaluate('window.injected') is None
+
+
+def test_shift_drag_and_the_lasso_button_add_an_area_and_a_plain_drag_moves(open_map):
+    view = open_map().open()
+    jazz = view.outline(0.5, -0.2, 1.1, -0.8)
+    view.drag(jazz, shift=True)
+    assert set(view.selected) == _ids('j')
+    view.page.click('#map-lasso')
+    assert view.page.get_attribute('#map-lasso', 'aria-pressed') == 'true'
+    view.drag(view.outline(-1.05, 0.75, -0.55, 0.65))
+    assert set(view.selected) == _ids('j') | {'r0', 'r1', 'r2'}
+    view.page.click('#map-lasso')
+    x, y = view.at('r8')
+    view.drag([(x + 40, y + 60), (x + 160, y + 60)])
+    assert set(view.selected) == _ids('j') | {'r0', 'r1', 'r2'}
+    view.page.mouse.click(x + 120, y)
+    view.settle()
+    assert view.selected[-1] == 'r8'
+    view.page.click('#map-fit')
+    view.settle()
+    view.page.mouse.click(*view.at('f8'))
+    view.settle()
+    assert view.selected[-1] == 'f8'
+    assert view.problems == []
+
+
+def test_the_wheel_zooms_around_the_mouse_and_the_page_stays(open_map):
+    view = open_map().open()
+    scroll = view.page.evaluate('window.scrollY')
+    x, y = view.at('r4')
+    view.page.mouse.move(x, y)
+    for _ in range(4):
+        view.page.mouse.wheel(0, -120)
+        view.page.wait_for_timeout(60)
+    view.page.wait_for_timeout(600)
+    assert view.page.evaluate('window.scrollY') == scroll
+    neighbour = view.at('r5')
+    view.page.mouse.click(*neighbour)
+    view.settle()
+    assert view.selected == []
+    view.page.mouse.click(x, y)
+    view.settle()
+    assert view.selected == ['r4']
+
+
+def test_the_glow_is_gone_when_zoomed_in_and_back_in_the_whole_view(open_map):
+    view = open_map().open()
+    glow = "document.querySelector('.map-back').getContext('2d').getImageData(0, 0, 900, 600).data.some(value => value)"
+    assert view.page.evaluate(glow)
+    for _ in range(3):
+        view.page.click('#map-zoom-in')
+        view.page.wait_for_timeout(500)
+    assert not view.page.evaluate(glow)
+    view.page.click('#map-fit')
+    view.settle()
+    assert view.page.evaluate(glow)
+
+
+def test_a_hidden_genre_disappears_and_cannot_be_picked(open_map):
+    view = open_map().open()
+    area = view.outline(-1.1, 0.8, -0.4, 0.1)
+    assert view.ink('map-songs', -0.9, 0.6)[3] > 200
+    view.page.click('.genre-item[data-genre="folk"]')
+    view.settle()
+    assert view.page.text_content('#map-status') == 'Showing 18 songs (filtered)'
+    assert view.ink('map-songs', -0.9, 0.6)[3] == 0
+    assert view.ink('map-songs', -1.0, 0.7)[3] > 200
+    view.page.mouse.click(*view.at('f0'))
+    view.settle()
+    assert view.selected == []
+    view.drag(area, shift=True)
+    assert set(view.selected) == _ids('r')
+    view.page.click('text=Hide all')
+    view.settle()
+    assert view.page.text_content('#map-status') == 'Showing 0 songs (filtered)'
+    assert view.ink('map-songs', 0.6, -0.3)[3] == 0
+    view.page.click('text=Show all')
+    view.settle()
+    assert view.page.text_content('#map-status') == 'Showing 27 songs'
+    assert view.ink('map-songs', -0.9, 0.6)[3] > 200
+    view.drag(area, shift=True)
+    assert set(view.selected) == _ids('r') | _ids('f')
+    assert view.problems == []
+
+
+def test_the_selection_stops_at_a_thousand_songs(open_map):
+    songs = [_song(f's{i}', round(-1 + 2 * (i % 40) / 39, 3), round(-1 + 2 * (i // 40) / 29, 3), 'rock') for i in range(1200)]
+    view = open_map(songs).open()
+    view.drag(view.outline(-1.05, 1.05, 1.05, -1.05), shift=True)
+    assert len(set(view.selected)) == 1000
+    assert 'capped at 1000' in view.page.text_content('#map-status')
+    assert view.page.is_disabled('#song-path-btn')
+    assert view.page.locator('.selection-list-item').count() == 1000
+
+
+def test_remove_clear_all_and_a_created_playlist_keep_everything_in_step(open_map):
+    view = open_map().open()
+    ring_j1, ring_j2 = (0.8, -0.3), (1.0, -0.3)
+    view.drag(view.outline(0.5, -0.2, 1.1, -0.4), shift=True)
+    assert set(view.selected) == {'j0', 'j1', 'j2'}
+    assert view.ink('map-front', *ring_j1, reach=8)[3] > 200
+    assert view.ink('map-front', *ring_j2, reach=8)[3] > 200
+    view.page.locator('.selection-list-item', has_text='Title j2').locator('button').click()
+    assert set(view.selected) == {'j0', 'j1'}
+    assert view.ink('map-front', *ring_j1, reach=8)[3] > 200
+    assert view.ink('map-front', *ring_j2, reach=8)[3] == 0
+    view.page.click('#selection-clear')
+    assert view.selected == []
+    assert view.ink('map-front', *ring_j1, reach=8)[3] == 0
+    assert view.page.is_disabled('#song-path-btn')
+    view.page.click('#create-playlist')
+    assert view.wait_status('No songs selected')
+    view.drag(view.outline(0.5, -0.2, 1.1, -0.4), shift=True)
+    chosen = view.selected
+    view.page.click('#create-playlist')
+    assert view.wait_status('Playlist ready')
+    assert [playlist['track_ids'] for playlist in view.playlists] == [chosen]
+    assert view.selected == []
+    assert view.page.locator('.selection-list-item').count() == 0
+    assert view.page.is_disabled('#song-path-btn')
+    assert view.problems == []
+
+
+def test_song_path_keeps_the_walked_order_and_its_switches_hide_it(open_map):
+    view = open_map()
+    middle = {'item_id': 'outside', 'title': 'Outside', 'author': 'Someone', 'embedding_2d': [0.1, 0.1], 'mood_vector': 'jazz:0.7,rock:0.2'}
+
+    def walk(query):
+        ends = [next(song for song in SONGS if song['item_id'] == query[key]) for key in ('start_song_id', 'end_song_id')]
+        return {'path': [ends[0], middle, ends[1]]}
+
+    view.answers['/api/find_path'] = walk
+    view.open()
+    view.page.mouse.click(*view.at('r0'))
+    view.settle()
+    view.page.mouse.click(*view.at('j8'))
+    view.settle()
+    view.page.click('#song-path-btn')
+    assert view.wait_status('Built') == 'Built path with 3 songs from 1 segments'
+    assert view.selected == ['r0', 'outside', 'j8']
+    assert '[jazz] Outside - Someone' in view.page.text_content('#selection-list')
+    line, step = (-0.45, 0.4), (0.1, 0.1)
+    assert view.ink('map-front', *line, reach=5)[3] > 200
+    assert view.ink('map-front', *step)[3] > 200
+    view.page.click('#overlay-toggle-path')
+    assert view.ink('map-front', *line, reach=5)[3] == 0
+    assert view.ink('map-front', *step)[3] > 200
+    view.page.click('#overlay-toggle-points')
+    assert view.ink('map-front', *step)[3] == 0
+    view.page.click('#overlay-toggle-path')
+    assert view.ink('map-front', *line, reach=5)[3] > 200
+    view.page.click('#refresh-map')
+    view.wait_status('Showing')
+    assert view.selected == []
+    assert view.ink('map-front', *line, reach=5)[3] == 0
+    assert view.problems == []
+
+
+def test_search_marks_the_song_without_moving_the_map(open_map):
+    view = open_map()
+    view.answers['/api/search_tracks'] = [{'item_id': 'f4', 'title': 'Title f4', 'author': 'Artist f4'}]
+    view.open()
+    view.page.fill('#search_query_map', 'f4')
+    view.page.click('#map_search_btn')
+    assert view.wait_status('Highlighted') == 'Highlighted: Title f4 - Artist f4'
+    assert view.selected == ['f4']
+    assert view.search_mark(-0.7, 0.4)
+    view.page.click('#overlay-toggle-search')
+    assert not view.search_mark(-0.7, 0.4)
+    view.page.click('#overlay-toggle-search')
+    assert view.search_mark(-0.7, 0.4)
+    view.page.evaluate("document.getElementById('plot').scrollIntoView({block: 'center'})")
+    view.page.mouse.click(*view.at('j4'))
+    view.settle()
+    assert view.selected == ['f4', 'j4']
+
+
+def test_a_map_size_reloads_and_keeps_hidden_genres(open_map):
+    view = open_map().open()
+    view.page.click('.genre-item[data-genre="folk"]')
+    view.settle()
+    view.page.click('#btn-pct-100')
+    view.page.wait_for_function("document.getElementById('map-status').textContent === 'Showing 18 songs (filtered)'")
+    view.settle()
+    assert view.asked == ['25', '100']
+    assert view.ink('map-songs', -0.9, 0.6)[3] == 0
+    assert view.ink('map-songs', 0.6, -0.3)[3] > 200
+    view.songs = []
+    view.page.click('#btn-pct-50')
+    view.page.wait_for_function("document.getElementById('map-status').textContent === 'Showing 0 songs'")
+    view.settle()
+    drawn = "name => document.querySelector(name).getContext('2d').getImageData(0, 0, 900, 600).data.some(value => value)"
+    assert not any(view.page.evaluate(drawn, layer) for layer in ('.map-back', '.map-songs', '.map-front'))
+    view.songs = SONGS
+    view.page.click('#btn-pct-75')
+    view.page.wait_for_function("document.getElementById('map-status').textContent === 'Showing 18 songs (filtered)'")
+    view.settle()
+    assert view.ink('map-songs', 0.6, -0.3)[3] > 200
+    assert view.problems == []
+
+
+def test_a_window_shorter_than_the_map_still_shows_all_of_it(open_map):
+    view = open_map(viewport={'width': 1280, 'height': 900}).open()
+    view.page.set_viewport_size({'width': 900, 'height': 480})
+    view.settle()
+    view.settle()
+    assert view.page.locator('#plot').bounding_box()['height'] <= 480
+    assert view.ink('map-songs', -1.0, 0.7)[3] > 200
+    assert view.ink('map-songs', 1.0, -0.7)[3] > 200
+
+
+def test_phone_tap_adds_one_finger_moves_and_two_fingers_zoom(phone):
+    view, fingers = phone
+    x, y = view.at('j4')
+    fingers('touchStart', (x + 9, y + 6))
+    fingers('touchEnd')
+    view.settle()
+    assert view.selected == ['j4']
+    start = view.at('r8')
+    fingers('touchStart', (200, start[1]))
+    for step in range(1, 9):
+        fingers('touchMove', (200 + 10 * step, start[1]))
+    fingers('touchEnd')
+    view.settle()
+    assert view.selected == ['j4']
+    fingers('touchStart', (start[0] + 80, start[1]))
+    fingers('touchEnd')
+    view.settle()
+    assert view.selected == ['j4', 'r8']
+    view.page.tap('#map-fit')
+    view.settle()
+    x, y = view.at('r4')
+    fingers('touchStart', (x - 20, y), (x + 20, y))
+    for step in range(1, 9):
+        fingers('touchMove', (x - 20 - 5 * step, y), (x + 20 + 5 * step, y))
+    fingers('touchEnd')
+    view.settle()
+    assert view.selected == ['j4', 'r8']
+    fingers('touchStart', view.at('r5'))
+    fingers('touchEnd')
+    view.settle()
+    assert 'r5' not in view.selected
+    fingers('touchStart', (x, y))
+    fingers('touchEnd')
+    view.settle()
+    assert view.selected == ['j4', 'r8', 'r4']
+    assert view.problems == []
+
+
+def test_phone_select_area_draws_a_lasso(phone):
+    view, fingers = phone
+    assert view.page.is_hidden('#map-lasso')
+    view.page.tap('#map-select-toggle')
+    assert view.page.text_content('#map-select-toggle') == 'Done selecting'
+    view.page.evaluate("document.getElementById('plot').scrollIntoView({block: 'center'})")
+    outline = view.outline(0.5, -0.2, 1.1, -0.8)
+    fingers('touchStart', outline[0])
+    for here, there in zip(outline, outline[1:]):
+        for step in range(1, 7):
+            fingers('touchMove', tuple(a + (b - a) * step / 6 for a, b in zip(here, there)))
+    fingers('touchEnd')
+    view.settle()
+    assert set(view.selected) == _ids('j')
+    view.page.tap('#map-select-toggle')
+    assert view.page.text_content('#map-select-toggle') == 'Select area'
+    assert view.problems == []
+
+
+def test_songs_clicked_during_a_reload_keep_their_mark_only_if_still_on_the_map(open_map):
+    view = open_map().open()
+    view.held, view.songs = [], [song for song in SONGS if song['item_id'] != 'f8']
+    view.page.click('#btn-pct-50')
+    view.page.wait_for_function("document.getElementById('map-status').textContent === 'Loading...'")
+    for item_id in ('j5', 'r4'):
+        view.page.mouse.click(*view.at(item_id))
+        view.settle()
+    view.page.evaluate("addToSelection(['f8'])")
+    assert view.selected == ['j5', 'r4', 'f8']
+    for answer in view.held:
+        answer()
+    assert view.wait_status('Showing') == 'Showing 26 songs'
+    assert view.selected == ['j5', 'r4']
+    assert view.page.locator('.selection-list-item').count() == 2
+    assert view.page.is_enabled('#song-path-btn')
+    assert view.ink('map-front', 1.0, -0.5, reach=8)[3] > 200
+    assert view.problems == []
+
+
+def test_a_lost_graphics_context_and_the_back_button_bring_the_map_back(open_map):
+    view = open_map(script="""
+        window.contexts = [];
+        const original = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+            const context = original.call(this, kind, ...rest);
+            if (kind.includes('webgl') && !window.contexts.includes(context)) window.contexts.push(context);
+            return context;
+        };
+    """).open()
+    view.page.evaluate("contexts[contexts.length - 1].getExtension('WEBGL_lose_context').loseContext()")
+    assert 'Refresh' in view.wait_status('The browser stopped drawing the map')
+    view.page.click('#refresh-map')
+    view.wait_status('Showing 27')
+    view.settle()
+    assert view.ink('map-songs', 0.6, -0.3)[3] > 200
+    view.page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))")
+    assert view.ink('map-songs', 0.6, -0.3)[3] == 0
+    view.page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))")
+    view.wait_status('Showing 27')
+    view.settle()
+    assert view.ink('map-songs', 0.6, -0.3)[3] > 200
+    view.page.mouse.click(*view.at('j0'))
+    view.settle()
+    assert view.selected == ['j0']
+    assert view.problems == []
+
+
+def test_without_webgl_the_page_says_so_and_does_not_break(open_map):
+    view = open_map(script="""
+        const original = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+            return kind.includes('webgl') ? null : original.call(this, kind, ...rest);
+        };
+    """)
+    view.answers['/api/search_tracks'] = [{'item_id': 'f4', 'title': 'Title f4', 'author': 'Artist f4'}]
+    view.page.goto(ORIGIN + '/')
+    assert 'WebGL' in view.wait_status('This browser cannot draw the map')
+    view.page.click('.genre-item[data-genre="folk"]')
+    view.page.click('#map-zoom-in')
+    view.page.click('#map-fit')
+    view.page.fill('#search_query_map', 'f4')
+    view.page.click('#map_search_btn')
+    view.wait_status('Highlighted')
+    assert view.selected == ['f4']
+    assert view.problems == []
