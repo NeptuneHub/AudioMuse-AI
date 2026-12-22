@@ -15,6 +15,8 @@ Renders the ``/map`` page and streams the projected library as JSON at
 Main Features:
 * Serves the map at four density levels (100/75/50/25 percent), each cached
   in memory as pre-serialized JSON plus a gzip-compressed copy for fast reads.
+* Every payload lists its genres, biggest first, with the spot where each one is
+  densest, so a frontend can write the names on the map without computing them.
 * Endpoints to report cache status and to rebuild the cache on demand; songs
   are labelled by their top mood parsed from the stored mood_vector string.
 * Multi-server: responses are filtered per request to the selected server's
@@ -68,6 +70,8 @@ map_bp = Blueprint('map_bp', __name__)
 # Keys: '100','75','50','25' each maps to dict with 'json_bytes' and 'json_gzip_bytes' and 'projection'
 MAP_JSON_CACHE = {}
 
+MAP_FIRST_BUILD_PENDING = True
+
 # Per-server precomputed map buckets, keyed by (server_key, percent). The union
 # MAP_JSON_CACHE above stays in canonical (fp_) ids; this holds each server's OWN
 # provider ids, already serialized and gzipped, so a canonicalized/multi-server
@@ -76,6 +80,7 @@ MAP_JSON_CACHE = {}
 MAP_SERVER_JSON_CACHE = {}
 
 _MISSING_EMBEDDING_CHUNK = 5000
+_GENRE_GRID_CELLS = 24
 
 def _pick_top_mood(mood_vector_str):
     """Return top mood label from 'label:score,label2:score' string.
@@ -126,6 +131,27 @@ def _sample_items(items, fraction):
         seen.add(int(i))
         out.append(items[int(i)])
     return out
+
+
+def _genre_places(items):
+    coords_by_genre = {}
+    for item in items:
+        coord = item.get('embedding_2d')
+        if coord:
+            coords_by_genre.setdefault(item.get('mood_vector') or 'unknown', []).append(coord)
+    if not coords_by_genre:
+        return []
+    placed = {name: np.asarray(coords, dtype=float) for name, coords in coords_by_genre.items()}
+    low = np.min([coords.min(axis=0) for coords in placed.values()], axis=0)
+    span = np.max([coords.max(axis=0) for coords in placed.values()], axis=0) - low
+    span[span == 0] = 1.0
+    genres = []
+    for name, coords in placed.items():
+        cells = ((coords - low) / span * _GENRE_GRID_CELLS).astype(int).clip(0, _GENRE_GRID_CELLS - 1)
+        flat = cells[:, 0] * _GENRE_GRID_CELLS + cells[:, 1]
+        x, y = _round_coord(coords[flat == np.bincount(flat).argmax()].mean(axis=0))
+        genres.append({'name': name, 'count': len(coords), 'x': x, 'y': y})
+    return sorted(genres, key=lambda genre: (-genre['count'], genre['name']))
 
 
 def _parse_embedding(emb_blob):
@@ -321,7 +347,12 @@ def _serialize_buckets(full_light, used_projection):
     new_cache = {}
     for k, frac in frac_map.items():
         sampled = _sample_items(full_light, frac)
-        payload = {'items': sampled, 'projection': used_projection, 'count': len(sampled)}
+        payload = {
+            'items': sampled,
+            'projection': used_projection,
+            'count': len(sampled),
+            'genres': _genre_places(sampled),
+        }
         js = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         try:
             gz = gzip.compress(js)
@@ -368,6 +399,7 @@ def _translated_bucket(entry, server_id, selection=None):
         kept.append(it)
     payload['items'] = kept
     payload['count'] = len(kept)
+    payload['genres'] = _genre_places(kept)
     js = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     try:
         gz = gzip.compress(js)
@@ -432,10 +464,13 @@ def _warm_server_buckets():
 
 def init_map_cache():
     """Public initializer that can be called from app startup to build the cache."""
+    global MAP_FIRST_BUILD_PENDING
     try:
         build_map_cache()
     except Exception:
         logging.getLogger(__name__).exception('init_map_cache failed')
+    finally:
+        MAP_FIRST_BUILD_PENDING = False
 
 
 @map_bp.route('/map')
@@ -517,13 +552,13 @@ def map_api():
         description: Legacy parameter - mapped to the nearest available bucket.
     responses:
       200:
-        description: JSON payload with `items` (each having `embedding_2d`, `title`, `author`, `mood_vector`, `other_features`) and `projection` name.
+        description: JSON payload with `items` (each having `embedding_2d`, `title`, `author`, `mood_vector`, `other_features`), `projection` name and `genres` (`name`, `count` and the `x`, `y` of its densest spot, biggest first). While the map is still being prepared after a restart, `items` is empty and `building` is true, so ask again shortly.
     """
     # Serve exclusively from the in-memory MAP_JSON_CACHE built at startup.
     # Accept either explicit percent param (?percent=25|50|75|100) or legacy ?n=<count>.
     if not MAP_JSON_CACHE:
         # Cache not built or empty
-        return jsonify({'items': [], 'projection': 'none'})
+        return jsonify({'items': [], 'projection': 'none', 'building': MAP_FIRST_BUILD_PENDING})
 
     pct = None
     pct_param = request.args.get('percent') or request.args.get('p')

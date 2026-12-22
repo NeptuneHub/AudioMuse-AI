@@ -1690,15 +1690,19 @@ space.
 
 **Workflow**
 
-1. The page loads a subset of the library (25 percent by default) as a scatter
-   plot, with points coloured by their top mood or genre.
-2. Buttons switch between 25, 50, 75 and 100 percent. A clickable legend hides or
-   shows individual genres.
-3. Clicking a point adds it to the selection. Lasso and box selection add many at
-   once. The selection list can be edited or cleared.
-4. The search box highlights a song on the map, centres the view on it and adds
-   it to the selection.
-5. With a selection, the user can create a playlist, or (with 2 to 10 songs
+1. The page loads a subset of the library (25 percent by default) as points
+   coloured by their top mood or genre, with the genre names written on it. The
+   background is white or dark, like the rest of the app.
+2. Drag moves the map and the mouse wheel zooms. On a phone, one finger moves and
+   two fingers zoom.
+3. Buttons switch between 25, 50, 75 and 100 percent. A clickable genre list
+   hides or shows individual genres.
+4. Clicking a point adds it to the selection. Shift + drag, or the Lasso button
+   and then a drag, adds a whole area (Select area on a phone). The selection
+   holds up to 1000 songs and can be edited or cleared.
+5. The search box highlights a song on the map and adds it to the selection. The
+   view does not move.
+6. With a selection, the user can create a playlist, or (with 2 to 10 songs
    selected) compute the paths between consecutive selected songs and draw them
    on the map.
 
@@ -1716,7 +1720,10 @@ space.
 3. It builds a lightweight record per song (id, title, artist, 2D coordinates and
    the single top mood), then takes deterministic samples at 100, 75, 50 and 25
    percent.
-4. Each sample is serialized to JSON once and also gzipped once, and both are
+4. For each sample it also lists the genres, biggest first. Each one has its song
+   count and the spot where it is densest (the fullest cell of a 24 x 24 grid),
+   which is where the page writes the genre name.
+5. Each sample is serialized to JSON once and also gzipped once, and both are
    held in memory. Requests are then served with zero further work.
 
 #### Serving
@@ -1726,20 +1733,33 @@ pre-gzipped bytes when the client accepts gzip, otherwise the raw JSON. The
 response sets `Cache-Control: no-store` so the browser always gets the current
 data.
 
+After a restart the cache takes some seconds to build (about 20 for 200,000
+songs). Until then the answer has no songs and `building: true`: the page says
+that the map is being prepared, asks again every 2 seconds and draws it as soon
+as it is ready.
+
 Multi-server adds a second cache layer. The shared cache always holds the full
 union in canonical ids. A per-server cache, keyed by server and percentage,
-holds each server's own pre-gzipped bucket with that server's provider ids, so a
-request never has to translate the whole catalogue on the fly. All servers are
+holds each server's own pre-gzipped bucket with that server's provider ids and
+its own genre list, so a request never has to translate the whole catalogue on
+the fly. All servers are
 warmed when the cache is built; a server added later is filled lazily on first
 use.
 
 #### Frontend
 
-The plot uses Plotly with the WebGL scatter type, one trace holding every point
-with the item id in `customdata`. Selection, genre filtering, search highlighting
-and drawn paths are all managed as Plotly shapes and re-applied when the trace is
-rebuilt, so zoom, pan and overlays survive a genre filter change. The Song Path
-button calls `/api/find_path` for each consecutive pair and draws the segments.
+`static/music_map.js` draws the map in two layers that move together:
+
+- **Back**: every song as a solid point, drawn with WebGL by `regl-scatterplot`.
+- **Front**: genre names, the song path with numbered steps, the search mark and
+  a ring around each selected song.
+
+Hiding a genre filters the points already on the graphics card, so the map is not
+rebuilt and zoom, position and overlays stay. The library reports a click or a
+lasso; the page (`templates/map.html`) keeps the selection and only adds to it.
+The Song Path button calls `/api/find_path` for each consecutive pair and draws
+the segments. A step number is the song's place in the list, so numbers are
+skipped for songs that the current map size does not show. If the browser has no WebGL, the page says so.
 
 ### 9.3. Environment Variable Configuration
 
@@ -1750,7 +1770,7 @@ The map has few settings of its own. What matters is the data behind it:
 - The **embeddings** produced by analysis decide the layout, and the
   `mood_vector` decides the colours and the legend.
 - The projection method actually used (stored UMAP projection, or an on-the-fly
-  fallback) is reported in the API response and shown under the map.
+  fallback) is reported in the API response.
 - `PATH_*`, `MAX_SONGS_PER_ARTIST` and the duplicate thresholds apply when the
   Song Path button is used from the map.
 
