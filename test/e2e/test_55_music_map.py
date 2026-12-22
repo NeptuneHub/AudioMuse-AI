@@ -55,6 +55,7 @@ ENDPOINTS = {
     'ivf_bp.create_media_server_playlist': '/api/create_playlist',
 }
 SOFTWARE_WEBGL = ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist']
+SCREENS = {1: 0, 2: 1400, 1.25: 2800, 1.5: 4200}
 NUMBERS_ON_THE_MAP = """
     window.numbers = [];
     const { clearRect, fillText } = CanvasRenderingContext2D.prototype;
@@ -237,7 +238,8 @@ class MapPage:
 
 @pytest.fixture(scope='module')
 def map_browser(playwright):
-    browser = playwright.chromium.launch(args=SOFTWARE_WEBGL)
+    screens = ''.join(f'{{{left},0 1400x900 devicePixelRatio={scaling}}}' for scaling, left in SCREENS.items())
+    browser = playwright.chromium.launch(args=[*SOFTWARE_WEBGL, f'--screen-info={screens}'])
     yield browser
     browser.close()
 
@@ -382,12 +384,14 @@ def test_songs_are_solid_and_sharp_at_every_screen_scaling_and_zoom(open_map, sc
     assert view.selected == ['j4']
 
 
-def test_the_drawing_follows_a_change_of_screen_scaling(open_map):
-    view = open_map().open()
-    screen = view.page.context.new_cdp_session(view.page)
-    for width, scaling in ((1280, 2), (1024, 1.25), (1024, 1), (1280, 1.5)):
-        screen.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 900, 'deviceScaleFactor': scaling, 'mobile': False})
-        view.page.wait_for_timeout(500)
+def test_the_drawing_follows_the_window_to_a_screen_with_another_scaling(open_map):
+    view = open_map(viewport=None, no_viewport=True).open()
+    browser = view.page.context.new_cdp_session(view.page)
+    window = browser.send('Browser.getWindowForTarget')['windowId']
+    for width, scaling in ((1200, 1), (1200, 2), (1000, 1.25), (1000, 1), (1200, 1.5)):
+        browser.send('Browser.setWindowBounds', {'windowId': window, 'bounds': {'left': SCREENS[scaling] + 50, 'top': 0, 'width': width, 'height': 800}})
+        view.page.wait_for_function('([width, scaling]) => innerWidth === width && devicePixelRatio === scaling', arg=[width, scaling])
+        view.settle()
         assert view.sharp(), (width, scaling)
         assert view.ink('map-songs', 0.6, -0.3)[3] == 255
     view.page.mouse.click(*view.at('j0'))
