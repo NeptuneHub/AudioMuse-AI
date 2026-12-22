@@ -33,6 +33,10 @@ Main Features:
   form POST still carries its real Origin header instead of ``null``.
 * Discovery documents and JWKS sets are cached in-process for an hour, with
   discovery cache entries separated by issuer and TLS settings.
+* At most two threads work with the provider at once, so a hanging provider
+  cannot block the whole app. A login holds one slot from start to end; when
+  both are taken the browser gets a page that retries by itself, with the
+  sign-in cookie and the unused code intact.
 * Every call to the provider (discovery, token, userinfo, JWKS) follows one
   TLS rule: the system CAs by default; only the pasted OIDC_CA_CERT when set.
   A hostname mismatch is allowed only for an exact single-certificate pin.
@@ -42,6 +46,7 @@ Main Features:
 """
 
 import base64
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -112,6 +117,9 @@ _cache_lock = threading.Lock()
 _discovery_cache = {}
 _discovery_failures = {}
 _jwks_clients = {}
+_MAX_PROVIDER_CALLS = 2
+_provider_slots = threading.BoundedSemaphore(_MAX_PROVIDER_CALLS)
+_slot_holder = threading.local()
 
 
 class OidcError(Exception):
@@ -120,6 +128,30 @@ class OidcError(Exception):
         self.user_message = user_message or GENERIC_LOGIN_ERROR
         self.keep_flow = keep_flow
         self.retryable = retryable
+
+
+class OidcBusyError(OidcError):
+    def __init__(self):
+        super().__init__(
+            'too many single sign-on requests are in flight',
+            'Single sign-on is busy. Try again in a moment.',
+            retryable=True,
+        )
+
+
+@contextlib.contextmanager
+def _provider_slot():
+    if getattr(_slot_holder, 'held', False):
+        yield
+        return
+    if not _provider_slots.acquire(blocking=False):
+        raise OidcBusyError()
+    _slot_holder.held = True
+    try:
+        yield
+    finally:
+        _slot_holder.held = False
+        _provider_slots.release()
 
 
 def sso_enabled():
@@ -291,6 +323,7 @@ def _tls_context(settings):
         ) from exc
 
 
+@_provider_slot()
 def _provider_request(method, url, settings, **kwargs):
     problem = app_auth.oidc_url_problem(url, 'provider endpoint')
     if problem:
@@ -418,6 +451,8 @@ def discover(issuer_url, tls=None):
             raise _repeat_discovery_failure(failed)
     try:
         document = _fetch_discovery(key, issuer_url, settings)
+    except OidcBusyError:
+        raise
     except (OidcError, requests.RequestException) as exc:
         with _cache_lock:
             _discovery_failures[cache_key] = (
@@ -492,7 +527,7 @@ def _flow_cookie_args():
         'path': '/',
         'httponly': True,
         'samesite': 'Lax',
-        'secure': app_auth._original_request_is_https(),
+        'secure': app_auth._original_request_is_https() and oidc_callback_url().lower().startswith('https:'),
     }
 
 
@@ -558,6 +593,15 @@ class _ProviderJwksClient(pyjwt.PyJWKClient):
         self._last_attempt = None
         self._last_refresh = None
 
+    def get_signing_key(self, kid):
+        if self.jwk_set_cache.get() is not None:
+            key = self.match_kid(self.get_signing_keys(), kid)
+            if key is not None:
+                return key
+        with _provider_slot():
+            return super().get_signing_key(kid)
+
+    @_provider_slot()
     def fetch_data(self):
         with self._fetch_lock:
             now = time.monotonic()
@@ -782,6 +826,12 @@ def _complete_login(secret):
     code = request.args.get('code')
     if not code:
         raise OidcError('the provider sent no authorization code')
+    with _provider_slot():
+        return _finish_login(secret, flow, code, provider_values)
+
+
+def _finish_login(secret, flow, code, provider_values):
+    fingerprint = flow['config_fingerprint']
     document = discover(config.OIDC_ISSUER_URL)
     if (flow['issuer'] != document['issuer'] or flow['client_id'] != config.OIDC_CLIENT_ID
             or flow['token_endpoint'] != document['token_endpoint']
@@ -848,6 +898,11 @@ def _login_failure(message, keep_flow=False):
     return response
 
 
+def _busy_page():
+    logger.warning('Single sign-on is busy: the browser retries in a moment')
+    return make_response(app_auth.render_login(sso_retry=True))
+
+
 def _private_page(view):
     @functools.wraps(view)
     def wrapper(*args, **kwargs):
@@ -876,7 +931,7 @@ def oidc_start():
       302:
         description: Redirect to the provider, or to /login when single sign-on is off.
       200:
-        description: Login page with an error when the provider cannot be reached.
+        description: Login page with an error when the provider cannot be reached, or a page that retries by itself when single sign-on is busy.
     """
     if not sso_enabled():
         return redirect(url_for('login_page'))
@@ -914,6 +969,8 @@ def oidc_start():
         )
         if fingerprint != app_auth.oidc_config_fingerprint(secret):
             raise OidcError('the provider configuration changed during sign-in')
+    except OidcBusyError:
+        return _busy_page()
     except OidcError as exc:
         logger.exception('Single sign-on could not start')
         return _login_failure(exc.user_message)
@@ -951,7 +1008,7 @@ def oidc_callback():
         schema: { type: string }
     responses:
       200:
-        description: A page that moves to the dashboard, or the login page with an error.
+        description: A page that moves to the dashboard, the login page with an error, or a page that retries by itself when single sign-on is busy.
       302:
         description: Redirect to /login when single sign-on is off.
     """
@@ -960,6 +1017,8 @@ def oidc_callback():
     secret = app_auth._jwt_secret()
     try:
         username, role, oidc_session = _complete_login(secret)
+    except OidcBusyError:
+        return _busy_page()
     except OidcError as exc:
         logger.exception('Single sign-on login refused')
         return _login_failure(exc.user_message, exc.keep_flow)

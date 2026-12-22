@@ -184,6 +184,40 @@ class TestIvfCreatePlaylistName:
         backend.assert_not_called()
 
 
+class TestIvfCreatePlaylistUserCreds:
+    def _post(self, client, user_creds):
+        with patch(
+            'app_server_context.create_instant_playlist_for_server',
+            return_value={'result': 'pid', 'requested': 1, 'mapped': 1, 'skipped': 0},
+        ) as backend:
+            resp = client.post(
+                '/api/create_playlist',
+                json={'playlist_name': 'Mix', 'track_ids': ['a'], 'user_creds': user_creds},
+            )
+        return resp, backend
+
+    def test_client_supplied_url_is_dropped(self, client):
+        resp, backend = self._post(client, {
+            'url': 'http://attacker.example.test',
+            'token': 'tok',
+            'user_id': 'uid',
+            'user_identifier': 'alice',
+            'user': 'alice',
+            'password': 'pw',
+            'api_key': 'key',
+        })
+        assert resp.status_code == 201
+        assert backend.call_args.kwargs['user_creds'] == {
+            'token': 'tok', 'user_id': 'uid', 'user_identifier': 'alice',
+            'user': 'alice', 'password': 'pw', 'api_key': 'key',
+        }
+
+    def test_only_a_url_leaves_no_credentials(self, client):
+        resp, backend = self._post(client, {'url': 'http://attacker.example.test'})
+        assert resp.status_code == 201
+        assert backend.call_args.kwargs['user_creds'] is None
+
+
 class TestAlchemyAnchorName:
     def test_empty_name_rejected_400(self, alchemy_client):
         with patch('database.save_alchemy_anchor') as backend:

@@ -1230,3 +1230,4 @@ def test_the_oidc_revocation_prefix_survives_the_startup_prune():
     import config
 
     assert config.OIDC_REVOCATION_KEY_PREFIX in config.APP_CONFIG_RUNTIME_KEY_PREFIXES
+    assert config.SESSION_REVOKED_KEY_PREFIX in config.APP_CONFIG_RUNTIME_KEY_PREFIXES

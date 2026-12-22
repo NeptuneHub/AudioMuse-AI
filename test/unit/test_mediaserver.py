@@ -28,6 +28,58 @@ from unittest.mock import Mock, MagicMock, patch
 import requests
 
 
+class TestMediaServerIdValidation:
+    @pytest.mark.parametrize('value', [
+        'abc123', 'pl-1_x', '550e8400-e29b-41d4-a716-446655440000', '184467', '-94812', 'a..b', 'x' * 300,
+    ])
+    def test_ordinary_ids_pass_unchanged(self, value):
+        from tasks.mediaserver.helper import safe_path_segment
+
+        assert safe_path_segment(value) == value
+
+    def test_a_numeric_id_is_accepted(self):
+        from tasks.mediaserver.helper import safe_path_segment
+
+        assert safe_path_segment(184467) == '184467'
+
+    @pytest.mark.parametrize('value', [
+        'a b', 'a?b', 'a#b', 'a/b', 'a\\b', '100%', 'a+b/c==', 'spotify:track:1', '%2e%2e%2fSystem', 'caf' + chr(0xe9),
+    ])
+    def test_an_unusual_id_is_encoded_into_one_segment(self, value):
+        from urllib.parse import unquote, urlsplit
+        from tasks.mediaserver.helper import safe_path_segment
+
+        sent = requests.Request('GET', f'http://server/Playlists/{safe_path_segment(value)}/Items').prepare().url
+        parts = urlsplit(sent)
+        assert not parts.query and not parts.fragment
+        segments = parts.path.split('/')
+        assert len(segments) == 4
+        assert unquote(segments[2]) == value
+
+    @pytest.mark.parametrize('value', ['', '.', '..', '../Users', '../../System/Info', 'a/../b', 'a\\..\\b', 'a/..'])
+    def test_ids_that_move_to_another_path_are_rejected(self, value):
+        from tasks.mediaserver.helper import safe_path_segment
+
+        with pytest.raises(ValueError):
+            safe_path_segment(value)
+
+    def test_a_traversal_playlist_id_never_reaches_the_provider(self, monkeypatch):
+        from tasks.mediaserver import emby, jellyfin, plex
+
+        def no_request(*args, **kwargs):
+            pytest.fail('a path-like id must not be sent to the media server')
+
+        monkeypatch.setattr(jellyfin.requests, 'get', no_request)
+        monkeypatch.setattr(emby.requests, 'get', no_request)
+        monkeypatch.setattr(plex.requests, 'get', no_request)
+        with pytest.raises(ValueError):
+            jellyfin._fetch_playlist_items('../../System/Info')
+        with pytest.raises(ValueError):
+            emby._fetch_playlist_items('../../System/Info', 'uid', {})
+        with pytest.raises(ValueError):
+            plex.get_playlist_track_ids('../../library/sections')
+
+
 class TestJellyfinAuthHeader:
     def test_builds_authorization_header_from_token(self):
         import config

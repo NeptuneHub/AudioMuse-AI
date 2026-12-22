@@ -22,10 +22,12 @@ Main Features:
 """
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -742,6 +744,184 @@ def _logout_token(**overrides):
     claims.update(overrides)
     claims = {key: value for key, value in claims.items() if value is not None}
     return pyjwt.encode(claims, _RSA_KEY, algorithm='RS256', headers={'kid': 'k1', 'typ': 'logout+jwt'})
+
+
+class TestProviderCallLimit:
+    def test_calls_over_the_limit_are_refused_immediately(self, monkeypatch):
+        slots = threading.BoundedSemaphore(2)
+        monkeypatch.setattr(app_oidc, '_provider_slots', slots)
+        monkeypatch.setattr(app_oidc, 'validate_outbound_url', lambda url: (True, None))
+        assert slots.acquire(blocking=False)
+        assert slots.acquire(blocking=False)
+        try:
+            with pytest.raises(app_oidc.OidcError) as exc:
+                app_oidc._provider_request('GET', ISSUER, (True, ''))
+            assert exc.value.retryable is True
+        finally:
+            slots.release()
+            slots.release()
+
+    def test_a_failed_call_releases_its_slot(self, monkeypatch):
+        slots = threading.BoundedSemaphore(2)
+        monkeypatch.setattr(app_oidc, '_provider_slots', slots)
+        monkeypatch.setattr(app_oidc, 'validate_outbound_url', lambda url: (True, None))
+
+        class BrokenSession:
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError('boom')
+
+        monkeypatch.setattr(app_oidc.requests, 'Session', BrokenSession)
+        with pytest.raises(RuntimeError):
+            app_oidc._provider_request('GET', ISSUER, (True, ''))
+        assert slots.acquire(blocking=False)
+        assert slots.acquire(blocking=False)
+        assert not slots.acquire(blocking=False)
+        slots.release()
+        slots.release()
+
+
+@pytest.fixture
+def slots(provider, monkeypatch):
+    fresh = threading.BoundedSemaphore(2)
+    monkeypatch.setattr(app_oidc, '_provider_slots', fresh)
+    monkeypatch.setattr(app_oidc, '_provider_request', app_oidc._provider_slot()(provider.request))
+    return fresh
+
+
+@contextlib.contextmanager
+def _all_slots_taken(slots):
+    assert slots.acquire(blocking=False)
+    assert slots.acquire(blocking=False)
+    try:
+        yield
+    finally:
+        slots.release()
+        slots.release()
+
+
+class TestSignInAcrossHttpAndHttps:
+    @pytest.mark.parametrize('opened_with,callback,secure', [
+        ('https', 'https://localhost/auth/oidc/callback', True),
+        ('https', 'HTTPS://localhost/auth/oidc/callback', True),
+        ('https', 'http://localhost/auth/oidc/callback', False),
+        ('http', 'https://localhost/auth/oidc/callback', False),
+        ('http', 'http://localhost/auth/oidc/callback', False),
+    ])
+    def test_the_sign_in_cookie_reaches_the_callback_address(
+        self, app, provider, logins, monkeypatch, opened_with, callback, secure,
+    ):
+        monkeypatch.setattr(config, 'OIDC_REDIRECT_URI', callback)
+        response, _query = _start(app.test_client(), provider, base_url=f'{opened_with}://localhost')
+        cookie = next(c for c in response.headers.getlist('Set-Cookie') if c.startswith(app_oidc.FLOW_COOKIE))
+        assert ('Secure' in cookie) is secure
+
+
+class TestSignInWhileTheProviderIsBusy:
+    def test_a_busy_refusal_is_not_remembered_as_a_provider_failure(self, provider, slots):
+        with _all_slots_taken(slots), pytest.raises(app_oidc.OidcBusyError):
+            app_oidc.discover(ISSUER)
+        assert app_oidc.discover(ISSUER) == provider.document
+
+    def test_a_busy_refusal_does_not_use_up_the_signing_key_refresh(self, provider, slots):
+        client = app_oidc._ProviderJwksClient(provider.document['jwks_uri'], (True, ''))
+        with _all_slots_taken(slots), pytest.raises(app_oidc.OidcBusyError):
+            client.fetch_data()
+        assert client.fetch_data() == provider.jwks
+
+    @pytest.mark.parametrize('warm', [False, True])
+    def test_threads_waiting_for_the_signing_keys_count_toward_the_limit(self, provider, slots, monkeypatch, warm):
+        hanging, resume = threading.Event(), threading.Event()
+        client = app_oidc._ProviderJwksClient(provider.document['jwks_uri'], (True, ''))
+        if warm:
+            assert client.get_signing_key('k1').key_id == 'k1'
+
+        def hang(method, url, settings, **kwargs):
+            hanging.set()
+            assert resume.wait(60)
+            return provider.request(method, url, settings, **kwargs)
+
+        def unknown_key():
+            with contextlib.suppress(pyjwt.PyJWKClientError):
+                client.get_signing_key('unknown')
+
+        monkeypatch.setattr(app_oidc, '_provider_request', hang)
+        workers = [threading.Thread(target=unknown_key, daemon=True) for _ in range(2)]
+        outcome = []
+
+        def one_more():
+            try:
+                outcome.append(client.get_signing_key('k1').key_id)
+            except app_oidc.OidcBusyError:
+                outcome.append('busy')
+
+        extra = threading.Thread(target=one_more, daemon=True)
+        try:
+            workers[0].start()
+            assert hanging.wait(10)
+            workers[1].start()
+            deadline = time.monotonic() + 5
+            while slots._value and time.monotonic() < deadline:
+                time.sleep(0.01)
+            extra.start()
+            extra.join(5)
+            assert outcome == ['k1' if warm else 'busy']
+        finally:
+            resume.set()
+            for worker in workers:
+                worker.join(10)
+        assert slots._value == 2
+
+    def test_a_busy_start_answers_a_page_that_retries(self, app, provider, slots):
+        client = app.test_client()
+        with _all_slots_taken(slots):
+            response = client.get('/auth/oidc/start')
+        body = response.get_data(as_text=True)
+        assert response.status_code == 200
+        assert '<meta http-equiv="refresh" content="1">' in body
+        assert 'login-form' not in body
+        _start(client, provider)
+
+    def test_a_busy_callback_keeps_the_sign_in_and_the_retry_succeeds(self, app, provider, logins, slots):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        with _all_slots_taken(slots):
+            busy = _callback(client, query)
+        assert '<meta http-equiv="refresh" content="1">' in busy.get_data(as_text=True)
+        assert provider.token_requests == []
+        assert client.get_cookie(app_oidc.FLOW_COOKIE) is not None
+        assert client.get_cookie('audiomuse_jwt') is None
+        _callback(client, query)
+        assert _session_payload(client)['sub'] == 'alice'
+
+    def test_a_login_needs_only_one_slot_from_start_to_end(self, app, provider, logins, slots):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        assert slots.acquire(blocking=False)
+        try:
+            _callback(client, query)
+        finally:
+            slots.release()
+        assert _session_payload(client)['sub'] == 'alice'
+        assert slots._value == 2
+
+    def test_a_failed_login_gives_its_slot_back(self, app, provider, logins, slots):
+        client = app.test_client()
+        _, query = _start(client, provider)
+        provider.claims['groups'] = ['strangers']
+        _callback(client, query)
+        assert client.get_cookie('audiomuse_jwt') is None
+        assert slots._value == 2
+
+    def test_provider_logout_with_warm_caches_ignores_the_limit(self, app, provider, logins, slots):
+        _, outcome = logins
+        client = app.test_client()
+        data = {'logout_token': _logout_token()}
+        with _all_slots_taken(slots):
+            assert client.post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH, data=data).status_code == 503
+        assert outcome['revocations'] == []
+        assert client.post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH, data=data).status_code == 200
+        with _all_slots_taken(slots):
+            assert client.post(app_auth.OIDC_BACKCHANNEL_LOGOUT_PATH, data=data).status_code == 200
 
 
 class TestBackchannelLogout:

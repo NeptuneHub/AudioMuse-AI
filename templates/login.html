@@ -6,6 +6,8 @@
     <title>{{ title }}</title>
     {% if sso_redirect %}
     <script>window.location.replace({{ sso_redirect | tojson }});</script>
+    {% elif sso_retry %}
+    <meta http-equiv="refresh" content="1">
     {% endif %}
     <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='images/favicon-32x32.ico') }}" sizes="32x32">
     <!-- Prevent Flash of Unstyled Content (FOUC) for dark mode -->
@@ -120,6 +122,9 @@
         {% if sso_redirect %}
         <p class="subtitle">Signing you in...</p>
         <a class="login-sso-button" href="{{ sso_redirect }}">Continue</a>
+        {% elif sso_retry %}
+        <p class="subtitle">Single sign-on is busy. Trying again...</p>
+        <a class="login-sso-button" href="{{ url_for('login_page') }}">Back to login</a>
         {% else %}
         <p class="subtitle">Sign in to continue</p>
         <form id="login-form" action="{{ url_for('auth_endpoint') }}" method="post">

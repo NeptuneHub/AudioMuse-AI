@@ -41,6 +41,8 @@ Main Features:
   last admin. The OIDC flow itself lives in ``app_oidc``.
 * Every new username (local, wizard admin or SSO) is refused when it holds
   invisible or control characters, or differs from an existing name only by case.
+* Login and logout refuse only what the browser itself marks cross-site; proxy
+  headers cannot block them.
 """
 
 import datetime
@@ -135,7 +137,8 @@ SSO_INVALID_USERNAME = 'invalid_username'
 SSO_SESSION_REVOKED = 'session_revoked'
 SSO_STALE_LOGIN = 'stale_login'
 SESSION_SECONDS = 8 * 3600
-OIDC_REVOCATION_SECONDS = SESSION_SECONDS + 15 * 60
+SESSION_REVOCATION_SECONDS = SESSION_SECONDS + 15 * 60
+OIDC_REVOCATION_SECONDS = SESSION_REVOCATION_SECONDS
 
 USERNAME_MAX_LENGTH = 128
 USERNAME_TOO_LONG_MESSAGE = "Username is too long."
@@ -484,16 +487,22 @@ def _oidc_revocation_key(issuer, client_id, marker, sid):
     return hashlib.sha256(identity.encode('utf-8')).hexdigest()
 
 
+def _oidc_sidless_key(issuer, client_id, marker):
+    return _oidc_revocation_key(issuer, client_id, marker, None)
+
+
 def _oidc_revocation_keys(session):
     issuer, client_id, marker, sid = (session[name] for name in ('issuer', 'client_id', 'marker', 'sid'))
-    subject_key = _oidc_revocation_key(issuer, client_id, marker, '')
+    subject_keys = [_oidc_revocation_key(issuer, client_id, marker, '')]
+    if not sid:
+        subject_keys.append(_oidc_sidless_key(issuer, client_id, marker))
     session_keys = []
     if sid:
         session_keys = [
             _oidc_revocation_key(issuer, client_id, '', sid),
             _oidc_revocation_key(issuer, client_id, marker, sid),
         ]
-    return subject_key, session_keys
+    return subject_keys, session_keys
 
 
 def _oidc_revocation_db_key(scope_key):
@@ -503,17 +512,17 @@ def _oidc_revocation_db_key(scope_key):
 
 
 def _oidc_session_revoked(cur, session, lock=False):
-    subject_key, session_keys = _oidc_revocation_keys(session)
+    subject_keys, session_keys = _oidc_revocation_keys(session)
     if lock:
-        for key in sorted([subject_key] + session_keys):
+        for key in sorted(subject_keys + session_keys):
             cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
-    subject_db_key = _oidc_revocation_db_key(subject_key)
+    subject_db_keys = [_oidc_revocation_db_key(key) for key in subject_keys]
     session_db_keys = [_oidc_revocation_db_key(key) for key in session_keys]
     cur.execute(
         'SELECT 1 FROM app_config '
         "WHERE updated_at + (%s * INTERVAL '1 second') > CURRENT_TIMESTAMP "
-        'AND ((key = %s AND value::bigint >= %s) OR key = ANY(%s)) LIMIT 1',
-        (OIDC_REVOCATION_SECONDS, subject_db_key, session['iat'], session_db_keys),
+        'AND ((key = ANY(%s) AND value::bigint >= %s) OR key = ANY(%s)) LIMIT 1',
+        (OIDC_REVOCATION_SECONDS, subject_db_keys, session['iat'], session_db_keys),
     )
     return cur.fetchone() is not None
 
@@ -522,24 +531,27 @@ def record_oidc_logout(issuer, client_id, subject, sid, issued_at):
     import config as _cfg
 
     marker = sso_password_marker(issuer, subject) if subject else ''
-    scope_key = _oidc_revocation_key(issuer, client_id, marker, sid or '')
-    key = _oidc_revocation_db_key(scope_key)
+    keys = [_oidc_revocation_key(issuer, client_id, marker, sid or '')]
+    if subject and sid:
+        keys.append(_oidc_sidless_key(issuer, client_id, marker))
     db = _get_db()
     try:
         with db.cursor() as cur:
-            cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (scope_key,))
+            for key in sorted(keys):
+                cur.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))', (key,))
             cur.execute(
                 "DELETE FROM app_config WHERE key LIKE %s "
                 "AND updated_at + (%s * INTERVAL '1 second') <= CURRENT_TIMESTAMP",
                 (_cfg.OIDC_REVOCATION_KEY_PREFIX + '%', OIDC_REVOCATION_SECONDS),
             )
-            cur.execute(
-                "INSERT INTO app_config (key, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP) "
-                "ON CONFLICT (key) DO UPDATE SET "
-                "value = GREATEST(app_config.value::bigint, EXCLUDED.value::bigint)::text, "
-                "updated_at = GREATEST(app_config.updated_at, EXCLUDED.updated_at)",
-                (key, str(int(issued_at))),
-            )
+            for key in keys:
+                cur.execute(
+                    "INSERT INTO app_config (key, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT (key) DO UPDATE SET "
+                    "value = GREATEST(app_config.value::bigint, EXCLUDED.value::bigint)::text, "
+                    "updated_at = GREATEST(app_config.updated_at, EXCLUDED.updated_at)",
+                    (_oidc_revocation_db_key(key), str(int(issued_at))),
+                )
         db.commit()
     except Exception:
         db.rollback()
@@ -1060,6 +1072,69 @@ def check_setup_needed():
     return setup_status()[0]
 
 
+def _session_jti_revoked(jti):
+    import config as _cfg
+
+    db = None
+    try:
+        db = _get_db()
+        with db.cursor() as cur:
+            cur.execute(
+                'SELECT 1 FROM app_config '
+                "WHERE key = %s AND updated_at + (%s * INTERVAL '1 second') > CURRENT_TIMESTAMP",
+                (_cfg.SESSION_REVOKED_KEY_PREFIX + jti, SESSION_REVOCATION_SECONDS),
+            )
+            return cur.fetchone() is not None
+    except Exception:
+        logger.exception('Failed to check session revocation')
+        try:
+            if db is not None:
+                db.rollback()
+        except Exception:
+            pass
+        return True
+
+
+def _revoke_session_token(token):
+    secret = _jwt_secret()
+    if not token or not secret:
+        return
+    try:
+        payload = pyjwt.decode(
+            token, secret, algorithms=['HS256'],
+            options={'require': ['jti'], 'verify_exp': False},
+        )
+    except pyjwt.InvalidTokenError:
+        return
+    jti = payload.get('jti')
+    if not isinstance(jti, str) or not jti:
+        return
+    import config as _cfg
+
+    db = None
+    try:
+        db = _get_db()
+        with db.cursor() as cur:
+            cur.execute(
+                "DELETE FROM app_config WHERE key LIKE %s "
+                "AND updated_at + (%s * INTERVAL '1 second') <= CURRENT_TIMESTAMP",
+                (_cfg.SESSION_REVOKED_KEY_PREFIX + '%', SESSION_REVOCATION_SECONDS),
+            )
+            cur.execute(
+                "INSERT INTO app_config (key, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP) "
+                "ON CONFLICT (key) DO UPDATE SET updated_at = CURRENT_TIMESTAMP",
+                (_cfg.SESSION_REVOKED_KEY_PREFIX + jti, '1'),
+            )
+        db.commit()
+    except Exception:
+        logger.exception('Failed to record session logout')
+        try:
+            if db is not None:
+                db.rollback()
+        except Exception:
+            pass
+
+
 def _session_from_token(token, jwt_secret):
     """Fully validate a session cookie: JWT signature/expiry, then the user
     row in the database. A session is only valid while its user still exists
@@ -1088,6 +1163,9 @@ def _session_from_token(token, jwt_secret):
     if row is None:
         return None
     if row.get('disabled'):
+        return None
+    jti = payload.get('jti')
+    if isinstance(jti, str) and jti and _session_jti_revoked(jti):
         return None
     oidc_session = payload.get('oidc')
     if row.get('sso'):
@@ -1156,6 +1234,7 @@ def _issue_session_token(username, role, secret, *, oidc_session=None):
         'role': role,
         'iat': now,
         'exp': now + datetime.timedelta(seconds=SESSION_SECONDS),
+        'jti': secrets.token_hex(16),
     }
     if oidc_session is not None:
         payload['oidc'] = {'config_fingerprint': oidc_config_fingerprint(secret), **oidc_session}
@@ -1428,7 +1507,7 @@ def resolve_jwt_secret(setup_manager):
 # and match the names used by existing templates via ``url_for``.
 
 
-def render_login(login_error=None, sso_redirect=None):
+def render_login(login_error=None, sso_redirect=None, sso_retry=False):
     import config as _cfg
 
     return render_template(
@@ -1436,6 +1515,7 @@ def render_login(login_error=None, sso_redirect=None):
         title='Login - AudioMuse-AI',
         login_error=login_error,
         sso_redirect=sso_redirect,
+        sso_retry=sso_retry,
         oidc_enabled=bool(_cfg.AUTH_ENABLED and _cfg.OIDC_ENABLED),
         oidc_label=(_cfg.OIDC_BUTTON_LABEL or '').strip() or _cfg._OIDC_PROVIDER_DEFAULTS['OIDC_BUTTON_LABEL'],
     )
@@ -1463,30 +1543,20 @@ def login_page():
     return render_login()
 
 
+def _url_host(value):
+    try:
+        return urlsplit(value).hostname
+    except ValueError:
+        return None
+
+
 def _cross_site_browser_request():
-    scheme = 'https' if _original_request_is_https() else 'http'
-
-    def origin(value):
-        parts = urlsplit(value)
-        if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username is not None:
-            return None
-        return parts.scheme, parts.hostname.lower(), parts.port or (443 if parts.scheme == 'https' else 80)
-
-    expected = origin(f'{scheme}://{request.host}')
-    forwarded_host = request.headers.get('X-Forwarded-Host', '').split(',')[0].strip()
-    if forwarded_host:
-        expected = origin(f'{scheme}://{forwarded_host}')
-    for header in ('Origin', 'Referer'):
-        value = request.headers.get(header)
-        if not value:
-            continue
-        try:
-            received = origin(value.strip())
-        except ValueError:
-            return True
-        if not received or received != expected:
-            return True
-    return False
+    if request.headers.get('Sec-Fetch-Site') != 'cross-site':
+        return False
+    forwarded_hosts = request.headers.get('X-Forwarded-Host', '').split(',')
+    own_hosts = {_url_host(f'//{host.strip()}') for host in (request.host, *forwarded_hosts)}
+    page_hosts = {_url_host(request.headers.get(header, '')) for header in ('Origin', 'Referer')}
+    return (own_hosts - {None}).isdisjoint(page_hosts)
 
 
 def auth_endpoint():
@@ -1606,6 +1676,7 @@ def logout_endpoint():
     """
     if _cross_site_browser_request():
         return json_error(ERR_FORBIDDEN, "Cross-site request refused", http_status=403)
+    _revoke_session_token(request.cookies.get('audiomuse_jwt'))
     is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
     if is_ajax:
         resp = make_response(jsonify({"status": "logged_out"}), 200)

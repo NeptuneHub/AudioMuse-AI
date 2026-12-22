@@ -19,6 +19,7 @@ Main Features:
 import logging
 import os
 import re
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,13 @@ _AUTH_TEXT_HINTS = (
     'not authorized',
     'permission denied',
 )
+
+
+def safe_path_segment(value):
+    text = str(value)
+    if not text or any(part in ('.', '..') for part in re.split(r'[/\\]', text)):
+        raise ValueError('Invalid media server identifier')
+    return quote(text, safe='')
 
 
 def is_auth_error(exc):

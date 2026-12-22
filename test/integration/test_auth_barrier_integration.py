@@ -57,6 +57,10 @@ _USERS_DDL = (
     "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
     "password_changed_at TIMESTAMP)"
 )
+_APP_CONFIG_DDL = (
+    "CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+    "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+)
 
 
 @pytest.fixture(scope='session')
@@ -128,6 +132,7 @@ def barrier_client(pg_dsn, monkeypatch):
     with conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS audiomuse_users CASCADE")
         cur.execute(_USERS_DDL)
+        cur.execute(_APP_CONFIG_DDL)
     conn.commit()
 
     import config
@@ -328,6 +333,29 @@ class TestSessionRevocation:
             headers={'X-Requested-With': 'XMLHttpRequest'},
         )
         assert login.status_code == 200
+
+    def test_logout_kills_a_copied_cookie_and_keeps_the_other_sessions(self, barrier_client):
+        client, _ = barrier_client
+        ajax = {'X-Requested-With': 'XMLHttpRequest'}
+
+        def login():
+            response = client.application.test_client().post(
+                '/auth', data={'user': 'root', 'password': 'rootpw'}, headers=ajax,
+            )
+            assert response.status_code == 200
+            return response.headers['Set-Cookie'].split('audiomuse_jwt=', 1)[1].split(';', 1)[0]
+
+        def status(token):
+            fresh = client.application.test_client()
+            _set_cookie(fresh, token)
+            return fresh.get('/api/protected').status_code
+
+        first, second = login(), login()
+        assert [status(first), status(second)] == [200, 200]
+        browser = client.application.test_client()
+        _set_cookie(browser, first)
+        assert browser.post('/logout', headers=ajax).status_code == 200
+        assert [status(first), status(second)] == [401, 200]
 
     def test_create_user_needs_admin_password(self, barrier_client):
         client, conn = barrier_client

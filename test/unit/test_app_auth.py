@@ -318,6 +318,146 @@ class TestCheckAuthNeededJwt:
             assert result[1] == 401
 
 
+class TestSessionLogoutRevocation:
+    def _app(self):
+        flask_app = Flask(__name__)
+        flask_app.add_url_rule('/login', 'login_page', lambda: 'login')
+        flask_app.add_url_rule('/logout', 'logout_endpoint', app_auth.logout_endpoint, methods=['POST'])
+        return flask_app
+
+    def test_issued_sessions_carry_a_unique_jti(self):
+        secret = 'unit-secret'
+        first = pyjwt.decode(app_auth._issue_session_token('alice', 'user', secret), secret, algorithms=['HS256'])
+        second = pyjwt.decode(app_auth._issue_session_token('alice', 'user', secret), secret, algorithms=['HS256'])
+        assert first['jti'] and second['jti']
+        assert first['jti'] != second['jti']
+
+    def test_a_revoked_jti_is_rejected(self, monkeypatch):
+        import config
+
+        secret = 'unit-secret'
+        monkeypatch.setattr(app_auth, 'get_session_user', lambda u: _session_row(username=u))
+        token = app_auth._issue_session_token('alice', 'user', secret)
+        db, cur = _fake_db()
+        cur.fetchone.return_value = (1,)
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        assert app_auth._session_from_token(token, secret) is None
+        sql, params = cur.execute.call_args.args
+        assert 'app_config' in sql
+        assert params[0].startswith(config.SESSION_REVOKED_KEY_PREFIX)
+
+    def test_a_token_without_a_revocation_row_remains_valid(self, monkeypatch):
+        secret = 'unit-secret'
+        monkeypatch.setattr(app_auth, 'get_session_user', lambda u: _session_row(username=u))
+        token = app_auth._issue_session_token('alice', 'user', secret)
+        db, cur = _fake_db()
+        cur.fetchone.return_value = None
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        assert app_auth._session_from_token(token, secret) == ('alice', 'user', False)
+
+    def test_tokens_without_a_jti_skip_the_revocation_lookup(self, monkeypatch):
+        secret = 'unit-secret'
+        monkeypatch.setattr(app_auth, 'get_session_user', lambda u: _session_row(username=u))
+        monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('legacy tokens have no jti to look up'))
+        token = _token(secret, sub='alice')
+        assert app_auth._session_from_token(token, secret) == ('alice', 'user', False)
+
+    def test_logout_records_the_cookie_jti(self, monkeypatch):
+        import config
+
+        secret = 'unit-secret'
+        monkeypatch.setattr(app_auth, '_jwt_secret_getter', lambda: secret)
+        token = app_auth._issue_session_token('alice', 'user', secret)
+        jti = pyjwt.decode(token, secret, algorithms=['HS256'])['jti']
+        db, cur = _fake_db()
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        client = self._app().test_client()
+        client.set_cookie('audiomuse_jwt', token)
+        response = client.post('/logout')
+        assert response.status_code == 302
+        inserts = [call.args for call in cur.execute.call_args_list if call.args[0].startswith('INSERT')]
+        assert inserts[0][1][0] == config.SESSION_REVOKED_KEY_PREFIX + jti
+        db.commit.assert_called_once_with()
+
+    def test_logout_without_a_cookie_does_not_write_revocations(self, monkeypatch):
+        monkeypatch.setattr(app_auth, '_jwt_secret_getter', lambda: 'unit-secret')
+        monkeypatch.setattr(app_auth, '_get_db', lambda: pytest.fail('no cookie, no revocation write'))
+        response = self._app().test_client().post('/logout')
+        assert response.status_code == 302
+
+    def test_logout_still_clears_the_cookie_when_storage_fails(self, monkeypatch):
+        secret = 'unit-secret'
+        monkeypatch.setattr(app_auth, '_jwt_secret_getter', lambda: secret)
+        token = app_auth._issue_session_token('alice', 'user', secret)
+
+        def db_down():
+            raise RuntimeError('database unavailable')
+
+        monkeypatch.setattr(app_auth, '_get_db', db_down)
+        client = self._app().test_client()
+        client.set_cookie('audiomuse_jwt', token)
+        response = client.post('/logout')
+        assert response.status_code == 302
+        assert 'audiomuse_jwt=;' in response.headers.get('Set-Cookie', '')
+
+
+class TestOidcSidFallbackRevocation:
+    def test_subject_and_sid_logout_also_records_the_sidless_key(self, monkeypatch):
+        import config
+
+        issuer, client = 'https://idp/', 'client'
+        marker = app_auth.sso_password_marker(issuer, 'subject-1')
+        db, cur = _fake_db()
+        monkeypatch.setattr(app_auth, '_get_db', lambda: db)
+        app_auth.record_oidc_logout(issuer, client, 'subject-1', 'sid-1', 123)
+        stored = [
+            call.args[1][0] for call in cur.execute.call_args_list
+            if call.args[0].startswith('INSERT')
+        ]
+        assert stored == [
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_revocation_key(issuer, client, marker, 'sid-1'),
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_sidless_key(issuer, client, marker),
+        ]
+
+    def test_a_session_without_sid_checks_the_sidless_key(self):
+        import config
+
+        issuer, client = 'https://idp/', 'client'
+        marker = app_auth.sso_password_marker(issuer, 'subject-1')
+        session = {'issuer': issuer, 'client_id': client, 'marker': marker, 'sid': '', 'iat': 10}
+        db, cur = _fake_db()
+        assert app_auth._oidc_session_revoked(cur, session) is False
+        _, params = cur.execute.call_args.args
+        assert params[1] == [
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_revocation_key(issuer, client, marker, ''),
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_sidless_key(issuer, client, marker),
+        ]
+
+    def test_a_session_with_sid_does_not_check_the_sidless_key(self):
+        import config
+
+        issuer, client = 'https://idp/', 'client'
+        marker = app_auth.sso_password_marker(issuer, 'subject-1')
+        session = {'issuer': issuer, 'client_id': client, 'marker': marker, 'sid': 'sid-1', 'iat': 10}
+        db, cur = _fake_db()
+        assert app_auth._oidc_session_revoked(cur, session) is False
+        _, params = cur.execute.call_args.args
+        assert params[1] == [
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_revocation_key(issuer, client, marker, ''),
+        ]
+        assert params[3] == [
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_revocation_key(issuer, client, '', 'sid-1'),
+            config.OIDC_REVOCATION_KEY_PREFIX
+            + app_auth._oidc_revocation_key(issuer, client, marker, 'sid-1'),
+        ]
+
+
 class TestConfirmPasswordErrorUnit:
     def test_verifies_the_acting_user(self, app, monkeypatch):
         calls = []
@@ -1279,14 +1419,61 @@ class TestBrowserOriginChecks:
 
     @pytest.mark.parametrize('path', ['/auth', '/logout'])
     @pytest.mark.parametrize('headers', [
-        {'Origin': 'http://evil.example.test'},
+        {'Origin': 'https://evil.example.test'},
         {'Origin': 'null'},
         {'Referer': 'https://evil.example.test/page'},
+        {},
+        {'Origin': 'https://evil.example.test', 'X-Forwarded-Host': 'music.test'},
+        {'Origin': 'https://music.test.evil.example.test'},
+        {'Origin': 'https://['},
     ])
     def test_cross_site_browser_posts_are_refused(self, path, headers):
         client = self._app().test_client()
-        response = client.post(path, data={'user': 'alice', 'password': 'pw'}, headers=headers)
+        response = client.post(
+            path, data={'user': 'alice', 'password': 'pw'}, base_url='https://music.test',
+            headers={'Sec-Fetch-Site': 'cross-site', **headers},
+        )
         assert response.status_code == 403
+
+    @pytest.mark.parametrize('address,headers', [
+        ('http://10.0.0.5:8000', {}),
+        ('http://music.test', {}),
+        ('http://10.0.0.5:8000', {'X-Forwarded-Host': 'music.test'}),
+        ('http://music.test', {'X-Forwarded-Proto': 'http', 'X-Forwarded-Host': 'music.test'}),
+        ('http://music.test', {'X-Forwarded-Proto': 'https', 'X-Forwarded-Port': '443'}),
+        ('http://music.test', {'X-Forwarded-Proto': 'https', 'X-Forwarded-Port': '80'}),
+    ])
+    @pytest.mark.parametrize('browser', [
+        {'Origin': 'https://music.test', 'Sec-Fetch-Site': 'same-origin'},
+        {'Origin': 'https://music.test:8443', 'Sec-Fetch-Site': 'same-origin'},
+        {'Origin': 'null', 'Sec-Fetch-Site': 'same-origin'},
+        {'Origin': 'https://portal.music.test', 'Sec-Fetch-Site': 'same-site'},
+        {'Origin': 'http://music.test:8080'},
+        {'Origin': 'null'},
+    ])
+    def test_no_proxy_setup_blocks_a_login_or_logout(self, address, headers, browser):
+        client = self._app().test_client()
+        response = client.post('/logout', base_url=address, headers={**headers, **browser})
+        assert response.status_code == 302
+
+    @pytest.mark.parametrize('headers', [
+        {'Origin': 'http://192.168.3.201:8000'},
+        {'Origin': 'null', 'Referer': 'http://192.168.3.201:8000/'},
+    ])
+    def test_an_http_form_upgraded_to_https_on_the_same_host_is_allowed(self, headers):
+        client = self._app().test_client()
+        response = client.post(
+            '/logout', base_url='https://192.168.3.201:8000',
+            headers={'Sec-Fetch-Site': 'cross-site', **headers},
+        )
+        assert response.status_code == 302
+
+    @pytest.mark.parametrize('forwarded', ['music.test', 'edge.test, music.test'])
+    def test_an_upgraded_form_behind_a_proxy_that_rewrites_the_host_is_allowed(self, forwarded):
+        client = self._app().test_client()
+        assert client.post('/logout', base_url='http://10.0.0.5:8000', headers={
+            'Sec-Fetch-Site': 'cross-site', 'Origin': 'http://music.test', 'X-Forwarded-Host': forwarded,
+        }).status_code == 302
 
     @pytest.mark.parametrize('request_url,headers', [
         ('http://192.168.3.201:8000', {'Origin': 'http://192.168.3.201:8000'}),
@@ -1317,26 +1504,6 @@ class TestBrowserOriginChecks:
         assert response.status_code == 302
         assert response.headers['Location'].endswith('/dashboard')
 
-    def test_https_reverse_proxy_origin_is_allowed(self):
-        client = self._app().test_client()
-        assert client.post('/logout', base_url='http://music.test', headers={
-            'Origin': 'https://music.test', 'X-Forwarded-Proto': 'https',
-        }).status_code == 302
-
-    def test_https_reverse_proxy_forwarded_host_is_allowed(self):
-        client = self._app().test_client()
-        assert client.post('/logout', base_url='http://127.0.0.1:8000', headers={
-            'Origin': 'https://music.test', 'X-Forwarded-Proto': 'https',
-            'X-Forwarded-Host': 'music.test',
-        }).status_code == 302
-
-    def test_reverse_proxy_forwarded_host_does_not_allow_another_origin(self):
-        client = self._app().test_client()
-        assert client.post('/logout', base_url='http://127.0.0.1:8000', headers={
-            'Origin': 'https://evil.example.test', 'X-Forwarded-Proto': 'https',
-            'X-Forwarded-Host': 'music.test',
-        }).status_code == 403
-
     def test_auto_callback_url_uses_request_host_without_appending_forwarded_ports(self):
         with self._app().test_request_context(
             '/setup', base_url='https://music.test:8443',
@@ -1346,12 +1513,6 @@ class TestBrowserOriginChecks:
             assert app_auth.oidc_auto_backchannel_logout_url() == (
                 'https://music.test:8443/auth/oidc/backchannel-logout'
             )
-
-    def test_same_host_different_scheme_is_cross_origin(self):
-        client = self._app().test_client()
-        assert client.post('/logout', base_url='https://music.test', headers={
-            'Origin': 'http://music.test',
-        }).status_code == 403
 
 
 class TestLogAndUrlHygiene:
