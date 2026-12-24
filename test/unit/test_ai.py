@@ -155,8 +155,13 @@ from tasks.ai.prompts import playlist_concept_prompt_template
 @pytest.fixture(autouse=True)
 def _reset_reasoning_cache():
     ai_openai._MODELS_REJECTING_REASONING.clear()
-    yield
+    ai_openai._MODEL_ENTRIES.clear()
+    with patch.object(
+        ai_openai.requests, 'get', side_effect=requests.exceptions.ConnectionError('blocked')
+    ):
+        yield
     ai_openai._MODELS_REJECTING_REASONING.clear()
+    ai_openai._MODEL_ENTRIES.clear()
 
 
 class TestCleanPlaylistName:
@@ -784,20 +789,23 @@ _TOOL_REPLY = {'choices': [{'message': {'tool_calls': [
     {'type': 'function', 'function': {'name': 'search_database', 'arguments': '{}'}}]}}]}
 
 
-def _call_tools_against(status_for):
+def _call_tools_against(
+    status_for, reply=_TOOL_REPLY, url='http://x/v1/chat/completions', model='some-model', log=None
+):
     sent = []
 
     def handler(request):
         sent.append(json.loads(request.content))
         status = status_for(sent[-1])
-        return httpx.Response(status, json=_TOOL_REPLY if status == 200 else {'error': {}})
+        return httpx.Response(status, json=reply if status == 200 else {'error': {}})
 
     real_client = httpx.Client
     transport = httpx.MockTransport(handler)
     with patch.object(httpx, 'Client', lambda **kw: real_client(transport=transport, **kw)):
         result = ai_openai.call_with_tools(
-            'http://x/v1/chat/completions', 'some-model', 'k', 'sys', 'user',
-            [{'name': 'search_database', 'description': 'd', 'inputSchema': {'type': 'object'}}], [],
+            url, model, 'k', 'sys', 'user',
+            [{'name': 'search_database', 'description': 'd', 'inputSchema': {'type': 'object'}}],
+            [] if log is None else log,
         )
     return result, sent
 
@@ -809,10 +817,11 @@ class TestOpenAICallWithToolsRetries:
         (lambda b: 400 if 'reasoning_effort' in b else 200, True, 2),
         (lambda b: 400 if 'max_tokens' in b or 'temperature' in b else 200, True, 3),
         (lambda b: 400 if 'max_tokens' in b or 'max_completion_tokens' in b else 200, True, 4),
-        (lambda b: 400, False, 4),
+        (lambda b: 400 if {'max_tokens', 'temperature', 'reasoning_effort'} & set(b) else 200, True, 5),
+        (lambda b: 400, False, 5),
         (lambda b: 500, False, 1),
-    ], ids=['accepted', 'no-reasoning-effort', 'newer-gpt', 'no-token-limit', 'always-400',
-            'server-error-not-retried'])
+    ], ids=['accepted', 'no-reasoning-effort', 'newer-gpt', 'no-token-limit',
+            'newer-gpt-that-must-reason', 'always-400', 'server-error-not-retried'])
     def test_retry_ladder(self, status_for, ok, requests_sent):
         result, sent = _call_tools_against(status_for)
         assert ('tool_calls' in result) is ok
@@ -825,6 +834,182 @@ class TestOpenAICallWithToolsRetries:
         )
         assert sent[-1]['max_completion_tokens'] == 1024 and sent[-1]['reasoning_effort'] == 'none'
         assert 'temperature' not in sent[-1] and 'max_tokens' not in sent[-1]
+
+
+_CHAT_URL = 'https://provider.example/api/v1/chat/completions'
+_MUST_REASON = {
+    'id': 'm/must-reason',
+    'reasoning': {'mandatory': True, 'supported_efforts': ['max', 'high', 'low']},
+    'supported_parameters': ['tools', 'reasoning'],
+}
+
+
+def _model_list(*entries):
+    response = Mock()
+    response.json.return_value = {'data': [{'id': 'm/other'}, *entries]}
+    return patch.object(ai_openai.requests, 'get', return_value=response)
+
+
+def _name_against(*replies, url=_CHAT_URL, model='m/must-reason', **kwargs):
+    responses = []
+    for reply in replies:
+        response = Mock()
+        if isinstance(reply, dict):
+            response.status_code = 400
+            response.json.return_value = {'error': reply}
+            response.raise_for_status.side_effect = requests.exceptions.HTTPError(response=response)
+        else:
+            response.status_code = 200
+            response.iter_lines.return_value = [reply]
+        responses.append(response)
+    with patch.object(ai_openai.requests, 'post', side_effect=responses) as post:
+        result = get_openai_compatible_playlist_name(
+            url, model, 'prompt', 'test-key', skip_delay=True, **kwargs
+        )
+    return result, [json.loads(call[1]['data']) for call in post.call_args_list]
+
+
+_NAMED = b'data: {"choices":[{"delta":{"content":"OK Playlist"},"finish_reason":"stop"}]}'
+
+
+class TestProviderModelList:
+    @pytest.mark.parametrize('efforts, expected', [
+        (['xhigh', 'high', 'medium', 'low', 'minimal'], 'minimal'),
+        (['max', 'high', 'low'], 'low'),
+        (['high', 'xhigh', 'medium'], 'medium'),
+    ])
+    def test_mandatory_reasoning_starts_at_the_lowest_supported_effort(self, efforts, expected):
+        entry = {'id': 'm/must-reason', 'reasoning': {'mandatory': True, 'supported_efforts': efforts}}
+        with _model_list(entry):
+            result, sent = _name_against(_NAMED)
+        assert result == 'OK Playlist'
+        assert [body['reasoning_effort'] for body in sent] == [expected]
+
+    @pytest.mark.parametrize('reasoning', [
+        {'mandatory': True},
+        {'mandatory': True, 'supported_efforts': None},
+        {'mandatory': True, 'supported_efforts': 'low'},
+        {'mandatory': True, 'supported_efforts': ['turbo']},
+    ])
+    def test_mandatory_reasoning_without_known_efforts_sends_no_effort(self, reasoning):
+        with _model_list({'id': 'm/must-reason', 'reasoning': reasoning}):
+            _, sent = _name_against(_NAMED)
+        assert len(sent) == 1 and 'reasoning_effort' not in sent[0]
+
+    @pytest.mark.parametrize('asked, sent_limit', [(None, 8000), (8, 8000), (9000, 9000)])
+    def test_mandatory_reasoning_never_gets_a_small_token_limit(self, asked, sent_limit):
+        with _model_list(_MUST_REASON):
+            _, sent = _name_against(_NAMED, max_tokens=asked)
+        assert sent[0]['max_tokens'] == sent_limit
+
+    @pytest.mark.parametrize('entry', [
+        {'id': 'm/must-reason', 'reasoning': {'mandatory': False, 'supported_efforts': ['high', 'none']}},
+        {'id': 'm/must-reason', 'reasoning': {'supported_efforts': ['low', 'medium', 'high']}},
+        {'id': 'm/must-reason', 'reasoning': None},
+        {'id': 'm/must-reason', 'reasoning': ['mandatory']},
+        {'id': 'm/must-reason'},
+        {'id': 'm/not-this-one', 'reasoning': {'mandatory': True, 'supported_efforts': ['low']}},
+    ], ids=['optional', 'efforts-without-mandatory', 'null', 'wrong-type', 'no-info', 'not-listed'])
+    def test_anything_but_mandatory_keeps_the_default_request(self, entry):
+        with _model_list(entry):
+            _, sent = _name_against(_NAMED, max_tokens=8)
+        assert sent[0]['reasoning_effort'] == 'none' and sent[0]['max_tokens'] == 8
+
+    @pytest.mark.parametrize('body', [None, 7, 'text', {'data': 7}, {'data': None}, {}, [None, 'x']])
+    def test_unexpected_list_format_keeps_the_default_request(self, body):
+        response = Mock()
+        response.json.return_value = body
+        with patch.object(ai_openai.requests, 'get', return_value=response):
+            result, sent = _name_against(_NAMED)
+        assert result == 'OK Playlist' and sent[0]['reasoning_effort'] == 'none'
+
+    def test_deepseek_keeps_its_own_request(self):
+        entry = dict(_MUST_REASON, id='deepseek/r1')
+        with _model_list(entry):
+            _, sent = _name_against(_NAMED, model='deepseek/r1', max_tokens=8)
+        assert sent[0]['reasoning_effort'] == 'low' and sent[0]['max_tokens'] == 8
+
+    def test_list_is_read_once_from_the_configured_server_with_its_key(self):
+        with _model_list(_MUST_REASON) as get:
+            _name_against(_NAMED)
+            _name_against(_NAMED, url=_CHAT_URL + '/')
+        get.assert_called_once()
+        assert get.call_args[0][0] == 'https://provider.example/api/v1/models'
+        assert get.call_args[1]['headers']['Authorization'] == 'Bearer test-key'
+        assert get.call_args[1]['timeout'] == 5
+
+    def test_failed_lookup_waits_before_asking_again(self):
+        with patch.object(ai_openai.time, 'monotonic') as clock:
+            clock.return_value = 1000.0
+            _, sent = _name_against(_NAMED)
+            assert sent[0]['reasoning_effort'] == 'none'
+            with _model_list(_MUST_REASON) as get:
+                clock.return_value = 1059.0
+                _, sent = _name_against(_NAMED)
+                assert sent[0]['reasoning_effort'] == 'none' and not get.called
+                clock.return_value = 1061.0
+                _, sent = _name_against(_NAMED)
+                assert sent[0]['reasoning_effort'] == 'low' and get.call_count == 1
+
+    @pytest.mark.parametrize('url', [
+        'http://localhost:11434/api/generate',
+        'http://localhost:11434/api/chat',
+        'https://provider.example/v1/completions',
+    ])
+    def test_other_urls_are_never_asked(self, url):
+        with _model_list(_MUST_REASON) as get:
+            assert ai_openai._model_entry(url, 'm/must-reason', {}) == {}
+        assert not get.called
+
+    def test_mandatory_reasoning_error_recovers_when_the_list_is_down(self):
+        refused = {
+            'message': 'Reasoning is mandatory for this endpoint and cannot be disabled.',
+            'code': 400,
+            'metadata': {'provider_name': None},
+        }
+        result, sent = _name_against(refused, _NAMED)
+        assert result == 'OK Playlist'
+        assert sent[0]['reasoning_effort'] == 'none' and 'reasoning_effort' not in sent[1]
+        _, sent = _name_against(_NAMED)
+        assert len(sent) == 1 and 'reasoning_effort' not in sent[0]
+
+
+@pytest.mark.skipif(not hasattr(httpx, 'MockTransport'), reason='needs the real httpx')
+class TestProviderModelListForTools:
+    _NO_CALLS = {'choices': [{'message': {'content': None}}]}
+
+    def test_mandatory_reasoning_is_right_at_the_first_request(self):
+        with _model_list(_MUST_REASON):
+            result, sent = _call_tools_against(lambda b: 200, model='m/must-reason')
+        assert 'tool_calls' in result and len(sent) == 1
+        assert sent[0]['reasoning_effort'] == 'low' and sent[0]['max_tokens'] == 8000
+
+    def test_retries_keep_the_effort_and_limit_of_the_model(self):
+        with _model_list(_MUST_REASON):
+            _, sent = _call_tools_against(
+                lambda b: 400 if 'max_tokens' in b else 200, model='m/must-reason'
+            )
+        assert sent[-1]['reasoning_effort'] == 'low' and sent[-1]['max_completion_tokens'] == 8000
+
+    def test_no_information_keeps_the_default_request(self):
+        _, sent = _call_tools_against(lambda b: 200)
+        assert sent[0]['reasoning_effort'] == 'none' and sent[0]['max_tokens'] == 1024
+
+    @pytest.mark.parametrize('supported, status, reply, told', [
+        (['temperature'], 200, _NO_CALLS, True),
+        (['temperature'], 500, _TOOL_REPLY, True),
+        (['temperature'], 200, _TOOL_REPLY, False),
+        (['tools'], 200, _NO_CALLS, False),
+        ([], 200, _NO_CALLS, False),
+        (None, 200, _NO_CALLS, False),
+        ({'temperature': True}, 200, _NO_CALLS, False),
+    ], ids=['no-calls', 'error', 'worked-anyway', 'listed', 'empty-list', 'no-list', 'wrong-type'])
+    def test_missing_tool_support_is_told_only_after_a_failure(self, supported, status, reply, told):
+        log = []
+        with _model_list({'id': 'm/plain', 'supported_parameters': supported}):
+            result, _ = _call_tools_against(lambda b: status, reply=reply, model='m/plain', log=log)
+        assert any('does not support tool calling' in line for line in log) is told
+        assert ('error' in result) is (status != 200 or reply is self._NO_CALLS)
 
 
 class TestGetOllamaPlaylistName:

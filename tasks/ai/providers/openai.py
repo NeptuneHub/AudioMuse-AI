@@ -16,16 +16,18 @@ first (Hermes template), falling back to structured JSON output on
 
 Main Features:
 * Detects Ollama vs OpenAI shape from the URL, adds OpenRouter referer headers, and strips <think>/[/INST] reasoning tags from streamed output; generate_text maps an Ollama /api/chat URL to its /api/generate sibling.
+* Asks the provider's own /models list once per model: when it marks reasoning as mandatory, sends the lowest supported effort and a larger token limit; no information keeps the default request.
 * Robust 400 fallbacks: retries without reasoning_effort (caching rejecting models), swaps max_tokens->max_completion_tokens, and cycles DeepSeek thinking-off forms; tool-call count is capped to 4 and all failures return a generic error, never a traceback.
 * Ollama dual-path: native /api/chat tool-calling (enable_thinking=false for Qwen) with structured-output format=schema fallback; tool names are validated against the registry and invalid names trigger a feedback retry.
 """
 
 import json
 import logging
+import math
 import os
 import re
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 import requests
@@ -38,9 +40,17 @@ THINK_END_TAG = "</think>"
 
 _OLLAMA_GENERATE_PATH = "/api/generate"
 _OLLAMA_CHAT_PATH = "/api/chat"
+_CHAT_COMPLETIONS_PATH = "/chat/completions"
 _ZEROABLE_ARGS = ("tempo_min", "tempo_max", "energy_min", "min_rating")
 
+_DEFAULT_OUTPUT_TOKENS = 8000
+_TOOL_CALL_OUTPUT_TOKENS = 1024
+_REASONING_EFFORTS_LOWEST_FIRST = ("minimal", "low", "medium", "high", "xhigh", "max")
+_MODEL_LOOKUP_TIMEOUT_SECONDS = 5
+_MODEL_LOOKUP_RETRY_SECONDS = 60
+
 _MODELS_REJECTING_REASONING = set()
+_MODEL_ENTRIES = {}
 
 
 def _tool_function_specs(tools: List[Dict]) -> List[Dict]:
@@ -86,6 +96,62 @@ def _build_openai_headers(api_key: str, server_url: str) -> Dict[str, str]:
     return headers
 
 
+def _model_entry(server_url: str, model_name: str, headers: Dict[str, str]) -> Dict:
+    chat_url = server_url.strip().rstrip("/")
+    if not chat_url.lower().endswith(_CHAT_COMPLETIONS_PATH):
+        return {}
+    key = (chat_url, model_name)
+    entry, valid_until = _MODEL_ENTRIES.get(key, ({}, 0.0))
+    if time.monotonic() < valid_until:
+        return entry
+
+    models_url = chat_url[: -len(_CHAT_COMPLETIONS_PATH)] + "/models"
+    entry, lifetime = {}, _MODEL_LOOKUP_RETRY_SECONDS
+    try:
+        response = requests.get(
+            models_url, headers=headers, timeout=_MODEL_LOOKUP_TIMEOUT_SECONDS
+        )
+        response.raise_for_status()
+        body = response.json()
+        models = body.get("data") if isinstance(body, dict) else body
+        for model in models or []:
+            if isinstance(model, dict) and model.get("id") == model_name:
+                entry = model
+                break
+        lifetime = math.inf
+    except Exception:
+        logger.warning(
+            "Could not read the model list at %s; sending the default AI request",
+            models_url,
+            exc_info=True,
+        )
+    _MODEL_ENTRIES[key] = (entry, time.monotonic() + lifetime)
+    return entry
+
+
+def _reasoning_request(entry: Dict, out_tokens: int) -> Tuple[Optional[str], int]:
+    reasoning = entry.get("reasoning")
+    if not isinstance(reasoning, dict) or reasoning.get("mandatory") is not True:
+        return "none", out_tokens
+    supported = reasoning.get("supported_efforts")
+    if not isinstance(supported, list):
+        supported = []
+    effort = next((e for e in _REASONING_EFFORTS_LOWEST_FIRST if e in supported), None)
+    return effort, max(out_tokens, _DEFAULT_OUTPUT_TOKENS)
+
+
+def _report_missing_tool_support(
+    entry: Dict, model_name: str, log_messages: List[str]
+) -> None:
+    supported = entry.get("supported_parameters")
+    if isinstance(supported, list) and supported and "tools" not in supported:
+        logger.warning("The provider lists no tool calling support for model '%s'", model_name)
+        log_messages.append(
+            f"The AI provider says that model '{model_name}' does not support tool calling, "
+            "which AI chat needs. Choose another model."
+        )
+
+
 def generate_text(
     server_url: str,
     model_name: str,
@@ -105,11 +171,16 @@ def generate_text(
     headers = _build_openai_headers(api_key, server_url)
 
     temp = 0.7 if temperature is None else float(temperature)
-    out_tokens = 8000 if max_tokens is None else int(max_tokens)
+    out_tokens = _DEFAULT_OUTPUT_TOKENS if max_tokens is None else int(max_tokens)
 
     is_deepseek = "deepseek" in (model_name or "").lower()
 
     if is_openai_format:
+        effort = "low"
+        if not is_deepseek:
+            effort, out_tokens = _reasoning_request(
+                _model_entry(server_url, model_name, headers), out_tokens
+            )
         payload = {
             "model": model_name,
             "messages": [{"role": "user", "content": full_prompt}],
@@ -117,8 +188,8 @@ def generate_text(
             "temperature": temp,
             "max_tokens": out_tokens,
         }
-        if model_name not in _MODELS_REJECTING_REASONING:
-            payload["reasoning_effort"] = "low" if is_deepseek else "none"
+        if effort and model_name not in _MODELS_REJECTING_REASONING:
+            payload["reasoning_effort"] = effort
     else:
         payload = {
             "model": model_name,
@@ -250,7 +321,7 @@ def generate_text(
                     error_param = error_obj.get("param", "") or ""
                     error_message = (error_obj.get("message", "") or "").lower()
                     if "reasoning_effort" in payload and (
-                        error_param == "reasoning_effort" or "reasoning_effort" in error_message
+                        error_param == "reasoning_effort" or "reasoning" in error_message
                     ):
                         logger.info("reasoning_effort rejected (400); retrying without it")
                         payload.pop("reasoning_effort", None)
@@ -310,10 +381,16 @@ def call_with_tools(
     tools: List[Dict],
     log_messages: List[str],
 ) -> Dict:
+    entry = {}
     try:
         functions = _tool_function_specs(tools)
 
         headers = _build_openai_headers(api_key, server_url)
+        is_deepseek = "deepseek" in (model_name or "").lower()
+        entry = _model_entry(server_url, model_name, headers)
+        effort, out_tokens = _reasoning_request(
+            {} if is_deepseek else entry, _TOOL_CALL_OUTPUT_TOKENS
+        )
         payload = {
             "model": model_name,
             "messages": [
@@ -323,10 +400,9 @@ def call_with_tools(
             "tools": functions,
             "tool_choice": "required",
             "temperature": 0,
-            "max_tokens": 1024,
+            "max_tokens": out_tokens,
         }
 
-        is_deepseek = "deepseek" in (model_name or "").lower()
         deepseek_thinking_off_forms = [
             {"thinking": {"type": "disabled"}},
             {"thinking": "none"},
@@ -334,8 +410,8 @@ def call_with_tools(
         ]
         if is_deepseek:
             payload.update(deepseek_thinking_off_forms[0])
-        elif model_name not in _MODELS_REJECTING_REASONING:
-            payload["reasoning_effort"] = "none"
+        elif effort and model_name not in _MODELS_REJECTING_REASONING:
+            payload["reasoning_effort"] = effort
 
         timeout = config.AI_REQUEST_TIMEOUT_SECONDS
         log_messages.append(f"Using timeout: {timeout} seconds for OpenAI request")
@@ -395,9 +471,9 @@ def call_with_tools(
                     )
                     payload.pop("temperature", None)
                     payload.pop("max_tokens", None)
-                    payload.pop("reasoning_effort", None)
-                    payload["reasoning_effort"] = "none"
-                    payload["max_completion_tokens"] = 1024
+                    if effort:
+                        payload["reasoning_effort"] = effort
+                    payload["max_completion_tokens"] = out_tokens
                     try:
                         result = _post(payload)
                         retry_success = True
@@ -409,12 +485,17 @@ def call_with_tools(
                     log_messages.append(
                         "400 Bad Request persisted; retrying in ultra-minimal mode without token limit"
                     )
-                    payload.pop("temperature", None)
-                    payload.pop("max_tokens", None)
-                    payload.pop("reasoning_effort", None)
-                    payload["reasoning_effort"] = "none"
                     payload.pop("max_completion_tokens", None)
-                    result = _post(payload)
+                    try:
+                        result = _post(payload)
+                    except httpx.HTTPStatusError as retry_err:
+                        if retry_err.response.status_code != 400 or not effort:
+                            raise
+                        log_messages.append(
+                            "400 Bad Request persisted; last retry without reasoning_effort"
+                        )
+                        payload.pop("reasoning_effort", None)
+                        result = _post(payload)
 
         tool_calls = []
         if "choices" in result and result["choices"]:
@@ -434,8 +515,9 @@ def call_with_tools(
             tool_calls = tool_calls[:4]
 
         if not tool_calls:
-            text_response = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+            text_response = result.get("choices", [{}])[0].get("message", {}).get("content") or ""
             log_messages.append(f"OpenAI did not call tools. Response: {text_response[:200]}")
+            _report_missing_tool_support(entry, model_name, log_messages)
             return {"error": "AI did not call any tools", "ai_response": text_response}
 
         log_messages.append(f"OpenAI called {len(tool_calls)} tools")
@@ -459,6 +541,7 @@ def call_with_tools(
         }
     except Exception:
         logger.exception("Error calling OpenAI with tools")
+        _report_missing_tool_support(entry, model_name, log_messages)
         return {"error": "OpenAI service is currently unavailable."}
 
 
