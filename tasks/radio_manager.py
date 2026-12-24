@@ -69,7 +69,7 @@ def _read_playlist(item, server_id, listings):
     with registry.bind({'server_id': server_id} if server_id else None):
         if server_id not in listings:
             listings[server_id] = []
-            listings[server_id] = get_all_playlists() or []
+            listings[server_id].extend(get_all_playlists() or [])
         playlist_id = find_playlist_id(listings[server_id], item)
         return playlist_id, _playlist_anchor_points(playlist_id) if playlist_id else []
 
