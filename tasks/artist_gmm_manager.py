@@ -18,7 +18,11 @@ Main Features:
   component count within configured bounds.
 * gmm_soft_chamfer_distance: soft-Chamfer distance over component means for
   artist-vs-artist scoring, with a lazily loaded, force-reloadable index cache.
-* find_similar_artists / search_artists_by_name / get_artist_tracks: query surface.
+* find_similar_artists / find_dissimilar_artist / search_artists_by_name /
+  get_artist_tracks: query surface.
+  The closest artists come from the index. With a minimum number of songs, or for
+  the one most dissimilar artist, every in-memory profile is scored instead, then
+  songs are counted from the best ranked down until enough artists qualify.
 * _fit_pending_artists: fits across a loky pool, falling back loudly to in-process
   fits if the pool cannot start, so the index is never silently left unbuilt.
 """
@@ -680,6 +684,33 @@ def _score_candidate_artists(labels, query_id, query_gmm):
     return scored
 
 
+def _score_every_artist(profiles, artist_name, farthest):
+    query_gmm = profiles[artist_name]
+    scored = []
+    for candidate_artist, candidate_gmm in profiles.items():
+        if candidate_artist == artist_name:
+            continue
+        score = gmm_soft_chamfer_distance(query_gmm, candidate_gmm)
+        if np.isfinite(score):
+            scored.append((score, candidate_artist, candidate_gmm))
+    scored.sort(key=lambda t: t[0], reverse=farthest)
+    return scored
+
+
+def _keep_artists_with_min_tracks(scored, n, min_tracks, server_id):
+    from tasks.mediaserver import registry
+
+    kept = []
+    start, size = 0, max(2 * n, 50)
+    while start < len(scored) and len(kept) < n:
+        batch = scored[start : start + size]
+        counts = registry.artist_track_counts([name for _score, name, _gmm in batch], server_id)
+        kept.extend(row for row in batch if counts.get(row[1], 0) >= min_tracks)
+        start += size
+        size *= 2
+    return kept
+
+
 def _build_similar_artist_result(
     score, candidate_artist, candidate_gmm, query_gmm, artist_name, include_component_matches
 ):
@@ -699,12 +730,7 @@ def _build_similar_artist_result(
     return result
 
 
-def find_similar_artists(
-    query_artist,
-    n: int = 10,
-    ef_search: Optional[int] = None,
-    include_component_matches: bool = False,
-) -> List[Dict]:
+def _indexed_artist_name(query_artist):
     if artist_index is None or artist_map is None or artist_gmm_params is None:
         logger.error("Artist index not loaded")
         raise RuntimeError("Artist similarity index not available")
@@ -713,25 +739,60 @@ def find_similar_artists(
 
     if artist_name not in reverse_artist_map:
         logger.warning(f"Artist '{artist_name}' not found in index")
+        return None
+    return artist_name
+
+
+def find_dissimilar_artist(
+    query_artist, min_tracks: int = 1, server_id: Optional[str] = None
+) -> Optional[Dict]:
+    artist_name = _indexed_artist_name(query_artist)
+    if artist_name is None:
+        return None
+
+    scored = _score_every_artist(artist_gmm_params, artist_name, farthest=True)
+    kept = _keep_artists_with_min_tracks(scored, 1, min_tracks, server_id)
+    if not kept:
+        return None
+    score, name, gmm = kept[0]
+    return _build_similar_artist_result(
+        score, name, gmm, artist_gmm_params[artist_name], artist_name, False
+    )
+
+
+def find_similar_artists(
+    query_artist,
+    n: int = 10,
+    ef_search: Optional[int] = None,
+    include_component_matches: bool = False,
+    min_tracks: int = 1,
+    server_id: Optional[str] = None,
+) -> List[Dict]:
+    artist_name = _indexed_artist_name(query_artist)
+    if artist_name is None:
         return []
 
     query_id = reverse_artist_map[artist_name]
 
     query_gmm = artist_gmm_params[artist_name]
 
-    from .paged_ivf import begin_query
+    if min_tracks > 1:
+        scored = _score_every_artist(artist_gmm_params, artist_name, farthest=False)
+        scored = _keep_artists_with_min_tracks(scored, n, min_tracks, server_id)
+    else:
+        from .paged_ivf import begin_query
 
-    begin_query(artist_index)
+        begin_query(artist_index)
 
-    k_candidates = min(3 * n + 1, len(artist_map))
-    query_vector = serialize_gmm_for_hnsw(query_gmm)
-    try:
-        labels, _distances = artist_index.query(query_vector, k=k_candidates)
-    except Exception:
-        logger.exception(f"IVF query failed for artist '{artist_name}'")
-        return []
+        k_candidates = min(3 * n + 1, len(artist_map))
+        query_vector = serialize_gmm_for_hnsw(query_gmm)
+        try:
+            labels, _distances = artist_index.query(query_vector, k=k_candidates)
+        except Exception:
+            logger.exception("Artist IVF query failed during the similar-artists search")
+            return []
 
-    scored = _score_candidate_artists(labels, query_id, query_gmm)
+        scored = _score_candidate_artists(labels, query_id, query_gmm)
 
     return [
         _build_similar_artist_result(

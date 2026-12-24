@@ -17,6 +17,8 @@ Main Features:
 * /api/search_artists finds a performer by a fragment with its track count
 * /api/similar_artists ranks the other performers, honours n, and answers 404
   for an unknown artist and 400 without a query
+* min_tracks keeps only artists with enough songs and its default changes nothing
+* /api/dissimilar_artist returns the one farthest performer
 * /api/artist_tracks lists the performer's clips with provider ids
 """
 
@@ -55,6 +57,34 @@ def test_similar_artists(stack, api, library, analyzed_library):
     assert with_components
     assert api.get('/api/similar_artists?artist=Nobody%20Here&n=3').status_code == 404
     assert api.get('/api/similar_artists').status_code == 400
+
+
+def test_minimum_songs_and_the_dissimilar_artist(stack, api, library, analyzed_library):
+    artist = 'artist=' + urllib.parse.quote(ARTIST)
+    everyone = api.json('GET', f'/api/similar_artists?{artist}&n=500')
+    enough = api.json('GET', f'/api/similar_artists?{artist}&n=500&min_tracks=2')
+    assert_no_fp_ids(enough)
+    assert all(row['track_count'] >= 2 for row in enough), enough
+    assert {row['artist'] for row in enough} >= {
+        row['artist'] for row in everyone if row['track_count'] >= 2
+    }
+    distances = [row['divergence'] for row in enough]
+    assert distances == sorted(distances)
+    assert ARTIST not in [row['artist'] for row in enough]
+
+    farthest = api.json('GET', f'/api/dissimilar_artist?{artist}&min_tracks=2')
+    assert_no_fp_ids(farthest)
+    assert farthest == enough[-1]
+    anyone = api.json('GET', f'/api/dissimilar_artist?{artist}')
+    assert anyone['artist'] != ARTIST
+    assert anyone['divergence'] >= farthest['divergence']
+
+    short = f'/api/similar_artists?{artist}&n=3'
+    assert api.json('GET', short + '&min_tracks=1') == api.json('GET', short)
+    assert api.get(f'/api/similar_artists?{artist}&min_tracks=100000').status_code == 404
+    assert api.get(f'/api/dissimilar_artist?{artist}&min_tracks=100000').status_code == 404
+    assert api.get('/api/dissimilar_artist?artist=Nobody%20Here').status_code == 404
+    assert api.get('/api/dissimilar_artist').status_code == 400
 
 
 def test_artist_tracks(stack, api, library, analyzed_library):

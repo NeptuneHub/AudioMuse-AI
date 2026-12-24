@@ -16,6 +16,7 @@ Main Features:
   and omits covariance fields
 * gmm_soft_chamfer_distance is zero for identical, scale-invariant, symmetric,
   and weight-sensitive; find_similar_artists reranks and excludes self
+* The minimum-songs search and the one most dissimilar artist score every profile
 * _fit_pending_artists refits in-process, loudly, when the worker pool cannot run
 """
 
@@ -245,6 +246,107 @@ class TestFindSimilarArtistsRerank:
         assert res[0]["divergence"] <= res[1]["divergence"], (
             "results must be ascending by divergence"
         )
+
+
+class TestFindArtistsAcrossEveryProfile:
+    @pytest.fixture
+    def agm(self, monkeypatch):
+        import tasks.artist_gmm_manager as agm
+        from tasks.mediaserver import registry
+
+        A = [1.0, 0.0, 0.0, 0.0]
+        B = [0.0, 1.0, 0.0, 0.0]
+        C = [0.0, 0.0, 1.0, 0.0]
+        D = [0.0, 0.0, 0.0, 1.0]
+        profiles = {
+            "Q": _gmm([A, B], [0.5, 0.5]),
+            "far": _gmm([C, D], [0.5, 0.5]),
+            "near": _gmm([A, B], [0.5, 0.5]),
+            "mid": _gmm([A, C], [0.5, 0.5]),
+            "empty": {"means": [], "weights": []},
+        }
+        artist_map = dict(enumerate(profiles))
+
+        class _IndexMustNotBeQueried:
+            def query(self, _vec, k):
+                raise AssertionError("the index only returns near neighbours")
+
+        monkeypatch.setattr(agm, "artist_index", _IndexMustNotBeQueried())
+        monkeypatch.setattr(agm, "artist_map", artist_map)
+        monkeypatch.setattr(agm, "reverse_artist_map", {v: k for k, v in artist_map.items()})
+        monkeypatch.setattr(agm, "artist_gmm_params", profiles)
+        monkeypatch.setattr(registry, "artist_names_for_ids", lambda ids, *a, **k: {})
+        monkeypatch.setattr(registry, "artist_ids_for_names", lambda names, *a, **k: {})
+        self.songs = {"far": 1, "mid": 12, "near": 30, "empty": 99}
+        self.counted = []
+
+        def track_counts(names, server_id=None):
+            self.counted.append((list(names), server_id))
+            return {name: self.songs[name] for name in names if self.songs.get(name)}
+
+        monkeypatch.setattr(registry, "artist_track_counts", track_counts)
+        return agm
+
+    @staticmethod
+    def _names(rows):
+        return [row["artist"] for row in rows]
+
+    def test_the_dissimilar_artist_is_the_one_with_the_highest_divergence(self, agm):
+        found = agm.find_dissimilar_artist("Q")
+        assert found["artist"] == "far"
+        everyone = agm.find_similar_artists("Q", n=10, min_tracks=2)
+        assert found["divergence"] > max(row["divergence"] for row in everyone)
+
+    def test_a_minimum_of_songs_keeps_the_closest_first_order(self, agm):
+        rows = agm.find_similar_artists("Q", n=10, min_tracks=10)
+        assert self._names(rows) == ["near", "mid"]
+
+    def test_the_same_minimum_applies_to_the_dissimilar_artist(self, agm):
+        assert agm.find_dissimilar_artist("Q", min_tracks=10)["artist"] == "mid"
+        assert agm.find_dissimilar_artist("Q", min_tracks=20)["artist"] == "near"
+
+    def test_the_searched_artist_does_not_need_the_minimum_itself(self, agm):
+        assert "Q" not in self.songs
+        assert self._names(agm.find_similar_artists("Q", n=1, min_tracks=2)) == ["near"]
+
+    def test_an_artist_missing_from_the_selected_server_is_left_out(self, agm):
+        del self.songs["far"]
+        assert agm.find_dissimilar_artist("Q", server_id="second")["artist"] == "mid"
+        assert {server for _names, server in self.counted} == {"second"}
+
+    def test_nobody_with_enough_songs_gives_nothing(self, agm):
+        assert agm.find_similar_artists("Q", n=10, min_tracks=500) == []
+        assert agm.find_dissimilar_artist("Q", min_tracks=500) is None
+
+    def test_an_unknown_artist_has_no_dissimilar_artist(self, agm):
+        assert agm.find_dissimilar_artist("nobody here") is None
+
+    def test_a_missing_index_is_an_error_for_both_searches(self, agm, monkeypatch):
+        monkeypatch.setattr(agm, "artist_gmm_params", None)
+        for search in (agm.find_similar_artists, agm.find_dissimilar_artist):
+            with pytest.raises(RuntimeError):
+                search("Q")
+
+    def test_songs_are_counted_only_until_enough_artists_qualify(self, agm, monkeypatch):
+        profiles = {"Q": _gmm([[1.0, 0.0]], [1.0])}
+        for i in range(400):
+            profiles[f"a{i:03d}"] = _gmm([[1.0, 0.001 * (i + 1)]], [1.0])
+        monkeypatch.setattr(agm, "artist_gmm_params", profiles)
+        monkeypatch.setattr(agm, "reverse_artist_map", {"Q": 0})
+        self.songs = {name: 20 for name in list(profiles)[1:]}
+        assert len(agm.find_similar_artists("Q", n=10, min_tracks=10)) == 10
+        assert [len(names) for names, _server in self.counted] == [50]
+
+        self.counted.clear()
+        self.songs = {name: 20 if name >= "a300" else 1 for name in list(profiles)[1:]}
+        rows = agm.find_similar_artists("Q", n=10, min_tracks=10)
+        assert self._names(rows) == [f"a{i}" for i in range(300, 310)]
+        asked = [name for names, _server in self.counted for name in names]
+        assert len(asked) == len(set(asked)), "an artist was counted twice"
+
+    def test_an_empty_profile_is_never_reported_as_the_dissimilar_artist(self, agm):
+        assert self.songs["empty"] == 99
+        assert agm.find_dissimilar_artist("Q", min_tracks=50) is None
 
 
 class TestEdgeCases:

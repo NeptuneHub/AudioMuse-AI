@@ -15,6 +15,8 @@ Main Features:
 * Routes: `/artist_similarity` page, `/api/search_artists` (autocomplete, the
   one artist search route, also used by Song Alchemy's artist mode),
   `/api/similar_artists`, and `/api/artist_tracks` (all tracks for an artist).
+* `/api/dissimilar_artist` returns the one most dissimilar artist. It shares the
+  optional `min_tracks` (default 1, no filter) with `/api/similar_artists`.
 * Pure route layer with no local state; playlist creation is driven from the
   returned track lists.
 """
@@ -31,10 +33,17 @@ from error.error_dictionary import (
     ERR_NOT_FOUND,
     ERR_SEARCH_FAILED,
 )
-from tasks.artist_gmm_manager import find_similar_artists, search_artists_by_name, get_artist_tracks
+from tasks.artist_gmm_manager import (
+    find_dissimilar_artist,
+    find_similar_artists,
+    get_artist_tracks,
+    search_artists_by_name,
+)
 from error.responses import json_error, json_exception
 
 logger = logging.getLogger(__name__)
+
+MISSING_ARTIST_MESSAGE = "Missing 'artist' or 'artist_id' parameter"
 
 # Create Blueprint
 artist_similarity_bp = Blueprint('artist_similarity_bp', __name__, template_folder='templates')
@@ -160,6 +169,12 @@ def get_similar_artists_endpoint():
         schema:
           type: boolean
           default: false
+      - name: min_tracks
+        in: query
+        description: Only return artists with at least this many songs on the selected server.
+        schema:
+          type: integer
+          default: 1
     responses:
       200:
         description: A list of similar artists with divergence scores, artist names and IDs.
@@ -195,6 +210,7 @@ def get_similar_artists_endpoint():
     include_component_matches = (
         request.args.get('include_component_matches', 'false').lower() == 'true'
     )
+    min_tracks = max(1, request.args.get('min_tracks', 1, type=int))
 
     # Accept either artist name or artist_id
     try:
@@ -204,13 +220,13 @@ def get_similar_artists_endpoint():
         return json_exception(exc, ERR_INVALID_REQUEST)
 
     if not query_artist:
-        return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
+        return json_error(ERR_INVALID_REQUEST, MISSING_ARTIST_MESSAGE)
 
     # Overfetch only when the per-server availability filter can drop rows;
     # single-server installs keep the exact requested n.
     from tasks.mediaserver import registry
 
-    if server_id is None and not registry.has_secondary_servers():
+    if min_tracks > 1 or (server_id is None and not registry.has_secondary_servers()):
         fetch_n = n
     else:
         fetch_n = max(n * 10, 100)
@@ -221,9 +237,17 @@ def get_similar_artists_endpoint():
             n=fetch_n,
             ef_search=ef_search,
             include_component_matches=include_component_matches,
+            min_tracks=min_tracks,
+            server_id=server_id,
         )
 
         similar_artists = app_server_context.scope_artist_results(similar_artists, n)
+        if not similar_artists and min_tracks > 1:
+            return json_error(
+                ERR_NOT_FOUND,
+                f"Artist '{query_artist}' not found in index, or no other artist has at least "
+                f"{min_tracks} songs. Try a lower minimum.",
+            )
         if not similar_artists:
             return json_error(
                 ERR_NOT_FOUND,
@@ -274,6 +298,87 @@ def get_similar_artists_endpoint():
         return json_exception(exc, ERR_SEARCH_FAILED, "An unexpected error occurred.")
 
 
+@artist_similarity_bp.route('/api/dissimilar_artist', methods=['GET'])
+def get_dissimilar_artist_endpoint():
+    """
+    Find the one most dissimilar artist for a given artist (by name or ID).
+    ---
+    tags:
+      - Artist Similarity
+    parameters:
+      - name: artist
+        in: query
+        description: The name of the artist.
+        schema:
+          type: string
+      - name: artist_id
+        in: query
+        description: The ID of the artist from the media server.
+        schema:
+          type: string
+      - name: min_tracks
+        in: query
+        description: Only consider artists with at least this many songs on the selected server.
+        schema:
+          type: integer
+          default: 1
+    responses:
+      200:
+        description: The artist with the highest divergence.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                artist:
+                  type: string
+                artist_id:
+                  type: string
+                  nullable: true
+                divergence:
+                  type: number
+                track_count:
+                  type: integer
+      400:
+        description: Bad request, missing artist parameter.
+      404:
+        description: Artist not found, or no other artist has enough songs.
+      503:
+        description: Artist similarity service unavailable.
+    """
+    artist = request.args.get('artist')
+    artist_id = request.args.get('artist_id')
+    min_tracks = max(1, request.args.get('min_tracks', 1, type=int))
+
+    try:
+        server_id = app_server_context.resolve_request_server_id()
+        query_artist = artist or app_server_context.resolve_artist_identifier(artist_id)
+    except ValueError as exc:
+        return json_exception(exc, ERR_INVALID_REQUEST)
+
+    if not query_artist:
+        return json_error(ERR_INVALID_REQUEST, MISSING_ARTIST_MESSAGE)
+
+    try:
+        found = find_dissimilar_artist(query_artist, min_tracks=min_tracks, server_id=server_id)
+        rows = app_server_context.scope_artist_results([found] if found else [])
+        if not rows:
+            return json_error(
+                ERR_NOT_FOUND,
+                f"Artist '{query_artist}' not found in index, or no other artist has at least "
+                f"{min_tracks} songs.",
+            )
+        return jsonify(rows[0])
+    except RuntimeError:
+        logger.exception(f"Runtime error finding the dissimilar artist for '{query_artist}'")
+        return json_error(
+            ERR_INDEX_EMPTY, "The artist similarity search service is currently unavailable."
+        )
+    except Exception as exc:
+        logger.exception(f"Unexpected error finding the dissimilar artist for '{query_artist}'")
+        return json_exception(exc, ERR_SEARCH_FAILED, "An unexpected error occurred.")
+
+
 @artist_similarity_bp.route('/api/artist_tracks', methods=['GET'])
 def get_artist_tracks_endpoint():
     """
@@ -321,7 +426,7 @@ def get_artist_tracks_endpoint():
         return json_exception(exc, ERR_INVALID_REQUEST)
 
     if not query_artist:
-        return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
+        return json_error(ERR_INVALID_REQUEST, MISSING_ARTIST_MESSAGE)
 
     try:
         tracks = get_artist_tracks(query_artist)

@@ -93,20 +93,26 @@ html.sidebar-open .sidebar {
 
 /* They live beside the toggle, outside the sidebar, so they are fixed to the
    viewport exactly as it is: scrolling or overscrolling the list never moves
-   them. They exist only while the menu is open. */
+   them. They exist only while the menu is open, and they slide by the sidebar's
+   own width with its own timing, so they travel as one piece with it, passing
+   under the toggle. */
 .sidebar-actions {
     position: fixed;
     top: 1.5rem;
     left: calc(1.5rem + 48px);
-    z-index: 1001;
-    display: none;
+    z-index: 1000;
+    display: flex;
     align-items: center;
     gap: 0.5rem;
+    visibility: hidden;
+    transform: translateX(calc(-1 * min(250px, 85vw)));
+    transition: transform 0.3s ease-in-out, visibility 0.3s;
 }
 
 .sidebar.open + .main-content .sidebar-actions,
 html.sidebar-open .sidebar-actions {
-    display: flex;
+    visibility: visible;
+    transform: translateX(0);
 }
 
 .sidebar-actions form {
@@ -337,6 +343,7 @@ html.sidebar-open .main-content {
 
 @media (max-width: 768px) and (prefers-reduced-motion: reduce) {
     .sidebar,
+    .sidebar-actions,
     .main-content > .container {
         transition: none;
     }

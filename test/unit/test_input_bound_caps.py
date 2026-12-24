@@ -288,3 +288,101 @@ class TestResultCountsAreFloored:
 
     def test_artist_similarity_passes_a_large_n_through_uncapped(self, client):
         assert self._scoped_n(client, 5000) == 5000
+
+
+class TestSimilarArtistsOptionalParameters:
+    def _search(self, client, found=({'artist': 'B'},), secondary=False, **query):
+        from tasks.mediaserver import registry
+
+        with (
+            patch.object(
+                app_artist_similarity, 'find_similar_artists', return_value=list(found)
+            ) as search,
+            patch.object(
+                app_artist_similarity.app_server_context,
+                'scope_artist_results',
+                side_effect=lambda rows, n: rows,
+            ),
+            patch.object(registry, 'has_secondary_servers', return_value=secondary),
+        ):
+            resp = client.get('/api/similar_artists', query_string={'artist': 'A', **query})
+        return resp, search.call_args.kwargs
+
+    @pytest.mark.parametrize(
+        'query',
+        [
+            {},
+            {'min_tracks': '1'},
+            {'min_tracks': ''},
+            {'min_tracks': 'abc'},
+            {'min_tracks': '0'},
+            {'min_tracks': '-5'},
+            {'dissimilar': 'true'},
+        ],
+    )
+    @pytest.mark.parametrize('secondary, fetched', [(False, 7), (True, 100)])
+    def test_without_a_real_filter_the_search_is_the_one_of_before(
+        self, client, query, secondary, fetched
+    ):
+        resp, searched = self._search(client, secondary=secondary, n=7, **query)
+        assert resp.status_code == 200
+        assert searched == {
+            'n': fetched,
+            'ef_search': None,
+            'include_component_matches': False,
+            'min_tracks': 1,
+            'server_id': None,
+        }
+
+    @pytest.mark.parametrize('secondary', [False, True])
+    def test_a_minimum_asks_for_the_exact_count(self, client, secondary):
+        resp, searched = self._search(client, secondary=secondary, n=7, min_tracks=10)
+        assert resp.status_code == 200
+        assert (searched['n'], searched['min_tracks']) == (7, 10)
+
+    def test_a_minimum_nobody_reaches_tells_the_user_to_lower_it(self, client):
+        resp, _searched = self._search(client, found=(), min_tracks=500)
+        assert resp.status_code == 404
+        assert 'at least 500 songs' in resp.get_data(as_text=True)
+
+
+class TestDissimilarArtist:
+    def _ask(self, client, found, **query):
+        with (
+            patch.object(
+                app_artist_similarity, 'find_dissimilar_artist', side_effect=[found]
+            ) as search,
+            patch.object(
+                app_artist_similarity.app_server_context,
+                'scope_artist_results',
+                side_effect=lambda rows: rows,
+            ),
+        ):
+            return client.get('/api/dissimilar_artist', query_string=query), search
+
+    def test_it_returns_one_artist_and_not_a_list(self, client):
+        row = {'artist': 'B', 'artist_id': 'id-b', 'divergence': 0.9, 'track_count': 4}
+        resp, _search = self._ask(client, row, artist='A')
+        assert (resp.status_code, resp.json) == (200, row)
+
+    @pytest.mark.parametrize(
+        'given, used', [(None, 1), ('', 1), ('abc', 1), ('0', 1), ('-5', 1), ('10', 10)]
+    )
+    def test_the_minimum_is_optional_and_defaults_to_one(self, client, given, used):
+        query = {} if given is None else {'min_tracks': given}
+        resp, search = self._ask(client, {'artist': 'B'}, artist='A', **query)
+        assert resp.status_code == 200
+        assert search.call_args.kwargs == {'min_tracks': used, 'server_id': None}
+
+    def test_nothing_found_is_a_404(self, client):
+        assert self._ask(client, None, artist='A')[0].status_code == 404
+
+    def test_a_missing_artist_is_a_400_and_never_searches(self, client):
+        resp, search = self._ask(client, None)
+        assert resp.status_code == 400
+        search.assert_not_called()
+
+    def test_a_missing_index_is_reported_and_not_a_crash(self, client):
+        resp, _search = self._ask(client, RuntimeError('not loaded'), artist='A')
+        assert resp.status_code == client.get('/api/similar_artists?artist=A').status_code
+        assert 'currently unavailable' in resp.get_data(as_text=True)
