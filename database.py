@@ -3141,12 +3141,37 @@ def update_alchemy_anchor_name(anchor_id, name):
         cur.close()
 
 
+def update_alchemy_anchor_points(anchor, centroid, exclusions, inclusions):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE alchemy_anchors SET centroid = %s, exclusions = %s, inclusions = %s "
+            "WHERE id = %s AND created_at IS NOT DISTINCT FROM %s",
+            (
+                json.dumps(centroid),
+                json.dumps(exclusions) if exclusions else None,
+                json.dumps(inclusions),
+                anchor['id'],
+                anchor['created_at'],
+            ),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
 def get_alchemy_radios():
     conn = get_db()
     cur = conn.cursor(cursor_factory=DictCursor)
     try:
         cur.execute(
-            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled, r.vocal_mode "
+            "SELECT r.id, r.anchor_id, a.name, r.temperature, r.n_results, r.enabled, r.vocal_mode, "
+            "a.inclusions->'recipe' AS recipe "
             "FROM alchemy_radios r JOIN alchemy_anchors a ON a.id = r.anchor_id "
             "ORDER BY a.name"
         )

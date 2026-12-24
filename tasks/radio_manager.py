@@ -27,6 +27,11 @@ Main Features:
 * Reports progress through an optional ``report`` callback: the cron tick passes
   one that heartbeats its task_status row, so a run that outlives the queue
   maintenance grace period is not mistaken for a row with nothing behind it.
+* Before the server loop, an anchor whose recipe holds playlists has them read
+  again on the server it was saved on: one playlist listing per server and one
+  read per playlist in a run. Only the points tagged with that playlist change.
+  A playlist that is missing, empty, unreadable or named like the radio itself
+  keeps its stored points and is named in the summary.
 * A radio's Only or Exclude filter runs as Mixed while CLAP or lyrics analysis
   is off, with a warning; the stored mode applies again once both are on.
   Without the instrumental map a filtered radio is skipped and keeps its
@@ -40,10 +45,128 @@ from error import error_manager
 from error.error_dictionary import ERR_INDEX_EMPTY
 
 from . import instrumental_manager as instrumental
-from .song_alchemy import song_alchemy
-from .mediaserver import create_or_replace_playlist, create_playlist
+from .song_alchemy import (
+    _compute_centroid_from_points,
+    _playlist_anchor_points,
+    anchor_embedding_problem,
+    anchor_recipe,
+    find_playlist_id,
+    song_alchemy,
+)
+from .mediaserver import create_or_replace_playlist, create_playlist, get_all_playlists
 
 logger = logging.getLogger(__name__)
+
+
+def _playlist_items(recipe):
+    items = recipe.get('items') if isinstance(recipe, dict) else None
+    return [item for item in items or [] if item.get('type') == 'playlist']
+
+
+def _read_playlist(item, server_id, listings):
+    from .mediaserver import registry
+
+    with registry.bind({'server_id': server_id} if server_id else None):
+        if server_id not in listings:
+            listings[server_id] = []
+            listings[server_id].extend(get_all_playlists() or [])
+        playlist_id = find_playlist_id(listings[server_id], item)
+        return playlist_id, _playlist_anchor_points(playlist_id) if playlist_id else []
+
+
+def _swap_playlist_points(entries, playlist_id, fresh):
+    position = next(
+        (i for i, entry in enumerate(entries) if entry.get('playlist') == playlist_id), len(entries)
+    )
+    kept = [entry for entry in entries if entry.get('playlist') != playlist_id]
+    return kept[:position] + fresh + kept[position:]
+
+
+def _point_group(points, playlist_id):
+    groups = [point.get('group') for point in points if point.get('playlist') == playlist_id]
+    if groups:
+        return groups[0]
+    return max((point.get('group') or 0 for point in points), default=-1) + 1
+
+
+def _fresh_playlist(item, radio, server_id, listings, reads):
+    name = item.get('label') or item['id']
+    if name == radio['name']:
+        logger.warning(
+            "Playlist '%s' has the name of the radio that writes it, so it is not read again.",
+            sanitize_log_value(name),
+        )
+        return None, []
+    key = (server_id, item['id'], item.get('label'))
+    if key not in reads:
+        reads[key] = (None, [])
+        try:
+            reads[key] = _read_playlist(item, server_id, listings)
+        except Exception:
+            logger.exception("Playlist '%s' could not be read again", sanitize_log_value(name))
+    if not reads[key][1]:
+        logger.warning(
+            "Playlist '%s' of radio '%s' is missing, empty or unreadable; its last known songs stay.",
+            sanitize_log_value(name), sanitize_log_value(str(radio['name'])),
+        )
+    return reads[key]
+
+
+def _refresh_anchor(radio, listings, reads):
+    from database import get_alchemy_anchor_by_id, update_alchemy_anchor_points
+
+    anchor = get_alchemy_anchor_by_id(radio['anchor_id'])
+    recipe = anchor_recipe(anchor) if anchor else None
+    if recipe is None or anchor_embedding_problem(anchor):
+        return []
+    inclusions = anchor['inclusions']
+    points, exclusions = inclusions.get('points') or [], anchor.get('exclusions') or []
+    stored = (points, exclusions)
+    kept = []
+    for item in _playlist_items(recipe):
+        playlist_id, fresh = _fresh_playlist(item, radio, recipe.get('server_id'), listings, reads)
+        if not fresh:
+            kept.append(item.get('label') or item['id'])
+        elif item['op'] == 'ADD':
+            shared = {
+                'seed': False, 'group': _point_group(points, item['id']),
+                'signature': None, 'playlist': playlist_id,
+            }
+            points = _swap_playlist_points(points, item['id'], [
+                {'vector': point['vector'].tolist(), 'weight': point['weight'], **shared} for point in fresh
+            ])
+        else:
+            shared = {'distance': recipe.get('subtract_distance'), 'playlist': playlist_id}
+            exclusions = _swap_playlist_points(exclusions, item['id'], [
+                {'vector': point['vector'].tolist(), **shared} for point in fresh
+            ])
+        item['id'] = playlist_id if fresh else item['id']
+    if (points, exclusions) != stored:
+        centroid = _compute_centroid_from_points(points).tolist()
+        if not update_alchemy_anchor_points(anchor, centroid, exclusions, {**inclusions, 'points': points}):
+            logger.info(
+                "Anchor '%s' was saved or deleted during the radio run; that change is kept.",
+                sanitize_log_value(str(radio['name'])),
+            )
+    return kept
+
+
+def _refresh_live_playlists(radios, beat, cancel):
+    listings, reads, kept = {}, {}, []
+    for radio in radios:
+        items = _playlist_items(radio.get('recipe'))
+        if not items:
+            continue
+        if cancel is not None:
+            cancel(force=True)
+        beat(f"Reading the playlists of radio '{radio['name']}' again...", 1)
+        try:
+            names = _refresh_anchor(radio, listings, reads)
+        except Exception:
+            logger.exception("Radio '%s' keeps its last known songs", sanitize_log_value(str(radio['name'])))
+            names = [item.get('label') or item['id'] for item in items]
+        kept.extend(f"{name} ({radio['name']})" for name in names)
+    return kept
 
 
 def run_radio_playlists(server_scope="all", report=None, cancel=None):
@@ -87,6 +210,8 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         "Radio playlist run started for %d radio(s) across %d server(s).",
         len(radios), len(servers),
     )
+
+    playlists_kept = _refresh_live_playlists(radios, beat, cancel)
 
     failed = []
     shortfalls = []
@@ -185,6 +310,12 @@ def run_radio_playlists(server_scope="all", report=None, cancel=None):
         summary['ran_as_mixed'] = ran_mixed
         summary['message'] += (
             f" Ran as Mixed while {' and '.join(missing)} analysis is off: " + ", ".join(ran_mixed) + "."
+        )
+    if playlists_kept:
+        summary['playlists_kept'] = playlists_kept
+        summary['message'] += (
+            " These playlists were not read again, so their last known songs were used: "
+            + ", ".join(playlists_kept) + "."
         )
     if shortfalls:
         summary['message'] += " Fewer tracks qualified for " + ", ".join(shortfalls) + "."

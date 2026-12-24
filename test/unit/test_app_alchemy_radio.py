@@ -17,6 +17,9 @@ Main Features:
 * Run generates playlists for enabled radios only, upserts, and isolates failures.
 * Run scope: the endpoint targets the selected server, and the similarity index
   is loaded on demand so a run on a queue worker still finds tracks.
+* Playlists of a recipe are read again before the run: only their points change,
+  a failed read keeps the stored ones, a shared playlist is read once and a
+  radio without playlists asks the music server nothing.
 """
 
 import pytest
@@ -579,6 +582,178 @@ class TestRunRadioPlaylists:
         mock_upsert.assert_called_once_with('Chill', ['a'])
         assert summary['playlists_created'] == 1
         assert summary['failed'] == []
+
+
+DIM = config.EMBEDDING_DIMENSION
+
+
+def _vector(value):
+    return [float(value)] * DIM
+
+
+def _points(*values):
+    import numpy as np
+
+    return [{'vector': np.array(_vector(v)), 'weight': 1.0 / len(values)} for v in values]
+
+
+@pytest.mark.usefixtures('music_server')
+class TestRadiosFollowTheirPlaylists:
+    SONG = {'vector': _vector(1), 'weight': 1.0, 'seed': True, 'group': 0, 'signature': ['song', 'band']}
+    LAST = {'vector': _vector(9), 'weight': 1.0, 'seed': False, 'group': 2, 'signature': None}
+    OLD = {'vector': _vector(2), 'weight': 1.0, 'seed': False, 'group': 1, 'signature': None, 'playlist': 'pl-in'}
+    OLD_OUT = {'vector': _vector(3), 'distance': 0.3, 'playlist': 'pl-out'}
+    PLAIN_OUT = {'vector': _vector(4), 'distance': 0.3}
+
+    @pytest.fixture
+    def music_server(self, monkeypatch):
+        import contextlib
+        from tasks import radio_manager
+        from tasks.mediaserver import registry
+
+        self.bound, self.saved = [], []
+        self.anchors = {}
+        self.listing = MagicMock(return_value=[
+            {'Id': 'pl-in', 'Name': 'More of this'}, {'Id': 'pl-out', 'Name': 'Less of this'},
+        ])
+        self.read = MagicMock(side_effect=lambda playlist_id: _points(5, 6) if playlist_id == 'pl-in' else _points(7))
+
+        @contextlib.contextmanager
+        def bind(server, conn=None):
+            self.bound.append(server and server['server_id'])
+            yield
+
+        monkeypatch.setattr(registry, 'bind', bind)
+        monkeypatch.setattr(registry, 'servers_for_scope', lambda scope, conn=None: [None])
+        monkeypatch.setattr('tasks.ivf_manager.ensure_ivf_index_loaded', lambda: True)
+        monkeypatch.setattr(radio_manager, 'get_all_playlists', self.listing)
+        monkeypatch.setattr(radio_manager, '_playlist_anchor_points', self.read)
+        monkeypatch.setattr(radio_manager, 'anchor_embedding_problem', lambda anchor: None)
+        monkeypatch.setattr(radio_manager, 'song_alchemy', lambda **kwargs: {'results': [{'item_id': 'a'}]})
+        monkeypatch.setattr(radio_manager, 'create_or_replace_playlist', lambda name, ids: {'Id': 'out'})
+        monkeypatch.setattr('database.get_alchemy_anchor_by_id', lambda anchor_id: self.anchors[anchor_id])
+        monkeypatch.setattr('database.get_alchemy_radios', lambda: [
+            {
+                'id': anchor_id, 'anchor_id': anchor_id, 'name': anchor['name'], 'temperature': 1.0,
+                'n_results': 5, 'enabled': True, 'recipe': (anchor['inclusions'] or {}).get('recipe'),
+            }
+            for anchor_id, anchor in self.anchors.items()
+        ])
+        monkeypatch.setattr(
+            'database.update_alchemy_anchor_points',
+            lambda anchor, centroid, exclusions, inclusions: self.saved.append(
+                (anchor['id'], centroid, exclusions, inclusions)) or True,
+        )
+
+    def _anchor(self, anchor_id=1, name='Radio', items=None, points=None, exclusions=None):
+        recipe = {
+            'items': items or [
+                {'op': 'ADD', 'type': 'song', 'id': 'fp_x', 'label': 'x'},
+                {'op': 'ADD', 'type': 'playlist', 'id': 'pl-in', 'label': 'More of this'},
+                {'op': 'SUBTRACT', 'type': 'playlist', 'id': 'pl-out', 'label': 'Less of this'},
+            ],
+            'subtract_distance': 0.3, 'server_id': 'srv-a',
+        }
+        self.anchors[anchor_id] = {
+            'id': anchor_id, 'name': name, 'centroid': _vector(0), 'created_at': 'then',
+            'exclusions': [self.OLD_OUT, self.PLAIN_OUT] if exclusions is None else exclusions,
+            'inclusions': {'dimension': DIM, 'points': points or [self.SONG, self.OLD, self.LAST], 'recipe': recipe},
+        }
+
+    def _run(self):
+        from tasks.radio_manager import run_radio_playlists
+
+        return run_radio_playlists()
+
+    def test_only_the_points_of_the_playlists_change(self):
+        self._anchor()
+        summary = self._run()
+        (_, centroid, exclusions, inclusions), = self.saved
+        fresh = {'weight': 0.5, 'seed': False, 'group': 1, 'signature': None, 'playlist': 'pl-in'}
+        assert inclusions['points'] == [
+            self.SONG, {'vector': _vector(5), **fresh}, {'vector': _vector(6), **fresh}, self.LAST,
+        ]
+        assert exclusions == [
+            {'vector': _vector(7), 'distance': 0.3, 'playlist': 'pl-out'}, self.PLAIN_OUT,
+        ]
+        assert centroid == pytest.approx(_vector((1 + 5.5 + 9) / 3))
+        assert inclusions['recipe']['server_id'] == 'srv-a'
+        assert set(self.bound[:2]) == {'srv-a'}, 'read on the server the anchor was saved on'
+        assert 'playlists_kept' not in summary
+        assert summary['playlists_created'] == 1
+
+    def test_nothing_is_written_when_the_playlist_did_not_change(self):
+        fresh = {'weight': 1.0, 'seed': False, 'group': 1, 'signature': None, 'playlist': 'pl-in'}
+        self.read.side_effect = lambda playlist_id: _points(2) if playlist_id == 'pl-in' else _points(3)
+        self._anchor(points=[self.SONG, {'vector': _vector(2), **fresh}])
+        self._run()
+        assert self.saved == []
+
+    def test_a_playlist_that_was_empty_at_first_joins_later(self):
+        self._anchor(points=[self.SONG], exclusions=[])
+        self._run()
+        (_, _centroid, exclusions, inclusions), = self.saved
+        assert [p['group'] for p in inclusions['points']] == [0, 1, 1]
+        assert [e['playlist'] for e in exclusions] == ['pl-out']
+
+    @pytest.mark.parametrize('failure', ['empty', 'raises', 'missing', 'listing raises'])
+    def test_a_playlist_that_cannot_be_read_keeps_the_last_known_songs(self, failure):
+        self._anchor()
+        if failure == 'empty':
+            self.read.side_effect = lambda playlist_id: []
+        elif failure == 'raises':
+            self.read.side_effect = RuntimeError('down')
+        elif failure == 'missing':
+            self.listing.return_value = []
+        else:
+            self.listing.side_effect = RuntimeError('down')
+        summary = self._run()
+        assert self.saved == []
+        assert summary['playlists_created'] == 1 and summary['failed'] == []
+        assert summary['playlists_kept'] == ['More of this (Radio)', 'Less of this (Radio)']
+        assert 'last known songs' in summary['message']
+        assert self.listing.call_count == 1, 'a dead server is asked once, not once per playlist'
+
+    def test_one_failed_playlist_does_not_hold_back_the_other(self):
+        self._anchor()
+        self.read.side_effect = lambda playlist_id: _points(5) if playlist_id == 'pl-in' else []
+        summary = self._run()
+        (_, _centroid, exclusions, _inclusions), = self.saved
+        assert exclusions == [self.OLD_OUT, self.PLAIN_OUT]
+        assert summary['playlists_kept'] == ['Less of this (Radio)']
+
+    def test_a_shared_playlist_is_read_once(self):
+        self._anchor(1, 'Radio one')
+        self._anchor(2, 'Radio two')
+        self._run()
+        assert self.listing.call_count == 1
+        assert sorted(c.args[0] for c in self.read.call_args_list) == ['pl-in', 'pl-out']
+        assert [saved[0] for saved in self.saved] == [1, 2]
+
+    def test_a_recreated_playlist_is_found_by_name_and_remembered(self):
+        self._anchor()
+        self.listing.return_value = [{'Id': 'pl-new', 'Name': 'More of this'}, {'Id': 'pl-out', 'Name': 'Less of this'}]
+        self.read.side_effect = lambda playlist_id: _points(5)
+        self._run()
+        (_, _centroid, _exclusions, inclusions), = self.saved
+        assert [p.get('playlist') for p in inclusions['points']] == [None, 'pl-new', None]
+        assert inclusions['recipe']['items'][1]['id'] == 'pl-new'
+
+    def test_a_radio_never_reads_the_playlist_it_writes(self):
+        self._anchor(name='More of this')
+        summary = self._run()
+        assert [c.args[0] for c in self.read.call_args_list] == ['pl-out']
+        assert summary['playlists_kept'] == ['More of this (More of this)']
+
+    def test_a_radio_without_playlists_asks_the_music_server_nothing(self):
+        self._anchor(1, items=[{'op': 'ADD', 'type': 'song', 'id': 'fp_x', 'label': 'x'}])
+        self._anchor(2, 'Old')
+        self.anchors[2]['inclusions'] = None
+        summary = self._run()
+        self.listing.assert_not_called()
+        self.read.assert_not_called()
+        assert self.saved == []
+        assert set(summary) == {'message', 'radios_enabled', 'servers_enabled', 'playlists_created', 'failed'}
 
 
 class TestDeletePlaylistsBySuffix:

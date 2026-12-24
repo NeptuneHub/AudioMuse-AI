@@ -1335,3 +1335,34 @@ class TestSongAlchemy:
         coords = {r['item_id']: r['embedding_2d'] for r in result['results']}
         assert coords == {'id5': (10.0, 11.0), 'id150000': (300000.0, 300001.0)}
         assert peak < 5 * 1024 * 1024
+
+
+class TestFindPlaylist:
+    LISTING = [{'Id': 'a', 'Name': 'Morning'}, {'id': 7, 'name': 'Evening'}, {'Id': 'c', 'Name': 'Morning'}]
+
+    @pytest.mark.parametrize('item, expected', [
+        ({'id': 'c', 'label': 'Morning'}, 'c'),
+        ({'id': '7', 'label': 'Evening'}, '7'),
+        ({'id': 'gone', 'label': 'Evening'}, '7'),
+        ({'id': 'a', 'label': 'Evening'}, '7'),
+        ({'id': 'a', 'label': 'Renamed'}, None),
+        ({'id': 'a', 'label': ''}, 'a'),
+        ({'id': 'gone', 'label': ''}, None),
+    ])
+    def test_the_name_must_match_and_the_id_breaks_ties(self, item, expected):
+        assert song_alchemy.find_playlist_id(self.LISTING, item) == expected
+
+    def test_an_empty_listing_finds_nothing(self):
+        assert song_alchemy.find_playlist_id([], {'id': 'a', 'label': 'Morning'}) is None
+
+
+def test_only_playlist_points_are_tagged_on_export():
+    vector = np.array([1.0, 0.0])
+    points = [
+        {'vector': vector, 'weight': 1.0, 'source_type': 'song', 'source_id': 's1', 'seed': True},
+        {'vector': vector, 'weight': 0.6, 'source_type': 'playlist', 'source_id': 'pl-1'},
+        {'vector': vector, 'weight': 0.4, 'source_type': 'anchor', 'source_id': 5, 'playlist': 'pl-9'},
+    ]
+    exported = song_alchemy._export_inclusions(points, {})
+    assert [point.get('playlist') for point in exported] == [None, 'pl-1', None]
+    assert 'playlist' not in exported[0] and 'playlist' not in exported[2]

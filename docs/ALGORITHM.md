@@ -1580,9 +1580,27 @@ searches around the same seed neighbourhoods as the original run instead of only
 the area around their average, and keeps working when an input song, artist or
 playlist later disappears from a server or from the catalogue.
 
+**Edit** in the Saved Anchors table opens an anchor in the form with its items
+and its subtract distance. Change the items, press Run to hear the result, then
+save. The same name updates the anchor and its radio, a new name saves a copy.
+An anchor saved before this existed opens as one Include item, the anchor
+itself: items can be added around it, but not taken out of it.
+
 **Radios** are saved anchors that a scheduled task re-runs regularly and pushes
 to the media server as a playlist that is replaced in place, so a client that
 syncs "online first" keeps following the same playlist.
+
+A radio follows the **playlists** of its anchor. Add or remove songs in the
+music client, and the next radio run uses the playlist as it is then.
+- A playlist that was deleted, renamed or emptied, or a server that does not
+  answer, changes nothing: the last known songs stay and the run names the
+  playlist.
+- A playlist with the same name as the radio is not read again, because the
+  radio writes it.
+- An anchor saved before this existed keeps the songs its playlist had on that
+  day. Build it again once to make it follow the playlist.
+- A playlist counts as a few points, not one per song (see 8.2), so one new song
+  can change a radio made from a small playlist and barely move a large one.
 
 ### 8.2. Technical Analysis (Algorithm-Level)
 
@@ -1609,6 +1627,12 @@ syncs "online first" keeps following the same playlist.
      prefix of the embedding model file and the dimension; an anchor saved under
      a different model, or whose centroid has the wrong size, is ignored with a
      warning (also by Similar Song and Song Path) until it is saved again.
+     A save that also sends the run's `items` keeps them next to the points as a
+     `recipe` (type, id, label and side of each item, the subtract distance and
+     the server). `GET /api/anchors/<id>` returns it for Edit, with the selected
+     server's own ids and never the vectors. The search never reads the recipe,
+     so an anchor without one gives the same results as before. An anchor that
+     is one of its own items keeps no recipe.
    The number of points queried is capped by `ALCHEMY_MAX_ANCHOR_POINTS`; when
    there are more, every input keeps its heaviest point first.
 3. **Centroids.** The Include points are averaged into the add centroid and the
@@ -1640,7 +1664,8 @@ syncs "online first" keeps following the same playlist.
    availability and shape) so the frontend can plot them.
 9. **Response.** The kept results, the excluded ones, the 2D coordinates of the
    centroids and inputs, the projection method used, and the exclusion vectors
-   with their radius so an anchor can persist them.
+   with their radius so an anchor can persist them. A point that came from a
+   playlist also carries that playlist's id.
 
 **Radios** (`tasks/radio_manager.py`) run the same function from a stored anchor
 once per server in scope, then upsert the playlist with
@@ -1653,6 +1678,14 @@ that has no index. The scope depends on who starts the run: the `alchemy_radio`
 cron tick covers every configured server (scheduled work always does), while the
 *Create Radio Playlists* button on the Alchemy page targets only the server
 selected in the sidebar, because that page is per server.
+
+Before the first server, the run renews the playlists found in the recipes of the
+enabled radios. It lists the playlists once and reads each one once, on the
+server the anchor was saved on, then replaces only that playlist's points and
+computes the centroid again. A playlist is matched by id and name, then by name
+alone, because some servers give a recreated playlist a new id. If the anchor is
+saved during the run, the save wins. A radio without playlists adds no call to
+the music server.
 
 ### 8.3. Environment Variable Configuration
 

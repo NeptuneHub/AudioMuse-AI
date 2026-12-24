@@ -18,6 +18,9 @@ Main Features:
   CRUD for `/api/anchors` and `/api/radios` (with `/api/radios/run`). Every one
   of them acts on the server selected in the sidebar - the radio run included,
   since only the cron row is the all-servers batch path.
+* An anchor saved with its run items keeps them as a `recipe` next to its
+  include points; GET `/api/anchors/<id>` returns them so the page can edit it.
+  An anchor without a recipe is returned as one item, the anchor itself.
 * Serves and builds the 2D artist projection; wraps the playlist list in a
   short-TTL in-process cache guarded by a lock.
 """
@@ -29,8 +32,15 @@ import threading
 import time
 
 from tasks import instrumental_manager as instrumental
-from tasks.song_alchemy import anchor_embedding_tag, embedding_tags_match, song_alchemy
+from tasks.song_alchemy import (
+    anchor_embedding_tag,
+    anchor_recipe,
+    embedding_tags_match,
+    find_playlist_id,
+    song_alchemy,
+)
 from app_helper import attach_song_features, search_page_response, search_page_window, search_query_arg
+from sanitization import sanitize_string_for_db
 import app_server_context
 import config
 from error.error_dictionary import (
@@ -146,6 +156,16 @@ def search_playlists():
     return search_page_response(out[offset:offset + limit], len(out) > offset + limit)
 
 
+def _canonicalize_items(entries, payload):
+    song_ids = [entry['id'] for entry in entries if entry.get('type', 'song') == 'song']
+    resolved_song_ids = app_server_context.resolve_input_item_ids(song_ids, payload)
+    for entry in entries:
+        if entry.get('type', 'song') == 'song':
+            entry['id'] = resolved_song_ids.get(str(entry['id']), entry['id'])
+        elif entry.get('type') == 'artist':
+            entry['id'] = app_server_context.resolve_artist_identifier(entry['id'], payload)
+
+
 @alchemy_bp.route('/api/alchemy', methods=['POST'])
 def alchemy_api():
     """
@@ -231,22 +251,7 @@ def alchemy_api():
         if i.get('op', '').upper() == 'SUBTRACT' and i.get('id')
     ]
 
-    # Song seeds may arrive as the selected server's provider ids; canonicalize
-    # them before they reach the shared index (canonical ids pass through).
-    seed_ids = [
-        entry['id'] for entry in add_items + subtract_items
-        if entry.get('type', 'song') == 'song'
-    ]
-    resolved_seed_ids = app_server_context.resolve_input_item_ids(seed_ids, payload)
-    for entry in add_items + subtract_items:
-        if entry.get('type', 'song') == 'song':
-            entry['id'] = resolved_seed_ids.get(str(entry['id']), entry['id'])
-
-    # Artist IDs are provider-specific too. The shared artist index is keyed by
-    # normalized artist name, so resolve selected-server IDs before querying it.
-    for entry in add_items + subtract_items:
-        if entry.get('type') == 'artist':
-            entry['id'] = app_server_context.resolve_artist_identifier(entry['id'], payload)
+    _canonicalize_items(add_items + subtract_items, payload)
 
     # Allow optional override for subtract distance (from frontend slider)
     subtract_distance = payload.get('subtract_distance')
@@ -389,6 +394,57 @@ def _heaviest_first(entries, limit):
     return sorted(entries, key=weight_of, reverse=True)[:limit]
 
 
+_ANCHOR_ITEM_TYPES = ('song', 'artist', 'anchor', 'mood', 'playlist')
+_ANCHOR_ITEM_OPS = ('ADD', 'SUBTRACT')
+
+
+def _anchor_contains_itself(name, items):
+    from database import get_alchemy_anchors
+
+    nested = {entry['id'] for entry in items if entry['type'] == 'anchor'}
+    return bool(nested) and any(
+        anchor['name'] == name and str(anchor['id']) in nested for anchor in get_alchemy_anchors()
+    )
+
+
+def _parse_anchor_recipe(payload, name):
+    items = payload.get('items')
+    if not items:
+        return None, None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return None, 'Anchor items must be a list of objects'
+    parsed = []
+    for item in items:
+        op = str(item.get('op') or '').upper()
+        kind = str(item.get('type') or 'song').lower()
+        item_id = sanitize_string_for_db(item.get('id'))
+        if not item_id or op not in _ANCHOR_ITEM_OPS or kind not in _ANCHOR_ITEM_TYPES:
+            continue
+        label = sanitize_string_for_db(item.get('label')) or ''
+        parsed.append({'op': op, 'type': kind, 'id': item_id, 'label': label})
+    if not parsed or len(parsed) > int(config.ALCHEMY_ANCHOR_MAX_STORED_POINTS):
+        return None, None
+    try:
+        server_id, _is_default = app_server_context.selected_server_scope(payload)
+    except ValueError:
+        logger.warning("Invalid server selection.", exc_info=True)
+        return None, 'Invalid server selection.'
+    _canonicalize_items(parsed, payload)
+    if _anchor_contains_itself(name, parsed):
+        return None, None
+    distance = payload.get('subtract_distance')
+    return {
+        'items': parsed,
+        'subtract_distance': float(distance) if _is_finite_number(distance) else None,
+        'server_id': server_id,
+    }, None
+
+
+def _playlist_tag(entry):
+    playlist = entry.get('playlist')
+    return {'playlist': playlist} if isinstance(playlist, str) and playlist else {}
+
+
 def _parse_anchor_exclusions(payload, limit=None):
     exclusions = payload.get('exclusions')
     if not exclusions:
@@ -412,7 +468,7 @@ def _parse_anchor_exclusions(payload, limit=None):
                 return None, 'Anchor exclusion distance must be a number'
             if not math.isfinite(distance):
                 return None, 'Anchor exclusion distance must be a finite number'
-        parsed.append({'vector': vector, 'distance': distance})
+        parsed.append({'vector': vector, 'distance': distance, **_playlist_tag(entry)})
     return parsed, None
 
 
@@ -475,7 +531,10 @@ def _parse_anchor_inclusions(payload, limit=None):
         ):
             return None, 'Anchor inclusion signature must be a [title, artist] pair'
         parsed.append(
-            {'vector': entry['vector'], 'weight': weight, 'seed': seed, 'group': group, 'signature': signature}
+            {
+                'vector': entry['vector'], 'weight': weight, 'seed': seed, 'group': group,
+                'signature': signature, **_playlist_tag(entry),
+            }
         )
     return {**current, 'points': parsed}, None
 
@@ -564,6 +623,33 @@ def create_anchor():
                   from. When it names a different embedding model than the current one
                   the save is refused, so a page left open across a model change cannot
                   store old vectors under the new model.
+              items:
+                type: array
+                description: |
+                  Optional. The items of the run being saved, as sent to
+                  `/api/alchemy`, each with an optional display `label`. They are
+                  kept next to the inclusions so the anchor can be edited later
+                  and so a radio can read its playlists again. Ignored without
+                  `inclusions`, and when the anchor is one of its own items.
+                items:
+                  type: object
+                  required: [id, op]
+                  properties:
+                    id:
+                      type: string
+                    op:
+                      type: string
+                      enum: [ADD, SUBTRACT]
+                    type:
+                      type: string
+                      enum: [song, artist, anchor, mood, playlist]
+                      default: song
+                    label:
+                      type: string
+              subtract_distance:
+                type: number
+                format: float
+                description: Optional. The `subtract_distance` of that run, kept with the items.
     responses:
       200:
         description: Anchor saved.
@@ -594,6 +680,11 @@ def create_anchor():
     inclusions, inclusions_error = _parse_anchor_inclusions(payload, limit)
     if inclusions_error:
         return json_error(ERR_INVALID_REQUEST, inclusions_error)
+    recipe, recipe_error = _parse_anchor_recipe(payload, name)
+    if recipe_error:
+        return json_error(ERR_INVALID_REQUEST, recipe_error)
+    if inclusions and recipe:
+        inclusions['recipe'] = recipe
     anchor = save_alchemy_anchor(name, centroid, exclusions, inclusions=inclusions)
     if not anchor:
         return json_error(ERR_DB_QUERY, 'Failed to save anchor', http_status=500)
@@ -606,6 +697,141 @@ def create_anchor():
             config.ALCHEMY_ANCHOR_MAX_STORED_POINTS,
         )
     return jsonify({'anchor': {'id': anchor['id'], 'name': anchor['name']}, 'dropped_points': dropped})
+
+
+def _usable_items(items, server_id, stored_server_id):
+    from database import get_alchemy_anchors
+    from tasks.mediaserver import registry
+
+    def ids_of(kind):
+        return [item['id'] for item in items if item['type'] == kind]
+
+    song_ids = app_server_context.translate_ids_for_request(ids_of('song'))
+    artist_ids = registry.artist_ids_for_names(ids_of('artist'), server_id) if ids_of('artist') else {}
+    anchor_names = {str(a['id']): a['name'] for a in get_alchemy_anchors()} if ids_of('anchor') else {}
+    listing = []
+    if ids_of('playlist') and stored_server_id in (None, server_id):
+        with app_server_context.use_request_server() as bound_id:
+            listing = _cached_all_playlists(bound_id)
+
+    def resolve(item):
+        if item['type'] == 'song':
+            return song_ids.get(item['id'])
+        if item['type'] == 'artist':
+            return artist_ids.get(item['id']) or item['id']
+        if item['type'] == 'anchor':
+            return item['id'] if item['id'] in anchor_names else None
+        if item['type'] == 'playlist':
+            return find_playlist_id(listing, item)
+        return item['id']
+
+    usable, unavailable = [], []
+    for item in items:
+        label = anchor_names.get(item['id']) if item['type'] == 'anchor' else None
+        label = label or item.get('label') or ''
+        item_id = resolve(item)
+        if item_id is None:
+            unavailable.append({'type': item['type'], 'label': label})
+        else:
+            usable.append({'op': item['op'], 'type': item['type'], 'id': str(item_id), 'label': label})
+    return usable, unavailable
+
+
+@alchemy_bp.route('/api/anchors/<int:anchor_id>', methods=['GET'])
+def get_anchor(anchor_id):
+    """
+    Get the items of a saved anchor, to edit it.
+    ---
+    tags:
+      - Alchemy
+    summary: Return the items an anchor was built from, ready to send back to /api/alchemy (no vectors).
+    description: |
+      Ids are the selected server's own ids. An anchor saved without its items
+      is returned as one ADD item, the anchor itself, with `single_block` true.
+    parameters:
+      - name: anchor_id
+        in: path
+        required: true
+        schema: { type: integer }
+      - name: server
+        in: query
+        required: false
+        schema: { type: string }
+        description: Music server name or id. Defaults to the default server.
+    responses:
+      200:
+        description: Anchor items.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                anchor:
+                  type: object
+                  properties:
+                    id: { type: integer }
+                    name: { type: string }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      op: { type: string, enum: [ADD, SUBTRACT] }
+                      type: { type: string, enum: [song, artist, anchor, mood, playlist] }
+                      id: { type: string }
+                      label: { type: string }
+                subtract_distance:
+                  type: number
+                  format: float
+                  description: Distance used when the anchor was saved, or null.
+                single_block:
+                  type: boolean
+                unavailable:
+                  type: array
+                  description: Items that cannot be used on the selected server.
+                  items:
+                    type: object
+                    properties:
+                      type: { type: string }
+                      label: { type: string }
+      400:
+        description: Invalid server selection.
+      404:
+        description: Anchor not found.
+      500:
+        description: Failure to read the anchor items.
+    """
+    from database import get_alchemy_anchor_by_id
+
+    try:
+        server_id, _is_default = app_server_context.selected_server_scope()
+    except ValueError:
+        logger.warning("Invalid server selection.", exc_info=True)
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
+    anchor = get_alchemy_anchor_by_id(anchor_id)
+    if not anchor:
+        return json_error(ERR_NOT_FOUND, 'Anchor not found')
+    body = {'anchor': {'id': anchor['id'], 'name': anchor['name']}}
+    recipe = anchor_recipe(anchor)
+    if recipe is None:
+        block = {'op': 'ADD', 'type': 'anchor', 'id': str(anchor['id']), 'label': anchor['name']}
+        return jsonify(
+            {**body, 'items': [block], 'subtract_distance': None, 'single_block': True, 'unavailable': []}
+        )
+    try:
+        usable, unavailable = _usable_items(recipe['items'], server_id, recipe.get('server_id'))
+    except Exception as exc:
+        logger.exception('Failed to read the items of anchor id=%s', anchor_id)
+        return json_exception(exc, ERR_DB_QUERY, 'Unable to read the items of this anchor.')
+    return jsonify(
+        {
+            **body,
+            'items': usable,
+            'subtract_distance': recipe.get('subtract_distance'),
+            'single_block': False,
+            'unavailable': unavailable,
+        }
+    )
 
 
 @alchemy_bp.route('/api/anchors/<int:anchor_id>', methods=['DELETE'])
