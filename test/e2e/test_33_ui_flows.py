@@ -410,6 +410,32 @@ def test_similar_artists(flow, lib, ui_golden, api_golden):
     _clean(problems, '/artist_similarity')
 
 
+def test_similar_artists_with_a_minimum_of_songs_name_the_farthest(flow, lib, page_base_url):
+    page, problems = flow
+    artist = lib.track('E01').album_artist
+    _open(page, '/artist_similarity', '#artist-similarity-form')
+    expect(page.locator('#min_tracks')).to_have_value('1')
+    _pick(page, page.locator('#artist_search'), page.locator('#autocomplete-results .autocomplete-item'), artist)
+    page.fill('#n', '3')
+    page.fill('#min_tracks', '2')
+    answer = _submit(page, '#find-artists-btn', '/api/similar_artists', 'GET')
+    rows = page.locator('#results-table-wrapper tr.artist-row')
+    expect(rows).to_have_count(len(answer), timeout=RENDER_TIMEOUT_MS)
+    shown = [rows.nth(i).locator('td').first.inner_text().strip() for i in range(rows.count())]
+    assert shown == [row['artist'] for row in answer]
+    assert all(row['track_count'] >= 2 for row in answer), answer
+    distances = [row['divergence'] for row in answer]
+    assert distances == sorted(distances)
+    everyone = page.request.get(
+        f'{page_base_url}/api/similar_artists', params={'artist': artist, 'n': 500, 'min_tracks': 2}
+    ).json()
+    farthest = max(everyone, key=lambda row: row['divergence'])['artist']
+    expect(page.locator('#status')).to_have_text(
+        f'Found {len(answer)} similar artists to "{artist}". Farthest artist: {farthest}'
+    )
+    _clean(problems, '/artist_similarity')
+
+
 def test_hyperbolic_neighbours(flow, lib, ui_golden, api_golden):
     page, problems = flow
     seed = lib.track('A03')

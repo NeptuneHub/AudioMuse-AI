@@ -1467,8 +1467,9 @@ search and playback checkboxes; the selected part turns blue. Lyrics Search has
 no button, because its tabs search by lyrics. Artist Similarity, Album Creation
 and the Hierarchy Directory tab of the Hyperbolic page have none either: a
 filter there would leave too few songs for a good result, so they always run
-as Mixed and their APIs (`/api/similar_artists`, `/api/artist_tracks`,
-`/api/album_creation/generate`, `/api/hyperbolic/tree`) ignore `vocal_mode`.
+as Mixed and their APIs (`/api/similar_artists`, `/api/dissimilar_artist`,
+`/api/artist_tracks`, `/api/album_creation/generate`, `/api/hyperbolic/tree`)
+ignore `vocal_mode`.
 You can use any song as a seed. In Song Path and Hyperbolic Path, both seeds
 guide the route. A seed that does not match leaves its slot free for another
 song along the route. Song Path measures the distance between the tracks it returns.
@@ -1892,7 +1893,11 @@ different question from "which songs sound like this one".
 2. The page returns a ranked list of similar artists with a divergence score
    (lower means closer). Optionally it can also show which parts of each artist
    matched, which is useful for artists who work in more than one style.
-3. Selecting an artist lists their tracks, which can be turned into a playlist.
+3. **Minimum songs per artist** hides artists with too few songs, such as a guest
+   on one compilation. The default of 1 keeps every artist.
+4. The result line also names the farthest artist, the one that sounds least like
+   the searched artist. The same minimum applies to it.
+5. Selecting an artist lists their tracks, which can be turned into a playlist.
 
 The same index also powers the artist items in Song Alchemy and the artist
 similarity call that media server plugins use for their Radio feature.
@@ -1920,7 +1925,14 @@ plays both ballads and hard rock gives a vector that matches neither. Instead:
    case differences still match), and returns the `n` closest artists with their
    divergence. With `include_component_matches=true` it also returns which
    component matched which.
-5. **Server scoping.** Artist names and ids are translated through
+5. **Minimum songs.** The optional `min_tracks` (default 1) keeps only artists with
+   at least that many songs on the selected server. The index can only return near
+   neighbours, so a minimum above 1 scores every artist profile in memory with the
+   same distance, then counts songs from the best ranked artist down until `n`
+   artists qualify. With 1 the query is the indexed one of step 4.
+6. **Most dissimilar artist.** `GET /api/dissimilar_artist` takes the same artist
+   and `min_tracks`, and returns the one artist with the highest divergence.
+7. **Server scoping.** Artist names and ids are translated through
    `artist_server_map`, so the page returns the ids of the selected server.
 
 ### 11.3. Environment Variable Configuration

@@ -279,6 +279,16 @@
                 <input type="number" id="n" name="n" value="{{ artist_similarity_n_default }}" min="{{ artist_similarity_n_default|min_bound(1) }}" max="{{ artist_similarity_n_default|max_bound(200) }}">
             </div>
             <div>
+                <label for="min_tracks" class="label-with-tooltip">
+                    Minimum songs per artist:
+                    <span class="info-tooltip" tabindex="0">
+                        <span class="info-icon"></span>
+                        <span class="tooltip-text">Leave out artists with fewer songs than this in your library. 1 keeps every artist. Raise it to hide artists that only appear on a compilation or as a guest.</span>
+                    </span>
+                </label>
+                <input type="number" id="min_tracks" name="min_tracks" value="1" min="1">
+            </div>
+            <div>
                 <label for="show_component_matches" class="label-with-tooltip">
                     <input type="checkbox" id="show_component_matches" name="show_component_matches" checked>
                     Show component matches (why artists are similar)
@@ -397,6 +407,19 @@
             }).join('');
         };
 
+        // --- Helper: Name of the Farthest Artist ---
+        const findFarthestArtist = async (artist, minTracks) => {
+            try {
+                const params = new URLSearchParams({ artist: artist, min_tracks: minTracks });
+                const response = await fetch(`{{ url_for('artist_similarity_bp.get_dissimilar_artist_endpoint') }}?${params}`);
+                const data = await readJsonBody(response);
+                return response.ok && data ? data.artist : null;
+            } catch (error) {
+                console.error('Farthest artist error:', error);
+                return null;
+            }
+        };
+
         // --- Main Form Submission ---
         artistSearchForm.addEventListener('submit', async function (event) {
             event.preventDefault();
@@ -404,6 +427,7 @@
             const artist = artistInput.value.trim();
             const n = document.getElementById('n').value;
             const showComponentMatches = document.getElementById('show_component_matches').checked;
+            const minTracks = document.getElementById('min_tracks').value || 1;
 
             if (!artist) {
                 statusDiv.textContent = 'Please select an artist from the autocomplete suggestions.';
@@ -424,7 +448,8 @@
                 const params = new URLSearchParams({
                     artist: artist,
                     n: n,
-                    include_component_matches: showComponentMatches
+                    include_component_matches: showComponentMatches,
+                    min_tracks: minTracks
                 });
                 const response = await fetch(`{{ url_for('artist_similarity_bp.get_similar_artists_endpoint') }}?${params}`);
                 const data = await readJsonBody(response);
@@ -438,7 +463,9 @@
                 }
 
                 similarArtists = data;
-                statusDiv.textContent = `Found ${data.length} similar artists to "${artist}".`;
+                const farthestArtist = await findFarthestArtist(artist, minTracks);
+                statusDiv.textContent = `Found ${data.length} similar artists to "${artist}".`
+                    + (farthestArtist ? ` Farthest artist: ${farthestArtist}` : '');
                 statusDiv.className = 'status-success';
 
                 // Build results table
