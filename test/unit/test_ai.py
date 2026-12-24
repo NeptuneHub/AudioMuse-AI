@@ -17,6 +17,7 @@ Main Features:
 * URL-based OpenAI-vs-Ollama format detection and API-error handling.
 * An Ollama /api/chat URL is sent to /api/generate for plain text generation.
 * OpenAI tool-calling 400 retry ladder: request count, forced tool_choice, newer-GPT params.
+* A login written in the server URL never reaches the log, and the request still uses it.
 """
 
 import os
@@ -144,7 +145,8 @@ import requests
 import json
 import httpx
 import tasks.ai.providers.openai as ai_openai
-from tasks.ai.api import clean_playlist_name, get_ai_playlist_name
+from tasks.ai.api import call_with_tools as call_ai_with_tools
+from tasks.ai.api import clean_playlist_name, get_ai_playlist_name, get_ai_playlist_title
 from tasks.ai.providers.openai import generate_text as get_openai_compatible_playlist_name
 from tasks.ai.providers.gemini import EMPTY_RESPONSE_RETRIES
 from tasks.ai.providers.gemini import generate_text as get_gemini_playlist_name
@@ -1021,6 +1023,72 @@ class TestProviderModelListForTools:
             result, _ = _call_tools_against(lambda b: status, reply=reply, model='m/plain', log=log)
         assert any('does not support tool calling' in line for line in log) is told
         assert ('error' in result) is (status != 200 or reply is self._NO_CALLS)
+
+
+@pytest.mark.skipif(not hasattr(httpx, 'MockTransport'), reason='needs the real httpx')
+class TestUrlPasswordStaysOutOfTheLog:
+    _TOOLS = [{'name': 'search_database', 'description': 'd', 'inputSchema': {'type': 'object'}}]
+
+    @pytest.mark.parametrize('password', ['hidden-word', 'hidden-word@2', 'hidden-word%2F2'])
+    @pytest.mark.parametrize('kind, path', [
+        ('name', '/v1/chat/completions'), ('name', '/api/generate'),
+        ('tools', '/v1/chat/completions'), ('tools', '/api/chat'), ('tools', '/api/generate'),
+    ])
+    @pytest.mark.parametrize('status', [401, 200])
+    def test_every_call_hides_it_and_still_sends_it(self, caplog, kind, path, password, status):
+        url = f'http://user:{password}@ai.example{path}'
+        sent, real_client = [], httpx.Client
+
+        def handler(request):
+            sent.append(str(request.url))
+            return httpx.Response(status, json={})
+
+        def post(target, **kwargs):
+            sent.append(target)
+            reply = requests.Response()
+            reply.status_code, reply.url, reply._content = status, target, b'{}'
+            return reply
+
+        def client(**kwargs):
+            return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+        with caplog.at_level('DEBUG'), patch.object(ai_openai.time, 'sleep'), \
+                patch.object(httpx, 'Client', client), patch.object(ai_openai.requests, 'post', post):
+            if kind == 'name':
+                ai_openai.generate_text(url, 'm/plain', 'prompt', 'k', skip_delay=True)
+            elif path.startswith('/v1'):
+                ai_openai.call_with_tools(url, 'm/plain', 'k', 'sys', 'user', self._TOOLS, [])
+            else:
+                ai_openai.call_with_tools_ollama(url, 'm/plain', 'user', self._TOOLS, [])
+        assert sent and all('hidden-word' in target for target in sent)
+        assert 'http://***@ai.example' in caplog.text
+        assert 'hidden-word' not in caplog.text
+        assert status == 200 or 'Traceback' in caplog.text
+
+    @pytest.mark.parametrize('provider, path', [('OLLAMA', '/wrong'), ('OPENAI', '/api/generate')])
+    def test_a_wrong_path_message_hides_it(self, caplog, provider, path):
+        password = 'hidden-word'
+        name = provider.lower()
+        settings = {
+            'provider': provider, f'{name}_url': f'http://user:{password}@ai.example{path}',
+            f'{name}_model': 'm/plain', f'{name}_key': 'k',
+        }
+        with caplog.at_level('INFO'):
+            assert get_ai_playlist_title('Name it.', [], settings) is None
+        error = call_ai_with_tools('user', self._TOOLS, settings)['error']
+        for text in (caplog.text, error):
+            assert f"'http://***@ai.example{path}'" in text
+            assert password not in text
+
+    @pytest.mark.parametrize('text, shown', [
+        ('see https://host/a and me@example.org', 'see https://host/a and me@example.org'),
+        ('http://192.168.1.2:11434/api/generate', 'http://192.168.1.2:11434/api/generate'),
+        ('{"a":"https://host/a","b":"https://u:p@host/b"}', '{"a":"https://host/a","b":"https://***@host/b"}'),
+        ('https://u:p/q@host/v1', 'https://***@host/v1'),
+        ('(gemini-api)', '(gemini-api)'),
+    ])
+    def test_only_the_login_part_is_replaced(self, text, shown):
+        assert ai_openai.hide_url_password(text) == shown
 
 
 class TestGetOllamaPlaylistName:

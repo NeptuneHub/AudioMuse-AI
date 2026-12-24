@@ -117,6 +117,8 @@ from .mediaserver import (
 from .mediaserver import registry
 from sklearn.neighbors import NearestNeighbors
 
+from tasks.ai.providers.openai import hide_url_password
+
 from .clustering_helper import (
     _get_stratified_song_subset,
     _get_track_primary_genre,
@@ -408,7 +410,7 @@ def run_clustering_task(
     logger.info(
         "Clustering AI naming -> provider=%s url=%s model=%s",
         ai_model_provider_param,
-        _ai_naming_summary[0],
+        hide_url_password(str(_ai_naming_summary[0])),
         _ai_naming_summary[1],
     )
 

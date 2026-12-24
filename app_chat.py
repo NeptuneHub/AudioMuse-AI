@@ -529,6 +529,7 @@ def _run_chat_pipeline(data, log_messages):
 
     from tasks.ai.tools import get_mcp_tools
     from tasks.ai.planner import plan_and_execute_once, requested_playlist_shape
+    from tasks.ai.providers.openai import hide_url_password
 
     original_user_input = data.get('userInput')
     # Detect if user's request mentions ratings (guard against AI hallucinating rating filters)
@@ -603,7 +604,7 @@ def _run_chat_pipeline(data, log_messages):
     logger.info(
         "chat_playlist_api -> provider=%s url=%s model=%s (default_provider=%s, client_override=%s)",
         ai_provider,
-        _resolved_url,
+        hide_url_password(str(_resolved_url)),
         _resolved_model,
         config.AI_MODEL_PROVIDER,
         bool(data.get('ai_provider')),

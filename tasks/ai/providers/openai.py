@@ -19,6 +19,7 @@ Main Features:
 * Asks the provider's own /models list once per model: when it marks reasoning as mandatory, sends the lowest supported effort and a larger token limit; no information keeps the default request.
 * Robust 400 fallbacks: retries without reasoning_effort (caching rejecting models), swaps max_tokens->max_completion_tokens, and cycles DeepSeek thinking-off forms; tool-call count is capped to 4 and all failures return a generic error, never a traceback.
 * Ollama dual-path: native /api/chat tool-calling (enable_thinking=false for Qwen) with structured-output format=schema fallback; tool names are validated against the registry and invalid names trigger a feedback retry.
+* A login written in the server URL is logged as ``***``, in messages, tracebacks and httpx's own request line; the request itself is unchanged.
 """
 
 import json
@@ -51,6 +52,29 @@ _MODEL_LOOKUP_RETRY_SECONDS = 60
 
 _MODELS_REJECTING_REASONING = set()
 _MODEL_ENTRIES = {}
+
+_URL_LOGIN_RE = re.compile(r"://(?:(?!://)\S)*@")
+
+
+def hide_url_password(text: str) -> str:
+    return _URL_LOGIN_RE.sub("://***@", text)
+
+
+class _HideUrlPassword(logging.Filter):
+    def filter(self, record):
+        message = record.getMessage()
+        hidden = hide_url_password(message)
+        if hidden != message:
+            record.msg, record.args = hidden, None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = hide_url_password(
+                logging.Formatter().formatException(record.exc_info)
+            )
+        return True
+
+
+for _url_logger in (logger, logging.getLogger("httpx")):
+    _url_logger.addFilter(_HideUrlPassword())
 
 
 def _tool_function_specs(tools: List[Dict]) -> List[Dict]:

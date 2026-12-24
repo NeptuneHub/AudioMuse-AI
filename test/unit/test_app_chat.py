@@ -16,6 +16,7 @@ Main Features:
 * Artist-diversity capping and progressive cap relaxation from the overflow.
 * Playlist-length resolution from the request `n`, with no API upper bound.
 * Multi-seed search interleaves the seeds rank by rank and drops shared songs.
+* The logged AI target never shows a login written in the server URL.
 """
 
 import json
@@ -395,6 +396,22 @@ class TestPlaylistLength:
         response = _run_pipeline_with_pool(monkeypatch, songs, {'n': bad_value})
 
         assert len(response['query_results']) == 1
+
+
+class TestLoggedAiTarget:
+    @pytest.mark.parametrize('provider, field', [
+        ('OPENAI', 'openai_server_url'), ('OLLAMA', 'ollama_server_url'),
+    ])
+    def test_the_url_is_logged_without_its_login(self, monkeypatch, caplog, provider, field):
+        password = 'hidden-word'
+        monkeypatch.setattr(config, 'OPENAI_API_KEY', 'k')
+        monkeypatch.setattr(app_chat, '_openai_key_for_url', lambda url: 'k')
+        with caplog.at_level('INFO'):
+            _run_pipeline_with_pool(monkeypatch, [], {
+                'ai_provider': provider, field: f'http://user:{password}@ai.example/v1/x',
+            })
+        assert 'url=http://***@ai.example/v1/x' in caplog.text
+        assert password not in caplog.text
 
 
 class TestStreamingErrorEvent:
