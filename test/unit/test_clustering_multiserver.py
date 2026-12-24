@@ -23,11 +23,13 @@ Main Features:
   and the remaining servers still run
 * Stored names stay bare (no [server] suffix); summary carries best_params
   and playlist names per server
+* The logged AI naming target never shows a login written in the server URL
 """
 
 import sys
 import types
 
+import pytest
 from flask import Flask
 
 import config
@@ -94,7 +96,9 @@ def _task_kwargs():
     )
 
 
-def _run_clustering(monkeypatch, servers, results_by_server, fail_persist_for=()):
+def _run_clustering(
+    monkeypatch, servers, results_by_server, fail_persist_for=(), **task_overrides
+):
     from unittest.mock import MagicMock
     from tasks import clustering
 
@@ -143,7 +147,7 @@ def _run_clustering(monkeypatch, servers, results_by_server, fail_persist_for=()
     raised = None
     result = None
     try:
-        result = clustering.run_clustering_task(**_task_kwargs())
+        result = clustering.run_clustering_task(**{**_task_kwargs(), **task_overrides})
     except Exception as exc:
         raised = exc
     return result, events, statuses, raised
@@ -151,6 +155,28 @@ def _run_clustering(monkeypatch, servers, results_by_server, fail_persist_for=()
 
 def _persists(events):
     return [e for e in events if e[0] == 'persist']
+
+
+class TestLoggedAiTarget:
+    @pytest.mark.parametrize('provider, field, path', [
+        ('OLLAMA', 'ollama_server_url_param', '/api/generate'),
+        ('OPENAI', 'openai_server_url_param', '/v1/chat/completions'),
+    ])
+    def test_the_url_is_logged_without_its_login(
+        self, monkeypatch, caplog, provider, field, path
+    ):
+        password = 'hidden-word'
+        with caplog.at_level('INFO'):
+            result, _events, _statuses, raised = _run_clustering(
+                monkeypatch,
+                servers=[_server('s1', 'One', default=True)],
+                results_by_server={'s1': ('success', _payload(['Rock_automatic']))},
+                ai_model_provider_param=provider,
+                **{field: f'http://user:{password}@ai.example{path}'},
+            )
+        assert raised is None and result['status'] == 'SUCCESS'
+        assert f'provider={provider} url=http://***@ai.example{path}' in caplog.text
+        assert password not in caplog.text
 
 
 class TestPerServerPersistence:

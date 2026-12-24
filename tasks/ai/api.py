@@ -135,7 +135,8 @@ def validate_ai_config(ai_config: Dict) -> Tuple[bool, Optional[str]]:
             return False, msg
         if not ("/api/generate" in url or "/api/chat" in url):
             msg = (
-                f"Provider=OLLAMA but URL {ai_config.get('ollama_url')!r} does not look like an Ollama endpoint "
+                f"Provider=OLLAMA but URL {ai_api_openai.hide_url_password(ai_config['ollama_url'])!r} "
+                "does not look like an Ollama endpoint "
                 "(expected path /api/generate or /api/chat)"
             )
             logger.error("validate_ai_config: OLLAMA url path mismatch")
@@ -155,7 +156,7 @@ def validate_ai_config(ai_config: Dict) -> Tuple[bool, Optional[str]]:
             return False, msg
         if "/api/generate" in url_l or "/api/chat" in url_l:
             msg = (
-                f"Provider=OPENAI but URL {url!r} looks like an Ollama endpoint. "
+                f"Provider=OPENAI but URL {ai_api_openai.hide_url_password(url)!r} looks like an Ollama endpoint. "
                 "OpenAI/OpenRouter URLs use /v1/chat/completions."
             )
             logger.error("validate_ai_config: OPENAI url looks like Ollama")
