@@ -15,6 +15,8 @@ prompt, and the grounded brainstorm recipe prompt. Consumed by ``planner``,
 
 Main Features:
 * Tool prose and the Ollama structured-output grammar are both DERIVED from the get_mcp_tools schemas (names, descriptions, per-argument types and enums), so the routing knowledge lives in one place and stays in sync across providers.
+* build_title_naming_prompt renders the classic full-title naming prompt: the user-editable instructions followed by a fixed sample of the playlist songs, so editing the instructions can never change what data is sent.
+* EXAMPLE_TEXT_QUERIES holds the example text_match queries, shared with the planner so a plan that copies one is caught.
 * build_tool_calls_schema emits a typed per-tool grammar (reasoning field first with a hard maxLength, name+arguments branches with enum-locked labels, array caps from the shared maxItems) used to constrain Ollama structured output; prompts stay short with a few diverse worked examples per intent class, including a three-tool plan, exclusion ('no rap') and language/scene routing rules.
 """
 
@@ -23,6 +25,44 @@ import json
 from typing import Dict, List, Optional
 
 import config
+
+
+NAMING_MODES = ('concept', 'title')
+
+TITLE_PROMPT_PLAYLIST_HEADER = 'This is the playlist:\n'
+
+
+def normalize_naming_mode(mode) -> str:
+    mode = str(mode or '').strip().lower()
+    return mode if mode in NAMING_MODES else NAMING_MODES[0]
+
+
+def title_prompt_song_block(songs, max_songs: int) -> str:
+    sample = list(songs or [])[: max(1, int(max_songs))]
+    lines = '\n'.join(
+        f"- {title or 'Unknown Title'} by {author or 'Unknown Artist'}"
+        for _item_id, title, author in sample
+    )
+    return f'{TITLE_PROMPT_PLAYLIST_HEADER}{lines}\n\n'
+
+
+TITLE_PROMPT_RECENT_TITLES = 8
+
+
+def title_prompt_used_titles_block(used_titles) -> str:
+    recent = [title for title in (used_titles or []) if title][-TITLE_PROMPT_RECENT_TITLES:]
+    if not recent:
+        return ''
+    return 'Titles already used, do not reuse them: ' + ' | '.join(recent) + '\n\n'
+
+
+def build_title_naming_prompt(instructions: str, songs, max_songs: int, used_titles=None) -> str:
+    return (
+        (instructions or '').rstrip()
+        + '\n\n'
+        + title_prompt_song_block(songs, max_songs)
+        + title_prompt_used_titles_block(used_titles)
+    )
 
 
 playlist_concept_prompt_template = (
@@ -120,6 +160,13 @@ HOW TO PLAN:
 {rules_block}"""
 
 
+EXAMPLE_TEXT_QUERIES = (
+    "warm rhodes keys, mellow downtempo groove",
+    "soft acoustic guitar for studying",
+    "growing old",
+)
+
+
 def _example(reasoning: str, calls: List[Dict]) -> str:
     return json.dumps({"reasoning": reasoning, "tool_calls": calls}, ensure_ascii=True)
 
@@ -139,13 +186,13 @@ def _build_examples(tools: List[Dict]) -> List[str]:
     examples: List[str] = []
     if 'search_database' in tool_names:
         examples.append(
-            '"energetic songs by Johnny Cash"\n'
+            '"energetic songs by Artist A"\n'
             + _example(
-                "Johnny Cash's own songs, filtered to high energy.",
+                "Artist A's own songs, filtered to high energy.",
                 [
                     {
                         "name": "search_database",
-                        "arguments": {"artist": "Johnny Cash", "energy_min": 0.65},
+                        "arguments": {"artist": "Artist A", "energy_min": 0.65},
                     }
                 ],
             )
@@ -168,7 +215,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
             )
         )
         examples.append(
-            '"party songs but absolutely no rap and nothing by Pitbull"\n'
+            '"party songs but absolutely no rap and nothing by Artist B"\n'
             + _example(
                 "Party mood with a genre and an artist exclusion.",
                 [
@@ -177,7 +224,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
                         "arguments": {
                             "moods": ["party"],
                             "exclude_genres": ["Hip-Hop"],
-                            "exclude_artists": ["Pitbull"],
+                            "exclude_artists": ["Artist B"],
                         },
                     }
                 ],
@@ -185,7 +232,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
         )
     if 'seed_search' in tool_names and 'search_database' in tool_names:
         examples.append(
-            '"like Get Lucky by Daft Punk but with a female voice"\n'
+            '"like Song 1 by Artist C but with a female voice"\n'
             + _example(
                 "Songs similar to a named track, constrained to female vocals.",
                 [
@@ -193,7 +240,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
                         "name": "seed_search",
                         "arguments": {
                             "seeds": [
-                                {"type": "song", "title": "Get Lucky", "artist": "Daft Punk"}
+                                {"type": "song", "title": "Song 1", "artist": "Artist C"}
                             ]
                         },
                     },
@@ -209,19 +256,19 @@ def _build_examples(tools: List[Dict]) -> List[str]:
         and 'audio' in modes
     ):
         examples.append(
-            '"chill 2000s songs like Zero 7 with a warm rhodes sound, nothing by Moby"\n'
+            '"chill 2000s songs like Artist D with a warm rhodes sound, nothing by Artist E"\n'
             + _example(
                 "Three parts: an artist to resemble, a sound to match, and the era plus "
                 "the exclusion.",
                 [
                     {
                         "name": "seed_search",
-                        "arguments": {"seeds": [{"type": "artist", "name": "Zero 7"}]},
+                        "arguments": {"seeds": [{"type": "artist", "name": "Artist D"}]},
                     },
                     {
                         "name": "text_match",
                         "arguments": {
-                            "query": "warm rhodes keys, mellow downtempo groove",
+                            "query": EXAMPLE_TEXT_QUERIES[0],
                             "mode": "audio",
                         },
                     },
@@ -230,7 +277,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
                         "arguments": {
                             "year_min": 2000,
                             "year_max": 2009,
-                            "exclude_artists": ["Moby"],
+                            "exclude_artists": ["Artist E"],
                         },
                     },
                 ],
@@ -238,16 +285,16 @@ def _build_examples(tools: List[Dict]) -> List[str]:
         )
     if 'seed_search' in tool_names:
         examples.append(
-            '"in the style of Oasis but not Blur"\n'
+            '"in the style of Band F but not Band G"\n'
             + _example(
                 "Similar to one named artist while removing another's flavor.",
                 [
                     {
                         "name": "seed_search",
                         "arguments": {
-                            "seeds": [{"type": "artist", "name": "Oasis"}],
+                            "seeds": [{"type": "artist", "name": "Band F"}],
                             "blend_mode": "subtract",
-                            "subtract": [{"type": "artist", "name": "Blur"}],
+                            "subtract": [{"type": "artist", "name": "Band G"}],
                         },
                     }
                 ],
@@ -261,7 +308,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
                 [
                     {
                         "name": "text_match",
-                        "arguments": {"query": "soft acoustic guitar for studying", "mode": "audio"},
+                        "arguments": {"query": EXAMPLE_TEXT_QUERIES[1], "mode": "audio"},
                     }
                 ],
             )
@@ -274,7 +321,7 @@ def _build_examples(tools: List[Dict]) -> List[str]:
                 [
                     {
                         "name": "text_match",
-                        "arguments": {"query": "growing old", "mode": "lyrics"},
+                        "arguments": {"query": EXAMPLE_TEXT_QUERIES[2], "mode": "lyrics"},
                     }
                 ],
             )
@@ -384,7 +431,7 @@ RULES:
 - genres / moods / voices MUST come from the lists above, or be left empty.
 - Output ONLY the JSON object. No markdown fences, no comments, no extra text.
 
-EXAMPLE -- request "100 of the best rap songs from the 90s and 2000s":
-{{"filters": {{"genres": ["Hip-Hop"], "moods": [], "voices": [], "year_min": 1990, "year_max": 2009, "energy_min": 0.5, "energy_max": 1.0, "tempo_min": null, "tempo_max": null}}, "sound_descriptions": ["gritty 90s east coast boom bap hip hop with hard-hitting drums and jazzy samples", "glossy early 2000s mainstream rap with heavy bass and crossover hooks"], "seed_artists": ["Nas", "Jay-Z", "2Pac", "Eminem"], "lyric_themes": []}}
+EXAMPLE -- request "100 of the best rap songs from the 90s and 2000s" (Artist A to Artist D stand for real, well-known artists that fit the request):
+{{"filters": {{"genres": ["Hip-Hop"], "moods": [], "voices": [], "year_min": 1990, "year_max": 2009, "energy_min": 0.5, "energy_max": 1.0, "tempo_min": null, "tempo_max": null}}, "sound_descriptions": ["gritty 90s east coast boom bap hip hop with hard-hitting drums and jazzy samples", "glossy early 2000s mainstream rap with heavy bass and crossover hooks"], "seed_artists": ["Artist A", "Artist B", "Artist C", "Artist D"], "lyric_themes": []}}
 
 Now produce the JSON recipe for "{user_request}":"""

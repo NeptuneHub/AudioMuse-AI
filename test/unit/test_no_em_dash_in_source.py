@@ -28,7 +28,6 @@ PATH_FRAGMENT_EXCLUDES = (
     'node_modules',
     '/vendor/',
     '.min.js',
-    'plotly-',
 )
 
 

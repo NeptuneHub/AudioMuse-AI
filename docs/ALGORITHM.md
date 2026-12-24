@@ -35,6 +35,9 @@ Each chapter follows the same structure:
 14. [Instant Playlist (Chat)](#14-instant-playlist-chat)
 15. [Database Cleaning](#15-database-cleaning)
 16. [Scheduled Tasks (Cron)](#16-scheduled-tasks-cron)
+17. [Search by Recording](#17-search-by-recording)
+18. [Album Creation](#18-album-creation)
+19. [Smart Fade](#19-smart-fade)
 
 ---
 
@@ -155,14 +158,13 @@ AI providers:
   `OPENAI_SERVER_URL`, `OPENAI_MODEL_NAME`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
   `GEMINI_MODEL_NAME`, `MISTRAL_API_KEY`, `MISTRAL_MODEL_NAME`,
   `AI_REQUEST_TIMEOUT_SECONDS`, `AI_TOOLCALL_TEMPERATURE`.
-- `AI_CHAT_DB_USER_NAME`, `AI_CHAT_DB_USER_PASSWORD`: an optional low-privilege
-  PostgreSQL role used by the Instant Playlist queries.
 
 Safety caps:
 
-- `ALCHEMY_MAX_N_RESULTS`, `ALCHEMY_DEFAULT_N_RESULTS`, `CLEANING_SAFETY_LIMIT`,
-  `MAX_SONGS_PER_ARTIST`, `DASHBOARD_BROWSE_MAX_OFFSET`,
-  `SWEEP_PRUNE_MIN_FETCH_RATIO`.
+- `CLEANING_SAFETY_LIMIT`, `MAX_SONGS_PER_ARTIST`, `DASHBOARD_BROWSE_MAX_OFFSET`.
+- `ALCHEMY_MAX_N_RESULTS` and `INSTANT_PLAYLIST_MAX_N_RESULTS` are NOT safety
+  caps: they bound only their page's own input box. No API route and no internal
+  routine clamps a requested result count to them.
 
 Authentication:
 
@@ -240,6 +242,10 @@ least once.
   would leave the other servers' exclusive songs unanalyzed and invisible to
   every other feature.
 - Already analyzed tracks are skipped, so running the analysis again is cheap.
+  A track that lacks one stage only (its DCLAP vector, its lyrics, or the
+  **neural fingerprint** used by Search by Recording, added later) is
+  re-downloaded and gets that stage alone; the album is scheduled as long as
+  one of its tracks needs something.
 - A song that already exists in the catalogue because another server holds the
   same recording is not downloaded again. It only gains a mapping row. See
   [chapter 2](#2-catalogue-identity-and-deduplication).
@@ -282,16 +288,46 @@ A run only fails if it crashed or if not a single song was analyzed (error codes
 
 #### Stage 3: Album level (`analyze_album_task`)
 
-For each track of the album: fetch the metadata, download the file into
-`TEMP_DIR`, run the per-song pipeline, write the results, delete the temporary
-file. A track that holds no analyzable audio (silent hidden track, corrupt file)
-is skipped as error 2007 and never fails the album.
+The worker fetches the album metadata and runs the per-song pipeline in album
+order. From before the first track, the next two tracks that have work download
+into private directories under `TEMP_DIR` while the current track runs; two
+transfers at once move about twice the data of one from the media server. A
+track that needs MusiCNN gets its Chromaprint right after its download, beside
+the decode. As soon as the current track holds its decoded audio, the next
+track is decoded into a buffer of at most 128 MB (ten minutes at 48 kHz), so at
+most one decoded track waits ahead. A format the fast reader refuses (m4a, for
+example) goes through the full decoder, PyAV process included, in that same
+background step; a track over the buffer is decoded in its normal turn, as is
+every fallback when `AUDIO_LOAD_TIMEOUT` is 0 (no limit). A track whose
+background download brings no file counts as unavailable without a second
+request. A lyrics-only track takes a download slot but fetches its audio only on
+demand, and the next track is decoded while its lyrics run. Each source file is
+removed after use; a job that stops early (cancel or failure) does not wait for
+the transfers in flight, whose files are removed as they finish. The job runs
+BLAS on one thread: every stage brings its own threads, and a multi-threaded
+BLAS beside them only slowed them down. A one-thread pin the IVF query pool
+makes for the whole process stays when the job ends. A track that holds no
+analyzable audio (silent hidden track, corrupt file) is skipped as error 2007
+and never fails the album.
 
 #### Stage 4: Per-song pipeline (`analyze_track` and friends)
 
+Every stage keeps its model busy the same way: the CPU work that does not need
+the model's output runs beside it. MusiCNN estimates tempo, energy and key while
+its models run; Smart Fade detects the key while the beat model runs; DCLAP, the
+neural fingerprint and the Smart Fade beat model build the next input (segment
+spectrogram, patch batch, beat window) while the current one is evaluated. Each
+stage still makes one inference call at a time, and the numbers are the same as
+when the parts run in turn.
+
 1. **Decode.** `robust_load_audio_with_fallback` loads the audio with librosa and
    falls back to PyAV. `AUDIO_LOAD_TIMEOUT` prevents a corrupt file from stalling
-   the worker.
+   the worker. The PyAV fallback runs in a separate short-lived process
+   (`tasks/pyav_decode.py`, the same on the container and the native apps), so a
+   damaged file that crashes FFmpeg ends only that process. A file PyAV rejects, or
+   one that crashes it twice in a row, is skipped as error 2007 and marked as not
+   analyzable; a killed or timed-out decode marks nothing and is retried on the
+   next run.
 2. **Basic features.** Tempo, energy and key/scale are extracted and normalized
    with `TEMPO_MIN_BPM`/`TEMPO_MAX_BPM` and `ENERGY_MIN`/`ENERGY_MAX`.
 3. **MusiCNN.** The audio is turned into mel-spectrogram patches. The embedding
@@ -316,11 +352,19 @@ is skipped as error 2007 and never fails the album.
 8. **Chromaprint.** If `CHROMAPRINT_COLLECTION_ENABLED` is true, `fpcalc`
    computes an acoustic fingerprint for the file and stores it compressed in the
    `chromaprint` table. It is used only to confirm or refuse a duplicate merge.
-9. **Persistence and plugin hook.** The results are written under the canonical
-   id, and the `song_analyzed` plugin hook fires with the server the song came
-   from. See [PLUGIN](PLUGIN.md).
+9. **Neural fingerprint.** If `neural_fingerprint.onnx` and its codebook
+   `neural_fingerprint_pq.npz` are present, the decoded audio is resampled to
+   8 kHz and the fingerprint encoder produces one 128-vector per half second
+   of the whole track, each stored as a 32-byte product-quantised code in
+   `embedding.neural_fingerprint` (about 14 KB per track, 10 to 25 s of CPU).
+   Search by Recording identifies a clip from any part of a song with it; see
+   [chapter 17](#17-search-by-recording). A track without it is re-analyzed
+   for this stage alone on the next run.
+10. **Persistence and plugin hook.** The results are written under the
+    canonical id, and the `song_analyzed` plugin hook fires with the server the
+    song came from. See [PLUGIN](PLUGIN.md).
 
-Each optional stage (CLAP, lyrics, chromaprint) is best effort. A failure is
+Each optional stage (CLAP, lyrics, chromaprint, neural fingerprint) is best effort. A failure is
 recorded through the error registry and never breaks the track, with one
 exception: a database outage is re-raised so the whole album is retried.
 
@@ -345,7 +389,8 @@ read once, at first boot, to seed the registry.
 
 - `NUM_RECENT_ALBUMS`: default number of recent albums; 0 means the whole
   library.
-- `AUDIO_LOAD_TIMEOUT`: seconds allowed to load one audio file.
+- `AUDIO_LOAD_TIMEOUT`: seconds of audio decoded from one file; 0 decodes the
+  whole file.
 - `MAX_QUEUED_ANALYSIS_JOBS`: how many album children may be pending at once.
 - `REBUILD_INDEX_BATCH_SIZE`: albums between two mid-run index rebuilds.
 - `ANALYSIS_MONITOR_DB_INTERVAL`: minimum seconds between database
@@ -361,6 +406,9 @@ read once, at first boot, to seed the registry.
 - `CLAP_ENABLED`, `CLAP_AUDIO_MODEL_PATH`, `CLAP_EMBEDDING_DIMENSION`: DCLAP
   audio side. Turning CLAP off makes the analysis clearly faster but disables
   Text Search and the six other features.
+- `NEURAL_FINGERPRINT_MODEL_PATH` and `NEURAL_FINGERPRINT_CODEBOOK_PATH`: the
+  fingerprint encoder for Search by Recording and the codebook that stores its
+  vectors as 32 bytes; pointing either at a missing file skips the stage.
 - `LYRICS_ENABLED`: master switch for the lyrics stage.
 - `ENERGY_MIN`, `ENERGY_MAX`, `TEMPO_MIN_BPM`, `TEMPO_MAX_BPM`: normalization
   bounds used everywhere a score vector is built.
@@ -479,10 +527,7 @@ guessed.
 
 The sweep also refreshes the server's artist links and the catalogue metadata
 (album, album artist, year, rating; file path only from the default server), and
-prunes mappings whose track is no longer on that server. Pruning is refused when
-the fetch returns fewer tracks than `SWEEP_PRUNE_MIN_FETCH_RATIO` of the
-mappings already stored, so a transient provider error can never mass-delete
-valid mappings.
+prunes mappings whose track is no longer on that server.
 
 ### 2.3. Environment Variable Configuration
 
@@ -495,15 +540,11 @@ valid mappings.
   the same recording.
 - `CHROMAPRINT_COLLECTION_ENABLED`: compute and store a fingerprint for every
   newly analyzed track.
-- `CHROMAPRINT_BACKFILL_ALBUMS_PER_RUN`: albums per server whose already
-  analyzed tracks get a fingerprint back-filled on each analysis run.
 - `CHROMAPRINT_GATE_ENABLED`: use the fingerprints in the identity decision.
 - `CHROMAPRINT_MATCH_THRESHOLD`, `CHROMAPRINT_MAX_ALIGN_OFFSET`,
   `CHROMAPRINT_MIN_OVERLAP`: the comparison parameters.
 - `FPCALC`: path to the `fpcalc` binary. It is on `PATH` inside Docker and set by
   the launcher in the standalone builds.
-- `SWEEP_PRUNE_MIN_FETCH_RATIO`: safety ratio that blocks pruning after a partial
-  catalogue fetch.
 
 ---
 
@@ -1134,6 +1175,17 @@ provider set the flow is:
 4. If the model declines or the output cannot be sanitized into a valid name, the
    deterministic feature-based name is kept.
 
+With `AI_NAMING_PROMPT_MODE` set to `title` the model writes the whole title
+instead. The prompt is the editable `AI_NAMING_TITLE_PROMPT` followed by a sample
+of the playlist songs (`MAX_SONGS_IN_AI_PROMPT`) and the last titles already
+used. A title must be 5 to 40 characters; a provider error, a wrong length or a
+repeat of one of the listed titles is retried up to `AI_NAMING_MAX_ATTEMPTS`
+times with feedback. If only repeats come back the repeated title is kept and the
+run's duplicate suffix tells the playlists apart; if nothing usable comes back
+the tag-based name is kept. The setup wizard's Preview titles runs one quick
+K-Means on up to 10000 songs in a worker and shows the titles either style
+produces, without creating any playlist.
+
 Finally a Fisher-Yates shuffle randomizes the order, playlists larger than
 `MAX_SONGS_PER_CLUSTER` are split into numbered chunks, the existing `_automatic`
 playlists are deleted and the new ones are created on the media server and
@@ -1217,6 +1269,8 @@ audio or lyrics.
   `DUPLICATE_DISTANCE_THRESHOLD_EUCLIDEAN`, `DUPLICATE_DISTANCE_CHECK_LOOKBACK`.
 - `AI_MODEL_PROVIDER` and the provider settings, `CLUSTER_NAMING_AI_HISTORY`,
   `PLAYLIST_NAME_HISTORY_ROUNDS`, `MAX_SONGS_IN_AI_PROMPT`.
+- `AI_NAMING_PROMPT_MODE` and `AI_NAMING_TITLE_PROMPT`: the naming style and the
+  editable instructions of the full-title style, set in the setup wizard under AI Prompt.
 
 ---
 
@@ -1405,6 +1459,101 @@ page.
 Song Alchemy defines a target sound by example: add the things you want, subtract
 the things you do not, and get back the tracks that match the blend.
 
+### Filtering by vocals
+
+The **Instrumental** button applies to song discovery tools, including Similar
+Songs and Song Alchemy. It has three parts, Mixed, Only and Exclude, above the
+search and playback checkboxes; the selected part turns blue. Lyrics Search has
+no button, because its tabs search by lyrics. Artist Similarity, Album Creation
+and the Hierarchy Directory tab of the Hyperbolic page have none either: a
+filter there would leave too few songs for a good result, so they always run
+as Mixed and their APIs (`/api/similar_artists`, `/api/dissimilar_artist`,
+`/api/artist_tracks`, `/api/album_creation/generate`, `/api/hyperbolic/tree`)
+ignore `vocal_mode`.
+You can use any song as a seed. In Song Path and Hyperbolic Path, both seeds
+guide the route. A seed that does not match leaves its slot free for another
+song along the route. Song Path measures the distance between the tracks it returns.
+Only matching results go into the player or playlist. The seed song leads the
+player queue and the saved playlist whenever it matches the mode too, as it
+always does in Mixed; a seed that does not match is left out. Changing the
+selection never clears the results on screen: the next search uses it, while
+saving a playlist keeps the mode the shown results were searched with. Each result list keeps its own mode, including the list shared
+by the two DCLAP tabs. A failed search keeps the previous mode. Opening or
+reloading a page starts again at the default chosen in the setup wizard
+(`INSTRUMENTAL_FILTER_DEFAULT`, Mixed unless changed), and a new radio row starts
+there too. The scheduled Sonic Fingerprint uses that default; Album of the Week,
+like Album Creation, stays Mixed, and a radio uses its own saved mode.
+
+Mixed sends no `vocal_mode` at all, so every search API answers exactly as it
+did before the filter existed; the radio list and radio saves add each radio's
+own `vocal_mode`, which is `mixed` for radios created before. `vocal_mode` is optional for API clients, as a query
+parameter or JSON field, and `GET /api/instrumental` with up to 50 `item_id`
+values returns one eligible flag per track for that mode on the selected server.
+Omitting the mode always means Mixed for searches, even if the wizard starts the UI
+in a different mode. With Only or Exclude,
+a seed that exists but has no matching neighbour returns an empty list rather
+than "not found", while a seed missing from the index still returns 404. A saved playlist reports the
+songs the filter left out as `filtered`, separate from the `skipped` songs the
+server lacks.
+
+| Button part | API value | Tracks returned |
+| --- | --- | --- |
+| Mixed (default) | `mixed` | All eligible tracks, including songs with uncertain vocal content |
+| Only | `instrumental_only` | High-confidence instrumentals |
+| Exclude | `vocals_only` | Songs with detected lyrics where DCLAP also hears singing |
+
+The [instrumental manager](../tasks/instrumental_manager.py) judges every song
+once per index build from the evidence already in the database. A verdict needs
+the MusiCNN tags, the lyrics rows and the DCLAP vector, so the filter exists
+only when CLAP and lyrics analysis are enabled. Missing lyrics alone never
+qualify a song: DCLAP must also hear no singing. Instrumentals need a title and
+both no-lyrics markers. DCLAP compares each track with the text prompt
+*singing*, and the cosine must stay at or below the limit in the applicable row.
+
+| Evidence | Maximum *singing* cosine |
+| --- | ---: |
+| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.05 |
+| Other tracks | 0.00 |
+
+For vocals, the lyrics vectors must indicate actual text and the *singing*
+cosine must be above 0.05. Instrumental tags and instrumental or karaoke titles
+veto that mode.
+
+On a library of 214,000 tracks about 9% qualify as instrumental, while only 1%
+of the tracks with detected lyrics stay under the tagged limit. The prompts
+*instrumental*, *vocals*, *a song with vocals*, *male vocals* and *female
+vocals* separated sung tracks from instrumental editions worse than *singing*
+alone, and the MusiCNN female vocalist tags mostly marked horn and string
+instrumentals, so neither is used. Labels and audio features cannot rule out
+every backing voice. When evidence is missing or conflicting, use Mixed to find
+the track.
+
+Both vocal filters intersect the selected server's availability before
+ranking. The audio index reads only cells that hold an eligible track, nearest
+first, the usual number of cells at a time, and stops once it has enough
+matches, so a sparse mode still fills the list without scanning every cell.
+
+The verdicts form the instrumental map: one byte per song of the audio index,
+in the index's own order. The worker builds it inside the audio index build, in
+the same transaction, at the end of every analysis and index rebuild, and stores
+it in Postgres next to the index. Every load of the audio index (Flask at
+startup and after each rebuild, a worker on demand) loads the map with it, so
+the two never drift apart. If the map cannot be built, the new index is kept and
+the old map is dropped. Without a map, Only and Exclude answer 503 with the
+reason, while Mixed works as usual. Every search, map page, playlist save and
+radio reads the same verdicts, and no audio is scanned.
+
+The switch appears only while CLAP and lyrics analysis are both on. With
+either off, no page shows it, the Radio table hides its Instrumental column,
+the API accepts only Mixed (or no `vocal_mode`), and a radio saved with Only
+or Exclude, like the scheduled tasks, runs as Mixed until both are on again.
+
+An anchor stores no filter. Each radio has its own, chosen in its row of the
+Radio table (a new row starts at the wizard default), and uses it both from **Create Radio
+Playlists** and from the scheduled task. Short playlists stay short. When no
+tracks qualify, the refresh reports the skipped radio and leaves any existing
+playlist unchanged.
+
 ### 8.1. Functional Analysis (High-Level)
 
 1. The user opens the **Song Alchemy** page and adds items. An item can be a
@@ -1425,12 +1574,34 @@ the things you do not, and get back the tracks that match the blend.
    turned into a **radio**.
 
 **Anchors** store a blend so it can be reused as a seed anywhere else (similar
-song, path, radio). An anchor also stores its exclusions with their radius, so
-re-running it later gives a comparable result.
+song, path, radio). Besides the add centroid, an anchor stores every Include
+point of the run without averaging them, each with its weight, and every
+exclusion with its radius. Re-running it later (a radio included) therefore
+searches around the same seed neighbourhoods as the original run instead of only
+the area around their average, and keeps working when an input song, artist or
+playlist later disappears from a server or from the catalogue.
+
+**Edit** in the Saved Anchors table opens an anchor in the form with its items
+and its subtract distance. Change the items, press Run to hear the result, then
+save. The same name updates the anchor and its radio, a new name saves a copy.
+An anchor saved before this existed opens as one Include item, the anchor
+itself: items can be added around it, but not taken out of it.
 
 **Radios** are saved anchors that a scheduled task re-runs regularly and pushes
 to the media server as a playlist that is replaced in place, so a client that
 syncs "online first" keeps following the same playlist.
+
+A radio follows the **playlists** of its anchor. Add or remove songs in the
+music client, and the next radio run uses the playlist as it is then.
+- A playlist that was deleted, renamed or emptied, or a server that does not
+  answer, changes nothing: the last known songs stay and the run names the
+  playlist.
+- A playlist with the same name as the radio is not read again, because the
+  radio writes it.
+- An anchor saved before this existed keeps the songs its playlist had on that
+  day. Build it again once to make it follow the playlist.
+- A playlist counts as a few points, not one per song (see 8.2), so one new song
+  can change a radio made from a small playlist and barely move a large one.
 
 ### 8.2. Technical Analysis (Algorithm-Level)
 
@@ -1447,25 +1618,45 @@ syncs "online first" keeps following the same playlist.
    - *Playlist*: the vectors of its member tracks, capped by
      `ALCHEMY_PLAYLIST_MAX_SONGS` and reduced to at most
      `ALCHEMY_PLAYLIST_MAX_CENTROIDS` centroids.
-   - *Anchor*: the stored vectors, plus the stored exclusions which are
-     re-applied at their saved radius.
-   The total number of anchor points is capped by `ALCHEMY_MAX_ANCHOR_POINTS`.
+   - *Anchor*: the stored Include points (weights normalised so the whole
+     anchor counts as one item; anchors saved before these were stored fall back
+     to their single centroid), on whichever side the anchor is placed, so an
+     excluded anchor removes the area around each of its points like an excluded
+     artist does. An included anchor also re-applies its stored exclusions at
+     their saved radius, and its stored song seeds are kept out of the results,
+     like the input songs of a live run. The points are stamped with a SHA-256
+     prefix of the embedding model file and the dimension; an anchor saved under
+     a different model, or whose centroid has the wrong size, is ignored with a
+     warning (also by Similar Song and Song Path) until it is saved again.
+     A save that also sends the run's `items` keeps them next to the points as a
+     `recipe` (type, id, label and side of each item, the subtract distance and
+     the server). `GET /api/anchors/<id>` returns it for Edit, with the selected
+     server's own ids and never the vectors. The search never reads the recipe,
+     so an anchor without one gives the same results as before. An anchor that
+     is one of its own items keeps no recipe.
+   The number of points queried is capped by `ALCHEMY_MAX_ANCHOR_POINTS`; when
+   there are more, every input keeps its heaviest point first.
 3. **Centroids.** The Include points are averaged into the add centroid and the
    Exclude points into the subtract centroid.
-4. **Candidate search.** The index is queried around the add centroid (a
-   multi-query when there are several anchor points), asking for clearly more
-   candidates than requested so there is room to filter.
-5. **Filtering.** The original input songs are removed, then the standard
-   near-duplicate distance filter, the title and artist deduplication and the
-   `MAX_SONGS_PER_ARTIST` cap are applied.
+4. **Candidate search.** The index is queried around each Include point
+   separately. Every input gets an equal share of a pool of three times the
+   requested count (split among its own points by weight), so one input with
+   many points cannot crowd out the others. When `MAX_SONGS_PER_ARTIST` is above
+   0 and `SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT` is on, each point fetches five
+   times its quota so the artist cap still leaves enough songs.
+5. **Filtering.** The original input songs and an anchor's stored song seeds are
+   removed first. With the artist cap on, it keeps each artist's songs closest
+   to the Include points, then each input fills its quota from its own ranked
+   neighbours. After the subtraction below, the standard near-duplicate distance
+   filter and the title and artist deduplication are applied.
 6. **Subtraction.** If there is a subtract centroid, every remaining candidate
    closer to it than the threshold
    (`ALCHEMY_SUBTRACT_DISTANCE_ANGULAR` or `ALCHEMY_SUBTRACT_DISTANCE_EUCLIDEAN`,
    or the request override) is removed. Those songs are returned separately so
    the plot can show what was excluded and why.
-7. **Temperature sampling.** The distances of the survivors to the add centroid
-   are turned into similarity scores and passed through a softmax with the
-   requested temperature. A low temperature sharpens the distribution and
+7. **Temperature sampling.** The distance of each survivor to its nearest
+   Include point is turned into a similarity score, and the scores are passed
+   through a softmax with the requested temperature. A low temperature sharpens the distribution and
    effectively takes the closest songs; a high temperature flattens it and mixes
    in more distant ones. A single song at temperature 0 short-circuits to a plain
    nearest-neighbour query.
@@ -1474,7 +1665,8 @@ syncs "online first" keeps following the same playlist.
    availability and shape) so the frontend can plot them.
 9. **Response.** The kept results, the excluded ones, the 2D coordinates of the
    centroids and inputs, the projection method used, and the exclusion vectors
-   with their radius so an anchor can persist them.
+   with their radius so an anchor can persist them. A point that came from a
+   playlist also carries that playlist's id.
 
 **Radios** (`tasks/radio_manager.py`) run the same function from a stored anchor
 once per server in scope, then upsert the playlist with
@@ -1488,10 +1680,20 @@ cron tick covers every configured server (scheduled work always does), while the
 *Create Radio Playlists* button on the Alchemy page targets only the server
 selected in the sidebar, because that page is per server.
 
+Before the first server, the run renews the playlists found in the recipes of the
+enabled radios. It lists the playlists once and reads each one once, on the
+server the anchor was saved on, then replaces only that playlist's points and
+computes the centroid again. A playlist is matched by id and name, then by name
+alone, because some servers give a recreated playlist a new id. If the anchor is
+saved during the run, the save wins. A radio without playlists adds no call to
+the music server.
+
 ### 8.3. Environment Variable Configuration
 
-- `ALCHEMY_DEFAULT_N_RESULTS`, `ALCHEMY_MAX_N_RESULTS`: default and hard cap on
-  the number of results.
+- `ALCHEMY_DEFAULT_N_RESULTS`, `ALCHEMY_MAX_N_RESULTS`: the count used when the
+  caller names none, and the ceiling the Alchemy page puts on its own input box.
+  The maximum is frontend-only: the API and the engine enforce the default and a
+  floor of 1, never the cap, so a direct API caller can ask for any number.
 - `ALCHEMY_TEMPERATURE`: default sampling temperature.
 - `ALCHEMY_SUBTRACT_DISTANCE_ANGULAR`, `ALCHEMY_SUBTRACT_DISTANCE_EUCLIDEAN`:
   default subtract thresholds. The metric in use decides which one applies.
@@ -1522,15 +1724,19 @@ space.
 
 **Workflow**
 
-1. The page loads a subset of the library (25 percent by default) as a scatter
-   plot, with points coloured by their top mood or genre.
-2. Buttons switch between 25, 50, 75 and 100 percent. A clickable legend hides or
-   shows individual genres.
-3. Clicking a point adds it to the selection. Lasso and box selection add many at
-   once. The selection list can be edited or cleared.
-4. The search box highlights a song on the map, centres the view on it and adds
-   it to the selection.
-5. With a selection, the user can create a playlist, or (with 2 to 10 songs
+1. The page loads a subset of the library (25 percent by default) as points
+   coloured by their top mood or genre, with the genre names written on it. The
+   background is white or dark, like the rest of the app.
+2. Drag moves the map and the mouse wheel zooms. On a phone, one finger moves and
+   two fingers zoom.
+3. Buttons switch between 25, 50, 75 and 100 percent. A clickable genre list
+   hides or shows individual genres.
+4. Clicking a point adds it to the selection. Shift + drag, or the Lasso button
+   and then a drag, adds a whole area (Select area on a phone). The selection
+   holds up to 1000 songs and can be edited or cleared.
+5. The search box highlights a song on the map and adds it to the selection. The
+   view does not move.
+6. With a selection, the user can create a playlist, or (with 2 to 10 songs
    selected) compute the paths between consecutive selected songs and draw them
    on the map.
 
@@ -1548,7 +1754,10 @@ space.
 3. It builds a lightweight record per song (id, title, artist, 2D coordinates and
    the single top mood), then takes deterministic samples at 100, 75, 50 and 25
    percent.
-4. Each sample is serialized to JSON once and also gzipped once, and both are
+4. For each sample it also lists the genres, biggest first. Each one has its song
+   count and the spot where it is densest (the fullest cell of a 24 x 24 grid),
+   which is where the page writes the genre name.
+5. Each sample is serialized to JSON once and also gzipped once, and both are
    held in memory. Requests are then served with zero further work.
 
 #### Serving
@@ -1558,20 +1767,33 @@ pre-gzipped bytes when the client accepts gzip, otherwise the raw JSON. The
 response sets `Cache-Control: no-store` so the browser always gets the current
 data.
 
+After a restart the cache takes some seconds to build (about 20 for 200,000
+songs). Until then the answer has no songs and `building: true`: the page says
+that the map is being prepared, asks again every 2 seconds and draws it as soon
+as it is ready.
+
 Multi-server adds a second cache layer. The shared cache always holds the full
 union in canonical ids. A per-server cache, keyed by server and percentage,
-holds each server's own pre-gzipped bucket with that server's provider ids, so a
-request never has to translate the whole catalogue on the fly. All servers are
+holds each server's own pre-gzipped bucket with that server's provider ids and
+its own genre list, so a request never has to translate the whole catalogue on
+the fly. All servers are
 warmed when the cache is built; a server added later is filled lazily on first
 use.
 
 #### Frontend
 
-The plot uses Plotly with the WebGL scatter type, one trace holding every point
-with the item id in `customdata`. Selection, genre filtering, search highlighting
-and drawn paths are all managed as Plotly shapes and re-applied when the trace is
-rebuilt, so zoom, pan and overlays survive a genre filter change. The Song Path
-button calls `/api/find_path` for each consecutive pair and draws the segments.
+`static/music_map.js` draws the map in two layers that move together:
+
+- **Back**: every song as a solid point, drawn with WebGL by `regl-scatterplot`.
+- **Front**: genre names, the song path with numbered steps, the search mark and
+  a ring around each selected song.
+
+Hiding a genre filters the points already on the graphics card, so the map is not
+rebuilt and zoom, position and overlays stay. The library reports a click or a
+lasso; the page (`templates/map.html`) keeps the selection and only adds to it.
+The Song Path button calls `/api/find_path` for each consecutive pair and draws
+the segments. A step number is the song's place in the list, so numbers are
+skipped for songs that the current map size does not show. If the browser has no WebGL, the page says so.
 
 ### 9.3. Environment Variable Configuration
 
@@ -1582,7 +1804,7 @@ The map has few settings of its own. What matters is the data behind it:
 - The **embeddings** produced by analysis decide the layout, and the
   `mood_vector` decides the colours and the legend.
 - The projection method actually used (stored UMAP projection, or an on-the-fly
-  fallback) is reported in the API response and shown under the map.
+  fallback) is reported in the API response.
 - `PATH_*`, `MAX_SONGS_PER_ARTIST` and the duplicate thresholds apply when the
   Song Path button is used from the map.
 
@@ -1603,6 +1825,9 @@ The Sonic Fingerprint turns a user's listening history into a personal playlist.
 4. **Generate My Sonic Fingerprint** returns a mix of the user's top played songs
    and new songs that match their taste, with a distance column.
 5. The result can be saved as a playlist on that user's account.
+6. The results can be played in the page with the shared song player, and the
+   **Smart fade** and **Demo** options ticked before the search apply to them
+   (section 17.1, steps 3 to 5, and chapter 19).
 
 A scheduled version of the same job exists. It writes to a playlist with a stable
 name (`SONIC_FINGERPRINT_CRON_PLAYLIST_NAME`) and replaces it in place, so a
@@ -1668,7 +1893,11 @@ different question from "which songs sound like this one".
 2. The page returns a ranked list of similar artists with a divergence score
    (lower means closer). Optionally it can also show which parts of each artist
    matched, which is useful for artists who work in more than one style.
-3. Selecting an artist lists their tracks, which can be turned into a playlist.
+3. **Minimum songs per artist** hides artists with too few songs, such as a guest
+   on one compilation. The default of 1 keeps every artist.
+4. The result line also names the farthest artist, the one that sounds least like
+   the searched artist. The same minimum applies to it.
+5. Selecting an artist lists their tracks, which can be turned into a playlist.
 
 The same index also powers the artist items in Song Alchemy and the artist
 similarity call that media server plugins use for their Radio feature.
@@ -1696,7 +1925,14 @@ plays both ballads and hard rock gives a vector that matches neither. Instead:
    case differences still match), and returns the `n` closest artists with their
    divergence. With `include_component_matches=true` it also returns which
    component matched which.
-5. **Server scoping.** Artist names and ids are translated through
+5. **Minimum songs.** The optional `min_tracks` (default 1) keeps only artists with
+   at least that many songs on the selected server. The index can only return near
+   neighbours, so a minimum above 1 scores every artist profile in memory with the
+   same distance, then counts songs from the best ranked artist down until `n`
+   artists qualify. With 1 the query is the indexed one of step 4.
+6. **Most dissimilar artist.** `GET /api/dissimilar_artist` takes the same artist
+   and `min_tracks`, and returns the one artist with the highest divergence.
+7. **Server scoping.** Artist names and ids are translated through
    `artist_server_map`, so the page returns the ids of the selected server.
 
 ### 11.3. Environment Variable Configuration
@@ -1734,6 +1970,12 @@ genre, an instrument and a mood, for example "energetic rock guitar" or "calm
 piano instrumental". Genre and instrument recognition is the strongest; mood is
 less precise.
 
+The page has a second tab, **By Song**. The user picks a song from the library
+with the standard song picker and gets the songs whose DCLAP sound is closest to
+it. It is the DCLAP counterpart of the Similar Song page, which uses the MusiCNN
+index. On a set of classical seeds DCLAP kept far more results in the seed's
+genre than MusiCNN, whose tag vocabulary has no classical label.
+
 ### 12.2. Technical Analysis (Algorithm-Level)
 
 #### Split models
@@ -1770,6 +2012,38 @@ stored in the `clap_embedding` table, keyed by the catalogue id.
    mapped back to titles and artists.
 4. **Scope and return.** Results are filtered to the selected server and returned
    with their similarity score.
+
+#### Search by song
+
+`POST /api/clap/search_by_song` takes the seed's `item_id`, a `limit` and the
+optional `eliminate_duplicates` and `radius_similarity` switches. It reads the seed's exact stored
+`clap_embedding` row, so the text model is never loaded and a song analysed after
+the last index build can still be a seed, and runs it through the same query and
+duplicate filters as a text search with the Similar Song rules:
+
+- The seed is claimed before any neighbour: its id, its title and artist and its
+  vector. Neither the seed nor a copy of it (same title and artist, or a
+  near-identical sound under another id) is returned.
+- The seed does not use one of its own artist's slots.
+- `eliminate_duplicates` turns the per-artist limit (`MAX_SONGS_PER_ARTIST`) on or
+  off. When it is omitted, `SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT` decides, as on
+  the Similar Song page, and the tab shows the same "Limit songs per artist"
+  checkbox.
+- `radius_similarity` runs the same radius walk as the Similar Song page: a pool of
+  `limit + max(20, 3 * limit) + 1` deduplicated neighbours goes through the shared
+  `radius_walk_helper`, which picks and orders the songs in distance buckets for a
+  smoother flow and applies `MAX_SONGS_PER_ARTIST` itself. When it is omitted,
+  `SIMILARITY_RADIUS_DEFAULT` decides (on by default). The By Song tab never sends
+  it, so the page always uses the default; only an API caller can turn the walk off
+  with `radius_similarity: false`. If the walk fails, the error is logged and the
+  plain nearest-neighbour order is returned. The mood filter of the Similar Song
+  page is not applied.
+
+When the filters leave fewer songs than asked, the candidate pool is fetched once
+more at four times the size, unless the first query already returned every song
+its probed cells hold. The song picker only offers songs with a DCLAP embedding
+(`/api/search_tracks` with `index=clap`). A song without a DCLAP embedding answers
+404, and so does a seed with no similar song left on the selected server.
 
 #### Suggested queries
 
@@ -1924,13 +2198,21 @@ There is a single tool-calling request per user prompt. There is no separate
 classifier step. The model sees the full tool surface and emits one or more tool
 calls:
 
-- `seed_search`: find songs similar to a named song or artist.
+- `seed_search`: find songs similar to a named song or artist. Its blend modes
+  merge the seeds (union), blend them into one flavour (alchemy), remove one
+  flavour (subtract), or build a **journey** that starts at the first seed and
+  walks to the second through the song-path finder, keeping that order.
 - `text_match`: match a description against the audio (DCLAP) or the lyrics.
   Modes are only exposed when the matching feature is enabled.
 - `knowledge_lookup`: the brainstorm tool, for requests that need outside
   knowledge rather than a library lookup.
 - `search_database`: metadata and feature filtering (genre, mood, tempo, energy,
-  key, scale, year, rating, exclusions).
+  key, scale, year, rating, track length, recently added, exclusions).
+
+Energy is spoken as 0.0 (calm) to 1.0 (intense), and that scale is a **library
+percentile**: 0.35 means the calmest 35% of the analyzed songs. The percentiles
+are read from the library itself, so the energy filters keep working even when
+the stored `ENERGY_MIN`/`ENERGY_MAX` range no longer matches the analyzed values.
 
 The tool descriptions carry the routing rules, so the choice of tool is driven by
 the schemas rather than by a long prompt. The prompt text and the structured
@@ -1946,36 +2228,92 @@ This feature is designed to work with a small self-hosted model, so the
 intelligence lives in the schemas and in deterministic code rather than in prompt
 prose:
 
-- **Hint pre-extraction.** Years, decades, BPM, tempo and energy words, genres
-  and negated genres are extracted from the request with plain regular
-  expressions before the call. Anything the model then leaves out is merged back
-  into the filter afterwards.
+- **Hint pre-extraction.** Plain regular expressions read the request before the
+  call:
+  - years, decades (including "early/late 90s" and a few other languages' decade
+    words) and relative eras ("last 5 years", "recent");
+  - BPM values and bounds, tempo, energy and activity words;
+  - key and scale;
+  - track length ("under 3 minutes", "long songs") and a playlist time budget
+    ("an hour of");
+  - song count, a per-artist cap ("one song per artist") and excluded versions
+    ("no live versions");
+  - "recently added";
+  - genres and negated genres, with negation words in several languages.
+
+  Anything the model then leaves out is merged back into the filter afterwards.
+  Relative eras and explicit instrumental wording override the model, since a
+  model cannot know today's date.
+- **Sound words.** Genres outside the vocabulary (for example techno or
+  post-rock) and atmosphere words (dark, dreamy, cinematic) have no metadata
+  field. When the plan is filter-only, an audio `text_match` on those words is
+  added so the filter re-ranks a sound-matched pool.
+- **Instruments.** A single DCLAP text vector lets the loudest facets of a
+  request win, so "pop viola with a female voice" comes back as pop with a
+  female voice and no viola. Instrument words (viola, sax, rhodes, tabla...) are
+  mapped to the validated concepts of the DCLAP sparse autoencoder (section on
+  concept steering), and then:
+  - the sound search always runs, even when the model planned a metadata-only
+    search, and its query is steered mildly (x3) toward the instrument, which
+    enriches the pool without losing the genre and the voice (a strong x10 steer
+    returns instrumental covers);
+  - every candidate is read by the same SAE, and a song counts as "has the
+    instrument" when the concept fires in the library's top 5% (the threshold is
+    a sampled percentile of the library, cached for an hour);
+  - the genre and the instrument form the first ranking tier, so songs with
+    both come first; when too few candidates carry every requested value, an
+    instrument-led search (x10) tops the pool up.
+- **Copied examples and negations.** When the model's `text_match` query repeats
+  the prompt's own example (three or more of its words that the request does not
+  contain), the request's own words are used instead. A `text_match` query that
+  is only a negation ("nothing explicit", "no vocals") is dropped: an embedding
+  match reads it as its opposite.
 - **Hallucination stripping.** Year, instrumental and exclusion arguments that do
   not appear in the request are removed. An exclusion only survives if the
-  request actually contains a negation.
+  request actually contains a negation, and an excluded genre only if the
+  request names it (directly or by an alias such as "rap").
+- **Plan repairs.** A single-point tempo or energy range is widened to a window.
+  An album named in the request is looked up in the library and added to the
+  filter. `min_rating` is dropped when no song has a rating. "From X to Y" with
+  two seeds becomes a journey. "Like X but calmer / more upbeat / faster" is measured
+  against the seeds' own average energy and tempo instead of a fixed threshold.
+  Track-length and recently-added arguments the request never mentions are
+  stripped, like hallucinated years.
 - **Deduplication and caps.** Duplicate tool calls are dropped and a plan is
   capped at four calls.
 - **One replan.** If the plan returns nothing at all, exactly one replan runs with
   the failure as feedback.
-- **Unsupported constraints** (for example a duration request) are reported as a
-  note instead of being silently ignored.
 
 #### Composing the result
 
 When several tools return candidates, the results are merged and re-ranked:
 
-- Songs matching the requested categorical values (genre, voice type, mood) are
-  ranked above songs that do not. The continuous dimensions only order songs
+- Songs matching the requested categorical values are ranked above songs that do
+  not. These are genre, voice type, scale and instrumental, plus the **explicit
+  ranges**: a year range, a BPM number, a track length and "recently added",
+  where only a song inside the range counts as a match. A requested genre ranks
+  above the other categorical matches. The continuous dimensions only order songs
   **within** a tier, so the categorical request is a strong preference and not a
   hard gate.
+- A filter-only genre request puts the songs whose main style is that genre
+  first, keeping the database's relevance order inside each group.
 - Songs returned by more than one tool get an intersection boost.
 - The primary tool's own similarity rank is blended in as an extra dimension.
-- Titles that look like intros, skits or interludes are pushed down.
-- `exclude_artists` and `exclude_genres` are the one **hard** cut.
+- When the filter names a genre and the finder's pool holds fewer songs matching
+  every requested value than the playlist needs, library songs that do match are
+  added to the pool. They rank after the similar songs.
+- A continuous range is a gate, not a maximizer: every song inside it scores the
+  same, so similarity orders them ("calm" does not mean "the quietest drone"),
+  and a song outside it scores by its distance to the range.
+- Titles that look like intros, skits or interludes, and tracks under a minute,
+  are pushed down.
+- `exclude_artists` and `exclude_genres` are the one **hard** cut. Excluded
+  versions (live, remix, cover...) are removed by title, unless that would leave
+  nothing.
 - If a filtered pool comes up short, a relax loop lowers the score threshold to
   backfill. A filter-only query that still underfills re-runs without its soft
-  dimensions (tempo, energy, moods, key, scale, rating) and then applies them as
-  the soft re-rank over the broader pool.
+  dimensions (tempo, energy, moods, key, scale, rating, track length, recently
+  added) and then applies them as the soft re-rank over the broader pool.
 
 `knowledge_lookup` is the one exception: its results are returned as they are. It
 already grounds itself, because the model emits a *recipe* (filters, sound
@@ -1984,6 +2322,15 @@ fused, rather than recalling song titles that may not exist. Applying the normal
 re-rank on top of that would fight the brainstorm.
 
 #### Streaming and playlist creation
+
+The playlist length comes from the request's `n` (the chat page's "Number of
+songs" box), defaulting to `INSTANT_PLAYLIST_DEFAULT_N_RESULTS`. A count written
+in the request ("15 songs") wins over the box. A time budget ("an hour of")
+sizes the list and then trims it by the tracks' real durations. The pool the
+tools fill is ten times the length, with a floor of 1000, so dedup and the artist
+diversity cap still leave enough to select from. A per-artist cap written in the
+request replaces the default cap and is kept even when the list comes out
+shorter. A journey keeps its path order and is never reordered.
 
 `POST /chat/api/chatPlaylist` returns the final result in one response.
 `POST /chat/api/chatPlaylistStream` streams the same run as Server-Sent Events, so
@@ -1999,10 +2346,20 @@ translating the ids and reporting anything unavailable.
 #### Safety
 
 The AI never receives database credentials and never emits SQL. Queries are
-parameterized code paths, and they can run as a dedicated low-privilege
-PostgreSQL role (`AI_CHAT_DB_USER_NAME`) that only has read access. Provider API
-keys stay server-side. Tool failures return a generic message; the real error only
-reaches the container log.
+parameterized code paths that run as the application's own database user through
+the standard connection helper (`database.connect_raw`, read-only variant) with
+the server-side session option `default_transaction_read_only=on`, so the chat's
+own library queries cannot write; no dedicated chat role is configured or
+created. Installs upgraded from a release that created the retired `ai_user`
+role may still carry it: at every Flask start the app tries to log in as that
+role with the shipped default password and, if the login succeeds, sets it
+`NOLOGIN`; otherwise it is left untouched and a warning names it. On a server
+that accepts any password (trust authentication, as in the embedded database of
+the standalone builds) the login always succeeds, so the role is disabled there
+too. Nothing is revoked or dropped; to remove it entirely run `DROP OWNED BY
+ai_user; DROP ROLE ai_user;` as a superuser (a pre-2.0.0 backup that grants to
+it can then no longer be restored). Provider API keys stay server-side. Tool
+failures return a generic message; the real error only reaches the container log.
 
 ### 14.3. Environment Variable Configuration
 
@@ -2017,8 +2374,10 @@ reaches the container log.
 - `AI_TOOLCALL_TEMPERATURE`: sampling temperature for the tool-calling request.
   Do not set it to 0 with Qwen-family models, greedy decoding degrades their tool
   calls.
-- `AI_CHAT_DB_USER_NAME`, `AI_CHAT_DB_USER_PASSWORD`: the read-only role used for
-  the library queries. The role is created or reset automatically when set.
+- `INSTANT_PLAYLIST_DEFAULT_N_RESULTS`, `INSTANT_PLAYLIST_MAX_N_RESULTS`: how
+  many songs the playlist aims for when the caller sends no `n`, and the ceiling
+  the chat page puts on its own "Number of songs" box. The maximum is
+  frontend-only: the API enforces the default and a floor of 1, never the cap.
 - `MAX_SONGS_PER_ARTIST_PLAYLIST`: diversity cap inside an instant playlist.
 - `PLAYLIST_ENERGY_ARC`: enable the energy arc when ordering.
 - `AI_BRAINSTORM_SOUND_DESCRIPTIONS_MAX`, `AI_BRAINSTORM_SEED_ARTISTS_MAX`,
@@ -2045,18 +2404,20 @@ or removed.
 3. The job reports which tracks each server no longer has, removes only that
    server's stale mappings, and rebuilds the similarity indexes.
 
-**The important guarantee: cleaning never shrinks the catalogue by accident.**
-
 - A song that disappeared from **one** server keeps its analysis, its embeddings
   and its mappings on the other servers. It simply stops appearing in results for
-  the server that lost it.
-- A song bound to **no** server is an orphan. By default it is only reported. It
-  is deleted only if `CLEANING_CATALOGUE` is on, or if the per-run checkbox is
-  ticked, and even then only when every server was read completely.
-- A server whose library could not be fully read is skipped, so a transient
-  provider error can never unbind valid mappings.
+  the server that lost it once its stale mapping is removed. Each run removes
+  stale mappings for up to `CLEANING_SAFETY_LIMIT` distinct albums across all
+  servers. Remaining links stay for a later run.
+- A song found on **no** server is an orphan. By default it is reported. When
+  orphan deletion is enabled for the run, cleaning deletes tracks from up to
+  `CLEANING_SAFETY_LIMIT` albums. Later runs process the remaining albums.
+- A server whose fetch raised an error or returned an empty list while still
+  holding songs is skipped. Its mappings protect those songs from orphan cleanup.
 
-Like analysis and clustering, cleaning always covers **every** configured server.
+Both manual and scheduled cleaning cover every configured server. `CLEANING_CATALOGUE`
+controls orphan deletion for scheduled cleaning and sets the initial value of
+the manual cleaning checkbox.
 
 ### 15.2. Technical Analysis (Algorithm-Level)
 
@@ -2071,17 +2432,18 @@ Like analysis and clustering, cleaning always covers **every** configured server
    (`fetch_server_catalogue`), with that server's library filter applied. Reusing
    the sweep's own enumeration means the prune baseline can never disagree with
    the enumeration that created the mappings in the first place.
-3. **Prune per server.** `prune_stale_mappings` removes only that server's rows
-   from `track_server_map` for tracks it no longer has. The
-   `SWEEP_PRUNE_MIN_FETCH_RATIO` guard applies here too: a suspiciously small
-   fetch blocks the prune.
-4. **Orphans.** Tracks now bound to no server at all are grouped by artist and
-   album and reported, up to `CLEANING_SAFETY_LIMIT` entries. Deleting them
-   requires all of: the catalogue option enabled for this run, no server failed
-   or was refused, and the orphans being fewer than half the catalogue. That last
-   guard exists because "half the library disappeared" is much more likely to be
-   a bad view than a real deletion. When the delete does run it removes the score
-   row, the embeddings and the playlist references together.
+3. **Prune stale links.** Compare each readable server's returned IDs with its
+   mappings. Group missing IDs across servers by album artist and album name.
+   Remove stale links for up to `CLEANING_SAFETY_LIMIT` albums, ordered by the
+   number of affected tracks. A successful partial listing can still qualify
+   links for removal within that limit.
+4. **Orphans.** Tracks found on no server are grouped by album (album artist and
+   album name). When the catalogue option is enabled for this run, the first
+   `CLEANING_SAFETY_LIMIT` albums (largest first) are deleted and reported; the
+   rest stay for the next run. Any remaining server mapping protects the track
+   from removal, including stale links deferred by the album cap. With the
+   legacy single-server fallback, an unread server prevents orphan deletion.
+   The delete removes the score row, the embeddings and the playlist references.
 5. **Library sizes.** Each server's stored track count is refreshed from the
    fetch that already happened, which keeps the dashboard coverage figure
    current.
@@ -2098,11 +2460,10 @@ collected and returned in the summary rather than aborting the run.
 
 ### 15.3. Environment Variable Configuration
 
-- `CLEANING_SAFETY_LIMIT`: maximum number of unbound albums listed in the report.
-- `CLEANING_CATALOGUE`: whether orphan catalogue rows are deleted as well as
-  reported. The page has a per-run checkbox that enables it for one run without
-  changing the default.
-- `SWEEP_PRUNE_MIN_FETCH_RATIO`: the partial-fetch guard.
+- `CLEANING_SAFETY_LIMIT`: per-run album limit for stale link removal across all
+  servers. The same value caps orphaned album deletion when enabled.
+- `CLEANING_CATALOGUE`: enables orphan deletion for scheduled cleaning and sets
+  the initial value of the manual cleaning checkbox. The default is `false`.
 - `CHROMAPRINT_GATE_ENABLED` and the other Chromaprint settings: used by the
   duplicate repair step, see
   [chapter 2](#2-catalogue-identity-and-deduplication).
@@ -2118,16 +2479,20 @@ Scheduled Tasks run the long jobs automatically.
 
 1. An admin opens **Administration > Scheduled Tasks**. Each supported task type
    has a cron expression field and an Enable checkbox.
-2. The supported types are **analysis**, **clustering**, **sonic fingerprint**,
-   **alchemy radio**, and any task a plugin has registered.
+2. The supported types are **analysis**, **clustering**, **database cleaning**, **sonic fingerprint**,
+   **album of the week**, **alchemy radio**, and any task a plugin has registered.
 3. The user enters an expression, for example `0 2 * * 0-5` for weeknights at 2
    am, enables it and saves. An expression that could never fire is rejected
    before it is stored as enabled.
-4. A scheduled job starts exactly like a manual one and appears in the same task
-   panel, so it can be monitored and inspected.
-
-Scheduled batch tasks always run against **all** configured music servers, the
-same as when they are started from the page.
+4. Scheduled cleaning uses the same process as manual cleaning. It reads
+   `CLEANING_CATALOGUE` from the saved Setup Wizard settings to decide whether
+   to delete orphaned catalogue tracks.
+5. Batch schedules (analysis, clustering, database cleaning) can have a runtime
+   limit in minutes. A limit of 0 gives the task unlimited time. The limit starts
+   when the task first runs and stays in effect across worker retries. Queue
+   maintenance cancels an expired task and its children. Online tasks (sonic
+   fingerprint, album of the week, alchemy radio) have no runtime limit. Later
+   analysis runs skip tracks already analyzed.
 
 ### 16.2. Technical Analysis (Algorithm-Level)
 
@@ -2140,30 +2505,55 @@ same as when they are started from the page.
    (0 = Sunday).
 3. **Atomic claim.** A row that matches is claimed atomically for its wall-clock
    minute. This is what makes a restart, or a second web process, unable to
-   double-fire the same schedule.
-4. **Enqueue the batch work.** Analysis, clustering, sonic fingerprint and plugin
-   tasks are **enqueued** as queue jobs, so a slow media server cannot swallow a
-   scheduling window or block the other schedules. The **alchemy radio** is the
-   exception: it is an online feature that queries the in-memory similarity index,
-   which only the Flask process loads, so the tick runs it inline right there. It
-   still gets a task row (STARTED, then SUCCESS or FAILURE) and so stays visible
-   in the task panel; the cost is that the poll thread waits for the run, which is
-   the accepted trade for a schedule that fires once a day.
-5. **Queue guard.** Analysis, clustering, sonic fingerprint, plugin tasks (and,
-   when started manually, cleaning and provider migration) are mutually
-   exclusive: a scheduled run is skipped while any other queue-guard task is
-   still queued or running, so a schedule cannot pile heavy runs on top of each
-   other.
-6. **Retry on conflict.** A skipped scheduled run (analysis, clustering, sonic
-   fingerprint or a plugin task) is recorded in a `cron_retry` list instead of
-   being dropped silently. The cron thread re-attempts it every
+   double-fire the same schedule. A tick evaluates the current minute only: a
+   minute that passed while an inline run held the poll thread is skipped,
+   never replayed (replaying needs a clock the platforms do not agree on, and
+   firing late is worse than not firing). The claim re-checks that the row is
+   still enabled with the same expression, so a change saved on the page
+   during a long online run is honoured.
+4. **Batch work is enqueued, online work runs inline.** Analysis, clustering,
+   cleaning and plugin tasks are **enqueued** as queue jobs, so a slow media server cannot
+   swallow a scheduling window or block the other schedules. The **alchemy
+   radio**, the **sonic fingerprint** and the **album of the week** are online
+   features that query the in-memory similarity index, which only the Flask
+   process loads, so the tick runs them inline right there through one shared
+   scaffold. Each still gets a task row (STARTED, then SUCCESS or FAILURE, with
+   the same classified error a queue job records) and so stays visible in the
+   task panel; the cost is that the poll thread waits for the run, which is the
+   accepted trade for a schedule that fires once a day or once a week. Within
+   one tick the batch rows are dispatched first, since they only enqueue; then
+   at most ONE online row runs, in a fixed order: any other online row due in
+   the same minute is skipped with a warning and is not claimed, so the page
+   keeps showing it did not run, and it waits for its next occurrence. One
+   online run at a time, never several together; the Scheduled Tasks page
+   warns on save when schedules share a minute.
+   They are self-managed: they run beside a live batch task and no batch start waits for
+   them. The sonic fingerprint and the album of the week take nothing but a
+   server scope, so both the dispatch entry and the task body they run are
+   declared once: the registry holds the function each row runs, and
+   `tasks.task_run.run_playlist_task_per_server` holds the per-server loop,
+   cancel check, heartbeat, reporter and playlist upsert they share.
+5. **Queue guard.** Analysis, clustering, cleaning, provider migration and
+   plugin tasks are mutually exclusive: a
+   scheduled batch run is skipped while any other queue-guard task is still
+   queued or running, so a schedule cannot pile heavy runs on top of each
+   other. Cleaning also waits for a server sweep. The online inline runs are
+   outside the guard.
+6. **Retry on conflict.** A skipped scheduled batch run is recorded in a
+   `cron_retry` list instead of being dropped
+   silently. The cron thread re-attempts it every
    `CRON_RETRY_INTERVAL_MINUTES` (clamped below `CRON_RETRY_MAX_MINUTES`), up to
    `CRON_RETRY_MAX_MINUTES` after the first block; once the guard clears it
-   starts, and if the window expires it is recorded as a visible failed run
-   rather than running (fail-safe). `GET /api/cron` exposes the pending state
+   starts. Past the window it is recorded as a visible failed run and is not
+   started, not even once more (fail-safe). The window is never extended: a
+   scheduled run waits at most `CRON_RETRY_MAX_MINUTES`, never forever. A SUCCESS of the same task type
+   that started after the first block counts as the scheduled run having
+   happened and drops the retry. `GET /api/cron` exposes the pending state
    (`retry_pending`, `retry_attempts`, `retry_blocker_task_type`) so the
    Scheduled Tasks page can show that a schedule is waiting instead of looking
-   like it fired normally.
+   like it fired normally. A waiting analysis, clustering or cleaning schedule
+   takes priority over plugin starts. Plugins can start while cleaning waits
+   for a server sweep.
 7. **Error isolation.** An exception on one row is logged and the loop continues
    with the others. A failed enqueue is recorded as a failed task so it is
    visible in the UI.
@@ -2182,8 +2572,1933 @@ Cron reuses the defaults of the tasks it starts:
   AI naming settings: used to compose the scheduled clustering job.
 - `SONIC_FINGERPRINT_CRON_PLAYLIST_NAME`: the stable playlist name used by the
   scheduled sonic fingerprint.
+- `ALBUM_OF_THE_WEEK_PLAYLIST_NAME`: the stable playlist name used by the
+  scheduled album of the week.
 - `CRON_RETRY_MAX_MINUTES`: how long a scheduled run blocked by the queue guard
   waits in the retry list before it is recorded as skipped.
 - `CRON_RETRY_INTERVAL_MINUTES`: how often the cron thread re-attempts blocked
   scheduled runs.
 - `TZ`: the timezone the expressions are evaluated in.
+
+---
+
+## 17. Search by Recording
+
+Search by Recording turns a few seconds of audio captured outside the library
+(a phone recording of what is playing in a room, an uploaded file) into the
+question "which song is this, and where in it": the clip's neural fingerprint
+is aligned on the fingerprint sequences the analysis stores for every track.
+
+### 17.1. Functional Analysis (High-Level)
+
+**Workflow**
+
+1. The user opens **Search by Recording** and picks one of two tabs. On
+   **Search by Recording** they either click **Record** (the browser records
+   `RECORDING_SEARCH_RECORD_SECONDS` seconds from the microphone and stops
+   by itself) or upload a clip. On **Search by Song** they pick a song of
+   the library with the same picker as the similar-song page, which here
+   offers only the songs in the neural fingerprint index that the selected
+   server has, the way the lyrics page's picker offers only SemGrove songs.
+2. **Search** returns the songs of the selected server, the best match first,
+   each with its match score (the badge turns green when the match is
+   certain), with the same result rows and the same "create a playlist"
+   button as the other search pages. The song tab leaves the chosen song
+   itself out and, like the similar-song page, leaves out duplicates: a
+   song with the same title and author as the chosen song or as a better
+   ranked result, the same song under another title (a remaster, an
+   extended version, a compilation copy), and the songs past
+   `MAX_SONGS_PER_ARTIST` per artist; a playlist made from the results
+   starts with the chosen song, like the similar-song page does with its
+   seed. On the recording tab the best match is already the first result.
+3. **Smart fade**, ticked before the search, plays the results so each song
+   flows into the next, mixed on the beat where the two songs allow it.
+   Chapter 19 explains it: its two endpoints, its four kinds of transition and
+   what was measured. Search by Song itself is unchanged by it.
+4. **Play** (or a click on a row) plays the results in the browser, each
+   song fetched once from the media server through
+   `GET /api/recording_search/play/<id>`, which sends the file unchanged; the
+   page decodes it with the browser's Web Audio and never uses an audio
+   element. Without Smart fade the songs play whole, one after the other. The
+   playing row fills in light blue as the song plays, with a thin line where
+   its fade starts, and the player shows the elapsed and total time. A click
+   or a drag on the playing row moves in the song, never closer than one
+   second to that line. **Skip to the fade** jumps to 6 seconds before the
+   next transition (section 19.1).
+   On iOS the page asks for the playback audio session, so the silent switch
+   does not mute it; iOS still pauses the page's audio while the page is in
+   the background.
+5. **Demo**, ticked before the search, makes **Play** play only the demo of
+   each song, its chorus or drop (`POST /api/demo`, `app_demo.py`, one song
+   or a list and an optional `seconds`, at least 5, by default
+   `SONG_DEMO_SECONDS` from the setup wizard's Song Player section, 30; section
+   17.2 step 5), one after the other with a 4-second crossfade, the last one
+   stopping at its demo end; the rows show the demo instead. Demo and Smart
+   fade exclude each other: ticking one unticks the other, so a search plays
+   whole songs, only demos or only smart fade.
+   **Skip to the fade** is shown only with Smart fade. Play itself works
+   without the neural fingerprint; the two options need it and are not shown
+   without it.
+6. **One player for every song list.** The player bar (Play, Skip to the
+   fade, Stop) sits right above the results and the two options in the
+   search form of every page that answers a list of songs: Similar Song,
+   Song Path, Hyperbolic (similar songs and the path), Text Search, the three
+   Lyrics searches, Sonic Fingerprint, Search by Recording, Song Alchemy and
+   Album Creation (which, like a path, keeps its running order under Smart
+   fade), never the map or the clustering page. Its whole interface
+   is `static/song_player.js` (with `static/song_demo.js` for the demos),
+   loaded by `templates/includes/layout.html`; a page only gives the list
+   and, where its playlist starts with one, the seed song that plays first.
+
+**Important behaviours**
+
+- In-page recording uses the browser microphone, which every browser allows
+  only over HTTPS or on localhost; section 17.3 explains how the record
+  button gets there on a plain-HTTP LAN address. No server-side code can
+  lift the policy: it is the browser's own.
+- Uploads go up to `RECORDING_SEARCH_MAX_UPLOAD_MB` (1 GB) and any container
+  PyAV decodes is accepted, a video included, of which the sound track is
+  used. The file is streamed to disk and only its first minute is decoded,
+  so a big file costs transfer time, not memory.
+- The match comes from the neural fingerprint the analysis stores for the
+  whole track (the **neural-fingerprint** stage; a library analysed before it
+  exists is re-analysed for that stage alone, one track at a time, on the
+  next analysis run). It works from any part of the song and from a short
+  phone recording, because its encoder was trained on exactly that
+  degradation.
+- Three other modes were built, measured and removed: MusiCNN and DCLAP
+  similarity (a real phone recording ranked its own song 90,803rd in those
+  spaces), a chromaprint alignment over the duplicate detector's fingerprints
+  (only the first two minutes of each track exist there, and it needed a
+  minute of recording for a phone clip), and a Whisper transcript searched in
+  the lyrics index (needs words in the clip). The neural fingerprint
+  identified every real phone clip they failed on.
+- The page is per server: results are filtered and id-translated to the server
+  selected in the sidebar.
+- Practical advice for recordings: hold the phone close to a full-range source
+  in a quiet room. On a real phone recording at -45 dBFS the music sat below
+  the microphone's own noise from 200 Hz up, and no model, denoiser or
+  channel correction could recover the song from it; the level normalisation
+  cannot rescue that either.
+
+### 17.2. Technical Analysis (Algorithm-Level)
+
+1. **Decode.** The upload is streamed to a temporary file (refused past
+   `RECORDING_SEARCH_MAX_UPLOAD_MB` while copying, so it never sits in RAM) and
+   decoded at its native rate by the analysis loader (librosa, then the PyAV
+   fallback that handles the browser's webm/opus). The loader never decodes
+   more than `AUDIO_LOAD_TIMEOUT` seconds; the result is then cut to
+   `RECORDING_SEARCH_MAX_CLIP_SECONDS`.
+2. **Level.** The clip is RMS-normalised to `RECORDING_SEARCH_TARGET_LEVEL_DB`.
+   The mel front ends have no per-clip normalisation, so a recording that is
+   12 dB too quiet lands far from its own song; level is the one degradation
+   the query side can undo exactly.
+3. **Neural fingerprint.** The encoder is a published neural music
+   fingerprinter (ISMIR 2025, the NAFP architecture trained with real room
+   impulse responses, microphone responses and background noise, triplet
+   loss), exported once from its TensorFlow
+   checkpoint to `neural_fingerprint.onnx`, published in the model release
+   and downloaded into the model directory next to the MusiCNN graphs (17.2
+   million parameters, 71 MB) and run through the same ONNX provider chain as
+   MusiCNN and CLAP, CUDA on the GPU images and the CPU everywhere else. The
+   export is
+   `scripts/onnx_export/export_neural_fingerprint_to_onnx.py`, driven by
+   `run_exports.sh` next to it, which clones the source, downloads the
+   checkpoint from Zenodo and checks the graph against TensorFlow. The
+   analysis stage
+   resamples the track it already decoded to 8 kHz, cuts one-second segments
+   every half second, turns each into the model's 256-band mel patch (n_fft
+   1024, hop 256, 160 to 4000 Hz, magnitude in dB relative to the segment's
+   own peak, floored at -80 dB, scaled to [-1, 1]; the numpy front end
+   matches the reference essentia one to 2e-4 on all 33 frames) and stores
+   one L2-normalised 128-vector per segment as a 32-byte product-quantised
+   code in `embedding.neural_fingerprint` (14 KB for an average track, about
+   3 GB for 200k tracks). The codebook `neural_fingerprint_pq.npz` ships next
+   to the model: 32 slices of four numbers, 256 centroids each, trained once
+   on library fingerprints by
+   `scripts/onnx_export/train_neural_fingerprint_codebook.py`; every blob
+   carries the codebook's checksum, so a blob and a codebook that do not
+   belong together are refused with an error in the log. Measured on the
+   123-track test set against the int8 rows it replaces: the four real phone
+   recordings stay identified at 0.46 to 0.66 instead of 0.48 to 0.68, the
+   best wrong candidate stays below 0.32, and 32 bytes is the smallest size
+   that keeps that margin (16 bytes puts the hardest clip on the 0.40
+   threshold). The
+   index over those codes follows the lifecycle of the other similarity
+   indexes: the worker builds it at the rebuild points of the analysis run
+   (every `REBUILD_INDEX_BATCH_SIZE` albums and at the end), stores it in
+   `ivf_dir` in one transaction it commits itself (so a web process syncing
+   at any moment sees the previous build complete or the new one complete,
+   never a directory whose parts are half written), publishes the
+   index-reload event, and the web process loads the directory from `ivf_dir`
+   and reads the cells from `ivf_cell` exactly like the other indexes. The
+   directory holds the quantizer as int8, the track order and lengths and the
+   cell sizes; the cells hold the codes of their rows with the track, the
+   offset in the track and the inverse norm of the decoded vector beside each
+   one, 40 bytes per indexed row. Everything is sized for millions of tracks,
+   because one track is 450 rows rather than one. The index holds every
+   `NEURAL_FINGERPRINT_INDEX_STRIDE`-th stored row of a track (1, every half
+   second, by default; 2 halves the pack and the query work at a recall cost
+   on degraded clips that has to be measured on real recordings first; the
+   blobs keep every row and the alignment check reads them all). The cells,
+   about sqrt(rows) of them and at most 65536, are placed by a two-level
+   k-means trained on at least `NEURAL_FINGERPRINT_TRAIN_ROWS` rows and 20 per
+   cell, sampled 100 per track from random tracks: above 64 cells they are
+   grouped under sqrt(cells) coarse centroids and a row goes to the nearest
+   cell of its nearest group, so assigning a million tracks costs about 300
+   dot products per row instead of tens of thousands (minutes rather than
+   hours), while a query still ranks the flat cell list exactly. The rows
+   are labelled and stored in parts of at most 8M rows, cut at track
+   boundaries, so the worker never holds more than one part: each part
+   writes one `ivf_cell` row per cell under the index name
+   `neural_fingerprint_index/p<part>`, in bulk inserts. A rebuild appends
+   instead of starting over: fingerprints never change and the library only
+   grows, so the worker keeps the quantizer, reads only the tracks
+   fingerprinted since the last build, assigns their rows and adds parts; the
+   quantizer is retrained from scratch when the library has grown
+   `NEURAL_FINGERPRINT_RETRAIN_GROWTH` times since it was trained, when more
+   than a tenth of the indexed tracks are gone, when the largest cell holds
+   more than ten times the average, or when the codebook or the stride
+   changed. The web process loads only the directory, at startup and on the
+   index-reload event, blocking like every other index load and taking
+   seconds at any library size (a few megabytes: the song ids and the
+   centroids); it is held as one immutable object swapped by a single
+   reference assignment, so a query that started before a swap keeps a
+   consistent view. Cells stored by a build other than the loaded directory's
+   are refused ("being rebuilt") until the reload arrives, so new cells are
+   never paired with an old directory. Nothing is copied to local disk. A query first lists the
+   `NEURAL_FINGERPRINT_NPROBE` cells each of its segments probes, fetches the
+   ones it does not have in one query (every part of each cell, a few
+   hundred kilobytes per cell) and keeps them in a RAM cache bounded by
+   `NEURAL_FINGERPRINT_CACHE_MB`, dropped when the recording search has been
+   idle like the encoder; the cells are then scored in parallel threads
+   (`NEURAL_FINGERPRINT_QUERY_THREADS`, one per core by default) through the
+   codebook lookup table, one lookup per byte and a multiply. Every third
+   segment votes first and, when one track already leads the runner-up
+   fourfold with enough votes, the rest of the voting is skipped; the best
+   candidates are then verified against their own blobs, fetched in one
+   query, so a track deleted since the build has no blob and never comes
+   back. Like every other index it holds the union of all servers: a
+   request scoped to a server votes only over that server's tracks through
+   the shared availability mask, cached per server and build for 30 s and
+   dropped when the mappings change. Measured on 13,043
+   real tracks (6.1 million rows, 2,470 cells): a full build takes 43 s (19 s
+   for the centroids, 22 s to assign the rows, which the worker does on the
+   GPU through cupy on the GPU images and on the CPU elsewhere, in blocks of
+   65,536 rows across tracks because per-track matrices ran five times
+   slower), the table holds 28 MB (4.6 bytes per row, about 430 MB at 200k
+   tracks), the web process syncs its 219 MB pack in 5 s, an append of 1,000
+   tracks takes 11 s in the worker and 3 s in the web process, and centroids
+   trained on the first 30 percent of the tracks with the rest appended gave
+   the same ranks and scores as a full build on 28 queries, eight of them the
+   real phone recordings. On the CPU the assignment costs about 1.9 s per
+   65,536 rows at 8,192 cells, so a from-scratch build of a 200k library is
+   about 45 minutes there, paid only when the centroids are retrained; with
+   the fourfold rule the largest retrain during a backfill to 200k happens
+   near 64k tracks and takes about 8 minutes. A query is embedded the same
+   way and scored against the probed rows through the codebook's lookup
+   tables (32 additions per row instead of a 128-wide dot product, seven
+   times faster at the same result); each of its vectors reads
+   `NEURAL_FINGERPRINT_NPROBE` cells, the rows they hold are decoded through
+   the codebook and vote for (track, offset), votes within one hop are
+   pooled, and the twenty best tracks are
+   verified by the mean cosine between the whole clip and the track at that
+   offset, which is the score shown. The best track is identified when its
+   score clears `NEURAL_FINGERPRINT_MIN_SCORE` and leads the next track by
+   `NEURAL_FINGERPRINT_MIN_LEAD`. A first candidate model, a course project
+   trained without room or microphone augmentation, was exported and
+   measured first: it found 40 of 40 clean clips in a 300-track index and 0
+   of 40 phone-like ones, and none of the real recordings, which is why the
+   published, degradation-trained weights are the ones shipped. Measured with
+   those weights in a 202-track index: 30 of 30 clean 20 s clips taken from
+   random positions (scores 0.81 to 0.99), and all four real phone
+   recordings at rank 1 with scores 0.48 to 0.68 and leads 0.33 to 0.51,
+   among them a clip taken from the end of a track, which no stored
+   chromaprint could ever match; a synthetic degradation harsher than the
+   phone (ten random resonances, strong early reflections, noise) still gave
+   17 of 30 with no wrong top candidate above 0.26. The thresholds sit
+   between those groups. The same picture through the production path (a
+   throwaway database, the stored blobs, the pack and its cells, nprobe 12,
+   123 tracks): 30 of 30 clean clips identified in about half a second each,
+   20 of 30 of the harsh synthetic ones found first with none flagged wrong,
+   and the four real recordings identified at scores 0.48 to 0.68, still
+   identified when cut to their first 10 seconds (0.56 and 0.58). The offset
+   reported for a song with a repeated section may point at the repeat, not
+   the second the phone heard. Costs to know: about 25 ms of CPU per second of
+   audio to fingerprint (10 to 25 s per track, so a 200k library is weeks of
+   analysis on one worker), 14 KB per track in the database, and the pack on
+   disk is the same size again, read cell by cell.
+4. **Search by Song.** No audio is decoded and no model runs: the chosen
+   song's stored codes are decoded through the codebook, cut into up to
+   three 20-second windows (a fifth, half and four fifths of the way in, so
+   an edit that shares only part of the recording still matches), each
+   window is aligned on the index exactly like a clip with the source track
+   excluded from the vote, and the best score per song is kept. The ranked
+   list then goes down once like the similar-song filters (name, then
+   artist cap, then distance; a rejected song claims nothing): a song with
+   the same title and author as the chosen song or a kept result is left
+   out, so is a song past `MAX_SONGS_PER_ARTIST` (the chosen song does not
+   count, a song without an author is exempt), and so is a fingerprint twin
+   of the chosen song or of any kept result. The copies of one song are
+   ranked far apart, so every kept song is compared, not a lookback. A twin
+   needs two signals: the cosine between the two whole-song fingerprints
+   (the mean of every half-second row) at most
+   `DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT` (0.25) away, and a 20 s
+   piece of one song slid along the other scoring 0.5 or more, the measure
+   of this very search; only the rare pairs that pass the first are
+   aligned, so only those are fully decoded. Each window asks the index for
+   a quarter more songs (at least 20 more) so the count still holds after
+   the filter. Measured on 20 real 100-song lists (101,000 pairs): every
+   same title and author copy, 10 of 18 other versions (remix, extended,
+   instrumental) and no unrelated song were left out; the two
+   different-title drops were the same piece under another title. At 0.30
+   one unrelated song was dropped too, the average alone at 0.25 dropped 5
+   songs with unrelated titles, the first and last 30 s alone caught only 7
+   versions, and the alignment alone is too slow to run on every pair. The
+   identified flag and the lead are computed on the kept list.
+   **Smart fade** orders songs from the same stored matrices (chapter 19).
+5. **Demo** (`tasks/demo_manager.py`, `demo_window`, played by the shared
+   song player, section 17.1). A chorus comes back
+   several times with the same sound, so its half seconds match their own
+   repeats far better than a verse or a bridge does (repetition-based audio
+   thumbnailing). The
+   song's stored matrix is compared with itself (the cosine of every half
+   second with every other one), digital silence is blanked with the same
+   0.95 consecutive-row rule as the smart fade (silent rows are the most alike
+   of all and would otherwise win), and the matrix is averaged along its
+   diagonals over 4 seconds so a repeat reads as a path. Every half second
+   then scores the mean of its 2 best matches at least 20 seconds away, the
+   window of the asked length with the best mean score wins, and a 0.2 bias
+   toward the middle of the song breaks near ties between the repeats. A song
+   no longer than the asked length plays whole, a track longer than 10
+   minutes is averaged down to 1,200 rows first so the matrices stay a few
+   MB, and a song without a fingerprint gets null times. No audio is decoded
+   and no model runs: about 3 ms per song. Measured on the 223 songs of a
+   205k-song library that carry hand-made section labels (the public Harmonix
+   Set annotations): a 30-second demo holds 68% chorus and 87% of them hold
+   10 seconds of chorus or more, against 41% and 61% for the window in the
+   middle of the song and 40% for a random one, and 79% hold the start of a
+   chorus (58% in the middle). Longer demos gain little: 60- and 100-second
+   windows hold 10 seconds of chorus 96% and 99% of the time, the middle of
+   the song 95% and 99%. Moving the start to the nearest section boundary
+   was measured and did not help.
+6. **The chromaprint alternative, measured and removed.** Before the neural
+   fingerprint, the clip was fingerprinted with the duplicate detector's
+   fpcalc and slid across the stored chromaprints with learned per-bit
+   weights, a noise-frame mask, playback-speed and sub-hop phase variants and
+   a lead rule over the next different recording. It reached rank 1 of
+   200,453 on the reference phone clip and found the song first in 50 to 70
+   percent of degraded library queries, but the stored fingerprints cover
+   only the first 120 seconds of each track, a phone clip needed close to a
+   minute, and a clip from the end of a track could never match. The
+   neural fingerprint identified all of those clips at 10 to 20 seconds, so
+   the chromaprint path was retired rather than kept as a second tab.
+7. **The index in the web process.** Flask syncs and maps the stored build
+   at startup like the other indexes ("Neural fingerprint index loaded at
+   startup", or "not found" until the analysis has built it once) and keeps
+   it mapped for the life of the process; only the reload event replaces it.
+   The page's warmup call preloads the encoder session so the first search
+   does not pay its load, and that session alone is released after
+   `RECORDING_SEARCH_WARMUP_DURATION` seconds without a query, the same
+   idle-unload pattern as the text-search models.
+
+Measured before building it, on 50 songs against a real 198k-track corpus: a
+clean random 20 s slice retrieves the same neighbourhood as the whole song
+(its median overlap equals a genuinely similar song's), a level error of
+-12 dB alone costs two thirds of that overlap, and a phone in front of a small
+speaker in a noisy room is beyond what the current models recover.
+
+### 17.3. The Record Button on a Plain-HTTP Address
+
+Browsers hand the microphone (`getUserMedia`, `MediaRecorder`) only to pages
+on HTTPS or on localhost; on `http://192.168.x.x:8000` the API does not even
+exist, in Chrome, Safari, Firefox alike, and no script can lift that. A
+self-hosted app is reached exactly that way, and a second port would have to
+be published in every container deployment, so the one port the app already
+binds answers both protocols (`tls_listener.py`). The first byte of a new
+connection tells a TLS handshake (0x16) from an HTTP request line; a sniffing
+thread waits for it on a selector, up to two seconds and for every pending
+connection at once, so an idle browser preconnect never holds the server's
+accept loop, which only pops connections already sorted. An HTTP
+connection is handed to the server untouched; a TLS one is terminated in the
+web process, with a self-signed certificate it creates once into
+`FLASK_HTTPS_CERT_DIR`, on one relay thread that moves bytes between the
+client and a local socket pair, keeping at most a megabyte in flight per
+direction (a client sending faster than the app reads is simply not read
+from until the app catches up), and the server reads plain HTTP from the
+pair's other end with the real client address. Gunicorn, waitress and
+werkzeug therefore need no TLS support of their own: the gunicorn worker hook
+in `gunicorn.conf.py` (read by gunicorn on its own) swaps the accept of the
+sockets the worker inherited, the native builds bind a dual-protocol socket
+for waitress, and `app.run` does the same for the development server. On an
+insecure page a short notice gives the same page's HTTPS address on the same
+host and port (the port the browser reached, so a container port published as
+8080:8000 works); the browser warns once about the certificate and recording
+works on every later visit. That one warning is the only user
+step: a certificate a browser trusts silently needs a domain name and a
+public or private certificate authority, which a raw LAN address cannot have.
+Health probes, reverse proxies and `http://localhost:8000` are untouched;
+behind the relay Flask sees the request as plain HTTP. A reverse proxy that
+terminates TLS (Traefik, an ingress with a Let's Encrypt certificate) keeps
+speaking plain HTTP to port 8000 as before: its connections start with a
+request line, so they are passed through and the built-in certificate never
+enters the picture, and the page, served on the proxy's HTTPS, records
+directly. A proxy that serves plain HTTP cannot expose the same-port HTTPS
+behind it; there HTTPS belongs on the proxy.
+
+Two things make this hold outside the developer's machine. Gunicorn reads
+`./gunicorn.conf.py` only when started from `/app`, so the image also sets
+`GUNICORN_CMD_ARGS="--config /app/gunicorn.conf.py"`; without the hook a TLS
+connection reaching a plain gunicorn hangs until its timeout, which is what a
+record button that "does nothing" looked like. The certificate needs the
+`cryptography` package (now a pinned requirement; the `openssl` binary is the
+fallback) and a writable `FLASK_HTTPS_CERT_DIR`; when that directory cannot
+be written the certificate goes to the temp directory with a warning, so
+HTTPS still runs and only the browser warning returns after a restart.
+
+The record button never fails silently. Every failure of the record flow,
+from a missing API to a refused permission or a recorder that delivered
+nothing, lands in a red box with the exception name and message, and when
+HTTPS is not running the button raises the server's reason (the hook that
+never ran, the certificate that could not be created) instead of doing
+nothing. The notice lists the alternatives: uploading a clip recorded with
+the phone (a video is fine, its sound track is used), Chrome's
+`chrome://flags/#unsafely-treat-insecure-origin-as-secure` for that one
+address, a reverse proxy, or `http://localhost:8000` on the server itself.
+
+### 17.4. Environment Variable Configuration
+
+- `NEURAL_FINGERPRINT_ENABLED` (false): the master switch, like `CLAP_ENABLED`,
+  off by default because the stage costs 10 to 25 s of CPU per track; an
+  installation turns it on from the Machine Learning Models switches of the
+  setup wizard, and a choice saved there survives upgrades because it lives in
+  `app_config` and wins over the default. Like every wizard parameter, the
+  flag is written to `app_config` on the first web start that lacks it (with
+  the environment value or the config default) and read from there
+  afterwards, so a changed default never flips an installation. A library
+  that already holds neural fingerprints counts as having chosen this one on:
+  config infers the flag at import and that first write stores it, so an
+  installation that used the feature keeps it.
+  False skips the fingerprint stage of the analysis and the index build, the
+  web process neither loads nor reloads the index, the Search by Recording
+  entry leaves the menu the way Text Search and Lyrics Search do with their
+  flags (the page itself, opened by its address, says the feature is
+  disabled), and the three API routes answer 503.
+- `NEURAL_FINGERPRINT_MODEL_PATH` (`/app/model/neural_fingerprint.onnx`,
+  downloaded from the model release like the MusiCNN graphs; the native
+  builds point it at their bundled model directory): the fingerprint encoder;
+  a missing file disables the analysis stage and the tab.
+- `NEURAL_FINGERPRINT_CODEBOOK_PATH` (`/app/model/neural_fingerprint_pq.npz`,
+  next to the model): the 32-byte codebook every stored fingerprint is encoded with; keep
+  the one the library was analysed with, a different file makes the stored
+  blobs unreadable.
+- `NEURAL_FINGERPRINT_NPROBE` (12): cells read per query vector.
+- `NEURAL_FINGERPRINT_TRAIN_ROWS` (200000): rows the k-means that places the
+  cells is trained on, sampled 100 per track from random tracks, never fewer
+  than 20 per cell.
+- `NEURAL_FINGERPRINT_RETRAIN_GROWTH` (4): the worker appends new tracks to
+  the existing cells until the library has grown this many times since the
+  centroids were trained, then rebuilds from scratch.
+- `NEURAL_FINGERPRINT_MIN_SCORE` and `NEURAL_FINGERPRINT_MIN_LEAD`: the mean
+  cosine the best track must reach at its alignment, and its lead over the
+  next track, to count as identified.
+- `NEURAL_FINGERPRINT_INDEX_STRIDE` (1): index every n-th stored half-second
+  row; 2 halves the local pack and the query work and must be measured on
+  real recordings first, since it costs recall on degraded clips. Changing it
+  triggers a full rebuild.
+- `NEURAL_FINGERPRINT_QUERY_THREADS` (0 = one per core, at most 8): threads
+  scoring a clip's segments in parallel in the web process.
+- `NEURAL_FINGERPRINT_CACHE_MB` (1024): RAM the web process keeps for the
+  cells read from `ivf_cell` on demand; least recently used cells are dropped
+  past it, and the whole cache goes when the recording search has been idle
+  for `RECORDING_SEARCH_WARMUP_DURATION` seconds.
+- `FLASK_BUILTIN_HTTPS` (true): answer HTTPS on the HTTP port; false switches
+  the relay off and every connection passes through untouched.
+- `FLASK_HTTPS_CERT_DIR` (data dir `tls/`, `/app/tls` in containers): where
+  the self-signed certificate and key are kept, so the browser exception
+  survives restarts.
+
+- `RECORDING_SEARCH_DEFAULT_N_RESULTS` (100): results when the caller sends no
+  count, and the value the page's count box starts on.
+- `RECORDING_SEARCH_RECORD_SECONDS` (20): browser recording length.
+- `RECORDING_SEARCH_MAX_CLIP_SECONDS` (60): longer uploads are cut to this.
+- `RECORDING_SEARCH_MAX_UPLOAD_MB` (1024): upload ceiling.
+- `RECORDING_SEARCH_TARGET_LEVEL_DB` (-14): RMS level the clip is normalised to.
+- `RECORDING_SEARCH_WARMUP_DURATION` (300): idle seconds before the neural
+  fingerprint pack and its encoder session unload from the web process.
+- `DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT` (0.25): Search by Song
+  leaves out a song whose whole-song fingerprint is closer than this cosine
+  distance to the chosen song or a kept result, when a 20 s alignment
+  confirms it; 0 turns it off.
+- `MAX_SONGS_PER_ARTIST` (3): the shared per-artist cap, also applied to the
+  Search by Song results; 0 turns it off.
+
+---
+
+## 18. Album Creation
+
+Album Creation turns one seed into a CD-format album: a short, ordered track list
+that behaves like a real album instead of a list of nearest neighbours.
+
+### 18.1. Functional Analysis (High-Level)
+
+1. The user opens **Album Creation** (the entry under Artist Similarity) and
+   picks the kind of seed: a **song**, chosen from the search box for the
+   selected music server, or a **description** of a few words such as "jazz with
+   trumpet". The description box offers example queries and the same concept
+   refinement the DCLAP search page has, so an instrument or a voice can be
+   asked for explicitly.
+2. **Create Album Proposal** returns 12 tracks (about 48 minutes) in running
+   order, with the role of the key slots (Opener, the two Singles, Closer), the
+   album length, the number of artists and the cohesion reached. The tracks are
+   chosen with both the MusiCNN and the DCLAP analysis of every song, so the
+   album agrees on its instruments and voices as well as on its genre.
+3. A song seed stays in the album, in the slot that fits it. A description is
+   turned into a point in the DCLAP audio space, and every genre or instrument
+   it names is then checked against the candidates by the index that knows it.
+4. No artist gets more than `MAX_SONGS_PER_ARTIST` tracks. Only one version of a
+   song gets in. Live,
+   demo, remix and skit tracks never do, and neither does an alternate rendition
+   named in a title suffix (acoustic, instrumental, extended mix, session,
+   outtake); a remaster, a mono, single or radio cut is the song itself and
+   stays. Holiday songs stay out unless it is December or the seed itself is a
+   holiday song.
+5. The album stays in the seed's world: tracks within 15 years of the seed, of
+   album length (100 seconds to 10 minutes), with a tagged artist and with
+   lyrics about what the seed is about are preferred while enough of them
+   remain, so a small or untagged library still gets its album. A description
+   has no year of its own, so its era comes from the median year of its best
+   matches. A sung album takes at most two instrumentals, and an instrumental
+   album at most two sung tracks.
+6. **Create Playlist on Media Server** sends the album, in order, to the selected
+   server through the same route every other page uses.
+7. The scheduled **Album of the Week** creates one album per music server from a
+   random analysed song and writes it to one fixed playlist name, which every run
+   cleans and refills.
+
+The page is PER SERVER and uses the lyric themes, so the menu entry, the page and
+its API are off while `LYRICS_ENABLED` is off. The Album of the Week schedule is
+not behind that flag or any other: like every other schedule it is switched on
+and off only from **Administration > Scheduled Tasks**, and without lyric themes
+the album is sequenced on audio alone.
+
+### 18.2. Technical Analysis (Algorithm-Level)
+
+All of it lives in `tasks/album_creation_manager.py`; `app_album_creation.py`
+only parses the request and scopes the answer to a server.
+
+1. **Why not plain similar songs.** Measured on 12,668 real studio albums, the
+   mean pairwise cosine of an album's MusiCNN embeddings is 0.80 (0.67 to 0.89
+   between the 10th and the 90th percentile). The top 12 neighbours of a song sit
+   at 0.95: more alike than any real album.
+2. **Two indexes, one space.** MusiCNN and DCLAP disagree usefully: over 20,000
+   random pairs their cosines correlate at 0.72 only. Measured against real
+   albums, DCLAP is the better judge of what belongs together (given one track
+   of a real album, 26.7% of the album's other tracks are in its top 100 against
+   MusiCNN's 17.3%) and it hears a voice far better (0.97 AUC against 0.91 when
+   telling sung tracks from instrumental ones), while MusiCNN keeps the genre
+   tighter. Both vectors are therefore scaled by the square root of their share
+   (`ALBUM_CREATION_MUSICNN_SHARE`, half each) and joined into one vector, so a
+   cosine in that space is exactly the weighted average of the two cosines and
+   every later step runs on one space. A library analysed before DCLAP, or a
+   share of 1.0, builds the album on MusiCNN alone.
+3. **A description, word by word.** The words are matched against the 50
+   analysis tags and the DCLAP concept dictionary. A genre word is scored from
+   the analysis tags, which owe nothing to DCLAP and so cannot be diluted by it;
+   an instrument word from the DCLAP concepts, validated against tracks that
+   name the instrument in their own title (piano 0.91, cello 0.89, trumpet 0.83,
+   choir 0.83 AUC). Each named word also queries the DCLAP index on its own,
+   because the text point for "rock with piano" lands among pianos and the pool
+   would otherwise hold no rock at all. The attributes then take turns narrowing
+   the candidates, in `ALBUM_CREATION` terms `ATTRIBUTE_PASSES` rounds, because
+   whichever one narrows first otherwise wins outright: instrument first scored
+   instrument 100 and genre 33, genre first the reverse, taking turns 99 and 95.
+   Concepts picked in the page steer the query point as well.
+4. **Candidate pool.** The songs come from the similar-song engine
+   (`find_nearest_neighbors_by_vector`, without its per-artist cap), so they are
+   limited to the selected server and its duplicate removal has already run. The
+   first query takes 150 neighbours of the seed vector; one hop follows,
+   querying 100 neighbours around the 4 tracks farthest from the seed. The DCLAP
+   index adds 150 more neighbours of the seed's DCLAP vector, filtered through
+   the same per-server availability rule, because that index answers to whoever
+   queries it and does not scope itself. On real albums the MusiCNN pool held
+   2.4 of the album's own other tracks and the two indexes together hold 3.8.
+   When the DCLAP index is not loaded the pool is the MusiCNN one.
+5. **The target is calibrated, not copied.** A real album is one artist. The
+   same 0.80 between DIFFERENT artists is a change of genre: at that target a
+   folk seed gave indie rock, a singer-songwriter seed ambient piano and an
+   80s pop seed 2020s hip-hop. The target is therefore calibrated against real
+   albums on
+   the DCLAP concept model, which names instruments and voices: at 0.86 in the
+   mixed space a created album holds its instruments together as tightly as a
+   real album (0.79 against 0.79) and its voices as tightly (0.82 against 0.81),
+   while 0.90 in the same space overshoots both. On MusiCNN alone the same point
+   is 0.90.
+6. **Selection.** A guided greedy picks the tracks: every step samples up to 48
+   allowed candidates and keeps the one that brings the mean pairwise cosine
+   closest to the target. A candidate below cosine 0.75 from any chosen track is
+   only used when nothing else is left, so the album makes sense as a whole and
+   not only on average.
+7. **Preferences and the other voice.** Tagged artists, album length and the seed's era (15 years either way,
+   which halves the year span at no cost in coherence) are applied in turn, each
+   only while three albums' worth of candidates remain. Then what the songs are
+   ABOUT: of the candidates that have lyrics, only the
+   `ALBUM_CREATION_LYRIC_SHARE` nearest the seed in the lyrics embedding stay.
+   Real albums are only slightly tighter in their lyrics than the same artist's
+   other songs (they beat a random set of songs 98% of the time, their own
+   artist's other songs only 59%), so this is a preference and never a rule: a
+   track without lyrics is never judged by it. Measured on 120 seeds it lifts
+   lyric cohesion from 0.16 to 0.21, where real albums sit at 0.22 and random
+   songs at 0.13, and leaves every audio measure unchanged. Giving the lyrics a
+   share of the mixed vector instead was tried and made the album worse on every
+   count, because the target had to be loosened to make room for them. At most two tracks may
+   be sung in an instrumental album or the other way round. Sung or instrumental
+   is a vote of each track's 10 nearest pool neighbours in the DCLAP space,
+   never its own lyrics flag: 4 in 10 tracks without lyrics are sung songs whose
+   lyrics are missing, and the raw flag built albums out of exactly those.
+8. **Intensity.** The arc is driven by one composite: 60% the mood scores
+   (party, aggressive and danceable minus relaxed and sad), 30% energy and 10%
+   tempo. The mood scores are centred per song first, because the raw scores
+   share one factor that follows the release year. The tempo is folded into one
+   octave (70 to 140 BPM), because the detector often doubles it.
+9. **Sequencing.** The roles follow what real albums measure. The closer is the
+   calmest, longest, least typical track, often without lyrics or with inward
+   ones. Slots two and three take the most intense and most typical tracks. The
+   opener is a short quiet intro when the dominant genre is hip-hop, R&B, metal
+   or electronic, and a strong track otherwise. The middle declines in intensity
+   and its lyrics turn inward. Two calm tracks are never adjacent while a gap is
+   free, none sits next to a calm closer, and two tracks of one artist are pulled
+   apart whenever another track can take the place.
+10. **Album of the Week.** `run_album_of_the_week_task` samples random analysed
+   songs available on that server and builds the album from the first one that
+   works. Everything around that choice is
+   `tasks.task_run.run_playlist_task_per_server`, the scaffold it shares with the
+   sonic fingerprint: the per-server loop, cancel check, heartbeat and reporter,
+   the `create_or_replace_playlist` call under `ALBUM_OF_THE_WEEK_PLAYLIST_NAME`,
+   the dated fallback playlist on a backend without upsert, and the rule that an
+   empty result keeps the previous playlist. It fails only when every server
+   failed.
+
+### 18.3. Environment Variable Configuration
+
+- `ALBUM_CREATION_TRACKS`: tracks in a created album (default `12`).
+- The pool starts at `POOL_FIRST_QUERY` and widens to `POOL_MAX_QUERY` (2000 to
+  4000 for a description) until three albums' worth of candidates survive.
+- `ALBUM_CREATION_MUSICNN_SHARE`: share of MusiCNN in the space the album is
+  measured in, the rest being DCLAP (default `0.5`; `1.0` turns DCLAP off).
+- `ALBUM_CREATION_LYRIC_SHARE`: share of the candidates kept by what their
+  lyrics are about (default `0.25`; `1.0` turns it off).
+- `ALBUM_CREATION_COHESION`: target mean pairwise cosine of the album in that
+  space (default `0.86`, the calibrated value; lower is more eclectic and 0.80
+  already changes genre).
+- `ALBUM_OF_THE_WEEK_PLAYLIST_NAME`: the fixed playlist the scheduled run cleans
+  and refills.
+- `MAX_SONGS_PER_ARTIST`: the shared per-artist cap.
+- `LYRICS_ENABLED`: must be on for the page, its API and its menu entry. It does
+  not touch the schedule.
+
+---
+
+## 19. Smart Fade
+
+Smart fade plays a list of songs so that each one flows into the next: the
+songs are put in an order where the end of one sounds like the start of the
+next, and every hand-over is mixed on the beat when the two songs allow it,
+the way a DJ would. It is an option of the shared song player (section 17.1,
+step 6), so it works on every page that answers a list of songs, and it needs
+the neural fingerprint.
+
+### 19.1. Functional Analysis (High-Level)
+
+1. **Smart fade**, ticked in the search form before the search, reorders the
+   results so each song flows into the next. The first song stays first (on a
+   page with a seed, the seed plays first), and every row shows a small bar
+   with where the song will start and end (`m:ss - m:ss`). A song path and
+   Album Creation keep their running order and only get the times. A playlist
+   made from the results keeps the order; the times are only used by the
+   player. Smart fade and Demo exclude each other.
+2. **Play** plays each song from its start time to its end time (the first
+   one from the beginning, the last one to its end) and mixes it into the
+   next with one of the seven transitions below. Every song plays at the same
+   loudness (-14 LUFS; a quiet song is raised only as far as its peaks allow),
+   and in every transition the two volume curves follow both songs' own
+   levels, so a song already fading on its own or a quiet intro leaves no
+   hole in the middle.
+   The line under the player names the transition while it plays.
+3. **One highlighted row, the louder song.** During a transition the
+   highlight and the clock stay on the ending song until the middle of the mix
+   or crossfade, then they jump to the starting one.
+4. **Transition icons.** The page starts planning the next ten transitions
+   from the current or selected song, one server request at a time (two at
+   once share the server's CPU, so each answer, the first included, comes
+   later).
+   Each confirmed plan adds an icon and duration to its incoming row. Planned
+   results are reused, and jumping to a different song replaces the pending
+   queue. Scrubbing uses the audio stream independently of the plan requests.
+5. **Skip to the fade** jumps to 6 seconds before the next transition.
+   Pressed while the next song or its plan is still loading, it waits for them
+   ("Preparing the mix..."), because a plan that arrives after its mix point
+   can only be played as the default crossfade on the order times. A click or a drag on the playing
+   row moves in the song, never closer than one second to the line where its
+   fade starts, so the planned transition always happens.
+
+**The seven transitions**
+
+The three beat-matched mixes play only where the server is sure the beats of
+both songs line up (a confirmed beat lock, or for the percussion mix two
+drum-led parts whose hits line up). A pair without a beat lock keeps both
+songs at their own speed and gets the transition its two parts allow: an EQ
+blend when one of them has no drums (nothing can clash), a filter rise when
+the next song comes in louder at a related tempo, a vocal handoff when two
+voices overlap, else the crossfade. Each type has its own row icon and count.
+
+On 80 Similar Song lists (10 seed songs from each of 8 genres, 10 songs
+each, 798 transitions answered) they came out as 333 EQ blends, 268
+crossfades, 76 beat mixes, 59 filter rises, 54 vocal handoffs and 3
+percussion mixes; with only the beat-matched kinds and the crossfade, 40 of
+those lists had played 337 crossfades of 387. The crossfades follow the
+music: they are what is left where both songs have drums at tempos too far
+apart to lock, with no voice over a voice, at similar loudness or with a
+louder next song at an unrelated tempo.
+
+| Genre | Crossfade | Most frequent other kinds |
+|---|---|---|
+| Folk | 2% | EQ blend 92% |
+| Jazz | 6% | EQ blend 89% |
+| Electronic | 25% | EQ blend 53%, beat mix 14% |
+| Soul | 31% | EQ blend 37%, vocal handoff 14% |
+| Pop | 34% | EQ blend 36%, vocal handoff 17% |
+| Hip-hop | 43% | filter rise 23%, vocal handoff 19% |
+| Rock | 60% | EQ blend 20%, beat mix 14% |
+| Metal | 71% | filter rise 15%, beat mix 12% |
+
+1. **Beat-matched mix with a bass swap** (`beat_mix`)
+   - Label: `Beat-matched mix with a bass swap into <next song> (X to Y BPM)`
+   - When: a confirmed beat lock: the tempos are within 3.5% (or half or
+     double time), so the two songs end up at most 60 cents apart in pitch,
+     the two songs' drum hits line up within 30 ms, both beats are steady,
+     and both songs' bar positions are known: the mix starts on a downbeat
+     of the ending song and the next song enters on one of its own, so bar
+     meets bar (section 19.3).
+   - How it sounds: both songs play together for the whole bars nearest
+     the pair's mix length (24 to 32 felt beats, 10 to 21 seconds, see "How
+     long a transition lasts" below), the last bars of the span the beat
+     check covered (section 19.3), so the ending song still stops on its beat nearest the fade
+     point and the next song still enters on its cue. The tempo glides beat by beat
+     from the first song's to the next song's. Mixed the way a DJ mixes with a
+     3-band EQ, every move a smooth S-curve, one band after the other: the
+     next song's highs come in first, then its mids, then the two bass lines
+     swap in one move over 2 beats, on the bar nearest the middle where the
+     next song's own bass is playing; after the swap the ending song's mids go
+     out, its highs last. The faders only fade the two ends in and out.
+2. **Beat-matched rise** (`beat_rise`)
+   - Label: `Beat-matched rise into <next song> (X to Y BPM)`
+   - When: the same confirmed lock, and the next song is at least 6 dB louder
+     over the central 60% of the mix, measured after both whole-song gains
+     with K-weighted power.
+   - How it sounds: the same length and tempo glide as the blend. The next
+     song comes in from the treble down (a high-pass opens from 800 Hz to
+     10 Hz until a beat after the swap, so its bass arrives last); the ending
+     song goes out as in the blend.
+3. **Beat-matched percussion mix** (`percussion_mix`)
+   - Label: `Beat-matched percussion mix into <next song> (X to Y BPM)`
+   - When: both mixed parts are drum-led (above 150 Hz the percussive energy
+     is at least 1.5 times the harmonic one: drum intros and outros, breaks;
+     the bass lines are left out because they always swap one at a time,
+     and with them house intros measured 0.07 to 0.25 against 1.4 to 61
+     without, rock parts 0.11 to 0.37 either way) and their hits
+     line up within 30 ms (a steady offset under 90 ms repaired), with no
+     voice of one song over a voice of the other there. Either a confirmed
+     beat lock whose two parts are drum-led, or, without a full lock (the
+     tempos 60 to 90 cents apart, drums carry little pitch), the last 8 to 12
+     seconds before the fade point.
+   - How it sounds: whole bars, the tempo gliding as in the blend (the beat
+     mix's length on a full lock, 8 to 12 seconds without). The faders cross equal-power;
+     the two kick drums swap in one move around the middle (one bass drum at
+     a time), the hi-hats cross with them; a 3-band hand-over has nothing to
+     hand over in drums alone.
+4. **EQ blend** (`eq_blend`)
+   - Label: `EQ blend without drums to clash into <next song> (X and Y BPM)`
+   - When: no beat lock, and in the mix one of the two parts has no drums
+     (above 150 Hz the percussive energy at most 0.12 times the harmonic
+     one: ballads, acoustic songs, beatless intros, outros and breakdowns).
+     Two tempos only clash where both songs play a beat; a part without
+     drums can be laid over anything (DJs mix beatless sections at any
+     tempo).
+   - How it sounds: the crossfade's length, points and equal-power faders,
+     both songs at their own speed, with the bands handed over in order: the
+     two bass lines swap in one move at the middle (one bass at a time), the
+     next song's highs and mids open from -12 dB over the first half, the
+     ending song's mids and highs close to -12 dB over the second half. The
+     bass swaps only when both songs have a bass line (below 120 Hz, over
+     the middle of the mix, the weaker within 12 dB of the stronger); when
+     one has none, the only bass fades with its fader as in the crossfade,
+     because taking it out at the middle with nothing to replace it left the
+     mix without bass there (12 of 40 rendered genre-list blends had one
+     bass line: holes deeper than 3 dB went from 3 to 1, both songs audible
+     together from 2.8 to 3.7 seconds). The beat mix's deeper cuts (mids at -27 dB
+     until the swap) left the next song nearly silent when it had no drums
+     to carry it: 17 of 113 rendered blends dipped more than 3 dB under the
+     level line with them.
+5. **Filter rise** (`filter_rise`)
+   - Label: `Filter rise into <next song> (X and Y BPM)`
+   - When: no beat lock, both parts have drums, the next song comes in
+     louder than the ending one goes out over the middle of the mix (both at
+     their playing loudness), and the two tempos are related: within 200
+     cents (12%) of the same tempo, half or double time, 3:2 or 4:3 (a beat
+     tracker reads some songs at two thirds or three quarters of their
+     tempo). DJs bring a song of another tempo in through a high-pass; a
+     quieter next song stays a crossfade (the filter would hide it). The
+     next song's hats and snare play over the ending song's beat until the
+     middle, so two unrelated pulses clash there: on a rock list a rise of
+     166 into 96 BPM (1.73 times, about 250 cents from every simple ratio)
+     sounded bad by ear while 97 into 108 and 93 into 123 BPM were
+     acceptable. Such a pair gets the vocal handoff or the crossfade, the kind
+     that sounded acceptable between unrelated tempos in the same list. Of the
+     69 genre-list rises, 59 keep it (8 unrelated, 2 without measured tempos).
+   - How it sounds: both songs at their own speed, equal-power faders; the
+     next song comes in through a high-pass that opens from 800 Hz down to
+     the bass shelf's 180 Hz by a beat before the middle and waits there,
+     then opens to 10 Hz over the 2 beats in which the ending song's bass
+     goes out in one move: one kick and one bass at a time. Opening it
+     straight to 10 Hz by a beat after the middle let the next song's kick
+     and bass in about 2 seconds before the ending song's bass left: on the
+     69 genre-list rises two bass lines played together for 1.1 seconds
+     (median) and two kicks for 0.9, against 0.3 and 0.3 with the held
+     filter, with the same 8 dips deeper than 3 dB and no clipping.
+6. **Vocal handoff** (`vocal_handoff`)
+   - Label: `Vocal handoff into <next song> (X and Y BPM)`
+   - When: no beat lock, both parts have drums at similar levels, and the
+     voice check finds the two songs' voices overlapping for at least 30% of
+     the mix.
+   - How it sounds: the crossfade, with the mids (where voices sit) moving
+     from one singer to the other around the middle (up to 9 dB) and a late
+     extra cut of the old singer, so the two voices are never at full level
+     together.
+7. **Default crossfade** (`crossfade`)
+   - Label: `Default crossfade into <next song> (X and Y BPM)`, or just
+     `Default crossfade into <next song>` when there is no plan and so no
+     measured tempos; the line then switches to
+     `Playing <next song> from m:ss until m:ss`.
+   - When: no beat lock, both songs have drums at similar levels and no
+     voices overlap; or no usable plan in the browser by its mix point.
+   - How it sounds: a volume crossfade of 13 to 18 felt beats, 5 to 10
+     seconds (see "How long a transition lasts" below), one song going
+     down while the next comes up, nothing stretched; each song keeps its own
+     tempo. The two curves start equal-power and follow both songs' levels,
+     never sinking more than 4 dB under the louder song (section 19.3). When
+     voices of both songs overlap, a gentle mid/high exchange moves the two
+     singers apart; otherwise no filters.
+   - Where: with a plan it starts on a beat of the ending song and the next
+     song comes in on its section start, the points the plan found, over the
+     fewest whole beats of the ending song that reach the pair's crossfade
+     length. Without a plan it runs for 7.5 seconds between the two times
+     of the order endpoint (section 19.2). The EQ blend, the filter rise and
+     the vocal handoff have the same length and points.
+
+**Switching transitions off**
+
+The setup wizard's Smart Fade panel (at the bottom of the page, closed until
+opened) has one switch per transition, all on by default; the default
+crossfade has none, it is always on, and with the neural fingerprint off the
+whole panel is greyed out. The switches are ordinary `app_config` rows read
+by the server for every plan, so they apply to every listener of the
+installation; the endpoints' inputs and answers stay the same and the page
+plays whatever type comes back. A transition switched off gives its pair the
+next one that fits, never a relabelled one:
+
+- A confirmed beat lock tries the percussion mix, then the beat rise (only
+  where the next song is 6 dB louder), then the beat mix. With none of them
+  on, the pair is planned as a pair without a lock, at its own speed, with
+  the crossfade's length and its fuller start, so the beat mix's 10 to 21
+  seconds never play as a long crossfade. With the beat rise off a louder
+  next song gets the beat mix; with the beat mix off a lock plays only where
+  the percussion mix or the beat rise fits, and a locked percussion mix that
+  meets two voices (which plays the beat mix when it is on) is planned again
+  as a pair without a lock. With all three off the onset checks are
+  skipped, but the crossfade's level scan costs about as much; the beat
+  model, the lengths and the voice check still run, because the crossfade
+  starts on a beat and the voice check moves its cues.
+- Without a lock the order is EQ blend, filter rise, vocal handoff, default
+  crossfade, each tried only when switched on (with the EQ blend off, a pair
+  where one part has no drums can get the filter rise). With the vocal
+  handoff off, the default crossfade stays a volume crossfade even where
+  voices overlap; the beat-matched kinds, the EQ blend and the filter rise
+  keep their voice exchange.
+
+Under the switches, "Test the transitions" takes two songs from the usual
+search boxes and lists them; Play in the shared player plays the first, then
+the second through the transition the switches choose as they stand on the
+page, saved or not. The player sends them with each transition request
+(`transitions`, section 19.2), so nothing is stored and no other listener
+hears them; changing a switch plans the pair again. Skip to the fade jumps
+to the transition. The box needs a saved configuration with the neural
+fingerprint on.
+
+**How long a transition lasts**
+
+Every transition is counted in beats, so its length in seconds follows the
+two songs: a fast pair mixes in fewer seconds than a slow one, and a dense
+pair in fewer beats than a sparse one.
+
+- The pulse. The felt beat of each part is the beat tracker's, except that a
+  song read under 100 BPM with 3.9 or more onsets per beat is felt at
+  double tempo (a fast song read at half speed: on a metal list the tracker
+  read 71 to 86 BPM where the drums played 140 to 170, with 3.9 to 6.9
+  onsets per tracked beat, against 2.0 to 3.8 on slow pop and rock songs).
+  The pair's beat is the mean of the two felt beats. Listeners rate the
+  speed of music from its tempo and its event density together, not the
+  tempo alone (JASA 2010, ISMIR 2013), and DJs count transitions in beats
+  (real DJ transitions peak at multiples of 32 beats, ISMIR 2020).
+- The density. Above 150 Hz, the share of percussive against sustained
+  sound in the 15 seconds of each part next to its cue: 0.55 or more is
+  sparse, 0.30 or less dense, linear between; a part without drums (0.12
+  or less) is sparse; the pair is as dense as its sparser part, because a
+  sparse part leaves room for the other (an auto-DJ lines intros up with
+  outros for the same reason). On the lists heard by ear, the pop cues
+  measured a median of 0.43 (none under 0.27) and the Italian rock cues
+  0.21 (none over 0.35): sustained guitars, keys and voices are what pile
+  up in a long overlap of two full bands. Long crossfades blur sounds with
+  many impacts (arXiv 2024), and an automatic pop DJ shortens an overlap
+  where voices collide (arXiv 2026). The key fit of the two songs does
+  not decide the length: the pop neighbours matched in key the least
+  (median chroma correlation 0.00 against 0.54 on rock).
+- The count. A beat mix plays 32 felt beats for a sparse pair down to 24
+  for a dense one, kept within 10 to 21 seconds (whole bars of the ending
+  song, never past the span the beat check covered); a crossfade, EQ blend,
+  filter rise or vocal handoff plays 18 felt beats down to 13, kept within
+  5 to 10 seconds. The percussion mix without a full lock keeps its 8 to 12
+  seconds (its parts are drum-led, so sparse). The voice check's cap of 14
+  seconds on mixes where two voices overlap most of the time still applies.
+
+Fixed lengths were tried first. 15 to 21 second beat mixes with 10 second
+crossfades sounded right by ear on a pop Similar Song list and too long on an
+Italian rock list (too many instruments at once); about 10 second mixes with
+5 second crossfades sounded too abrupt on both, and right on a fast metal
+list. Replayed on the same lists (k3s), the counted beats gave:
+
+| List | Beat mixes | Crossfade kinds |
+|---|---|---|
+| Pop (about 104 BPM) | 13.8 s (all capped by the voice check, as before) | vocal handoffs 10.4 s for the 104 BPM pairs, 5.2 s for 150 to 160 BPM |
+| Italian rock (dense) | 12.6 s median | 7.1 s median |
+| Metal | 11.4 and 16.2 s | 5.6 to 7.5 s at 140 to 170 BPM, up to 9 s at 102 to 106 BPM |
+
+### 19.2. The Two Endpoints
+
+Both endpoints answer numbers only. The page fetches each song from the media
+server (`GET /api/recording_search/play/<id>`) and plays every cut, speed and
+fade itself in the browser; another frontend can call the two endpoints the
+same way. With the neural fingerprint off both answer 503.
+
+1. **Order**: `POST /api/recording_search/smart_fade`
+   - Called once, right after the search.
+   - Takes `item_ids`, the songs as ids of the selected server, the first one
+     (the seed) first. `keep_order: true` keeps the order sent (a path, an
+     album) and only adds the times.
+   - Returns the same songs in smart fade order, each with
+     `fade_in_seconds` (where it starts: within its first 30 seconds, 0 for the
+     first song), `fade_out_seconds` (where it ends: within its last 30
+     seconds; the last song plays to its end) and `duration_seconds`. A song
+     without a neural fingerprint comes last with `null` times (with
+     `keep_order` it keeps its place).
+
+   ```json
+   {"count": 3, "results": [
+     {"item_id": "id-A", "fade_in_seconds": 0.0,  "fade_out_seconds": 208.5, "duration_seconds": 231.0},
+     {"item_id": "id-C", "fade_in_seconds": 20.0, "fade_out_seconds": 220.5, "duration_seconds": 242.3},
+     {"item_id": "id-B", "fade_in_seconds": 18.0, "fade_out_seconds": 256.0, "duration_seconds": 256.0}]}
+   ```
+
+2. **Transition**:
+   `GET /api/recording_search/transition?from_id=...&to_id=...&out=...&in=...`
+   - Called once per pair while the current song plays, with the inputs it
+     always had: `from_id` (the current song), `to_id` (the next one), `out`
+     (the current song's `fade_out_seconds`) and `in` (the next song's
+     `fade_in_seconds`).
+   - Optional `transitions`: the kinds switched on for this one request, a
+     comma list of the type names below (`crossfade` is always on; empty
+     means only the crossfade), as the setup wizard's test sends its unsaved
+     switches. Left out, the saved switches apply.
+   - Returns the transition timing and curves for the player.
+     - `type`: `beat_mix`, `beat_rise`, `percussion_mix`, `eq_blend`,
+       `filter_rise`, `vocal_handoff` or `crossfade` (section 19.1).
+     - `start`: the second of the current song where the transition starts.
+     - `duration`: how many seconds the player schedules for the transition.
+     - `middle`: seconds after `start` where the next song takes over, in a
+       beat mix the bass swap (the page moves the highlight there).
+     - `step`: seconds between two points of every list below (about 0.1).
+       The lists are the curves measured for these two songs; their points
+       are close enough that joining them with straight lines (what Web
+       Audio's `setValueCurveAtTime` does) plays the curve.
+     - `filters`: `high_hz` (high shelf, 4000), `mid_hz` and `mid_q` (mid
+       peak, 1000 and 0.5) and `bass_hz` (low shelf, 180), the filters the
+       `high_db`, `mid_db` and `bass_db` lists drive.
+     - `from` (the `from_id` song) and `to` (the `to_id` song):
+       - `gain`: the multiplier for the whole song, every second of it
+         (-14 LUFS; a quiet song is raised only until its peak reaches
+         -1 dBFS). A song gets the same gain as `from` and as `to`.
+       - `speed`: the playback rate at each point (1 = normal); play the
+         song's own audio at it (Web Audio `playbackRate`), `from` from
+         `start` and `to` from its own `start`; 1 all along in a crossfade.
+       - `volume`: the fader, a multiplier from 1 to 0 for `from` and from 0
+         to 1 for `to`; in a beat mix or rise it only fades the two ends, in a
+         percussion mix and a crossfade it carries the whole exchange. It
+         also carries the steady-level correction and the peak protection.
+       - `high_db`, `mid_db`, `bass_db`: the filter gains in dB, all 0 for a
+         crossfade without vocal ducking.
+       - `to` only: `start` (the second of the next song where it comes
+         in), `highpass_hz` (a `beat_rise` or `filter_rise` sweeps a 2nd-order
+         Butterworth high-pass instead of the low shelf; else `null`) and
+         `continue_from` (the second where the next song plays on alone
+         once the transition ends).
+     - `info`, not needed to play: `tempo_from` and `tempo_to` (BPM,
+       `null` without a steady beat), `confidence` (`high` when the beats
+       lock, `low` for a crossfade from a song still at full level into one
+       that comes in quieter, else `medium`), `loudness_from` and
+       `loudness_to` (whole songs, LUFS).
+   - A pair without a steady beat, or without room for a beat mix, still
+     gets a `crossfade` at the two given points: `duration` = the pair's
+     crossfade length when the beats were measured (no room for a beat mix),
+     7.5 seconds without a beat (less when a song is shorter), `start` =
+     `out` - `duration`, `to` from `in`, tempos `null`. Every list has one
+     value per point.
+
+   ```
+   {"type": "beat_mix", "start": 147.3626, "duration": 16.0875, "middle": 8.0216, "step": 0.099922,
+    "filters": {"high_hz": 4000.0, "mid_hz": 1000.0, "mid_q": 0.5, "bass_hz": 180.0},
+    "from": {"gain": 0.4728, "position": [147.3626, 147.4625, ...], "volume": [1.0, 1.0009, ...],
+             "high_db": [0.0, 0.0, ...], "mid_db": [0.0, 0.0, ...], "bass_db": [0.0, 0.0, ...]},
+    "to": {"gain": 0.5445, "position": [23.6997, 23.8007, ...], "volume": [0.0, 0.0137, ...],
+           "high_db": [-40.0, -40.0, ...], "mid_db": [-27.0, -27.0, ...], "bass_db": [-40.0, -40.0, ...],
+           "highpass_hz": null, "continue_from": 39.8759},
+    "info": {"tempo_from": 90.0, "tempo_to": 89.0, "confidence": "high",
+             "loudness_from": -7.49, "loudness_to": -8.72}}
+   ```
+
+   - Errors: `400` "Give from_id, to_id, out and in (seconds)." (bad or
+     missing parameters), `400` "transitions is a comma list of: ..." (an
+     unknown name in `transitions`), `400` "These two songs have no
+     room for a crossfade at these points.", `404` "This song is not in the
+     library.", `502` "The media server did not deliver this song." and
+     `500` "The transition could not be made. Check the container logs."
+     (an unexpected error, such as a file it cannot decode).
+
+**From the answer to the transition**
+
+| Answer | Transition played |
+|---|---|
+| `type: "beat_mix"` | 1. Beat-matched mix with a bass swap |
+| `type: "beat_rise"` | 2. Beat-matched rise |
+| `type: "percussion_mix"` | 3. Beat-matched percussion mix |
+| `type: "eq_blend"` | 4. EQ blend |
+| `type: "filter_rise"` | 5. Filter rise |
+| `type: "vocal_handoff"` | 6. Vocal handoff |
+| `type: "crossfade"` | 7. Default crossfade, on the answer's points |
+| an error, no answer, or an answer after its `start` | 7. Default crossfade, on the order times |
+
+Without an answer the page uses an equal-power fade when both excerpts are
+buffered. Channel peaks at playback gain bound the faders. Partial buffers
+use complementary S-curves. The current song fades out over the 7.5 seconds before
+its `fade_out_seconds`, the next song starts from its `fade_in_seconds` at
+its own gain of 1, and the highlight jumps after 3.75 seconds. With the order
+above, `id-A` fades out from 3:21.0 to 3:28.5 while `id-C` starts from 0:20.0
+and fades in until 0:27.5, then plays on alone. A song with `null` times gets
+no transition: when the next song has none, the crossfade still happens with
+the next song from its beginning; when the current song has none, it plays to
+the end of its file and the next song starts right after.
+
+### 19.3. Technical Analysis (Algorithm-Level)
+
+1. **Order** (`tasks/recording_search_manager.py`, `smart_fade_playlist`). It
+   reuses the stored neural fingerprint matrices, one 128-dimension vector per
+   half second. Only the first and the last 30 seconds of each song are
+   decoded and compared (half of a song shorter than a minute), averaged into
+   overlapping 4-second windows, so a song never starts later than 30 seconds
+   in nor ends earlier than 30 seconds before its end. Every ordered pair of
+   songs gets a score: the highest cosine between one of the first song's
+   fade-out windows and one of the second song's fade-in windows (that pair
+   of windows gives where the first ends and the second starts; a window
+   that starts, or ends, where the fingerprint changes most, one minus the
+   cosine of the 2 seconds before and after, gets up to 0.02 more, so a near
+   tie goes to the change: on 200 random pairs of annotated songs, fade-in
+   points within 2 seconds of a section boundary went from 61 to 64 and
+   fade-out points from 51 to 54, within noise), plus the tempo and key
+   terms below, minus 0.04 per standard deviation of intensity
+   between the two songs (Album Creation's intensity: centred mood scores,
+   energy and folded tempo, z-scored within the list), plus 0.1 times how much
+   more alike their MusiCNN embeddings are than the list's average pair.
+   Tempo and key are weighed in units of the fingerprint's own spread: the
+   standard deviation of the pair cosine over the list (0.085 to 0.088 on
+   lists of 10 to 100 similar songs, clamped to 0.06-0.11 because a 3-song
+   list gives anything from 0.01 to 0.14), so the fingerprint keeps the lead
+   on every list. Tempo is a similarity: 1 at the same tempo, 0.5 at the 60
+   cent lock limit, -1 beyond it (half or double time allowed), 0 when a
+   tempo is unknown, weight 1.75. Key is the cosine of the distance on the
+   circle of fifths between the ending song's outro key and the next song's
+   intro key, a minor key placed on its relative major (A minor sits on C
+   major, they share every note): 1 for the same or the relative key, 0.87
+   one fifth apart, -1 opposite, 0 unknown, weight 2.
+   With `SMART_FADE_ADVANCED` on (section 19.4), library analysis collects
+   beat and downbeat timestamps in overlapping
+   Beat This! windows and stores a representative BPM from steady sections,
+   plus the tempo of the first and last 30 s when it is steady there. The
+   tempo term then compares the ending song's last 30 s with the next
+   song's first 30 s, where the beat match happens; a song drifts, so its
+   whole-song BPM can match the next one while its ending does not (on 99
+   live neighbours, 29 of 33 pairs the beat match refused for the tempo had
+   whole-song BPMs within 60 cents, 15 had edge tempos within it). A missing
+   edge tempo falls back to the whole-song BPM.
+   On a worker with a GPU (CUDA, CoreML on Apple Silicon, or a plugin
+   accelerator that names `smart_fade_beats`), Beat This! runs one window at a
+   time on the GPU, the next window's spectrogram built meanwhile, while the
+   CPU estimates keys with its median filters spread over every usable CPU but
+   two (never under 4; the web process keeps 4) and the next batch's STFT
+   computed while they run. On the test machine (12 CPUs, laptop GPU, CUDA)
+   this nearly halved the Smart Fade analysis time with the same output. On
+   CUDA the last window of each track hands back the memory the runs used, so
+   between tracks the session keeps only its weights; the album releases the
+   session after analysis. Without a GPU the worker analyzes on CPU; a GPU
+   session that falls back to CPU when it loads is logged for every album, and
+   a model run that fails sends that track to CPU and the rest of the album
+   with it.
+   It also compares harmonic chroma with major and minor profiles on the
+   same scale, saving estimates for eight-second windows starting every
+   three seconds, the two edges and the whole decoded track. The windows
+   share five seconds of audio. Low-confidence estimates can be absent, and a
+   song cut at `AUDIO_LOAD_TIMEOUT` stores no outro key nor outro tempo (its
+   ending was not heard). The analysis checks the profile version during
+   its catalogue scan and refreshes missing or outdated profiles. The beat
+   model runs two windows at once beside the key part,
+   whose median filters run over threads: the same output, a 4-minute song
+   in 5.7 s instead of 9.7 s on the test machine.
+   Both endpoints read this data from the catalogue only while the switch
+   is on. With it off, or until a track is picked up by library analysis,
+   ordering uses the track's song-wide key and BPM and the transition runs
+   the online beat tracker, as before the switch existed.
+   A score under the median pair of the list counts twice as much. The order
+   is one path from the first song through all the others that maximises the
+   sum of its scores: the greedy chain (each song followed by its best
+   unplaced song) is the start, then moving any run of 1 to 3 songs to
+   another place is tried until no move helps, which fixes the weak steps the
+   greedy chain leaves for the end. The first song starts at 0 and the last
+   one plays to its end. A window that holds
+   silence is never used: two consecutive rows with a cosine of 0.95 or more
+   are what digital silence gives (music almost never does), so a song with a
+   silent tail ends before it and a silent intro is skipped (an edge silent
+   from end to end keeps the old choice). On 200 random songs 7 of 199
+   transitions faded through silence before this rule and 1 after. A quiet
+   fade-out is not silence to the fingerprint, which brings every half second
+   to its own level, so it can still be picked. The fingerprint knows nothing
+   of tempo or key, so the two terms above carry them. Before, a pair that
+   could not be beat-matched in tune (more than 60 cents, 3.5%, apart; it was
+   8% until the page matched tempo by speed, which moves the pitch) lost a
+   flat 0.5 of cosine, about six times the fingerprint's spread, and the key
+   moved a pair by at most 0.025 with a distance that put a minor key far from
+   its relative major. On a real 100-song similar list (one seed and its 99
+   nearest songs, all with stored beats and keys, the 99 transitions planned
+   live) that order kept 78% of the fingerprint flow of a fingerprint-only
+   order (mean pair cosine along the path), left 16 joins under the list's
+   median cosine and put clashing keys (4 or more fifths apart) at 10 of 75
+   joins; the transitions found 51 beat mixes. With tempo 1.75 and key 2 in
+   spread units: 83% of the flow, 11 weak joins, no clashing key (0 of 77,
+   69 of 77 one fifth apart or closer), 44 beat mixes, and 2 clashing
+   overlaps of 40 at the mix instead of 9 of 42 (the order before the switch:
+   46 beat mixes, 12 clashing joins). A lighter tempo (1, key 1.5) kept 90%
+   of the flow but only 36 beat mixes; past 1.75 each extra beat mix costs
+   about one point of flow. On 40 random 50-song sub-lists the old weights
+   put clashing keys at 16% of the joins, more than the fingerprint alone
+   (8.5%), and tempo 1 with key 1.5 at 1.5%. The beat match fits the stored
+   timestamps where the songs meet. Measured on 200 random songs of a
+   205k-song library: 0.06 s to read and decode the edges and 0.11 s to order
+   them with the greedy chain alone (about 1 s on the first call after a
+   restart); the start lands a median 13 s in and the end a
+   median 14 s before the song's end, and the best pairs reach a cosine of
+   0.12 to 0.35 between two different songs, so the order is a hint drawn from
+   a fingerprint, not a musical similarity measure. On 38 real 51-song lists
+   (19 seeds, each as a similar-song and a search-by-song list) the best next
+   song stands about 2.4 standard deviations above a song's typical pair in
+   both kinds of list, about what the best of 49 random draws gives: the
+   fingerprint is built to tell recordings apart and hears only 160 Hz to
+   4 kHz. What differs is intensity: in search-by-song lists the fingerprint
+   chain took big intensity steps (over 1.5 standard deviations) less often
+   than random pairs (16-34% against 28-33%), in similar-song lists as often
+   or more (up to 38% against 31%). Measured on 40 more lists against the
+   greedy fingerprint chain, the path with all terms gave 2 to 3% higher mean
+   pair cosine, a worst step of 0.21 to 0.23 instead of 0.17, the same share of
+   tempo-matchable steps (0.68 against 0.69, 0.67 against 0.67) and big
+   intensity steps cut from 28% to 15% (similar-song) and from 25% to 10%
+   (search-by-song); the MusiCNN term changes nothing in similar-song lists
+   (every pair there is 0.88 to 0.95 alike) and pulls related songs together
+   in search-by-song lists. Doubling the intensity weight halves the big
+   steps again but starts losing tempo-matchable steps. The path alone,
+   without the new terms, already raised the mean cosine by 3% and the
+   tempo-matchable share by 3 to 4 points. A 200-song call answers in 0.27 to
+   0.32 s.
+2. **Beat match** (`tasks/smart_fade_mix.py`, `plan_transition`). Both songs
+   are downloaded from the media server and only two windows are decoded
+   (mono, 44.1 kHz): the 26 seconds before the ending song's fade-out time
+   plus 2 after it, and from 4 seconds before the next song's fade-in time,
+   29.8 seconds in all (the beat model's 30-second input). A file libsndfile cannot open (an AAC `.m4a`; librosa
+   1.0 no longer falls back to another decoder) goes through the analysis's
+   PyAV loader instead: before, every such pair answered 500 and played the
+   default crossfade without a plan, 14 of 86 transition calls in one evening
+   of listening.
+   The planner reads the beats and downbeats covering the requested windows.
+   Tracks awaiting analysis and requests outside the stored coverage use
+   the online beat tracker. When both songs have stored keys, an aligned
+   beat lock whose two overlapping sections clearly clash (four or more
+   steps apart on the circle of fifths, a minor key counted as its relative
+   major) is dropped as long as another lock remains. The other locks keep
+   their order (requested end first, then the strong cue, longest first) and
+   the loudness preference; an unknown key never drops a lock. A line fitted through the beats of the span
+   where the mix can happen (numbered by whole periods, Huber weights) gives
+   the local tempo; its residual (at most 40 ms) and coverage (80% of the
+   grid) say whether the beat is steady, and the downbeats in that span give
+   the bar position (four beats a bar on 75% of them, else unknown). Fewer
+   than 4 beats in either window, or a missing model, raise `ValueError`. The stretch is the ending song's tempo
+   over the next one's, half or double time allowed; past 60 cents (3.5%) the
+   next song is not stretched (`tempos_match`, the same rule the order uses on
+   the stored tempo). The next song enters on its first beat after its fade-in time, or
+   on a section start within 8 beats of it: a novelty curve (an 8-beat
+   checkerboard kernel on the beat-synchronous chroma, MFCC and loudness
+   self-similarity) is computed over the region and the entry moves to the
+   beat nearest its highest peak; of the two entries the one that leaves room
+   for the longer mix is tried first, a tie going to the section start. The
+   other entry is also checked if the first has poor beat alignment. The published
+   DJ systems studied all start a mix on a phrase or section boundary; on 60 library
+   songs with Harmonix Set section annotations the entry landed within
+   1 second of a real section start 27% of the time (13% before; within
+   0.5 s: 18% against 5%). The same snap at the ending song's fade point did
+   not help (it sits deep in the outro, a median 10 seconds from any annotated
+   boundary), so the mix end stays on the fingerprint point. The beat check
+   (step 3) covers the fewest multiples of 8 beats of the ending song that
+   reach 15 seconds (`LOCK_SECONDS`), ending on its beat nearest its
+   fade-out time; when the regions have no room (the next song's first beat
+   comes late) it loses 8 beats at a time down to 10 seconds, and without
+   room for that it raises `NoRoom` (a `ValueError` carrying the pair's
+   crossfade length), which the endpoint turns into the plain `crossfade`
+   of that length at the two given points. The mix then plays the last
+   whole bars of that span nearest the pair's mix length (`lengths`, see
+   "How long a transition lasts" in section 19.1): the
+   ending song stops on the same beat, the next song enters on the same cue,
+   now over a later bar of the ending song, and the lock is the one checked
+   over the whole span (a shorter span checked on its own lets weak
+   onset curves pass, see "Retrying a refused beat lock" in step 7). The
+   middle beat of the mix is where the bass lines swap unless the next song
+   has no bass there (step 6), and the next song resumes alone the mix
+   length times the stretch after its entry. A pair
+   whose tempos match then goes through the beat check (step 3); a pair that
+   passes gets a provisional rise or blend. The renderer makes the final
+   decision using normalized levels at the selected cues.
+3. **Beat check** (`_in_step`). Before a beat match is kept, the server
+   cross-correlates the onset curves of the two planned parts (the next
+   song's curve stretched by the plan) over half a beat either way, and keeps
+   the match only if the best score within 30 ms of the plan (about where two
+   drum hits stop sounding as one) is at least 60% of the best score at any
+   offset. If a cue misses, both halves must agree on an offset within
+   25 ms for an adjustment of up to 90 ms or 18% of a beat, whichever is
+   smaller. The adjusted cue must pass the original alignment check.
+   Near-ties pass: 16th-note hi-hats give peaks every 120 ms that
+   cannot be told apart. A pair that fails, like a pair whose tempos do not
+   match, becomes a `fade`: stretch 1 and the fewest whole beats of the ending
+   song that reach the pair's crossfade length (`fade_seconds`), ending at its fade-out time. On three lists of
+   10 transitions (an Italian rock similar-song list, an electronic and a
+   rock text search) the 17 beat-matched mixes split cleanly: 11 at 0.97 or
+   more, 6 at 0.65 or less. In the browser output of the similar-song list,
+   3 of the 5 beat-matched mixes played their drums 64 to 181 ms apart
+   (another 43 ms; the one with two steady grids 21 ms), and the check turns
+   those 3 into fades; the tracker's beats wandered 37 to 94 ms around their
+   fitted line on one side of each, against 3 to 12 ms on steady songs. Tried
+   and dropped: the share of onsets on the beat against off it (off-beat
+   hi-hats of electronic music put it near 1 either way), the correlation of
+   the kick band alone or of each half of the mix (noisy: an outro often has
+   no drums for 8 seconds) and the best offset alone (a coin flip between
+   16th-note peaks).
+
+   **Confirmed beat lock**. Passing the check above is not enough to mix:
+   the beats of both parts must be steady (the fitted line's residual and
+   coverage, step 2) and both bar positions known. The mix then starts on a
+   downbeat of the ending song and the next song enters on a downbeat of its
+   own (the first after its fade-in time, or its section start snapped to a
+   downbeat), so bar meets bar. Before, the start was the ending song's beat
+   nearest the fade point and the entry its first beat, any beat of the bar,
+   and the onset check (half a beat either way) cannot see a whole-beat
+   shift: a one-beat offset ("1-2-3-4" against "_-1-2-3-4") passed as a
+   lock. Beat tracking errors were the main reason curators rated
+   beat-aligned transitions bad, 15% "beats do not align" (ISMIR 2017). An
+   unknown bar position plays the default crossfade (`bar_phase`). On the
+   same 335 real transitions (8 genres of Similar Song lists and 20 pairs
+   rated by ear), with the bar positions read afterwards by the tracker's
+   ten-times larger model: before, 9 of 27 readable beat mixes put the two
+   songs on the same beat of the bar (33%, about the one in four of chance;
+   the offsets spread 9, 7, 6 and 5 over the four beats); after, 46 of 48,
+   all of them beat 1 on beat 1, the other two half a bar apart. Beat mixes
+   went from 37 to 52 of 335 (11.0% to 15.5%): the local tempo of the fitted
+   beats almost ended the refusals for onsets out of line (44 to 1), while
+   35 pairs are refused for an unknown bar position. The planning stage got
+   faster (median 2.42 to 2.18 s, pair by pair 0.33 s less). A pair that fails any check gets the `fade` plan, which the
+   page plays as the default crossfade. The thresholds aim at about half
+   crossfades and half beat-matched mixes on a 50-song similar list: the
+   first strict version (a 5% stretch, the drum-hit share at 80% and
+   1.5 bits) mixed 1, 9 and 9 to 18 of 50 hand-overs on the pop, Italian rock
+   and synthwave lists, and was heard as "practically all crossfades". On
+   the tempo-compatible pop pairs the drum-hit share splits into a group at
+   0.7 or more, a few between 0.55 and 0.68 and a tail under 0.35 (clearly
+   off; the earlier beat check found the audibly flammed mixes at 0.65 or
+   less), so 60% is the lowest share kept. With the order's tempo weight at
+   0.5, an 8% stretch, 60% and 1 bit, the three lists get 22, 22 and 26
+   beat-matched mixes of 50 (28, 28 and 24 crossfades), measured with the
+   beat committee the model has since replaced.
+
+   **Meter, more entries, cues and endings** (`tasks/smart_fade_cues.py`).
+   The downbeat gaps also give the meter: four beats a bar, downbeats every
+   two beats (the bar's start unknown, `bar_phase`) or three or six beats and
+   no clear meter (`meter_unknown`); both play the crossfade. On 180 library
+   songs matched to the Harmonix Set annotations (278 windows aligned with
+   them), the model gave a bar position in 242 of 271 windows in 4/4, right in
+   226 (93%), and none in the 3/4 and 6/8 songs. A lock now tries the first
+   downbeat after the fade-in time, the section start, the downbeats one and
+   two bars around them and the next song's cues (8 entries at most), against
+   the planned end and the ending song's strongest cue end, all checked in
+   four threads; a pickup cue on beat 3 or 4 enters against the same beat of
+   the ending song. Of the passing pairs the first wins, unless another one's
+   predicted mix dips 3 dB less (the crossfade's floor check, now for locks
+   too). The cues come from the beat-model windows only: a checkerboard
+   novelty over beat-synchronous (4 beats a side) and bar-synchronous (2 bars
+   a side) chroma, MFCC and loudness, a peak's strength from its height in
+   standard deviations of the curve (none below 3.4, what a plain click track
+   reaches; full from 5.5), snapped to a downbeat within a beat; the next
+   song also gets its first bar when its window holds the song's start, and
+   its buildups (two bars of rising level into a downbeat 3 dB louder); the
+   ending song gets its last strong boundary and the points whole 4-bar
+   phrases before it. On the annotated songs a cue lands within a bar of a
+   section boundary 54 to 68% of the time, against 29% for any downbeat (20%
+   and 30 to 75% near the ending song's fade point, where cues are rare).
+   The ending's shape comes from a stereo read of the same window (channel
+   powers summed, so anti-phase audio is not silence), an ungated 100 ms RMS
+   and a K-weighted 0.4 s curve against the song's integrated loudness from
+   the gain pass: a natural fade (falling 6 dB or more from the last level
+   within 1.5 dB of the song's body, at 1 dB a second or faster, over 2 s at
+   least, still falling at the fade point, without a cliff), a cold end, a
+   reverb tail, a quiet steady part or digital silence. When the fade point
+   lies inside a natural fade, the mix (the lock search too) ends where the
+   fade starts, and the voice check's later-ending pass stops there.
+
+   **Where the default crossfade starts** (`_fuller_start`). A crossfade laid
+   where the ending song is already inside its own fade-out while the next
+   song starts on a quiet intro leaves both quiet at once: recorded through
+   the page, one such pair sat 11.7 dB under the line between the two songs
+   for about 6 seconds, and transition regions with low loudness are the
+   ones that "sound awkward and abrupt" (ISMIR 2017). From the two loudness
+   curves (the same 100 ms K-weighted blocks, each against its own song) the
+   server predicts the equal-power mix for every beat of the ending song's
+   region it may start on, and takes the beat whose quietest second is
+   highest, only when that lifts it by 3 dB or more and never so early that
+   the ending song is cut by more than its last 30 seconds; the next song
+   still enters on its section start. Over 30 transitions recorded in
+   Chromium from three similar-song lists (pop, Italian rock, synthwave),
+   default crossfades dipping more than 3 dB under that line went from 5 to
+   3, the worst from -11.7 to -8.8 dB; the one left is a next song whose
+   section start is a quiet build-up that drops as the ending song is gone
+   (an intro mixed under an outro), which moving the start cannot change. No
+   sample clipped (peak 0.88), no cut clicked and no silence passed 300 ms
+   inside a session in either run; beat-matched mixes thin about 3 dB in
+   their middle, the bass swap and mid cut by design.
+4. **Confidence** (`_confidence`). For a `fade` both whole songs are also
+   decoded once at 11,025 Hz (0.4 to 1 s each) for their loudness:
+   K-weighted 400 ms blocks every 100 ms, the integrated loudness gated at
+   -70 LUFS and 10 LU under the mean (BS.1770; a full-scale 997 Hz tone reads
+   -3.01 LUFS). The planned parts are measured against their own song: a
+   `fade` where the ending song is at or above its own loudness and the next
+   song's part is at least 2 LU further under its own is `low`; a beat-locked
+   plan is `high` without decoding anything more. The page now plays `low`
+   and `medium` the same way, as the default crossfade. On 14
+   transitions rated by ear on a phone, two of the three bad ones described
+   the music dropping from an intense song into a slower one, and both
+   measured as unlocked fades from an ending song 0.2 to 2.9 LU above its
+   own level into a next song 2.3 to 6.3 LU lower: both are `low`. The third
+   had no plan at all (an `.m4a`, the 500 above) and now gets a plan
+   (`medium`). Of the 10
+   good ones, beat-locked mixes with level steps, fades out of an ending
+   already 1 to 3 LU under its own level and fades into a quiet start stayed
+   `high` or `medium`; one good fade and the one rated "not so bad" came out
+   `low` too. Over 48 hand-overs of 16 real lists: 13 `high`, 27 `medium`,
+   8 `low`. The timbre (MFCC), chroma, onset rate and brightness of the two
+   parts did not separate good from bad, and neither did the whole-song
+   intensity step, so they do not decide the confidence. A fade's plan now
+   takes up to about 1 s more; the page asks for it while the previous song
+   plays.
+5. **Voice check** (`tasks/smart_fade_voice.py`, `clear_voice`). After the
+   plan, both songs' audio around the cues is decoded at 16 kHz and every
+   voice is found (the MusiCNN singing tags over 3-second patches, joined
+   with a speech detector). The cues may then move, the ending song's within
+   `SMART_FADE_SEARCH_SECONDS` and the next song's start within
+   `SMART_FADE_ENTRY_LIMIT_SECONDS`, to the pair that costs least for weak
+   or silent audio, two voices at once and distance from the planned cues; a
+   point on one of the planner's cues saves 0.5 times its strength (falling
+   to nothing half a second away), the cues joining the candidates of an
+   unlocked pair, and ending or entering in the middle of a sung phrase
+   costs 0.3; the recovery passes below keep a point that sits on a cue and
+   never cut a phrase. With the cues the next song's entry landed within a
+   bar of an annotated section boundary in 7 of 24 random pairs of annotated
+   songs (6 without), the ending song's end in 8 (7). A beat mix moves in whole bars only, and a few skipped seconds are given
+   back afterwards when energy and voices allow it, also in whole bars (the
+   two passes moved one song by half a bar before, two beats against the
+   other song, which broke a correct bar alignment; the next song moves by
+   its own bar, `entry_bar`, so a half-time song keeps its longer bar). A
+   beat mix whose final cues are not whole bars from the planned downbeats
+   plays the crossfade (`bar_phase`). A moved beat mix is
+   checked again (step 3): when its hits no longer line up and no voices
+   clash at the planned cues, the verified planned cues stay (two drum
+   patterns that drift apart are the most common fault listeners hear in
+   automatic transitions, 15% against 6.5% for voices over voices, ISMIR
+   2017); with a clash the lock is dropped and the endpoint plans the pair
+   again as a pair without a lock (own speed, the crossfade's length, the
+   fuller start) and checks its voices, so a dropped lock plays what a pair
+   that never locked would: on 8 real dropped locks the deepest dip under the
+   level line from one song to the next went from 6.4 dB to 2.1 dB (mean 2.2
+   to 1.0 dB), the crossfade kept at the beat cues having sat on a quiet bar.
+   The share of time two voices overlap goes to
+   the curves (`vocal_shapes`): an equal-power crossfade with up to 9 dB of
+   mid exchange (half on the highs: the next song's highs come back over the
+   first half of the exchange, 30 to 50% of the mix, before the ending song's
+   go over the second, 50 to 70%, so the two are never cut at once) and a
+   late taper of the old singer, beat mixes keeping their own deeper cuts. A percussion
+   mix (section 19.1) is chosen here, only when no voice overlaps another in
+   it.
+6. **What a player executes** (`tasks/smart_fade_levels.py`,
+   `transition`, the endpoint's answer). Every number of a transition is
+   computed on the server, so any frontend only schedules it; the shared page
+   (`static/song_player.js`) computes nothing of its own. The page decodes both songs
+   with the browser's Web Audio, in one audio context made in the Play click
+   at the output device's own rate, never a whole song at once: the play
+   route sends pieces cut on the sample (30 s on a grid of whole seconds, 1 s
+   more on each side, where the browser's resampling of a piece differs from
+   the whole song's; inside that, a piece equals the whole decode within
+   -150 dBFS at every pair of song and device rates tested). Consecutive
+   pieces join inside that margin through a 23 ms blend of identical audio,
+   and a mix plays one piece per song that covers it whole, so two 15 minute
+   192 kHz songs take about 400 MB in the browser instead of 7 GB. The page
+   starts every piece as a buffer source on a whole sample of that one
+   audio clock, at a whole-sample offset in the song; Skip restarts the
+   ending song's source and plans the mix again. Chrome and Safari play a
+   source started between two samples by interpolating between them for its
+   whole length (Firefox rounds it), which took up to 5 dB off a song's highs
+   at 15 kHz (6 dB on a 44.1 kHz output, 2 dB at 10 kHz) for the rest of
+   every song after a transition. After a mix the next song plays on from a
+   fresh source with flat filters, from the sample where the mix ends, and
+   the mix's sources are muted there so no filter tail rings on.
+   No audio element is ever seeked: Safari seeks MP3 files without a
+   seek table several seconds off while reporting the right time, which
+   played the end of a song, jumped back and played it again.
+   - **Tempo glide** (`time_maps`, sent as each song's `speed`). In a blend
+     or a rise the tempo glides beat by beat from the ending song's to the
+     next song's, as Spotify's DJ transitions do (ISMIR 2017): both songs are
+     stretched onto that gliding grid, each half the difference off in the
+     middle (splitting the change between the two songs is more comfortable
+     than putting it all on one, 96 listeners, ISMIR 2009), so neither song
+     jumps in tempo when the mix starts or when the next song plays on alone;
+     the mix then lasts the mean of the two parts (`seconds`). The default
+     crossfade plays both songs as they are.
+   - **Speed, no time-stretch** (sent as each song's `speed`, the slope of
+     its time map). The page plays each song's own audio at that playback
+     rate, as a DJ deck without key lock does: the pitch follows the tempo
+     glide, and nothing is cut or re-joined. So the two songs sit apart in
+     pitch by their whole tempo ratio for the 10 to 21 seconds of the mix (a
+     6% gap is about a semitone: two songs in one key clash like a minor
+     second). A beat mix therefore needs the tempos within `MAX_LOCK_CENTS`
+     (60 cents, 3.5%); on an 11-transition pop list the mixes at 90 to 117
+     cents were the ones that sounded wrong, those at 4 and 19 cents clean.
+     `tempos_match`, which also steers the smart fade order, shares that 60-cent
+     rule, so the order picks neighbours that can mix in tune.
+     The speeds, joined by straight lines as Web Audio plays them, land
+     within 2 ms of the time map; after the mix the next song goes on from a
+     fresh source at `continue_from`, blended in over 23 ms, so the
+     hand-over has no click. The page does not let the browser apply that
+     playback rate: browsers resample a `playbackRate` with linear
+     interpolation, which on a recorded page took -1.2 dB at 8 to 12 kHz,
+     -2.2 dB at 12 to 16 kHz and -3.6 dB above 16 kHz off a beat mix (Chrome
+     and Safari; the spec leaves the method open). Instead `warpPiece` in
+     `static/song_player.js` resamples the two mix pieces along the same
+     speed curve with a Kaiser-windowed sinc (16 zero crossings a side, 512
+     table phases, cutoff 0.97 of Nyquist over the top speed) and plays them
+     at rate 1. On a 16-second glide of test tones from 1 to 18 kHz it is
+     within 0.001 dB up to 14 kHz and 0.09 dB at 18 kHz (error -46 dB at
+     44.1 kHz, -62 dB at 48 kHz), where Chromium's own playback rate lost
+     4.1 dB at 10 kHz and 8.4 dB at 14 kHz; it takes 60 to 80 ms per channel
+     on a desktop, in slices so the page stays responsive, and if it fails
+     the pieces play at their playback rate as before. Recorded on the real
+     page (Chromium, 48 kHz), 4 beat mixes matched an 8 times oversampled
+     render of their plans within 0.04 dB in every band up to 16 kHz and
+     0.25 dB above, where the browser's own playback rate gave -1.1 to
+     -1.3 dB at 8 to 12 kHz, -2.1 to -2.4 dB at 12 to 16 kHz and -3.4 to
+     -4.3 dB above; no clipped sample. The server's simulation resamples the same way,
+     so it now hears exactly what the page plays.
+     Before, the page time-stretched both songs with WSOLA (46 ms frames
+     re-joined every 23 ms, pitch kept). On dense, loud rock it added a
+     roughness at the 43.5 Hz join rate that listeners heard as distortion
+     in every beat mix: recorded through the page on three beat mixes of a
+     rock similar list, the envelope modulation at 43.5 Hz sat 3.2, 7.5 and
+     0.2 dB above the same mixes rendered without WSOLA, while outside the
+     mixes the two matched exactly.
+   - **Three bands, moved like a DJ's EQ** (`mix_shapes`, sent as
+     `high_db`, `mid_db`, `bass_db` and each song's `volume`). Every song in
+     the page plays through a low-pass that stays fully open, a low shelf, a
+     mid peak and a high shelf that stay flat until a mix, set from
+     `bass_hz` (180 Hz), `mid_hz` (1 kHz), `mid_q` (0.5, wide) and
+     `high_hz` (4 kHz). In a blend every move is a raised cosine, an S-curve
+     that starts and ends slowly, and the bands hand over one after the
+     other the way DJ guides teach a 3-band EQ mix: the next song's highs
+     come in over the first third of the time before the swap (from
+     -40 dB), its mids from -27 dB until a beat before the swap, the two bass
+     lines swap in one equal-power move over 2 beats (one bass line at a
+     time), then the ending song's mids go down over two thirds of the time
+     left and its highs over the last two thirds. The faders only fade the
+     two ends in and out over 2 beats, while the bands are cut, and carry the
+     steady-level correction below; real DJ mixes keep a near constant energy
+     through a transition with the faders up and the EQ doing the hand-over
+     (DAFx 2022, 50,742 transitions). A rise sweeps a 2nd-order Butterworth
+     high-pass on the next song from 800 Hz down to 10 Hz (log scale) from the
+     end of its highs move to a beat after the swap, instead of its bass. A
+     filter rise (no lock) sweeps the same high-pass from 800 Hz to the bass
+     shelf's 180 Hz until a beat before the swap, holds it there, and opens it
+     to 10 Hz over the 2 beats in which the ending song's bass shelf closes. A
+     percussion mix crosses equal-power faders over its 8 to 12 seconds, swaps
+     the two kick drums with amplitude curves that add up to 1 (two kicks on
+     the same beat add like one signal, so equal power would bump them, as
+     DAFx 2016 derives for correlated signals) and hands the hi-hats over one
+     side at a time: the next song's (cut by up to 5 dB) are back by the swap,
+     the ending song's (up to 6 dB) go after it, where both were cut at once
+     by up to 8 and 10 dB. Against a plain crossfade of the same two parts,
+     the highs (6 to 16 kHz) sat more than 2 dB under for over half a second
+     in 6 of 24 rendered transitions of 40, 5 of 25 after. The default crossfade uses equal-power faders, right for
+     two unrelated songs (the same derivation), with no filters unless voices
+     compete (`vocal_shapes`).
+   - **Each band fitted to the two songs** (`band_shifts`, folded into
+     `high_db`, `mid_db` and `bass_db`). The S-curves above only fix the
+     order and timing; how far each band goes depends on the songs. The
+     server splits the mix it plays in advance into bass (under 180 Hz),
+     mids (300 to 3000 Hz) and highs (over 4 kHz) and, at every point,
+     compares each band with a target calculated by blending the two songs'
+     instantaneous band powers before conversion to dB, all the first song's at the
+     start and all the next song's at the end. Both songs' band gains are
+     raised or lowered together by the difference (at most 6 dB, smoothed
+     over 1 second, none at the two ends), so a band neither jumps nor
+     doubles when it changes hands, for example a next song with a louder
+     bass gets the first song's bass raised before the swap and its own
+     lowered after it, while each song keeps its own breaks and drops.
+     Real transitions carry gains of their own per band and per pair
+     (DAFx 2022, NIME 2021), and the learned DJ models predict them from
+     the two songs' audio (ICASSP 2022). On 7 real beat mixes (pop and rock
+     lists), played back offline through their filters, each band's
+     distance from that target fell from 2.10 to 1.26 dB for the bass and
+     from 1.59 to 1.32 dB for the highs (median), the mids stayed about the
+     same (1.30, then 1.40) and the whole mix too (0.32 dB off its line);
+     an answer still takes 2.3 to 3.0 seconds on the live test server.
+     Recorded through the page on 10 pop transitions, the beat mixes went
+     from 1.06 to 0.90 dB off the level line, 0 clipped samples.
+     Tried and dropped: a straight line from the first song's band level
+     to the next song's as the target (it flattened each song's own bass
+     and highs by up to 6 dB, which a DJ does not do), two correction
+     passes instead of one (no better), and fitting only bass and highs
+     (the mids got worse). Real DJ
+     transitions are reproduced better by a fader plus a 3-band EQ than by a
+     crossfade, and in them each knob moves one way only, in short steps,
+     about one change at a time (DAFx 2022, 50,742 transitions of 5,040
+     mixes); sub-band gains fitted to each real transition beat a fixed
+     linear crossfade (NIME 2021, 3,930 transition regions); and in a
+     listening test of generated transitions, changes that came too fast
+     were the main complaint (ICASSP 2022). The curves used before crossed
+     the two bass lines over the whole middle half of the mix, so both
+     played together for about half of it.
+   - **Where the bass swaps** (`swap_point`, sent as `middle`). The plan's
+     mix starts on the next song's section start and lasts whole 8-beat
+     steps, so its middle beat starts a bar of the next song. The server
+     measures the next song's own bass (under 180 Hz, a 2nd-order low-pass,
+     along its time map) in every 4-beat bar of the mix and swaps on the
+     bar fewest beats from the middle where that bass reaches 25% of its
+     loudest bar, inside 30 to 70% of the mix, the later of two equally
+     near; with no such bar, on the last bar of that window. A swap into a
+     bar where the next song has no bass yet (a quiet intro) leaves the mix
+     with no bass line at all until the next song's comes in. Measured on
+     14 real beat mixes of the pop, Italian rock and synthwave lists, each
+     answer played offline through its own filters and faders: 12 keep the
+     middle beat (the next song's bass already plays there), 2 rock pairs
+     whose next song enters on a quiet intro move one bar (4 beats) later, and
+     there the deepest dip of the mix's bass (under 180 Hz, against the line
+     from one song's bass to the other's) goes from -3.8 to -0.4 dB and from
+     -11.6 to -9.0 dB (more than 6 dB under it for 2.8 s, now 1.7 s). On the
+     5 pop beat mixes both bass lines played within 12 dB of full for 3.7
+     to 4.5 s of each mix with the straight lines, 0.3 to 0.6 s with the
+     swap. Recorded through the page (10 transitions of the pop list), the
+     beat mixes stay as close to the level line as before (median 1.08 dB
+     off it, 1.10 with the straight lines), with 1 mix more than 3 dB under
+     it instead of 2 (a crossfade, untouched) and 0 clipped samples.
+   - **Peak protection** (in each song's `volume`). The server adds the
+     magnitudes of the two filtered and faded tracks to bound their combined
+     peak, with about 1 dB of headroom. It lowers both faders ahead of a peak
+     and restores the level gradually afterward. The whole-song gain also
+     limits peaks to about -1 dBFS.
+   - **Loudness continuity.** A crossfade of a pair without a beat lock also
+     keeps the mix within 4 dB (`CONTINUITY_FLOOR_DB`) of the louder of the
+     two songs at each point, so two songs both fading leave no hole. A song
+     counts with its full level while its fader carries the mix (above
+     equal power: the ending song until the middle, the next one from
+     there), then in proportion to its fader. Counting the ending song in
+     full to the end, a next song coming in much quieter (a quiet intro 6 to
+     19 dB under the ending song) kept the ending song loud to the last
+     second and boosted the next one up to 5.6 dB, which then dropped back
+     when the mix ended: half of 123 rendered EQ blends rose more than 3 dB
+     over the line between the two songs' levels. Correction is smoothed, limited, and subordinate to peak protection.
+   - **Default crossfade without a plan.** A plain crossfade over the 7.5
+     seconds before the ending song's fade-out time, the next song from its
+     fade-in time. With both excerpts buffered, the player measures their peaks
+     and limits the equal-power faders to the available headroom. Incomplete
+     buffers, joins within one recording and demo fades use complementary S-curves.
+   - **Volume curves on the two songs' levels** (`fader_scale`). A fixed equal-power curve
+     only adds up to a steady level when both songs stay steady. An ending
+     song that is already fading out on its own, under a fade-out of its
+     own, or a next song that starts with a quiet build-up, under a fade-in,
+     leaves a hole in the middle of the transition. Real DJ mixes keep a
+     roughly constant energy through their transitions (DAFx 2022, 50,742
+     transitions of 5,040 mixes), and the power of a sum depends on how
+     correlated the two signals are, so no fixed curve keeps it steady
+     (DAFx 2016: equal power is exact only for uncorrelated signals). So
+     for every planned transition the server measures, on both songs at
+     their -14 LUFS gains, the K-weighted level of the ending song over the
+     3 seconds before the mix and of the next song over the 3 seconds after
+     it: the target is the straight line, in dB, from the first level to the
+     second. It then plays the mix in advance at 44.1 kHz, every channel,
+     sample by sample: both songs along their time maps, under the
+     equal-power curves, through the mix's own bass and mid filters (and the
+     rise's high-pass), summed and K-weighted, in 400 ms blocks. So the filters and
+     any correlation between the two songs count, not only their two
+     separate levels. Both curves are scaled together by the difference to
+     the line: at most 6 dB up or down (the same twice-the-level bound the
+     DAFx 2022 mixer model gives a fader), smoothed over 1 second, and faded
+     to nothing over the first and last tenth of the mix, so each song still
+     starts and ends exactly as it played alone. A song with a silent
+     neighbour (under -60 dB) keeps the plain curves. The clipping check runs
+     on the shaped curves. The starting curves also compete with alternative
+     fader shapes at the same cues. The fit measures gaps, jumps, overlapping
+     bass and possible vocal cuts after peak limiting. It rejects candidate
+     curves with less than 97% of the starting curve's estimated audible
+     overlap. As a reference, before
+     this fit an answer took 2 to 3.4 seconds on the live test server (the
+     plan alone 0.7 to 2.6), asked while the song before plays. Measured on the
+     same 30 real transitions of three similar-song lists, recorded through
+     the page (executing these lists) before and after: the mixes that fell
+     more than 3 dB under the line went from 10 to 4 and those more than 6 dB
+     from 3 to 0 (deepest -7.3 to -5.3 dB), the median distance from the line
+     from 1.18 to 0.61 dB (beat-matched mixes 1.52 to 0.98, crossfades 0.86
+     to 0.43), with 0 clipped samples and no click before or after. Three of
+     the four left are short dips in the last 6% of the mix, where the next
+     song itself is quiet just before it plays on alone (the same dip was
+     there before); the fourth sits on the -3 dB line. The same rule run in
+     the page instead of the server gave every transition within 0.3 dB.
+     Adding the two songs' separate levels instead of playing the mix in
+     advance left 7 such mixes and 0.86 dB: as good on crossfades (0.45 dB),
+     so two different songs barely correlate, but blind to the bass swap and
+     the mid cut of a beat-matched mix.
+   - **Same loudness** (`song_level`, sent as each song's `gain`).
+     Each song is read once, in blocks at its own rate, every channel
+     K-weighted and gated (BS.1770), with its sample peak; the gain brings
+     it to -14 LUFS, as streaming players do, and raises a quieter song only
+     until its peak reaches 0.891 (-1 dBFS), never limited. A file libsndfile
+     cannot open (an AAC `.m4a`) is read as mono by the analysis loader, so it
+     counts as two equal channels and its peak gets a 3 dB margin. The page
+     applies the gain after all the mix filters; the first song of a play
+     waits for its own plan, which carries its gain, and each next song takes
+     the one its incoming plan gives. Plain Play and Demo keep every song as
+     decoded.
+   - **Measured live** in Chromium and Firefox on 13 mixes with Play, Skip
+     and Skip during the mix: the recorded output was where the plan said to
+     the sample, and on 10 real stretched pairs the page's stretch placed the
+     next song within 12 ms of the plan for the whole mix. On 4 blends and
+     4 crossfades the highlight moved once each, in the middle, and never
+     showed the quieter song. Recorded through the page in Chromium 148 and
+     Firefox 150 with synthetic songs, each song outside its transitions
+     (before the first, and after a blend, a rise, the filtered fade the
+     default crossfade replaced, and a crossfade without a plan) came out as
+     decoded:
+     bit for bit, or in Chromium off
+     by less than -185 dBFS on under 1% of near-silent samples (its rounding
+     of the start time), with 0.00 dB change at 15 kHz.
+   - **Answer time.** The stages wait on each other (plan, voice check,
+     answer), so the speed comes from work inside each stage running at once,
+     in threads only (the same code on Linux, Windows and macOS): the two
+     windows and both songs' energy curves are read together; the drum share's
+     harmonic/percussive split runs its two median filters in 4 threads, in
+     row and column pieces (the same numbers as librosa, to the last bit); the
+     answer measures both parts' drum share at once; MusiCNN and the speech
+     detector hear each read together, MusiCNN 2 patches a call (on Linux one
+     call of 96 patches took 0.78 s, 2 at a time 0.43 s, and two songs at once
+     1.38 against 0.76 s; on Windows two songs at once took 4% longer). The
+     cues, the ending's read and the extra lock entries run beside the beat
+     model and in threads: over 40 transitions of 10 Similar Song lists (two
+     seeds of five genres, their first five songs), the median without the
+     download went from 2.94 to 2.81 s. On the test server, 9 transitions between 10 songs took a median
+     2.4 s (mean 2.7 s; before 5.1 and 5.6 s): plan 1.5 to 0.8 s, voice check
+     1.7 to 0.9 s, answer 1.5 to 0.5 s, every answer the same to the last
+     digit. A pair whose voice check drops the lock and plans again takes
+     about twice as long (5.3 s, before 9.7 s). The speech detector runs on
+     its own one-thread session that does not spin (the shared one's 14
+     waiting threads on a 28-core server slowed MusiCNN beside it: one 105 s
+     read 0.74 to 0.55 s, four at once 1.89 to 1.39 s, the same spans); a song
+     libsndfile cannot open (m4a) is decoded once per sample rate for the
+     whole answer instead of once per read (each such decode is a separate
+     process), and threads asking for a download's digest at the same time
+     share one read. A transition costs about 23 CPU seconds, most of it
+     MusiCNN, so two at once took about 1.4 times as long each, and the page
+     asks one at a time. Over 12 transitions of one Similar Song list on the
+     test server, without the download: two at a time 4.2 s on average
+     before, one at a time 3.1 s now (the first answer 3.8 to 2.8 s), every
+     answer the same to the last digit. The warm-up also runs the drum share
+     and the onset picking once: their numba code compiles on the first call
+     (1.9 and 0.5 s more on that call when the numba cache folder is new, as
+     in a new container), and it runs again when the fingerprint index first
+     loads after start-up. The first transitions in the half minute after a
+     restart share the CPU with the map's start-up build. The planner's
+     candidates hear one read a song: a candidate whose window reaches past
+     it hears only the missing edge, with 6 s of overlap joined in its middle
+     (before, the whole union, about 1 s, was heard again in most
+     transitions); the renders of one request share each deck's drum share,
+     onsets, band levels and plain loudness, found by the audio's content;
+     the EQ filters each run of equal coefficients in one call (the same
+     numbers to the last bit, about 2.5 times faster). Over 30 transitions
+     on the test server (best of 2), the median answer takes 4.26 s against
+     4.61 s for v3.8.0 (mean 4.60 against 4.71 s, p90 6.92 against 7.05 s);
+     the transitions that stay slower are those where the planner renders 3
+     to 6 candidates instead of 1 or 2. Over 398 transitions, 389 answers
+     are the same to the last digit as before these changes, and the mean
+     badness is the same (-0.1%).
+7. **Measured and not kept.**
+   - **Fewer MusiCNN threads, or one model session per request**, for the
+     transition API: two transitions at once took 4.16 and 4.33 s with 14
+     and 8 threads against 4.00 s with all cores, and separate sessions
+     changed a voice read by under 0.1 s: the cores are busy, the sessions
+     are not the queue.
+   - **A loop of the ending song** (some streaming players repeat a bar to
+     stretch a short ending; Apple Music's AutoMix "repeats sections where
+     necessary"). Over 93 real transitions only 1 mix came out under
+     15 seconds, and the ending song fell 10 dB or more below its own level in
+     the first half of the mix in 6% of them (20 dB in 2%), half of those
+     already mixed as a rise. For the pairs without a beat lock, a
+     loop needs the same steady grid and shared tempo that are missing there;
+     DJs use a loop only to lengthen a short intro or outro of two matching
+     songs, and AutoMix itself stays off when tempos are incompatible.
+   - **A stretch that separates tones from hits** and runs the tones through
+     a phase vocoder. It came closer to an exact synthetic reference (1.26
+     against 1.85 dB), but on real loudness-limited masters rebuilding the
+     phases raised the peaks by 3 to 4 dB (1.04 to 1.50) and clipped hundreds
+     of samples in every mix, and in a listening test it sounded the same as
+     WSOLA (itself since replaced by a plain speed change, see Speed above).
+   - **Shorter mixes.** 8 beats, an echo out and then 16 beats all sounded
+     like a jump on a phone with the shapes of that time. Real DJ transitions
+     peak at 32 and 64 beats, 15 and 30 seconds at 128 BPM (ISMIR 2020,
+     20,765 transitions of 1,557 mixes), and streaming players cross over at
+     most 12 seconds.
+   - **One length for every song.** Beat mixes of 15 to 21 seconds (the
+     fewest 8-beat steps reaching 15) with 10-second crossfades, EQ blends,
+     filter rises and vocal handoffs sounded right on a pop Similar Song
+     list and too long on an Italian rock one; about 10-second mixes with
+     5-second native-speed kinds sounded right on a fast metal list and too
+     abrupt on the pop and rock ones (a short transition on a slow song
+     sounds like it is hurrying the song). Both gave way to the counted
+     beats of section 19.1.
+   - **The filtered fade** for pairs without a beat lock (about 10 seconds,
+     unstretched, the ending song muffled by a low-pass closing to 400 Hz and
+     the bass lines swapped): on a pop similar-song list the plain crossfade
+     sounded better on average, so pairs without a confirmed lock now get the
+     default crossfade.
+   - **Eight more transitions for pairs without a beat lock**, reviewed and
+     removed: a spectral sweep (a low-pass on the ending song and a high-pass
+     on the next one closing on each other from 18 kHz to 95 Hz), a filter
+     handoff (low-pass to 1.35 kHz and a bass swap), an instrumental bridge
+     (the same with a 4.6 kHz low-pass when the chords matched), an opening
+     pickup (the next song from its first sound under a low-passed ending), a
+     natural tail (a 4-second mix across a level drop of the ending song), a
+     cut into the drop (a 3.4-second filtered build and a 0.7-second switch), a
+     rhythm handoff (unlocked drums traded in 0.8 seconds) and a vocal handoff
+     with a mid exchange of its own (a second path for what `vocal_shapes`
+     already does; the vocal handoff kept above is that voice exchange).
+     On the same 45 hand-overs of three 16-song similar lists (pop, rock,
+     synthwave) they took 41 of the 45: spectral sweep 33, opening pickup 4,
+     one each of the others, all 7.5 seconds or shorter, and not one plain
+     crossfade was left. They are the filtered fade and the short hand-overs
+     above under new names, played on the pairs that do not lock, where
+     overlapping drums cannot line up. Published automatic DJ systems use beat-matched
+     mixes only (a drum and bass system: no filter sweeps; a streaming
+     service's playlist transitions: one beat-aligned crossfade), their
+     listeners' complaints were beats that do not align (15%) and voices over
+     voices (6.5%), never the kind of transition (ISMIR 2017), and an
+     8-bar linear crossfade was not significantly worse than rule-based EQ
+     transitions or a learned one (ICASSP 2022). With the four transitions
+     left the same 45 hand-overs play 39 crossfades (10.2 seconds, both songs
+     audible together for 4.9 seconds against 2.0, no level hole deeper than
+     3 dB, no clipped sample) and 6 beat mixes (18.3 seconds). On the
+     first 15 hand-overs of 12 Similar Song lists of 12 genres (180) they
+     play 135 crossfades, 37 beat mixes and 8 percussion mixes (house 6 of
+     15, hip-hop and latin 1 each, none where the music is not drum-led);
+     94 of the crossfades are tempos too far apart to mix in tune, mostly
+     because the stored tempo the order uses is measured in steps of about
+     7% (a song reads 104.2, 117.2 or 156.2 BPM), so neighbours of the same
+     stored tempo are 0 to 7% apart. A rise needs a quiet ending
+     against a full entry once both songs play at the same loudness: none at
+     the order's cues in 150 hand-overs, two with a later fade-out point.
+   - **Retrying a refused beat lock on shorter bars** (4 beats at a time down
+     to 10 seconds, both entries). On 12 Similar Song lists of 12 genres (180
+     hand-overs) it turned 18 crossfades into beat mixes, 12 with both halves
+     checked, but played along the answer's speeds their drums were within
+     30 ms in only 38% (46% with both halves) of the quarters of the mix,
+     against 76% for the locks found at full length and 88% for the
+     percussion mixes: checking many lengths lets weak onset curves pass by
+     chance, so a refused lock stays a crossfade.
+   - **Other EQ blend shapes**, rendered on the same 40 EQ blends of the
+     genre lists: holding the playing bass at full power through the swap
+     (a boost of up to 3 dB) moved the median dip from 1.45 to 1.3 dB with
+     the same 7 holes deeper than 3 dB and 0.3 dB higher bumps; leaving out
+     the mid and high exchange kept both songs audible together longer (2.7
+     against 2.15 seconds) but made 9 holes. Neither is kept.
+   - **Other filter rise rules and shapes**, on the 3 rises of one rock list
+     rated by ear and the 69 genre-list rises: tempos related only as the
+     same, half or double time would also refuse one of the acceptable rises
+     (93 into 123 BPM, a 4:3 reading) and 32 of the 69; a pulse similarity
+     (the correlation of the two parts' onset autocorrelations) scored an
+     acceptable rise lower than the bad one. Holding the high-pass at 300 Hz
+     instead of 180 Hz made 10 dips deeper than 3 dB against 8, and the EQ
+     blend's shape 14.
+   - **An 8-second beat mix** (5.5 to 13 seconds in 4-beat steps, both
+     faders trading level around the swap) sounded too rapid on a phone; the
+     10-second mixes keep the EQ-led hand-over with the faders only at the
+     two ends.
+   - **The bass swap on an 8-beat phrase** of the next song before any
+     other bar. On the 24-beat mixes the phrases fall at a third and two
+     thirds of the mix, never in the middle. Recorded through the page, the
+     three such pop mixes swapped at two thirds sat 1.18, 0.96 and 1.49 dB
+     off the level line against 1.09, 0.74 and 1.08 with the middle swap: the
+     ending song's mids and fader then go down within the last 5 seconds,
+     the fast change listeners object to.
+   - **A radio-style hand-over** for `low` pairs (the ending song plays to
+     where it falls 8 LU under its own loudness and fades in 2.5 seconds
+     while the next one starts from its first sound): rejected after
+     listening, the default crossfade is kept for them.
+   - **Fading only one side** when one song is much louder at the cut, as
+     radio crossfades do. In the 14 rated transitions every pair where the
+     ending song was already quiet or the next started quiet sounded good
+     with the existing mixes, so no extra transition was added for it.
+   - **Other beat fixes, measured without gain**: forcing the tracker to the
+     stored tempo, snapping the mix to a bar by onset strength, and moving the
+     fade points to the nearest stretch where the tracker looks steady (worse:
+     the tracker looks steady even on weak beats). The bar snap scored beat
+     drift in milliseconds, which cannot see a whole-beat bar error; the
+     downbeats of section 19.3 replace it.
+   - **Ending the ending song's mix on its own section boundary** (a novelty
+     peak within 8 beats of the fade point). Its fade point sits a median 10
+     seconds from an annotated boundary (60 Harmonix songs), and within 8
+     beats of it the novelty curve of an even passage only has noise peaks: a
+     plain click track moved its mix end by 4 seconds.
+   - **A prominence threshold on the section start** (a novelty peak of at
+     least half a standard deviation, then at other values). The best peak of
+     a plain click track stood 3.1 to 3.4 standard deviations above the
+     curve, the section starts of 12 real next songs 3.5 to 5.6: no threshold
+     tells them apart, so the entry stays on the largest novelty in reach.
+   - **The beat model in 8-bit weights**: 12% faster (646 against 733 ms a
+     window), but it moved the downbeats of 2 of 8 real windows (19 of 21 and
+     12 of 13 matched) and its graph does not load in onnxruntime 1.19, the
+     legacy image's.
+   - **A 30 ms steadiness limit**: on 20 real pairs it refused three songs of
+     150 to 210 BPM whose fitted beats sat 33 to 37 ms off the line while
+     their onsets passed the 30 ms check; the limit is 40 ms.
+   - **The model's downbeat strength as a tie-breaker** (picking beat 1 by
+     the downbeat activation when downbeats come every two beats, or refusing
+     a bar position it is unsure of): on the annotated windows it picked
+     the right beat in 2 of 5, and the 16 wrong bar positions were as sure
+     as the 226 right ones (every downbeat agreeing, activation margins of 10
+     to 18 for both), so no gate tells them apart. Such pairs crossfade.
+   - **A DSP downbeat score** (beat 1 where the beat-synchronous spectrum
+     changes most, the method of the classic downbeat finders, measured as
+     the comparison for the model): right in 37 of 271 annotated 4/4 windows
+     (14%, under the one in four of chance), against 226 of the 242 the model
+     gives a bar position for.
+   - **A voice check on 30 seconds a song only** (the 30 s before the ending
+     song's fade point and the next song's first 30 s, instead of about 100 s
+     and 25 to 40 s): it changed all 9 transitions of a 10-song test. The end
+     of the shorter read looked like the end of the song, so the ending song
+     stopped 4 to 28 s before its fade point (median 20 s, before within
+     5.4 s of it), a beat mix was lost and four of five vocal handoffs became
+     crossfades, for 0.3 s less. The beat tracker, the drum share and the onset checks already read
+     only the two 30-second windows; the gain and the energy curve need the
+     whole song, so a song keeps one gain as the ending and as the next song.
+
+### 19.4. Environment Variable Configuration
+
+- `NEURAL_FINGERPRINT_ENABLED` (section 17.4): Smart fade needs it. Without it
+  the option is not shown and the two endpoints answer 503.
+- `SMART_FADE_ADVANCED` (`false`): the last switch of the setup wizard's
+  Machine Learning Models, locked while the neural fingerprint is off. On,
+  the analysis saves each song's beats, BPM and keys (section 19.1), about
+  6 s for a 4-minute song, and the next run visits every song once more.
+  With the switch off, Smart Fade uses the song-wide tempo and key and the
+  online beat tracker.
+- `BEAT_THIS_MODEL_PATH` (`/app/model/beat_this_small.onnx`, downloaded from
+  the model release like the other models; MIT, see LICENSE):
+  the beat and downbeat tracker used by library analysis and the online
+  fallback. Set it in the environment. The Transition API can fit grids
+  from stored timestamps even when the model file is unavailable.
+- CASM decodes Beat This! logits during catalogue analysis. A song of the
+  transition without a current profile is analysed the same way on the
+  spot, one song at a time, and saved, so the next transition and order
+  read it too. With profiles covering both requested cues, the Transition
+  API reuses their beat grids and keys. If either profile is unavailable
+  for those cues, it runs the original planner with short-window beat
+  tracking. Both paths save the Transition API's whole-song loudness and
+  energy, along with exact window measurements such as vocals, cue features
+  and percussion, in PostgreSQL. Each song's whole-song measurements apply
+  on either deck. A new intro or outro window is measured on its first use.
+  The player still gets a freshly planned EQ and mix for the pair.
+- `SMART_FADE_DJUSTIFY` (`true`): the Transition API compares its original mix
+  with up to two shorter mixes, measuring the combined audio after EQ and
+  fades. An alternative must pass checks for vocal cuts, overlapping vocals,
+  clipping, key compatibility and loudness. Adjacent cues can help finish a
+  detected vocal phrase or bring in more of its opening. If an AI provider is
+  configured, it has up to 1.5 seconds to choose among comparable mixes. It sees
+  which cue crosses a detected phrase, vocal competition after the faders and
+  EQ, distances to applause-like boundaries, level dips, key and clashes
+  between prominent rhythmic parts. The fader fit keeps the audible overlap
+  and rejects shapes that increase detected phrase cuts. A
+  verified repair takes priority. The local choice is used if advice does not
+  arrive in time. DJustify and AI advice run on the saved-profile path. Audio
+  and lyrics stay local.
+- `SMART_FADE_BEAT_MIX_ENABLED`, `SMART_FADE_BEAT_RISE_ENABLED`,
+  `SMART_FADE_PERCUSSION_MIX_ENABLED`, `SMART_FADE_EQ_BLEND_ENABLED`,
+  `SMART_FADE_FILTER_RISE_ENABLED` and `SMART_FADE_VOCAL_HANDOFF_ENABLED`
+  (all `true`): the setup wizard's Smart Fade switches, one per transition
+  ("Switching transitions off" in section 19.1). The default crossfade has
+  no switch.
+- `SMART_FADE_END_MARGIN_SECONDS` (2), `SMART_FADE_SEARCH_SECONDS` (32),
+  `SMART_FADE_ENERGY_DROP_DB` (3), `SMART_FADE_RECOVER_SECONDS` (4),
+  `SMART_FADE_END_RECOVER_SECONDS` (4), `SMART_FADE_ENTRY_LIMIT_SECONDS` (12),
+  `SMART_FADE_VOCAL_MIX_SECONDS` (14), `SMART_FADE_VOCAL_DUCK_DB` (6),
+  `SMART_FADE_VOCAL_TAIL_DB` (6) and `SMART_FADE_LEVEL_CACHE_SIZE` (128) in
+  `config.py` tune where the voice check moves the cues and how far it
+  ducks competing voices.
+- The lengths and limits are constants of
+  `tasks/smart_fade_mix.py` (`LOCK_SECONDS` 15, `MIX_BEATS` 32 to 24,
+  `FADE_BEATS` 18 to 13, `MIN_BEAT_MIX_SECONDS` 10, `MAX_BEAT_MIX_SECONDS`
+  21, `MIN_MIX_SECONDS` 5, `MAX_FADE_SECONDS` 10, `PLAIN_FADE_SECONDS` 7.5,
+  `SPARSE_SHARE` 0.55, `DENSE_SHARE` 0.30, `DRUMLESS_SHARE` 0.12,
+  `FOLD_BPM` 100, `FAST_ONSETS_PER_BEAT` 3.9,
+  `PERCUSSION_SECONDS` 8 to 12, `PERCUSSION_LOCK_CENTS` 90,
+  `MAX_LOCK_CENTS` 60, `RISE_DB` 6, `MATCH_MS` 30, `MATCH_SHARE` 0.6,
+  `EDGE_SECONDS` 30, `FULL_LU` 0, `DROP_LU` 2, `PHRASE_LEAD_SECONDS` 4,
+  `FLOOR_GAIN_DB` 3), of `tasks/smart_fade_beats.py` (`STEADY_SECONDS`
+  0.04, `MIN_COVERAGE` 0.8, `BAR_AGREEMENT` 0.75, `BAR_TOLERANCE` 0.02,
+  `THREADS` 4), of `tasks/smart_fade_cues.py` (`MIN_Z` 3.4, `FULL_Z` 5.5,
+  `MAX_CUES` 5, `FADE_DEPTH_DB` 6, `FADE_DB_PER_SECOND` 1, `HYSTERESIS_DB`
+  1.5), of `tasks/smart_fade_voice.py` (`CUE_WEIGHT` 0.5, `PHRASE_CUT_COST`
+  0.3), of `tasks/recording_search_manager.py` (`_FADE_TEMPO_WEIGHT` 1.75,
+  `_FADE_KEY_WEIGHT` 2 and `_FADE_SPREAD_RANGE` 0.06-0.11, in fingerprint
+  spread units, `_FADE_INTENSITY_WEIGHT` 0.04, `_FADE_SOUND_WEIGHT` 0.1, `_FADE_WEAK_WEIGHT`
+  1, `_FADE_BOUNDARY_WEIGHT` 0.02) and of `static/song_player.js` (`SMART_CROSSFADE_SECONDS` 7.5,
+  `TARGET_LUFS` -14, `PEAK_CEILING` 0.891).

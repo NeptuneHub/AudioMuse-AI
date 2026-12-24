@@ -16,6 +16,10 @@ RUN set -ux; \
             break; \
         fi; \
         n=$((n+1)); \
+        if [ "$n" -eq 5 ]; then \
+            echo 'APT setup failed after 5 attempts' >&2; \
+            exit 1; \
+        fi; \
         echo "apt-get attempt $n failed - retrying in $((n*n))s"; \
         sleep $((n*n)); \
     done; \
@@ -25,6 +29,9 @@ RUN set -eux; \
     urls=( \
         "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/musicnn_embedding.onnx" \
         "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/musicnn_prediction.onnx" \
+        "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/neural_fingerprint.onnx" \
+        "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/neural_fingerprint_pq.npz" \
+        "https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/beat_this_small.onnx" \
     ); \
     mkdir -p /app/model; \
     for u in "${urls[@]}"; do \
@@ -73,7 +80,7 @@ RUN set -ux; \
             libfftw3-3=3.3.8-2ubuntu8 libfftw3-dev \
             libyaml-0-2 libyaml-dev \
             libsamplerate0 libsamplerate0-dev \
-            libsndfile1=1.0.31-2ubuntu0.2 libsndfile1-dev \
+            libsndfile1 libsndfile1-dev \
             libopenblas-dev=0.3.20+ds-1 \
             liblapack-dev=3.10.0-2ubuntu1 \
             libpq-dev postgresql-client-16 \
@@ -84,6 +91,10 @@ RUN set -ux; \
             break; \
         fi; \
         n=$((n+1)); \
+        if [ "$n" -eq 5 ]; then \
+            echo 'APT setup failed after 5 attempts' >&2; \
+            exit 1; \
+        fi; \
         echo "apt-get attempt $n failed - retrying in $((n*n))s"; \
         sleep $((n*n)); \
     done; \
@@ -161,7 +172,7 @@ RUN ls -lah /app/.cache/huggingface/ && \
     echo "HuggingFace cache contents:" && \
     du -sh /app/.cache/huggingface/* || echo "Cache directory empty!"
 
-COPY --from=models /app/model/*.onnx /app/model/
+COPY --from=models /app/model/ /app/model/
 
 RUN set -eux; \
     dclap_url="https://github.com/NeptuneHub/AudioMuse-AI-DCLAP/releases/download/v1"; \

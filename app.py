@@ -18,6 +18,8 @@ Main Features:
   cancel-all, last-task and active-tasks polling, `/api/config`, `/api/playlists`.
 * Registers all feature blueprints and, on the Flask server only (never queue
   workers), loads similarity indexes/caches and starts the background listener.
+* Counts every request for the idle heap trim; timer-driven status polls and
+  health probes count as in flight but never push the trim back.
 """
 
 import os
@@ -31,6 +33,7 @@ import config
 from sanitization import sanitize_for_log
 
 from tasks.setup_manager import setup_manager
+from tasks import instrumental_manager
 
 # Swagger imports
 from flasgger import Swagger
@@ -50,14 +53,19 @@ from flask_app import app
 
 # Import helper functions
 import app_server_context
+from app_helper import max_bound as _max_bound_filter
+from app_helper import min_bound as _min_bound_filter
 from app_helper import (
+    SEARCH_MIN_QUERY_LENGTH,
+    SEARCH_PAGE_SIZE,
     revoke_inline_task_row,
     cancel_job_and_children_recursive,
     sanitize_task_details,
 )
-from database import init_db, get_db, close_db, get_task_info_from_db, coerce_db_details
+from database import init_db, get_db, close_db, get_task_info_from_db, coerce_db_details, disable_legacy_ai_chat_role
 from taskqueue.sql import CONTROL_TASK_TYPE
 from tasks.provider_migration_tasks import MIGRATION_PLANNER_TASK_TYPE
+import task_types
 from config import (
     TASK_STATUS_PENDING,
     TASK_STATUS_STARTED,
@@ -69,11 +77,18 @@ from app_auth import (
     check_setup_needed,
     seed_admin_from_env,
     resolve_jwt_secret,
+    server_url_for_role,
 )
+from app_oidc import init_app as init_oidc
 
-from error import error_manager
 from error.error_manager import AudioMuseError
-from error.error_dictionary import UNKNOWN_ERROR_CODE
+from error.error_dictionary import (
+    ERR_INVALID_REQUEST,
+    ERR_NOT_FOUND,
+    ERR_TASK_CANCEL_FAILED,
+    UNKNOWN_ERROR_CODE,
+)
+from error.responses import json_error, json_exception, json_http_exception, wants_json_error
 
 # NOTE: Annoy Manager import is moved to be local where used to prevent circular imports.
 
@@ -81,7 +96,17 @@ from error.error_dictionary import UNKNOWN_ERROR_CODE
 # WRITES them, because a rename that moved only one side left these filters
 # matching nothing: the handshake reappeared as a phantom dashboard task, and a
 # pending restart 409-blocked the next analysis or cleaning start.
-NON_USER_TASK_TYPES = (CONTROL_TASK_TYPE, MIGRATION_PLANNER_TASK_TYPE)
+# A side job (the setup wizard title preview) is left out of the last-task recap
+# but still shows as the running task: it refuses every batch start, so the
+# dashboard must show it and let its Stop end it.
+HIDDEN_ACTIVE_TASK_TYPES = (CONTROL_TASK_TYPE, MIGRATION_PLANNER_TASK_TYPE)
+NON_USER_TASK_TYPES = (
+    HIDDEN_ACTIVE_TASK_TYPES + task_types.SIDE_JOB_TASK_TYPES
+)
+
+_CANCEL_UNCONFIRMED_MESSAGE = (
+    "Cancellation could not be fully applied or confirmed; recovery tasks may remain active."
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,17 +116,17 @@ def handle_audiomuse_error(err):
     app.logger.error(
         "[%s] %s: %s", err.code, err.error_class, err.error_message, exc_info=err.cause or err
     )
-    payload = {**err.to_dict(), "error": err.error_message}
-    return jsonify(payload), error_manager.http_status_for_code(err.code)
+    return json_exception(err, err.code)
 
 
 @app.errorhandler(Exception)
 def handle_unexpected_error(err):
     if isinstance(err, HTTPException):
+        if wants_json_error(request.path):
+            return json_http_exception(err)
         return err
     app.logger.exception("Unhandled exception during request")
-    payload, status = error_manager.error_response(UNKNOWN_ERROR_CODE)
-    return jsonify(payload), status
+    return json_exception(err, UNKNOWN_ERROR_CODE)
 
 
 from app_logging import configure_logging
@@ -131,9 +156,13 @@ def _get_jwt_secret():
     return _jwt_secret
 
 
+app.add_template_filter(_min_bound_filter, 'min_bound')
+app.add_template_filter(_max_bound_filter, 'max_bound')
+
+
 @app.context_processor
 def inject_globals():
-    from config import CLAP_ENABLED, LYRICS_ENABLED
+    from config import CLAP_ENABLED, LYRICS_ENABLED, NEURAL_FINGERPRINT_ENABLED
 
     # auth_role defaults to 'admin' (set by check_auth_needed), so when
     # AUTH_ENABLED is false or the barrier has not run yet (e.g. error
@@ -173,21 +202,45 @@ def inject_globals():
     except Exception:
         logger.exception("Could not build the sidebar server picker data")
         nav_music_servers = None
+    # The song player's endpoints, for static/song_player.js and song_demo.js
+    # (loaded by the layout on the pages that list songs).
+    song_player = None
+    try:
+        from flask import url_for
+        song_player = {
+            'play': url_for('recording_search_bp.recording_search_play_api', item_id='__ID__'),
+            'smart_fade': url_for('recording_search_bp.recording_search_smart_fade_api'),
+            'smart_fade_warmup': url_for('recording_search_bp.recording_search_smart_fade_warmup_api'),
+            'transition': url_for('recording_search_bp.recording_search_transition_api'),
+            'demo': url_for('demo_bp.demo_api'),
+        }
+    except Exception:
+        logger.exception("Could not build the song player URLs")
     return dict(
         app_version=APP_VERSION,
         clap_enabled=CLAP_ENABLED,
         lyrics_enabled=LYRICS_ENABLED,
+        neural_enabled=NEURAL_FINGERPRINT_ENABLED,
+        # The Instrumental switch needs the inputs of the instrumental map.
+        vocal_filter_enabled=not instrumental_manager.missing_inputs(),
+        vocal_filter_default=instrumental_manager.default_mode(),
         auth_enabled=config.AUTH_ENABLED,
         setup_saved=not check_setup_needed(),
         is_admin=(auth_role == 'admin'),
+        is_sso=getattr(g, 'auth_sso', False),
         current_user=current_user,
         plugin_menu_items=plugin_menu_items,
         nav_music_servers=nav_music_servers,
+        search_page_size=SEARCH_PAGE_SIZE,
+        search_min_chars=SEARCH_MIN_QUERY_LENGTH,
+        song_player=song_player,
     )
 
 
-# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users).
+# Register the auth barrier + auth routes (/login, /auth, /logout, /api/users),
+# then the optional single sign-on routes (/auth/oidc/start, /auth/oidc/callback).
 init_auth(app, setup_manager, _get_jwt_secret)
+init_oidc(app)
 
 
 @app.before_request
@@ -197,14 +250,48 @@ def log_api_request():
 
 
 @app.before_request
+def reject_non_object_json_body():
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE') or not request.is_json:
+        return None
+    if not wants_json_error(request.path):
+        return None
+    body = request.get_json(silent=True)
+    if body is None or isinstance(body, dict):
+        return None
+    return json_error(ERR_INVALID_REQUEST, "The request body must be a JSON object.")
+
+
+# Timer-driven UI polls (dashboard every 30 s, task pages every 3 s) and health
+# probes: they count as in flight but do not push the idle heap trim back, or any
+# open AudioMuse page would keep the web process "busy" and the trim never fires.
+_STATUS_POLL_PATHS = frozenset({
+    '/api/dashboard/summary',
+    '/api/active_tasks',
+    '/api/last_task',
+    '/api/health',
+    '/api/version',
+})
+_STATUS_POLL_PREFIXES = ('/api/status/',)
+
+
+def _is_status_poll():
+    if request.method != 'GET':
+        return False
+    path = request.path
+    return path in _STATUS_POLL_PATHS or path.startswith(_STATUS_POLL_PREFIXES)
+
+
+@app.before_request
 def note_request_start():
     if _is_worker:
         return
     try:
         from tasks.memory_utils import note_request_started
 
+        arm = not _is_status_poll()
         g._heap_trim_counted = True
-        note_request_started()
+        g._heap_trim_arms = arm
+        note_request_started(arm=arm)
     except Exception:
         app.logger.exception("Could not note the request start for the idle heap trim")
 
@@ -218,7 +305,7 @@ def note_request_end(exc=None):
     try:
         from tasks.memory_utils import note_request_finished
 
-        note_request_finished()
+        note_request_finished(arm=g.pop('_heap_trim_arms', True))
     except Exception:
         app.logger.exception("Could not note the request finish for the idle heap trim")
 
@@ -250,6 +337,35 @@ def health_check():
     )
 
 
+@app.route('/api/version', methods=['GET'])
+def version_api():
+    """
+    Return the running application version to authenticated clients.
+    ---
+    tags:
+      - Config
+    summary: Application version, separate from model metadata.
+    responses:
+      200:
+        description: Actual runtime APP_VERSION, preserving release suffixes.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app_version]
+              properties:
+                app_version:
+                  type: string
+      401:
+        description: Authentication required under the existing policy.
+      403:
+        description: Initial setup required under the existing policy.
+    """
+    response = jsonify({'app_version': config.APP_VERSION})
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 # --- Swagger Setup ---
 app.config['SWAGGER'] = {'title': 'AudioMuse-AI API', 'uiversion': 3, 'openapi': '3.0.0'}
 swagger = Swagger(app)
@@ -264,13 +380,6 @@ def teardown_db(e=None):
         end_all_requests()
     except Exception:
         pass
-    if not _is_worker:
-        try:
-            from tasks.memory_utils import arm_idle_heap_trim
-
-            arm_idle_heap_trim()
-        except Exception:
-            logger.exception("Could not arm the idle heap trim")
 
 
 # Initialize the database schema when the application module is loaded.
@@ -282,10 +391,26 @@ if not _is_worker:
         init_db()
         # Keep app_config aligned with the parameters that config.py still
         # accepts. Valid rows are never rewritten; only retired keys are
-        # removed. Run this before the optional empty-table bootstrap so a
-        # database containing only obsolete keys can be initialized cleanly.
+        # removed, then every parameter that has no row yet is written with
+        # the value this process runs with (environment or config.py default,
+        # SETUP_BOOTSTRAP_EXCLUDED_KEYS stay env-only, and disabled SSO
+        # provider settings are cleared). From the next start on
+        # the database is the only source of those values, so a changed
+        # default never flips a setting an installation already has.
         setup_manager.prune_obsolete_config_values(config)
-        setup_manager.bootstrap_env_config_if_empty(config)
+        setup_manager.persist_missing_config_values(config)
+        # One-time legacy cleanup: the retired AI chat role is set NOLOGIN when
+        # it still carries its shipped default password. Never creates a role.
+        try:
+            if disable_legacy_ai_chat_role():
+                app.logger.warning(
+                    "Legacy AI chat database role 'ai_user' still had its default "
+                    "password; its login was disabled."
+                )
+        except Exception:
+            app.logger.exception(
+                "Legacy AI chat database role check failed (will retry next boot)"
+            )
         # Bootstrap / reconcile the first admin account:
         #   - If audiomuse_users already has an admin, purge any legacy
         #     AUDIOMUSE_USER / AUDIOMUSE_PASSWORD rows from app_config.
@@ -486,7 +611,7 @@ def get_task_status_endpoint(task_id):
     }
     db_task_info = get_task_info_from_db(task_id)
     if not db_task_info:
-        return jsonify(response), 404
+        return json_error(ERR_NOT_FOUND, response['status_message'], **response)
 
     details = coerce_db_details(db_task_info.get('details')) or {}
     response['state'] = db_task_info.get('status') or 'UNKNOWN'
@@ -566,16 +691,9 @@ def cancel_task_endpoint(task_id):
             "Cancellation of task %s could not be fully confirmed",
             sanitize_for_log(task_id),
         )
-        return jsonify(
-            {
-                "error": (
-                    "Cancellation could not be fully applied or confirmed; "
-                    "recovery tasks may remain active."
-                ),
-                "task_id": task_id,
-                "details": None,
-            }
-        ), 503
+        return json_error(
+            ERR_TASK_CANCEL_FAILED, _CANCEL_UNCONFIRMED_MESSAGE, task_id=task_id, details=None,
+        )
     return jsonify(
         {
             "message": f"Task {task_id} cancellation requested. {cancelled_count} cancellation actions attempted.",
@@ -630,9 +748,8 @@ def cancel_all_tasks_by_type_endpoint(task_type_prefix):
     # and revokes every row, so running it first and then reporting "nothing
     # found" would be a lie about a wipe that already happened.
     if not tasks_to_cancel:
-        return jsonify(
-            {"message": f"No active tasks of type '{task_type_prefix}' found to cancel."}
-        ), 404
+        nothing_to_cancel = f"No active tasks of type '{task_type_prefix}' found to cancel."
+        return json_error(ERR_NOT_FOUND, nothing_to_cancel, message=nothing_to_cancel)
 
     cancelled_main_task_ids = [r['task_id'] for r in tasks_to_cancel]
     # cancel_job_and_children_recursive re-raises when the tombstone commit fails.
@@ -649,16 +766,10 @@ def cancel_all_tasks_by_type_endpoint(task_type_prefix):
             "Bulk cancellation for %s could not be fully confirmed",
             sanitize_for_log(task_type_prefix),
         )
-        return jsonify(
-            {
-                "error": (
-                    "Cancellation could not be fully applied or confirmed; "
-                    "recovery tasks may remain active."
-                ),
-                "cancelled_main_tasks": cancelled_main_task_ids,
-                "details": None,
-            }
-        ), 503
+        return json_error(
+            ERR_TASK_CANCEL_FAILED, _CANCEL_UNCONFIRMED_MESSAGE,
+            cancelled_main_tasks=cancelled_main_task_ids, details=None,
+        )
 
     return jsonify(
         {
@@ -799,7 +910,7 @@ def get_active_tasks_endpoint():
         ORDER BY timestamp DESC
         LIMIT 1
     """,
-        (non_terminal_statuses, NON_USER_TASK_TYPES),
+        (non_terminal_statuses, HIDDEN_ACTIVE_TASK_TYPES),
     )
     active_main_task_row = cur.fetchone()
     cur.close()
@@ -835,6 +946,7 @@ def get_active_tasks_endpoint():
         task_item.pop('start_time', None)
         task_item.pop('end_time', None)
         task_item.pop('timestamp', None)
+        task_item['side_job'] = task_item.get('task_type') in task_types.SIDE_JOB_TASK_TYPES
 
         return jsonify(task_item), 200
     return jsonify({}), 200  # Return empty object if no active main task
@@ -885,9 +997,9 @@ def get_config_endpoint():
             "min_songs_per_genre_for_stratification": config.MIN_SONGS_PER_GENRE_FOR_STRATIFICATION,
             "stratified_sampling_target_percentile": config.STRATIFIED_SAMPLING_TARGET_PERCENTILE,
             "ai_model_provider": config.AI_MODEL_PROVIDER,
-            "ollama_server_url": config.OLLAMA_SERVER_URL,
+            "ollama_server_url": server_url_for_role(config.OLLAMA_SERVER_URL),
             "ollama_model_name": config.OLLAMA_MODEL_NAME,
-            "openai_server_url": config.OPENAI_SERVER_URL,
+            "openai_server_url": server_url_for_role(config.OPENAI_SERVER_URL),
             "openai_model_name": config.OPENAI_MODEL_NAME,
             "gemini_model_name": config.GEMINI_MODEL_NAME,
             "mistral_model_name": config.MISTRAL_MODEL_NAME,
@@ -1052,14 +1164,24 @@ def listen_for_index_reloads():
                     logger.exception("Hyperbolic Poincare index reload failed")
                     hyper_index_success = False
 
+                try:
+                    from tasks.neural_fingerprint_index import reload_from_db
+
+                    logger.info("Reloading the neural fingerprint index...")
+                    neural_success = reload_from_db()
+                except Exception:
+                    logger.exception("Neural fingerprint index reload failed")
+                    neural_success = False
+
                 logger.info(
                     "In-memory reload complete: IVF OK, Artist OK, Maps OK, CLAP %s, "
-                    "Lyrics %s, SemGrove %s, Hyperbolic %s, Poincare %s",
+                    "Lyrics %s, SemGrove %s, Hyperbolic %s, Poincare %s, Neural fingerprint %s",
                     'OK' if clap_success else 'X',
                     'OK' if lyrics_success else 'X',
                     'OK' if sg_success else 'X',
                     'OK' if hyper_success else 'X',
                     'OK' if hyper_index_success else 'X',
+                    'OK' if neural_success else 'X',
                 )
             except Exception:
                 logger.exception("Error reloading indexes/maps from background listener")
@@ -1100,8 +1222,10 @@ def _register_blueprints(flask_app):
     from app_path import path_bp
     from app_external import external_bp
     from app_alchemy import alchemy_bp
+    from app_instrumental import instrumental_bp
     from app_map import map_bp
     from app_artist_similarity import artist_similarity_bp
+    from app_album_creation import album_creation_bp
     from app_clap_search import clap_search_bp
     from app_lyrics import lyrics_search_bp
     from app_sem_grove import sem_grove_bp
@@ -1112,14 +1236,18 @@ def _register_blueprints(flask_app):
     from app_sync import sync_bp
     from app_music_servers import music_servers_bp
     from app_hyperbolic import hyperbolic_bp
+    from app_recording_search import recording_search_bp
+    from app_demo import demo_bp
+    from app_models import models_bp
 
     flask_app.register_blueprint(chat_bp, url_prefix='/chat')
     flask_app.register_blueprint(external_bp, url_prefix='/external')
     for blueprint in (
         clustering_bp, analysis_bp, cron_bp, ivf_bp, sonic_fingerprint_bp, path_bp,
-        alchemy_bp, map_bp, artist_similarity_bp, clap_search_bp, lyrics_search_bp,
+        instrumental_bp, alchemy_bp, map_bp, artist_similarity_bp, album_creation_bp, clap_search_bp,
+        lyrics_search_bp,
         sem_grove_bp, backup_bp, migration_bp, dashboard_bp, users_bp, sync_bp,
-        music_servers_bp, hyperbolic_bp,
+        music_servers_bp, hyperbolic_bp, recording_search_bp, demo_bp, models_bp,
     ):
         flask_app.register_blueprint(blueprint)
 
@@ -1254,6 +1382,22 @@ if not _is_worker:
                 )
         except Exception as e:
             logger.debug(f"Hyperbolic Poincare index not loaded at startup: {e}")
+        # Load the neural fingerprint index directory the worker stored, blocking
+        # like every other index load: it is a few megabytes at any library size,
+        # since the cells are read from ivf_cell per query. A library that has not
+        # built it yet, or whose stored index is unusable, is reported just above.
+        try:
+            from tasks.neural_fingerprint_index import load_at_startup as load_neural_fingerprint_index
+
+            neural_tracks = load_neural_fingerprint_index()
+            if neural_tracks:
+                logger.info("Neural fingerprint index loaded at startup (%d tracks).", neural_tracks)
+            elif not config.NEURAL_FINGERPRINT_ENABLED:
+                logger.info("Neural fingerprint disabled (NEURAL_FINGERPRINT_ENABLED=false); Search by Recording is off.")
+            else:
+                logger.info("Neural fingerprint index not loaded at startup (not built yet, or the analysis must rebuild it).")
+        except Exception:
+            logger.exception("Neural fingerprint index not loaded at startup")
 
         # Every load above streams a large directory blob out of Postgres and
         # discards it once unpacked. Those frees land in the allocator's free
@@ -1292,9 +1436,12 @@ if not _is_worker:
                 lyrics = _lyrics_stats()
                 sg = _sg_stats()
                 hyper = get_hyperbolic_index_stats()
+                from tasks.neural_fingerprint_index import get_status as neural_fingerprint_status
+
+                neural = neural_fingerprint_status()
                 logger.info(
                     "Startup index profile: audio=%d artist=%d map=%d artist_proj=%d clap=%d "
-                    "lyrics=%d semgrove=%d hyper=%d",
+                    "lyrics=%d semgrove=%d hyper=%d neural_fingerprint=%d",
                     audio,
                     artist,
                     map_proj,
@@ -1303,6 +1450,7 @@ if not _is_worker:
                     lyrics.get('song_count', 0),
                     sg.get('song_count', 0),
                     hyper.get('song_count', 0),
+                    neural.get('tracks', 0),
                 )
             except Exception:
                 logger.exception("Startup index profile logging failed")
@@ -1342,14 +1490,10 @@ if not _is_worker:
     def _cron_manager_loop():
         try:
             import time as _time
-            from app_cron import (
-                run_due_cron_jobs,
-                retry_due_cron_jobs,
-                reap_interrupted_inline_runs,
-                cron_retry_interval_seconds,
-            )
+            from app_cron import cron_tick, reap_interrupted_inline_runs
 
-            # Inline cron runs (the alchemy radio) live in THIS process and nothing
+            # Inline cron runs (alchemy radio, sonic fingerprint, album of the
+            # week) live in THIS process and nothing
             # else writes their final status, so a restart mid-run leaves a row that
             # no later code path resolves. This process is starting, so no inline run
             # can be live: whatever is still non-terminal died with the old process.
@@ -1363,10 +1507,7 @@ if not _is_worker:
             while True:
                 try:
                     with app.app_context():
-                        run_due_cron_jobs()
-                        if _time.time() - last_retry_ts >= cron_retry_interval_seconds():
-                            retry_due_cron_jobs()
-                            last_retry_ts = _time.time()
+                        last_retry_ts = cron_tick(last_retry_ts)
                 except Exception:
                     app.logger.exception('cron manager failed')
                 # Sleep to the next minute boundary, not a flat 60s. A flat sleep
@@ -1374,8 +1515,12 @@ if not _is_worker:
                 # so the second-of-minute it lands on drifts forward and eventually
                 # skips a whole wall-clock minute - and a cron scheduled in a skipped
                 # minute simply never ran, silently. run_due_cron_jobs claims each
-                # row on its minute bucket, so an early tick cannot double-fire.
-                _time.sleep(max(1.0, 60.0 - (_time.time() % 60.0)))
+                # row on its minute bucket, so an early tick cannot double-fire;
+                # but a sleep that returns a few milliseconds BEFORE the boundary
+                # evaluates the previous minute again (already claimed, so nothing
+                # fires) and the new minute is then never evaluated at all. The
+                # margin lands the tick just after the boundary instead.
+                _time.sleep(max(1.0, 60.0 - (_time.time() % 60.0) + 0.2))
         except Exception:
             app.logger.exception('cron manager main loop error')
 
@@ -1392,8 +1537,8 @@ if not _is_worker:
             from app_dashboard import (
                 refresh_dashboard_stats,
                 refresh_dashboard_charts_stats,
+                refresh_dashboard_no_voice_stats,
                 dashboard_refresh_interval,
-                DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS,
             )
 
             # Wait a minute after startup so the initial DB/index warm-up and
@@ -1401,18 +1546,16 @@ if not _is_worker:
             # the content scans.
             sleep(60)
             fast_interval = dashboard_refresh_interval()
-            ticks_per_charts = max(1, DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS // fast_interval)
-            tick = 0
             while True:
                 try:
+                    # Both blocks are checked every tick and scanned when their
+                    # tables changed or an hour passed; the distribution charts
+                    # keep at most one scan an hour (app_dashboard gates both).
                     refresh_dashboard_stats(app)
-                    # Distribution charts on their own hourly cadence: at startup
-                    # (tick 0) so they fill in, then once every ticks_per_charts.
-                    if tick % ticks_per_charts == 0:
-                        refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_charts_stats(app)
+                    refresh_dashboard_no_voice_stats(app)
                 except Exception:
                     app.logger.exception('dashboard stats refresh failed')
-                tick += 1
                 sleep(fast_interval)
         except Exception:
             app.logger.exception('dashboard stats refresher main loop error')
@@ -1428,8 +1571,20 @@ if not _is_worker:
     from taskqueue.maintenance import start_blob_reclaim_thread
 
     start_blob_reclaim_thread(app)
+
+    import app_play_cache
+
+    app_play_cache.start_sweeper()
 else:
     logger.info('Running as a queue worker: skipping index loading, the event listener and the cron thread.')
 
 if __name__ == '__main__':
-    app.run(debug=False, host='0.0.0.0', port=8000)
+    from werkzeug.serving import make_server
+
+    from tls_listener import adopt_listener, prepare_tls
+
+    prepare_tls()
+    _server = make_server('0.0.0.0', 8000, app, threaded=True)  # nosec B104 - a self-hosted server must be reachable
+    _server.socket = adopt_listener(_server.socket)
+    logger.info('Serving HTTP and HTTPS on 0.0.0.0:8000')
+    _server.serve_forever()

@@ -8,10 +8,8 @@
 
 """Orchestrate the media-provider migration as queued tasks.
 
-Drives the multi-step migration flow whose dry-run and source-refresh phases run
-as queued tasks polled by the UI; delegates track matching to
-provider_migration_matcher and reuses the app's core routines under an app
-context.
+Drives the migration flow whose dry-run and source-refresh phases run as queued
+tasks polled by the UI; track matching is provider_migration_matcher's.
 
 Main Features:
 * The centralized catalogue is NEVER touched: score rows, their canonical ids
@@ -21,10 +19,29 @@ Main Features:
   metadata, clears the old provider's artist ids, and points the default row at
   the target.
 * Chromaprint fingerprints are carried onto the target's track ids in the same
-  transaction rather than left keyed by dead ids.
+  transaction rather than left keyed by dead ids, file to file: a song with
+  several files pairs each target file with its own old file by path, so no
+  file ever receives another file's fingerprint.
+* A default server still carrying the automatic name of its old provider is
+  renamed after the new one, unless another server already uses that name.
+* A song held as several files keeps every file the dry run found on the target:
+  the duplicate rows are collapsed to repoint the ids safely, then the extra
+  files are mapped back to the same song, so none is analysed again.
 * Queues a full-refresh alignment of the migrated server, its task row written
   INSIDE the migration transaction so the intent survives a crash; the root task
   stays non-terminal until every worker acknowledges the restart.
+* The queue writes the terminal row of the task it claimed. The ONE exception is
+  the restart handshake recovered by a later job: recover_migration_handshakes
+  re-opens the migration ROOT row and queues the recovery as its CHILD, so the
+  worker finalizes only the child and the finaliser closes the root itself. A
+  root left RUNNING is a main task holding the one-live-main index, and it would
+  refuse every catalogue start until reclaim eventually failed it.
+* A condition no retry can change is raised as TaskFailed, so the queue fails the
+  row at once instead of spending three backed-off attempts on it: a session
+  that is gone or not in the status the step needs, an empty mapping, target
+  credentials missing a field the registry requires, and a restart request
+  another recovery has superseded. A handshake wait that times out stays a plain
+  raise, because a retry resumes the wait.
 """
 
 import json
@@ -33,6 +50,7 @@ import time
 import uuid
 
 import taskqueue
+from taskqueue import TaskFailed
 
 from config import (
     TASK_STATUS_NEW,
@@ -40,11 +58,14 @@ from config import (
     TASK_STATUS_PENDING,
     TASK_STATUS_STARTED,
     TASK_STATUS_PROGRESS,
+    QUEUE_WEDGED_MAIN_TASK_MINUTES,
     TASK_STATUS_SUCCESS,
-    TASK_STATUS_FAILURE,
-    TASK_STATUS_REVOKED,
+    TASK_STATUS_TERMINAL,
 )
 from sanitization import sanitize_string_for_db as _sanitize_text
+
+from .provider_migration_matcher import path_match_strength
+from .recovery import row_heartbeat, slow_step_budget_minutes
 
 logger = logging.getLogger(__name__)
 
@@ -53,13 +74,8 @@ _ADVISORY_LOCK_KEY = 7421536190082003
 
 _MIG_TMP_PREFIX = '__audiomuse_mig_tmp__'
 
-# The orphan snapshot lives in migration_session.state, which the wizard
-# rewrites key by key precisely to avoid multi-MB blobs. Cap it and record the
-# real total rather than persisting one row per unbound song forever.
 _ORPHAN_REPORT_MAX_ROWS = 5000
 
-# Upper bound on the post-commit restart handshake. The migration itself is
-# already durable by then; this only bounds how long one worker is held.
 _XACT_LOCK_SQL = "SELECT pg_advisory_xact_lock(%s)"
 
 _RESTART_HANDSHAKE_MAX_SECONDS = 900
@@ -68,10 +84,32 @@ _RESTART_PUBLISH_ATTEMPTS = 3
 
 _RESTART_PUBLISH_RETRY_SECONDS = 2
 
-# Once the catalogue commit is durable the execute root is the admission barrier.
 _RESTART_HANDSHAKE_RETRY_SECONDS = 5
 
 _RESTART_RECOVERY_TASK_KEY = 'restart_recovery_task_id'
+
+_CRED_LABELS = {
+    'url': 'Server URL',
+    'user_id': 'User ID',
+    'token': 'API Token',
+    'user': 'Username',
+    'password': 'Password',
+    'api_key': 'API key',
+}
+
+
+def incomplete_creds_error(target_type, creds):
+    from database import missing_required_creds
+
+    missing = missing_required_creds(target_type, creds if isinstance(creds, dict) else {})
+    if not missing:
+        return None
+    labels = [_CRED_LABELS.get(key, key) for key in missing if key not in ('user', 'password')]
+    if (target_type or '').strip().lower() == 'navidrome' and {'user', 'password'} <= set(missing):
+        labels.append('Username and Password, or an API key')
+    else:
+        labels.extend(_CRED_LABELS.get(key, key) for key in missing if key in ('user', 'password'))
+    return 'Incomplete credentials: fill in ' + ', '.join(labels) + '.'
 
 
 def find_fk(cur, table, column, ref_table='score', ref_column='item_id'):
@@ -97,9 +135,6 @@ def find_fk(cur, table, column, ref_table='score', ref_column='item_id'):
     return row[0] if row else None
 
 
-# The migration itself no longer rewrites score.item_id, so it has no need to drop
-# these. The one-time fingerprint canonicalization DOES relabel item_ids (that is its
-# whole purpose) and imports both from here.
 def _drop_fk_constraints(cur, fk_embedding, fk_clap_embedding, lyrics_exists, fk_lyrics_embedding):
     if fk_embedding:
         cur.execute(f"ALTER TABLE embedding DROP CONSTRAINT IF EXISTS {fk_embedding}")
@@ -146,49 +181,19 @@ def _report_migration(task_id, status, progress, message, details=None):
         return True
     try:
         from flask_app import app
-        from database import get_db, save_task_status
+        from database import save_task_status
 
         payload = {'message': message, 'status_message': message}
         if details:
             payload.update(details)
+        if status in TASK_STATUS_TERMINAL:
+            logger.error(
+                "provider migration asked to write %s on %s; that row belongs to the "
+                "queue, so this write is downgraded to RUNNING. Return or raise instead.",
+                status, task_id,
+            )
+            status = TASK_STATUS_RUNNING
         with app.app_context():
-            db = get_db()
-            with db.cursor() as cur:
-                cur.execute(
-                    "SELECT status FROM task_status WHERE task_id = %s FOR UPDATE",
-                    (task_id,),
-                )
-                existing = cur.fetchone()
-            if not existing:
-                db.rollback()
-                logger.error(
-                    "provider migration: refusing to write %s for job %s; it has no "
-                    "task_status claim, so the run was cancelled",
-                    status,
-                    task_id,
-                )
-                return 'missing'
-            if existing and existing[0] == TASK_STATUS_REVOKED:
-                db.commit()
-                logger.warning(
-                    "provider migration: task %s is REVOKED; refusing %s update",
-                    task_id,
-                    status,
-                )
-                return 'revoked'
-            if (
-                existing
-                and existing[0] == TASK_STATUS_SUCCESS
-                and status != TASK_STATUS_SUCCESS
-            ):
-                db.commit()
-                logger.warning(
-                    "provider migration: preserving SUCCESS for delayed retry %s "
-                    "instead of writing %s",
-                    task_id,
-                    status,
-                )
-                return 'success'
             save_task_status(
                 task_id, MIGRATION_TASK_TYPE, status, progress=progress, details=payload
             )
@@ -232,7 +237,7 @@ def _persist_completed_restart_state(conn, session_id, request_id, *, acknowledg
         )
     if cur.fetchone() is None:
         conn.rollback()
-        raise RuntimeError(
+        raise TaskFailed(
             f'completed migration session {session_id} disappeared before restart ACK'
         )
     conn.commit()
@@ -267,7 +272,7 @@ def _finalize_restart_handshake(
             or row[0] != 'completed'
             or state.get('restart_request_id') != request_id
         ):
-            raise RuntimeError(
+            raise TaskFailed(
                 f'provider migration session {session_id} no longer owns restart '
                 f'request {request_id}'
             )
@@ -280,7 +285,7 @@ def _finalize_restart_handshake(
             (session_id, request_id),
         )
         if cur.fetchone() is None:
-            raise RuntimeError(
+            raise TaskFailed(
                 f'provider migration restart request {request_id} was superseded '
                 'before SUCCESS'
             )
@@ -288,61 +293,40 @@ def _finalize_restart_handshake(
         payload = {'message': message, 'status_message': message}
         if details:
             payload.update(details)
-        now = time.time()
-        cur.execute(
-            "INSERT INTO task_status "
-            "(task_id, task_type, status, progress, details, timestamp, start_time, "
-            "end_time) VALUES (%s, %s, %s, 100, %s, NOW(), %s, %s) "
-            "ON CONFLICT (task_id) DO UPDATE SET task_type = EXCLUDED.task_type, "
-            "status = EXCLUDED.status, progress = 100, details = EXCLUDED.details, "
-            "timestamp = NOW(), end_time = EXCLUDED.end_time",
-            (
-                task_id,
-                MIGRATION_TASK_TYPE,
-                TASK_STATUS_SUCCESS,
-                json.dumps(payload),
-                now,
-                now,
-            ),
-        )
+        closes_root = task_id != _migration_task_id()
+        if closes_root:
+            now = time.time()
+            cur.execute(
+                "INSERT INTO task_status "
+                "(task_id, task_type, status, progress, details, timestamp, start_time, "
+                "end_time) VALUES (%s, %s, %s, 100, %s, NOW(), %s, %s) "
+                "ON CONFLICT (task_id) DO UPDATE SET task_type = EXCLUDED.task_type, "
+                "status = EXCLUDED.status, progress = 100, details = EXCLUDED.details, "
+                "timestamp = NOW(), end_time = EXCLUDED.end_time",
+                (task_id, MIGRATION_TASK_TYPE, TASK_STATUS_SUCCESS, json.dumps(payload),
+                 now, now),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+    if closes_root:
+        _record_recovered_root(conn, session_id, task_id, payload)
+    return True
 
+
+def _record_recovered_root(conn, session_id, task_id, payload):
     try:
-        from database import collapse_finished_task, record_task_history
+        from database import record_root_recap
 
-        duration = None
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT start_time, end_time FROM task_status WHERE task_id = %s", (task_id,)
-                )
-                row = cur.fetchone()
-            if row is not None:
-                started, ended = (
-                    (row['start_time'], row['end_time'])
-                    if isinstance(row, dict) else (row[0], row[1])
-                )
-                if started is not None and ended is not None:
-                    duration = max(0.0, float(ended) - float(started))
-        except Exception:
-            logger.debug("Could not compute the migration duration", exc_info=True)
-        record_task_history(
-            task_id,
-            MIGRATION_TASK_TYPE,
-            TASK_STATUS_SUCCESS,
-            duration_seconds=duration,
-            details=payload,
-            conn=conn,
+        record_root_recap(
+            conn, task_id, MIGRATION_TASK_TYPE, None, TASK_STATUS_SUCCESS, payload
         )
-        collapse_finished_task(conn, task_id, MIGRATION_TASK_TYPE, None, TASK_STATUS_SUCCESS)
     except Exception:
         logger.exception(
-            "Provider migration %s committed SUCCESS but could not finalize its "
-            "task row; history and cleanup will lag until the next run",
-            session_id,
+            "Provider migration %s closed its root row %s as SUCCESS but could not "
+            "record its history or collapse the table; they lag until the next run",
+            session_id, task_id,
         )
 
 
@@ -429,17 +413,18 @@ def _await_worker_restart(
 
 
 def execute_provider_migration(session_id):
+    from .task_run import cancel_guard
+
     logger.info("provider migration: starting session %s", session_id)
 
     task_id = _migration_task_id()
-    start_claim = _report_migration(
-        task_id, TASK_STATUS_STARTED, 0, "Provider migration started..."
-    )
-    if start_claim in ('missing', 'revoked') or start_claim is False:
-        raise RuntimeError(
-            f'provider migration task {task_id} has no live execution claim '
-            f'({start_claim})'
-        )
+    with cancel_guard(task_id) as cancel:
+        cancel(force=True)
+        _report_migration(task_id, TASK_STATUS_STARTED, 0, "Provider migration started...")
+        return _execute_provider_migration(session_id, task_id, cancel)
+
+
+def _execute_provider_migration(session_id, task_id, cancel):
     try:
         conn = _get_dedicated_conn()
         try:
@@ -457,66 +442,30 @@ def execute_provider_migration(session_id):
         state = session['state']
 
         if session['status'] == 'completed':
-            summary = _completed_summary(state)
-            request_id = state.get('restart_request_id') or _restart_request_id(
-                task_id, session_id
-            )
-            logger.warning(
-                "provider migration: session %s is already applied; this run is a "
-                "retry of a job that committed before restart acknowledgement",
-                session_id,
-            )
-            if not state.get('restart_request_id'):
-                _persist_completed_restart_state(conn, session_id, request_id)
-
-            try:
-                if not state.get('restart_acknowledged'):
-                    acknowledged = _restart_request_result(request_id)
-                    if acknowledged is not True:
-                        request_id = _await_worker_restart(
-                            conn,
-                            session_id,
-                            request_id,
-                            alignment_task_id=state.get('alignment_task_id'),
-                        )
-
-                _finalize_restart_handshake(
-                    conn,
-                    session_id,
-                    request_id,
-                    task_id,
-                    "Provider migration applied and worker restart acknowledged.",
-                    details=summary,
-                )
-            except Exception:
-                logger.exception(
-                    "PROVIDER MIGRATION SESSION %s IS COMMITTED BUT THE WORKER RESTART "
-                    "HANDSHAKE DID NOT COMPLETE. The catalogue swap is durable; the "
-                    "workers must be restarted by hand so they pick up the new provider.",
-                    session_id,
-                )
-                _report_migration(
-                    task_id, TASK_STATUS_SUCCESS, 100,
-                    "Provider migration was applied. The workers did not confirm their "
-                    "restart, so restart AudioMuse by hand.",
-                    details=summary,
-                )
-            return summary
+            return _resume_applied_session(conn, session_id, task_id, state)
 
         if session['status'] != 'dry_run_ready':
-            raise RuntimeError(
+            raise TaskFailed(
                 f"Cannot execute migration: session {session_id} is in status "
                 f"'{session['status']}', expected 'dry_run_ready'"
             )
 
+        creds_error = incomplete_creds_error(target_type, target_creds)
+        if creds_error:
+            raise TaskFailed(
+                f"Refusing to execute migration session {session_id}: {creds_error} "
+                f"Saving them as the default server would leave it unreachable."
+            )
+
         mapping = _merge_mapping(state)
         if not mapping:
-            raise RuntimeError(
+            raise TaskFailed(
                 f"Refusing to execute migration session {session_id}: the mapping is "
                 f"empty, which would unbind every song from the default server. Re-run "
                 f"the dry run."
             )
         new_meta = _load_new_meta_from_table(cur, session_id)
+        duplicates = duplicate_file_mappings(state, mapping)
         selected_libraries = state.get('selected_libraries')
         logger.info(
             "provider migration: %d songs will be repointed at the new provider; "
@@ -525,19 +474,29 @@ def execute_provider_migration(session_id):
 
         alignment_task_id = str(uuid.uuid4())
         restart_request_id = _restart_request_id(task_id, session_id)
+        cancel(force=True)
         try:
-            index_rebuild_needed = _run_migration_transaction(
-                cur=cur,
-                mapping=mapping,
-                new_meta=new_meta,
-                target_type=target_type,
-                target_creds=target_creds,
-                session_id=session_id,
-                selected_libraries=selected_libraries,
-                alignment_task_id=alignment_task_id,
-                exec_task_id=task_id,
-                restart_request_id=restart_request_id,
-            )
+            with row_heartbeat(
+                task_id,
+                'the provider-migration transaction, which rewrites every catalogue '
+                'id in one statement sequence and writes no row until it commits',
+                stop_after_minutes=slow_step_budget_minutes(
+                    QUEUE_WEDGED_MAIN_TASK_MINUTES
+                ),
+            ):
+                index_rebuild_needed = _run_migration_transaction(
+                    cur=cur,
+                    mapping=mapping,
+                    new_meta=new_meta,
+                    target_type=target_type,
+                    target_creds=target_creds,
+                    session_id=session_id,
+                    selected_libraries=selected_libraries,
+                    alignment_task_id=alignment_task_id,
+                    exec_task_id=task_id,
+                    restart_request_id=restart_request_id,
+                    duplicates=duplicates,
+                )
             conn.commit()
         except Exception:
             try:
@@ -552,9 +511,14 @@ def execute_provider_migration(session_id):
             'index_rebuild_needed': bool(index_rebuild_needed),
         }
         _report_migration(
-            task_id, TASK_STATUS_SUCCESS, 100,
-            f"Provider migration complete: {len(mapping)} tracks repointed.",
+            task_id, TASK_STATUS_PROGRESS, 100,
+            f"Provider migration complete: {len(mapping)} tracks repointed; waiting "
+            "for the workers to acknowledge their restart.",
             details=summary,
+        )
+        message = (
+            f"Provider migration complete: {len(mapping)} tracks repointed; "
+            "worker restart acknowledged."
         )
         try:
             restart_request_id = _await_worker_restart(
@@ -564,13 +528,7 @@ def execute_provider_migration(session_id):
                 alignment_task_id=alignment_task_id,
             )
             _finalize_restart_handshake(
-                conn,
-                session_id,
-                restart_request_id,
-                task_id,
-                f"Provider migration complete: {len(mapping)} tracks repointed; "
-                "worker restart acknowledged.",
-                details=summary,
+                conn, session_id, restart_request_id, task_id, message, details=summary,
             )
         except Exception:
             logger.exception(
@@ -579,20 +537,56 @@ def execute_provider_migration(session_id):
                 "workers must be restarted by hand so they pick up the new provider.",
                 session_id,
             )
-            _report_migration(
-                task_id, TASK_STATUS_SUCCESS, 100,
+            message = (
                 f"Provider migration complete: {len(mapping)} tracks repointed. The "
-                "workers did not confirm their restart, so restart AudioMuse by hand.",
-                details=summary,
+                "workers did not confirm their restart, so restart AudioMuse by hand."
             )
-        return summary
+        return {**summary, 'message': message}
     except Exception:
         logger.exception("Provider migration failed for session %s", session_id)
-        _report_migration(
-            task_id, TASK_STATUS_FAILURE, 100,
-            "Provider migration failed; check the container logs.",
-        )
         raise
+
+
+def _resume_applied_session(conn, session_id, task_id, state):
+    summary = _completed_summary(state)
+    request_id = state.get('restart_request_id') or _restart_request_id(
+        task_id, session_id
+    )
+    logger.warning(
+        "provider migration: session %s is already applied; this run is a "
+        "retry of a job that committed before restart acknowledgement",
+        session_id,
+    )
+    if not state.get('restart_request_id'):
+        _persist_completed_restart_state(conn, session_id, request_id)
+
+    message = "Provider migration applied and worker restart acknowledged."
+    try:
+        if not state.get('restart_acknowledged'):
+            acknowledged = _restart_request_result(request_id)
+            if acknowledged is not True:
+                request_id = _await_worker_restart(
+                    conn,
+                    session_id,
+                    request_id,
+                    alignment_task_id=state.get('alignment_task_id'),
+                )
+
+        _finalize_restart_handshake(
+            conn, session_id, request_id, task_id, message, details=summary,
+        )
+    except Exception:
+        logger.exception(
+            "PROVIDER MIGRATION SESSION %s IS COMMITTED BUT THE WORKER RESTART "
+            "HANDSHAKE DID NOT COMPLETE. The catalogue swap is durable; the "
+            "workers must be restarted by hand so they pick up the new provider.",
+            session_id,
+        )
+        message = (
+            "Provider migration was applied. The workers did not confirm their "
+            "restart, so restart AudioMuse by hand."
+        )
+    return {**summary, 'message': message}
 
 
 def _load_session(cur, session_id):
@@ -602,7 +596,7 @@ def _load_session(cur, session_id):
     )
     row = cur.fetchone()
     if not row:
-        raise RuntimeError(f"migration_session {session_id} not found")
+        raise TaskFailed(f"migration_session {session_id} not found")
     _id, target_type, target_creds_json, state_json, status = row
     try:
         creds = (
@@ -648,6 +642,55 @@ def build_mapping(state):
         seen_new[key] = old_id
         deduped[old_id] = new_id
     return deduped, dropped
+
+
+def duplicate_file_mappings(state, mapping):
+    extras = (state.get('dry_run') or {}).get('extra_matches') or {}
+    used = {str(new_id) for new_id in mapping.values()}
+    return {
+        str(new_id): item_id
+        for new_id, item_id in extras.items()
+        if item_id in mapping and str(new_id) not in used
+    }
+
+
+def _restore_duplicate_file_maps(cur, duplicates, new_meta):
+    if not duplicates:
+        return 0
+    rows = []
+    for new_id, item_id in duplicates.items():
+        path = (new_meta.get(new_id) or {}).get('path')
+        rows.append((item_id, _sanitize_text(new_id), _sanitize_text(path) if path else None))
+    cur.execute(
+        "CREATE TEMP TABLE migration_duplicate_files ("
+        " item_id TEXT NOT NULL, new_id TEXT PRIMARY KEY, path TEXT"
+        ") ON COMMIT DROP"
+    )
+    for i in range(0, len(rows), 1000):
+        chunk = rows[i : i + 1000]
+        placeholders = ",".join(["(%s,%s,%s)"] * len(chunk))
+        flat = [value for row in chunk for value in row]
+        cur.execute(
+            "INSERT INTO migration_duplicate_files (item_id, new_id, path) VALUES " + placeholders,  # nosec B608 - %s-placeholder string only; values are bound params
+            flat,
+        )
+    cur.execute(
+        "INSERT INTO track_server_map "
+        "(item_id, server_id, provider_track_id, match_tier, file_path, updated_at) "
+        "SELECT d.item_id, s.server_id, d.new_id, "
+        "COALESCE((SELECT p.match_tier FROM track_server_map p "
+        "  WHERE p.server_id = s.server_id AND p.item_id = d.item_id "
+        "  ORDER BY p.provider_track_id LIMIT 1), 'default'), d.path, now() "
+        "FROM migration_duplicate_files d, music_servers s "
+        "WHERE s.is_default AND EXISTS (SELECT 1 FROM score sc WHERE sc.item_id = d.item_id) "
+        "ON CONFLICT (server_id, provider_track_id) DO NOTHING"
+    )
+    restored = cur.rowcount
+    logger.info(
+        "provider migration: kept %d duplicate file(s) mapped to their song; each one "
+        "keeps only the Chromaprint of its own old file", restored,
+    )
+    return restored
 
 
 def _merge_mapping(state):
@@ -738,7 +781,58 @@ def _stage_unsignable_items(cur):
     return cur.rowcount
 
 
-def _stage_chromaprint_carry(cur):
+def _pair_files_by_path(old_files, new_ids, new_meta):
+    scored = []
+    for old_file in old_files:
+        old_id, old_path = old_file[0], old_file[1]
+        has_print = bool(old_file[2]) if len(old_file) > 2 else True
+        for new_id in new_ids:
+            shared, exact = path_match_strength(old_path, (new_meta.get(new_id) or {}).get('path'))
+            if shared:
+                scored.append((-shared, not exact, not has_print, str(old_id), new_id, has_print))
+    scored.sort()
+    used_old, used_new, pairs = set(), set(), []
+    for _shared, _inexact, _no_print, old_id, new_id, has_print in scored:
+        if old_id in used_old or new_id in used_new:
+            continue
+        used_old.add(old_id)
+        used_new.add(new_id)
+        if has_print:
+            pairs.append((old_id, new_id))
+    return pairs
+
+
+def _multi_file_carry_pairs(cur, mapping, duplicates, new_meta):
+    extra_files = {}
+    for new_id, item_id in (duplicates or {}).items():
+        extra_files.setdefault(item_id, []).append(str(new_id))
+    cur.execute(
+        "SELECT t.item_id, t.provider_track_id, t.file_path, c.fingerprint IS NOT NULL "
+        "FROM track_server_map t "
+        "JOIN music_servers s ON s.is_default AND t.server_id = s.server_id "
+        "JOIN (SELECT m.item_id FROM track_server_map m "
+        "  JOIN music_servers d ON d.is_default AND m.server_id = d.server_id "
+        "  GROUP BY m.item_id HAVING count(*) > 1 "
+        "  UNION SELECT unnest(%s::text[])) multi ON multi.item_id = t.item_id "
+        "LEFT JOIN chromaprint c ON c.server_id = t.server_id "
+        "  AND c.provider_track_id = t.provider_track_id "
+        "ORDER BY t.item_id, t.provider_track_id",
+        (list(extra_files),),
+    )
+    old_files = {}
+    for item_id, provider_id, file_path, has_print in cur.fetchall() or []:
+        old_files.setdefault(item_id, []).append((provider_id, file_path, has_print))
+    pairs = []
+    for item_id, files in old_files.items():
+        primary = mapping.get(item_id)
+        if primary is None:
+            continue
+        new_ids = [str(primary)] + extra_files.get(item_id, [])
+        pairs.extend(_pair_files_by_path(files, new_ids, new_meta or {}))
+    return pairs
+
+
+def _stage_chromaprint_carry(cur, mapping=None, duplicates=None, new_meta=None):
     cur.execute("SELECT to_regclass('public.chromaprint')")
     if cur.fetchone()[0] is None:
         return False
@@ -748,6 +842,14 @@ def _stage_chromaprint_carry(cur):
         " new_id TEXT NOT NULL UNIQUE"
         ") ON COMMIT DROP"
     )
+    pairs = _multi_file_carry_pairs(cur, mapping or {}, duplicates, new_meta) if mapping else []
+    for i in range(0, len(pairs), 1000):
+        chunk = pairs[i : i + 1000]
+        cur.execute(
+            "INSERT INTO migration_chromaprint_carry (provider_track_id, new_id) VALUES "  # nosec B608 - %s-placeholder string only; values are bound params
+            + ",".join(["(%s,%s)"] * len(chunk)),
+            [value for pair in chunk for value in (pair[0], _sanitize_text(pair[1]))],
+        )
     cur.execute(
         "INSERT INTO migration_chromaprint_carry (provider_track_id, new_id) "
         "SELECT DISTINCT ON (m.new_id) c.provider_track_id, m.new_id "
@@ -756,7 +858,10 @@ def _stage_chromaprint_carry(cur):
         "JOIN track_server_map t "
         "  ON t.server_id = c.server_id AND t.provider_track_id = c.provider_track_id "
         "JOIN item_id_migration_map m ON m.old_id = t.item_id "
-        "ORDER BY m.new_id, (c.fingerprint IS NULL), c.provider_track_id"
+        "WHERE NOT EXISTS (SELECT 1 FROM migration_chromaprint_carry k "
+        "  WHERE k.new_id = m.new_id OR k.provider_track_id = c.provider_track_id) "
+        "ORDER BY m.new_id, (c.fingerprint IS NULL), c.provider_track_id "
+        "ON CONFLICT DO NOTHING"
     )
     return True
 
@@ -966,12 +1071,13 @@ def _run_migration_transaction(
     alignment_task_id=None,
     exec_task_id=None,
     restart_request_id=None,
+    duplicates=None,
 ):
     cur.execute(_XACT_LOCK_SQL, (_ADVISORY_LOCK_KEY,))
 
     _populate_migration_map_table(cur, mapping)
     _stage_unsignable_items(cur)
-    chromaprint_staged = _stage_chromaprint_carry(cur)
+    chromaprint_staged = _stage_chromaprint_carry(cur, mapping, duplicates, new_meta)
 
     cur.execute(
         "DELETE FROM track_server_map t USING music_servers s "
@@ -1015,6 +1121,7 @@ def _run_migration_transaction(
 
     _repoint_chromaprint(cur, chromaprint_staged)
     _apply_new_meta(cur, new_meta)
+    _restore_duplicate_file_maps(cur, duplicates, new_meta)
     _clear_default_server_artist_map(cur)
     _report_playlists_bound_to_default_server(cur)
 
@@ -1029,7 +1136,7 @@ def _run_migration_transaction(
 
     cur.execute(
         "UPDATE migration_session SET status = 'completed', completed_at = NOW(), "
-        "state = %s::jsonb WHERE id = %s RETURNING id",
+        "target_creds = '{}', state = %s::jsonb WHERE id = %s RETURNING id",
         (
             json.dumps(
                 {
@@ -1074,10 +1181,17 @@ def _write_provider_to_default_server(cur, target_type, target_creds, selected_l
         return
     creds = Json(dict(target_creds or {}))
     libraries = _cleaned_libraries_value(selected_libraries)
+    from .mediaserver.registry import _default_server_name
+
+    default_name = _default_server_name(target_type)
     cur.execute(
-        "UPDATE music_servers SET server_type = %s, creds = %s, music_libraries = %s, "
-        "track_count = NULL, updated_at = now() WHERE is_default",
-        (target_type, creds, libraries),
+        "UPDATE music_servers m SET server_type = %s, creds = %s, music_libraries = %s, "
+        "track_count = NULL, updated_at = now(), "
+        "name = CASE WHEN lower(m.name) = lower(m.server_type) AND NOT EXISTS ("
+        "  SELECT 1 FROM music_servers o WHERE o.server_id <> m.server_id "
+        "  AND lower(o.name) = lower(%s)) THEN %s ELSE m.name END "
+        "WHERE m.is_default",
+        (target_type, creds, libraries, default_name, default_name),
     )
     if cur.rowcount:
         logger.info(
@@ -1089,8 +1203,7 @@ def _write_provider_to_default_server(cur, target_type, target_creds, selected_l
         "INSERT INTO music_servers "
         "(server_id, name, server_type, creds, music_libraries, is_default) "
         "VALUES (%s, %s, %s, %s, %s, TRUE)",
-        (_uuid.uuid4().hex, (target_type or 'media server').capitalize(),
-         target_type, creds, libraries),
+        (_uuid.uuid4().hex, default_name, target_type, creds, libraries),
     )
     logger.warning(
         "provider migration: no default server existed; created one for '%s'",
@@ -1340,20 +1453,20 @@ def resume_provider_migration_restart(session_id, root_task_id):
         session = _load_session(cur, session_id)
         state = session['state']
         if session['status'] != 'completed':
-            raise RuntimeError(
+            raise TaskFailed(
                 f'provider migration session {session_id} is not completed'
             )
         if state.get('exec_task_id') != root_task_id:
-            raise RuntimeError(
+            raise TaskFailed(
                 f'provider migration root {root_task_id} no longer owns session {session_id}'
             )
         if recovery_id and state.get(_RESTART_RECOVERY_TASK_KEY) != recovery_id:
-            raise RuntimeError(
+            raise TaskFailed(
                 f'provider restart recovery {recovery_id} was superseded'
             )
         request_id = state.get('restart_request_id')
         if not request_id:
-            raise RuntimeError(
+            raise TaskFailed(
                 f'provider migration session {session_id} has no restart request id'
             )
         conn.commit()
@@ -1368,15 +1481,11 @@ def resume_provider_migration_restart(session_id, root_task_id):
                 )
 
         summary = _completed_summary(state)
+        message = 'Provider migration applied and worker restart acknowledged.'
         _finalize_restart_handshake(
-            conn,
-            session_id,
-            request_id,
-            root_task_id,
-            'Provider migration applied and worker restart acknowledged.',
-            details=summary,
+            conn, session_id, request_id, root_task_id, message, details=summary,
         )
-        return summary
+        return {**summary, 'message': message}
     finally:
         try:
             conn.close()

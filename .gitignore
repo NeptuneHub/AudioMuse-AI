@@ -10,6 +10,7 @@ venv/
 .venv-macos/
 .venv-linux/
 .venv-windows/
+.venv-tfexport/
 env/
 
 # Linux native build inputs built fresh in CI (not committed; see .github/workflows/build-linux.yml)
@@ -54,6 +55,15 @@ nul
 # Test models (downloaded by CI workflow from GitHub Releases)
 test/models/*.onnx
 test/models/*.onnx.data
+test/models/*.npz
+
+# End-to-end suite (test/e2e): per-run logs and data dirs, the cached Navidrome
+# binary, and the HuggingFace tokenizer cache CI extracts next to the models
+/test/e2e/.run/
+# one-second silent stand-ins of the seeded songs, written by the harness at boot
+/test/e2e/library/S[A-Z][0-9][0-9] - */
+/test/.cache/
+/test/.hf_cache/
 
 # Student CLAP training artifacts
 student_clap/cache/
@@ -78,3 +88,25 @@ analysis.md
 lyrics_model_gte_vnni.tar.gz
 .reasonix/
 metadata/
+
+# SAE sparse-autoencoder workspace: training code, the 4 GB venv, the embedding
+# corpus and checkpoints. None of it belongs in the repo; the training code lives
+# in the AudioMuse-AI-SAE repository instead.
+/SAE/
+
+# The SAE concept-steering graphs are downloaded into model/ from the
+# AudioMuse-AI-SAE release, like the other models. Only the small concept
+# catalogue is committed.
+/dclap_sae_k20_d1024_best_encoder.onnx
+/dclap_sae_k20_d1024_best_decoder.onnx
+pr.md
+
+# CLAP2 benchmark downloads and generated results
+/scripts/tmp/
+scripts/clap2_labels.json
+scripts/readme.md
+scripts/clap2.py
+scripts/music_similarity.py
+scripts/requirements.txt
+plan.md
+handover.md

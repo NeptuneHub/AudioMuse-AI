@@ -17,7 +17,9 @@ Main Features:
 * Mood lists split out voices and energy phrases; non-canonical genres dropped with a note
 * Plan args drop seedless searches, hallucinated min_rating and sub-1900 years; duplicate calls dropped and plans capped
 * build_tool_calls_schema emits typed per-tool branches (reasoning first, name enum locked); prompts derive tool prose from the schemas
+* Per-tool retrieval budget over-fetches a multiple of the requested playlist length
 * Genre/negation hint extraction (incl. 4-digit decades), hint backstop, hallucinated year/instrumental/exclusion stripping (exclusions need a negation cue), whole-word artist-relax regex, similarity-blended re-rank with skit demotion and the instrumental dimension, exclusion hard cuts, empty/self-subtract coercion to union, underfilled-hard-filter broadening, and the zero-result replan
+* A male-only voice request re-ranks songs without a female tag first
 """
 
 import importlib
@@ -270,7 +272,7 @@ class TestValidatePlanArgs:
                 {
                     'name': 'seed_search',
                     'arguments': {
-                        'seeds': [{'type': 'artist', 'name': 'Madonna'}],
+                        'seeds': [{'type': 'artist', 'name': 'Artist A'}],
                         'blend_mode': 'alchemy',
                     },
                 }
@@ -279,7 +281,7 @@ class TestValidatePlanArgs:
         )
         assert out[0]['name'] == 'seed_search'
         assert out[0]['arguments']['blend_mode'] == 'union'
-        assert out[0]['arguments']['seeds'][0]['name'] == 'Madonna'
+        assert out[0]['arguments']['seeds'][0]['name'] == 'Artist A'
 
     def test_coerces_empty_subtract_to_union(self):
         p = _plan()
@@ -290,8 +292,8 @@ class TestValidatePlanArgs:
                     'name': 'seed_search',
                     'arguments': {
                         'seeds': [
-                            {'type': 'artist', 'name': 'Wu-Tang Clan'},
-                            {'type': 'artist', 'name': 'Nujabes'},
+                            {'type': 'artist', 'name': 'Band-W Crew'},
+                            {'type': 'artist', 'name': 'Artist N'},
                         ],
                         'blend_mode': 'subtract',
                         'subtract': [],
@@ -309,8 +311,8 @@ class TestValidatePlanArgs:
         p = _plan()
         log = []
         seeds = [
-            {'type': 'artist', 'name': 'Wu-Tang Clan'},
-            {'type': 'artist', 'name': 'Nujabes'},
+            {'type': 'artist', 'name': 'Band-W Crew'},
+            {'type': 'artist', 'name': 'Artist N'},
         ]
         out = p.validate_plan_args(
             [
@@ -338,11 +340,11 @@ class TestValidatePlanArgs:
                 {
                     'name': 'seed_search',
                     'arguments': {
-                        'seeds': [{'type': 'artist', 'name': 'Oasis'}],
+                        'seeds': [{'type': 'artist', 'name': 'Band F'}],
                         'blend_mode': 'subtract',
                         'subtract': [
-                            {'type': 'artist', 'name': 'Oasis'},
-                            {'type': 'artist', 'name': 'Blur'},
+                            {'type': 'artist', 'name': 'Band F'},
+                            {'type': 'artist', 'name': 'Band G'},
                         ],
                     },
                 }
@@ -350,7 +352,7 @@ class TestValidatePlanArgs:
             user_wants_rating=False,
         )
         assert out[0]['arguments']['blend_mode'] == 'subtract'
-        assert out[0]['arguments']['subtract'] == [{'type': 'artist', 'name': 'Blur'}]
+        assert out[0]['arguments']['subtract'] == [{'type': 'artist', 'name': 'Band G'}]
 
     def test_strips_hallucinated_min_rating(self):
         p = _plan()
@@ -392,11 +394,11 @@ class TestMultiIntentClassification:
             [
                 {
                     'name': 'seed_search',
-                    'arguments': {'seeds': [{'type': 'artist', 'name': 'blink-182'}]},
+                    'arguments': {'seeds': [{'type': 'artist', 'name': 'band-123'}]},
                 },
                 {
                     'name': 'seed_search',
-                    'arguments': {'seeds': [{'type': 'artist', 'name': 'Green Day'}]},
+                    'arguments': {'seeds': [{'type': 'artist', 'name': 'Band B'}]},
                 },
             ]
         )
@@ -413,8 +415,8 @@ class TestMultiIntentClassification:
                         'seeds': [
                             {
                                 'type': 'song',
-                                'title': 'By The Way',
-                                'artist': 'Red Hot Chili Peppers',
+                                'title': 'Song 1',
+                                'artist': 'Band R',
                             }
                         ]
                     },
@@ -658,13 +660,13 @@ class TestPromptRendering:
         assert '"tool_calls"' in text
         assert text.count('"name"') >= 4
         assert 'play jazz' in text
-        assert 'Johnny Cash' in text
+        assert 'Artist A' in text
 
     def test_examples_shrink_with_tool_surface(self):
         pr = _prompts()
         only_filter = [t for t in _tools_fixture() if t['name'] == 'search_database']
         text = pr.build_ollama_tool_calling_prompt('x', only_filter)
-        assert 'Daft Punk' not in text
+        assert 'Artist C' not in text
         assert 'seed_search' not in text
 
 
@@ -701,10 +703,11 @@ class TestGenreAndNegationHints:
         assert h.get('genres') == ['rock']
         assert h.get('exclude_genres') == ['metal']
 
-    def test_duration_flagged_unsupported(self):
+    def test_track_length_becomes_a_duration_bound(self):
         p = _plan()
         h = p.extract_hints("short punchy songs under 3 minutes")
-        assert any('duration' in u for u in h.get('unsupported', []))
+        assert h.get('duration_max') == 180.0
+        assert not h.get('unsupported')
 
 
 class TestHintBackstop:
@@ -764,22 +767,22 @@ class TestStripUnrequestedArgs:
         p = _plan()
         plan = p.ToolPlan(
             filter={
-                'artist': 'Emmylou Harris',
+                'artist': 'Artist H',
                 'genres': ['country', 'folk'],
                 'exclude_genres': ['Hip-Hop', 'rock', 'pop'],
-                'exclude_artists': ['Pitbull'],
+                'exclude_artists': ['Artist P'],
             }
         )
         log = []
         p._strip_unrequested_filter_args(
             plan,
             {'genres': ['country', 'folk']},
-            "Emmylou Harris songs plus similar country folk artists, only from the 70s",
+            "Artist H songs plus similar country folk artists, only from the 70s",
             log,
         )
         assert 'exclude_genres' not in plan.filter
         assert 'exclude_artists' not in plan.filter
-        assert plan.filter['artist'] == 'Emmylou Harris'
+        assert plan.filter['artist'] == 'Artist H'
         assert any('hallucinated exclusions' in ln for ln in log)
 
     def test_exclusions_kept_when_request_negates(self):
@@ -788,25 +791,25 @@ class TestStripUnrequestedArgs:
             filter={
                 'moods': ['party'],
                 'exclude_genres': ['Hip-Hop'],
-                'exclude_artists': ['Pitbull'],
+                'exclude_artists': ['Artist P'],
             }
         )
         p._strip_unrequested_filter_args(
             plan,
             {'exclude_genres': ['Hip-Hop']},
-            "upbeat party songs but absolutely no rap and nothing by Pitbull",
+            "upbeat party songs but absolutely no rap and nothing by Artist P",
             [],
         )
         assert plan.filter['exclude_genres'] == ['Hip-Hop']
-        assert plan.filter['exclude_artists'] == ['Pitbull']
+        assert plan.filter['exclude_artists'] == ['Artist P']
 
     def test_artist_exclusion_kept_on_negation_cue_alone(self):
         p = _plan()
-        plan = p.ToolPlan(filter={'genres': ['Hip-Hop'], 'exclude_artists': ['50 Cent']})
+        plan = p.ToolPlan(filter={'genres': ['Hip-Hop'], 'exclude_artists': ['Artist P']})
         p._strip_unrequested_filter_args(
-            plan, {}, "Hip hop songs but absolutely no 50 Cent", []
+            plan, {}, "Hip hop songs but absolutely no Artist P", []
         )
-        assert plan.filter['exclude_artists'] == ['50 Cent']
+        assert plan.filter['exclude_artists'] == ['Artist P']
 
 
 class TestArtistWordRegex:
@@ -814,8 +817,8 @@ class TestArtistWordRegex:
         _ensure_config_stub()
         from tasks.ai.tool_impl import _artist_word_regex
 
-        assert _artist_word_regex('Nas') == r'\mNas\M'
-        assert _artist_word_regex('  AC/DC ') == r'\mAC/DC\M'
+        assert _artist_word_regex('Tom') == r'\mTom\M'
+        assert _artist_word_regex('  A/B ') == r'\mA/B\M'
 
 
 class TestRerankSimilarityBlend:
@@ -901,6 +904,41 @@ class TestInstrumentalRerank:
         assert matched == 1
 
 
+class TestMaleVoiceExcludesFemale:
+    def test_female_exclusions_only_for_a_male_only_request(self):
+        v = _vocab()
+        assert v.female_voice_exclusions(['male vocalists']) == ['female vocalists', 'female vocalist']
+        assert v.female_voice_exclusions([' Male Vocalists ']) == ['female vocalists', 'female vocalist']
+        assert v.female_voice_exclusions(['female vocalists']) == []
+        assert v.female_voice_exclusions(['male vocalists', 'female vocalist']) == []
+        assert v.female_voice_exclusions([]) == []
+        assert v.female_voice_exclusions(None) == []
+
+    def test_dim_score_is_one_without_a_female_tag_and_zero_with_one(self):
+        from tasks.ai import rerank
+        filt = {'voices': ['male vocalists']}
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'rock:0.50'})['voices'] == 1.0
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.60'})['voices'] == 0.0
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalist:0.40'})['voices'] == 0.0
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.10'})['voices'] == 1.0
+
+    def test_songs_without_a_female_tag_rank_first(self):
+        from tasks.ai import rerank
+        songs = [
+            {'item_id': 'f', 'title': 'Song 1'},
+            {'item_id': 'm', 'title': 'Song 2'},
+        ]
+        feats = {
+            'f': {'mood_vector': 'female vocalists:0.70,pop:0.50'},
+            'm': {'mood_vector': 'rock:0.60'},
+        }
+        final, matched, _moved = rerank.rerank(
+            songs, {'voices': ['male vocalists']}, feats, [], sim_by_id={'f': 1.0, 'm': 0.5}
+        )
+        assert [s['item_id'] for s in final] == ['m', 'f']
+        assert matched == 1
+
+
 class TestUnderfilledBroadening:
     def _run(self, monkeypatch, strict_songs, broad_songs, feats, target=3):
         p = _plan()
@@ -962,18 +1000,18 @@ class TestExclusionsHardCut:
     def test_exclude_artist_and_genre(self):
         p = _plan()
         songs = [
-            {'item_id': '1', 'title': 'S1', 'artist': '50 Cent'},
-            {'item_id': '2', 'title': 'S2', 'artist': 'Enya'},
-            {'item_id': '3', 'title': 'S3', 'artist': 'Mobb Deep'},
+            {'item_id': '1', 'title': 'S1', 'artist': 'Artist P'},
+            {'item_id': '2', 'title': 'S2', 'artist': 'Artist E'},
+            {'item_id': '3', 'title': 'S3', 'artist': 'Band M'},
         ]
         feats = {
-            '1': {'author': '50 Cent', 'mood_vector': ''},
-            '2': {'author': 'Enya', 'mood_vector': 'pop:0.1'},
-            '3': {'author': 'Mobb Deep', 'mood_vector': 'Hip-Hop:0.8'},
+            '1': {'author': 'Artist P', 'mood_vector': ''},
+            '2': {'author': 'Artist E', 'mood_vector': 'pop:0.1'},
+            '3': {'author': 'Band M', 'mood_vector': 'Hip-Hop:0.8'},
         }
         kept = p._apply_exclusions(
             songs,
-            {'exclude_artists': ['50 cent'], 'exclude_genres': ['Hip-Hop']},
+            {'exclude_artists': ['artist p'], 'exclude_genres': ['Hip-Hop']},
             feats,
             [],
         )
@@ -994,13 +1032,13 @@ class TestPlanNormalizationExclusions:
                     'name': 'search_database',
                     'arguments': {
                         'exclude_genres': ['rap'],
-                        'exclude_artists': ['50 Cent', '50 Cent', ''],
+                        'exclude_artists': ['Artist P', 'Artist P', ''],
                     },
                 }
             ]
         )
         assert plan.filter['exclude_genres'] == ['Hip-Hop']
-        assert plan.filter['exclude_artists'] == ['50 Cent']
+        assert plan.filter['exclude_artists'] == ['Artist P']
 
     def test_exclusion_only_filter_counts_as_content(self):
         p = _plan()
@@ -1131,24 +1169,24 @@ class TestListArgDedupe:
     def test_repeated_seed_search_seeds_collapse_by_identity(self):
         p = _plan()
         calls = [{'name': 'seed_search', 'arguments': {'seeds': [
-            {'type': 'artist', 'name': 'Oasis'},
-            {'type': 'artist', 'name': 'oasis'},
-            {'type': 'artist', 'name': 'Blur'},
+            {'type': 'artist', 'name': 'Band F'},
+            {'type': 'artist', 'name': 'band f'},
+            {'type': 'artist', 'name': 'Band G'},
         ]}}]
         p._dedupe_call_lists(calls, log_messages=[])
         assert calls[0]['arguments']['seeds'] == [
-            {'type': 'artist', 'name': 'Oasis'},
-            {'type': 'artist', 'name': 'Blur'},
+            {'type': 'artist', 'name': 'Band F'},
+            {'type': 'artist', 'name': 'Band G'},
         ]
 
     def test_repeated_subtract_items_collapse_by_identity(self):
         p = _plan()
         calls = [{'name': 'seed_search', 'arguments': {
-            'seeds': [{'type': 'artist', 'name': 'Oasis'}],
-            'subtract': [{'type': 'artist', 'name': 'Blur'}] * 3,
+            'seeds': [{'type': 'artist', 'name': 'Band F'}],
+            'subtract': [{'type': 'artist', 'name': 'Band G'}] * 3,
         }}]
         p._dedupe_call_lists(calls, log_messages=[])
-        assert calls[0]['arguments']['subtract'] == [{'type': 'artist', 'name': 'Blur'}]
+        assert calls[0]['arguments']['subtract'] == [{'type': 'artist', 'name': 'Band G'}]
 
     def test_calls_differing_only_by_padding_collapse_and_free_a_cap_slot(self):
         p = _plan()
@@ -1173,13 +1211,13 @@ class TestContradictoryExclusionStrip:
         plan = p.ToolPlan(
             primaries=[{
                 'name': 'seed_search',
-                'arguments': {'seeds': [{'type': 'artist', 'name': 'Miles Davis'}]},
+                'arguments': {'seeds': [{'type': 'artist', 'name': 'Artist M'}]},
             }],
-            filter={'exclude_artists': ['Miles Davis'], 'year_max': 1970},
+            filter={'exclude_artists': ['Artist M'], 'year_max': 1970},
         )
 
         p._strip_contradictory_exclusions(
-            plan, {}, 'like Miles Davis, nothing after 1970', []
+            plan, {}, 'like Artist M, nothing after 1970', []
         )
 
         assert not (plan.filter or {}).get('exclude_artists')
@@ -1188,9 +1226,9 @@ class TestContradictoryExclusionStrip:
     def test_exclude_artist_matching_the_filter_artist_is_dropped(self):
         p = _plan()
         plan = p.ToolPlan(
-            filter={'artist': 'Nas', 'exclude_artists': ['Nas'], 'album': 'Illmatic'}
+            filter={'artist': 'Artist Q', 'exclude_artists': ['Artist Q'], 'album': 'Album X'}
         )
-        p._strip_contradictory_exclusions(plan, {}, 'play the album Illmatic by Nas', [])
+        p._strip_contradictory_exclusions(plan, {}, 'play the album Album X by Artist Q', [])
         assert not (plan.filter or {}).get('exclude_artists')
 
     def test_exclude_genre_the_user_asked_for_positively_is_dropped(self):
@@ -1223,15 +1261,15 @@ class TestContradictoryExclusionStrip:
 
     def test_misspelled_artist_exclusion_survives_via_fuzzy_message_match(self):
         p = _plan()
-        plan = p.ToolPlan(filter={'exclude_artists': ['Bee Gees']})
+        plan = p.ToolPlan(filter={'exclude_artists': ['Band Vees']})
         p._strip_contradictory_exclusions(
-            plan, {}, 'disco hits but absolutely nothing by the Beegees', [],
+            plan, {}, 'disco hits but absolutely nothing by the Bandvees', [],
         )
-        assert plan.filter['exclude_artists'] == ['Bee Gees']
+        assert plan.filter['exclude_artists'] == ['Band Vees']
 
     def test_exclude_artist_named_nowhere_in_the_request_is_dropped(self):
         p = _plan()
-        plan = p.ToolPlan(filter={'genres': ['pop'], 'exclude_artists': ['Nickelback']})
+        plan = p.ToolPlan(filter={'genres': ['pop'], 'exclude_artists': ['Artist Z']})
         p._strip_contradictory_exclusions(plan, {}, 'upbeat pop, nothing slow', [])
         assert not (plan.filter or {}).get('exclude_artists')
 
@@ -1243,11 +1281,11 @@ class TestContradictoryExclusionStrip:
 
     def test_exclusions_that_would_empty_the_pool_are_reverted_with_a_note(self):
         p = _plan()
-        pool = [{'item_id': 'a', 'title': 'T', 'artist': 'Miles Davis'}]
-        feats = {'a': {'author': 'Miles Davis', 'mood_vector': ''}}
+        pool = [{'item_id': 'a', 'title': 'T', 'artist': 'Artist M'}]
+        feats = {'a': {'author': 'Artist M', 'mood_vector': ''}}
         notes = []
         kept = p._apply_exclusions(
-            pool, {'exclude_artists': ['Miles Davis']}, feats, [], notes=notes
+            pool, {'exclude_artists': ['Artist M']}, feats, [], notes=notes
         )
         assert kept == pool
         assert notes
@@ -1294,15 +1332,15 @@ class TestEmptyPlanRescue:
             plan = p._synthesize_rescue_plan(request, p.extract_hints(request), [])
             assert all(c['name'] != 'search_database' for c in plan.primaries)
 
-    def test_unsupported_duration_note_survives_the_rescue(self, monkeypatch):
+    def test_duration_hint_reaches_the_rescue_filter(self, monkeypatch):
         p = _plan()
-        result, _seen, _logs = _run_plan(
+        result, _seen, logs = _run_plan(
             p, monkeypatch, 'short punchy songs under 3 minutes',
             [{'name': 'search_database', 'arguments': {}}],
             raw_request='short punchy songs under 3 minutes',
         )
         assert result['songs']
-        assert any('duration' in n for n in result['plan_notes'])
+        assert any("'duration_max': 180.0" in line for line in logs)
 
     def test_at_most_one_extra_llm_call_across_the_empty_plan_path(self, monkeypatch):
         p = _plan()
@@ -1354,15 +1392,15 @@ class TestKnowledgeLookupGrounding:
         p = _plan()
         _result, seen, _logs = _run_plan(
             p, monkeypatch,
-            'greatest disco hits of the 70s, but absolutely nothing by the Bee Gees',
+            'greatest disco hits of the 70s, but absolutely nothing by the Band Vees',
             [
                 {'name': 'knowledge_lookup',
                  'arguments': {'user_request': 'greatest disco hits of the 70s'}},
                 {'name': 'search_database',
-                 'arguments': {'exclude_artists': ['Bee Gees']}},
+                 'arguments': {'exclude_artists': ['Band Vees']}},
             ])
         kl = [a for n, a in seen if n == 'knowledge_lookup']
-        assert kl and kl[0]['gate_filter']['exclude_artists'] == ['Bee Gees']
+        assert kl and kl[0]['gate_filter']['exclude_artists'] == ['Band Vees']
 
     def test_plan_filter_cleared_so_the_rerank_never_touches_brainstorm_output(self, monkeypatch):
         p = _plan()
@@ -1390,13 +1428,13 @@ class TestKnowledgeLookupGrounding:
             p, monkeypatch, 'best of the 90s',
             [
                 {'name': 'knowledge_lookup', 'arguments': {'user_request': 'best of the 90s'}},
-                {'name': 'search_database', 'arguments': {'artist': 'Oasis'}},
+                {'name': 'search_database', 'arguments': {'artist': 'Band F'}},
             ])
         kl = [a for n, a in seen if n == 'knowledge_lookup']
         assert kl
         assert 'artist' not in (kl[0].get('grounding_filter') or {})
         assert 'artist' not in (kl[0].get('gate_filter') or {})
-        assert any('Oasis' in n for n in result['plan_notes'])
+        assert any('Band F' in n for n in result['plan_notes'])
 
 
 class TestThreeToolExampleIsOffered:
@@ -1433,11 +1471,11 @@ class TestPlannerLogLinesStayFrontendParsable:
         logs_all = []
         cases = [
             ('music', [{'name': 'search_database', 'arguments': {}}]),
-            ('like Miles Davis, nothing after 1970', [
+            ('like Artist M, nothing after 1970', [
                 {'name': 'seed_search',
-                 'arguments': {'seeds': [{'type': 'artist', 'name': 'Miles Davis'}]}},
+                 'arguments': {'seeds': [{'type': 'artist', 'name': 'Artist M'}]}},
                 {'name': 'search_database',
-                 'arguments': {'exclude_artists': ['Miles Davis'],
+                 'arguments': {'exclude_artists': ['Artist M'],
                                'exclude_genres': ['jazz', 'jazz'], 'year_max': 1970}},
             ]),
             ('famous 90s hits', [
@@ -1470,3 +1508,42 @@ class TestPlannerLogLinesStayFrontendParsable:
             assert line.split(':', 1)[1].strip() in {
                 'seed_search', 'text_match', 'knowledge_lookup', 'search_database',
             }
+
+
+class TestRetrievalBudget:
+    def _budget_for(self, monkeypatch, target):
+        p = _plan()
+        import tasks.ai.tools as tools_mod
+        import tasks.ai.tool_impl as impl_mod
+
+        seen = []
+
+        def fake_exec(name, args, cfg):
+            seen.append(args.get('get_songs'))
+            return {'songs': [], 'message': ''}
+
+        monkeypatch.setattr(tools_mod, 'execute_mcp_tool', fake_exec)
+        monkeypatch.setattr(impl_mod, '_fetch_pool_features', lambda ids: {})
+
+        plan = p.ToolPlan(
+            primaries=[{'name': 'text_match', 'arguments': {'query': 'calm piano'}}]
+        )
+        _drive(
+            p._execute_plan(
+                plan, {'provider': 'NONE'}, [], target_song_count=target
+            )
+        )
+        return seen[0]
+
+    def test_budget_over_fetches_twice_the_target_so_dedup_and_diversity_have_slack(
+        self, monkeypatch
+    ):
+        assert self._budget_for(monkeypatch, 200) == 400
+        assert self._budget_for(monkeypatch, 500) == 1000
+
+    def test_budget_keeps_its_200_floor_for_short_playlists(self, monkeypatch):
+        assert self._budget_for(monkeypatch, 10) == 200
+        assert self._budget_for(monkeypatch, 50) == 200
+
+    def test_budget_at_the_legacy_100_target_is_unchanged(self, monkeypatch):
+        assert self._budget_for(monkeypatch, 100) == 200

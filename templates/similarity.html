@@ -28,6 +28,9 @@
             vertical-align: middle;
             transition: background-color 0.2s;
         }
+        @media (pointer: coarse) and (max-width: 768px) {
+            .mode-toggle-btn { min-height: 36px; padding: 6px 12px; }
+        }
         .mode-toggle-btn:hover {
             background: #2563EB;
         }
@@ -71,15 +74,14 @@
                         <span class="tooltip-text">Type the song, artist or album you want to find similar tracks to. As you type, suggestions will appear below.</span>
                     </span>
                 </label>
-                <input type="text" id="search_query" name="search_query" placeholder="Start typing..." autocomplete="off"
-                       role="combobox" aria-expanded="false" aria-controls="autocomplete-results" aria-autocomplete="list">
+                <input type="text" id="search_query" name="search_query" placeholder="Start typing...">
                 <div id="selected_title_display" style="margin-top:0.5rem; font-size:0.9rem; color:var(--text-muted);"></div>
                 <input type="hidden" id="selected_item_title" name="title">
                 <div id="selected_artist_display" style="margin-top:0.5rem; font-size:0.9rem; color:var(--text-muted);"></div>
                 <input type="hidden" id="selected_item_artist" name="artist">
                 <div id="selected_album_display" style="margin-top:0.5rem; font-size:0.9rem; color:var(--text-muted);"></div>
                 <input type="hidden" id="selected_item_album" name="album">
-                <div id="autocomplete-results" class="autocomplete-results hidden" role="listbox" aria-label="Song suggestions"></div>
+                <div id="autocomplete-results" class="autocomplete-results hidden" aria-label="Song suggestions"></div>
             </div>
 
             <!-- Mood mode: sunburst chart (hidden by default) -->
@@ -118,12 +120,13 @@
                     Number of results:
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">How many similar songs to find. More results = longer playlist. Typical values: 10-50 songs for a good mix.</span>
+                        <span class="tooltip-text">How many similar songs to find. Ask for fewer to focus on the closest matches, or more for a longer playlist.</span>
                     </span>
                 </label>
-                <input type="number" id="n" name="n" value="10" min="1" max="200">
+                <input type="number" id="n" name="n" value="{{ similarity_n_default }}" min="{{ similarity_n_default|min_bound(1) }}" max="{{ similarity_n_default|max_bound(200) }}">
             </div>
         </div>
+        {{ vocal_filter() }}
         <div class="param-group">
             <div class="checkbox-container">
                 <input type="checkbox" id="eliminate_duplicates" name="eliminate_duplicates" checked>
@@ -141,7 +144,7 @@
                     Radius Similarity
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">Groups similar songs into "buckets" and orders them for better listening flow. Recommended for smoother transitions between tracks.</span>
+                        <span class="tooltip-text">Enable this to group and order similar songs for smoother transitions between tracks.</span>
                     </span>
                 </label>
             </div>
@@ -150,6 +153,7 @@
                 <label for="mood_similarity">Filter by mood similarity (danceability, energy, etc.)</label>
             </div>-->
         </div>
+        <div class="song-player-options"></div>
         <button type="submit" class="btn btn-primary btn-block">
             Find Similar Tracks
         </button>
@@ -189,14 +193,6 @@
 
         (() => {
             let currentTrackIds = [];
-            let currentTracks = [];
-            let searchTimeout;
-            const PAGE_SIZE = 20;
-            let autocompleteOffset = 0;
-            let autocompleteQuery = '';
-            let isLoadingMore = false;
-            let activeIndex = -1;   // keyboard-highlighted option in the autocomplete
-            let acSeq = 0;          // unique id sequence for option elements
 
             // Mood centroid data cache
             let moodCentroidsCache = null;
@@ -326,106 +322,6 @@
             // (Mood/centroid selection is now handled by the sunburst chart above)
 
             // --- Autocomplete Logic ---
-            const handleSearchInput = () => {
-                clearTimeout(searchTimeout);
-                searchTimeout = setTimeout(async () => {
-                    const searchQuery = searchInput.value.trim();
-
-                    if (searchQuery.length < 1) {
-                        hideAutocomplete();
-                        return;
-                    }
-
-                    autocompleteQuery = searchQuery;
-                    autocompleteOffset = 0;
-
-                    try {
-                        const params = new URLSearchParams({ search_query: searchQuery, start: 0, end: PAGE_SIZE });
-                        const response = await fetch(`{{ url_for('ivf_bp.search_tracks_endpoint') }}?${params}`);
-                        const tracks = await response.json();
-                        autocompleteOffset = tracks.length;
-                        showAutocomplete(tracks, false);
-                    } catch (error) {
-                        console.error('Autocomplete search error:', error);
-                        hideAutocomplete();
-                    }
-                }, 300); // Debounce requests by 300ms
-            };
-
-            const loadMoreResults = async () => {
-                if (isLoadingMore) return;
-                isLoadingMore = true;
-                try {
-                    const params = new URLSearchParams({ search_query: autocompleteQuery, start: autocompleteOffset, end: autocompleteOffset + PAGE_SIZE });
-                    const response = await fetch(`{{ url_for('ivf_bp.search_tracks_endpoint') }}?${params}`);
-                    const tracks = await response.json();
-                    if (tracks.length > 0) {
-                        autocompleteOffset += tracks.length;
-                        showAutocomplete(tracks, true);
-                    }
-                } catch (error) {
-                    console.error('Load more error:', error);
-                } finally {
-                    isLoadingMore = false;
-                }
-            };
-
-            const showAutocomplete = (tracks, append) => {
-                if (!append) { autocompleteResults.innerHTML = ''; activeIndex = -1; acSeq = 0; searchInput.removeAttribute('aria-activedescendant'); }
-                // Remove existing sentinel if any
-                const existingSentinel = autocompleteResults.querySelector('.autocomplete-load-more');
-                if (existingSentinel) existingSentinel.remove();
-
-                if (tracks.length === 0 && !append) {
-                    autocompleteResults.innerHTML = '<div class="autocomplete-item"><em>No results found</em></div>';
-                } else {
-                    tracks.forEach(track => {
-                        const itemDiv = document.createElement('div');
-                        itemDiv.className = 'autocomplete-item';
-                        itemDiv.setAttribute('role', 'option');
-                        itemDiv.id = 'ac-opt-' + (acSeq++);
-                        itemDiv._track = track;
-                        itemDiv.innerHTML = '<div class="title">' + (track.title || 'N/A') + '</div><div class="artist">' + (track.author || 'N/A') + '</div><div class="album">Album: ' + (track.album || 'Unknown') + '</div>';
-                        itemDiv.addEventListener('click', () => selectTrack(track));
-                        autocompleteResults.appendChild(itemDiv);
-                    });
-                    // Add infinite scroll sentinel if we got a full page
-                    if (tracks.length >= PAGE_SIZE) {
-                        const sentinel = document.createElement('div');
-                        sentinel.className = 'autocomplete-load-more autocomplete-item';
-                        sentinel.innerHTML = '<em>Loading more...</em>';
-                        autocompleteResults.appendChild(sentinel);
-                        const observer = new IntersectionObserver((entries) => {
-                            if (entries[0].isIntersecting) {
-                                observer.disconnect();
-                                loadMoreResults();
-                            }
-                        }, { root: autocompleteResults });
-                        observer.observe(sentinel);
-                    }
-                }
-                autocompleteResults.classList.remove('hidden');
-                searchInput.setAttribute('aria-expanded', 'true');
-            };
-
-            const hideAutocomplete = () => {
-                autocompleteResults.classList.add('hidden');
-                searchInput.setAttribute('aria-expanded', 'false');
-                searchInput.removeAttribute('aria-activedescendant');
-                activeIndex = -1;
-            };
-
-            // Highlight an option for keyboard users (wraps around the list)
-            const setActiveOption = (idx) => {
-                const opts = autocompleteResults.querySelectorAll('[role="option"]');
-                if (!opts.length) return;
-                activeIndex = ((idx % opts.length) + opts.length) % opts.length;
-                opts.forEach((o, i) => o.classList.toggle('active', i === activeIndex));
-                const cur = opts[activeIndex];
-                cur.scrollIntoView({ block: 'nearest' });
-                searchInput.setAttribute('aria-activedescendant', cur.id);
-            };
-
             const selectTrack = (track) => {
                 selectedItemIdInput.value = track.item_id;
 
@@ -450,43 +346,16 @@
                 if (albumInputEl) albumInputEl.value = albumVal;
                 const albumDisplayEl = document.getElementById('selected_album_display');
                 if (albumDisplayEl) albumDisplayEl.textContent = 'Album: ' + albumDisplay;
-
-                hideAutocomplete();
             };
 
-            searchInput.addEventListener('input', handleSearchInput);
-
-            // Keyboard support for the autocomplete (combobox): arrows move the
-            // highlight, Enter picks it, Escape closes the list.
-            searchInput.addEventListener('keydown', (e) => {
-                const isOpen = !autocompleteResults.classList.contains('hidden');
-                if (e.key === 'ArrowDown') {
-                    if (!isOpen) return;
-                    e.preventDefault();
-                    setActiveOption(activeIndex + 1);
-                } else if (e.key === 'ArrowUp') {
-                    if (!isOpen) return;
-                    e.preventDefault();
-                    // From the unhighlighted state, ArrowUp wraps to the last option.
-                    setActiveOption(activeIndex < 0 ? -1 : activeIndex - 1);
-                } else if (e.key === 'Enter') {
-                    const opts = autocompleteResults.querySelectorAll('[role="option"]');
-                    if (isOpen && activeIndex >= 0 && opts[activeIndex] && opts[activeIndex]._track) {
-                        e.preventDefault();   // pick the option instead of submitting the form
-                        selectTrack(opts[activeIndex]._track);
-                    }
-                } else if (e.key === 'Escape') {
-                    if (isOpen) { e.preventDefault(); hideAutocomplete(); }
-                }
+            AudioMuseAutocomplete.attach({
+                input: searchInput,
+                box: autocompleteResults,
+                url: "{{ url_for('ivf_bp.search_tracks_endpoint') }}",
+                onSelect: selectTrack
             });
 
-            document.addEventListener('click', (e) => {
-                if (!e.target.closest('.autocomplete-container')) {
-                    hideAutocomplete();
-                }
-            });
-
-            // Graph visualization removed - kept UI and results table only.
+            let similarityRun = 0;
 
             // --- Main Form Submission ---
             similarityForm.addEventListener('submit', async function (event) {
@@ -496,11 +365,14 @@
                 const eliminateDuplicates = document.getElementById('eliminate_duplicates').checked;
                 const radiusSimilarity = document.getElementById('radius_similarity').checked;
 
+                const run = ++similarityRun;
+                currentTrackIds = [];
                 resultsContainer.classList.remove('hidden');
                 playlistCreator.classList.add('hidden');
                 statusDiv.textContent = 'Searching...';
                 statusDiv.className = '';
                 resultsTableWrapper.innerHTML = '';
+                AudioMusePlayer.hide(resultsTableWrapper);
                 document.getElementById('max-distance').textContent = '';
 
                 let params;
@@ -557,21 +429,27 @@
                     });
                     playlistLabel = (document.getElementById('selected_item_title') && document.getElementById('selected_item_title').value) ? document.getElementById('selected_item_title').value : 'Unknown';
                 }
+                const defaultPlaylistName = _currentMode === 'mood'
+                    ? 'Similar to Mood: ' + selectedMoodLabelForPlaylist
+                    : _currentMode === 'anchor'
+                        ? 'Similar to Anchor: ' + playlistLabel
+                        : 'Similar to ' + playlistLabel;
 
                 try {
                     const response = await fetch(`{{ url_for('ivf_bp.get_similar_tracks_endpoint') }}?${params}`);
-                    const data = await response.json();
+                    const data = await readJsonBody(response);
+                    if (run !== similarityRun) return;
 
-                    if (!response.ok) throw new Error(data.error || `HTTP error! status: ${response.status}`);
+                    if (!response.ok || data === null) throw new Error(apiErrorText(data, `Server returned an error (HTTP ${response.status})`));
 
                     if (data.length === 0) {
-                        statusDiv.textContent = 'No similar tracks found.';
+                        statusDiv.textContent = AudioMuseVocals.filtered ? 'No similar tracks matched this vocal filter.' : 'No similar tracks found.';
                         return;
                     }
 
                     // Fetch max distance only in song mode
-                    if (!isVectorMode) {
-                        const itemId = selectedItemIdInput.value;
+                    if (!isVectorMode && !AudioMuseVocals.filtered) {
+                        const itemId = params.get('item_id');
                         try {
                             const mdResp = await fetch(`{{ url_for('ivf_bp.get_max_distance_endpoint') }}?item_id=` + encodeURIComponent(itemId));
                             if (mdResp.ok) {
@@ -598,8 +476,10 @@
                                             text += ' - Farthest track ID: ' + farId;
                                         }
                                     }
+                                    if (run !== similarityRun) return;
                                     maxDistDiv.textContent = text;
                                 } else {
+                                    if (run !== similarityRun) return;
                                     maxDistDiv.textContent = '';
                                 }
                             }
@@ -608,38 +488,22 @@
                         }
                     }
 
-                    if (!isVectorMode) {
-                        const itemId = selectedItemIdInput.value;
-                        currentTrackIds = [itemId, ...data.map(track => track.item_id)];
-                        currentTracks = [
-                            {
-                                id: itemId,
-                                title: playlistLabel,
-                                author: (document.getElementById('selected_item_artist') && document.getElementById('selected_item_artist').value) || 'Unknown',
-                                album: (document.getElementById('selected_item_album') && document.getElementById('selected_item_album').value) || 'Unknown'
-                            },
-                            ...data.map(track => ({id: track.item_id, title: track.title, author: track.author, album: track.album || 'Unknown'}))
-                        ];
-                    } else {
-                        currentTrackIds = data.map(track => track.item_id);
-                        currentTracks = data.map(track => ({id: track.item_id, title: track.title, author: track.author, album: track.album || 'Unknown'}));
-                    }
+                    if (run !== similarityRun) return;
+                    const seed = isVectorMode ? null : { item_id: params.get('item_id'), title: playlistLabel };
+                    const songs = await AudioMusePlayer.arrange(resultsTableWrapper, data, { seed });
+                    if (run !== similarityRun) return;
+                    currentTrackIds = songs.map(track => track.item_id);
+                    if (seed) currentTrackIds.unshift(seed.item_id);
 
-                    statusDiv.textContent = 'Found ' + data.length + ' similar tracks.';
-                    resultsTableWrapper.innerHTML = renderSongList(data, { metric: songDistanceBadge });
+                    statusDiv.textContent = 'Found ' + songs.length + ' similar tracks.';
+                    resultsTableWrapper.innerHTML = renderSongList(songs, { metric: songDistanceBadge });
+                    AudioMusePlayer.show(resultsTableWrapper);
                     playlistCreator.classList.remove('hidden');
                     playlistStatusDiv.textContent = '';
-                    let defaultPlaylistName;
-                    if (_currentMode === 'mood') {
-                        defaultPlaylistName = 'Similar to Mood: ' + selectedMoodLabelForPlaylist;
-                    } else if (_currentMode === 'anchor') {
-                        defaultPlaylistName = 'Similar to Anchor: ' + playlistLabel;
-                    } else {
-                        defaultPlaylistName = 'Similar to ' + playlistLabel;
-                    }
                     document.getElementById('playlist_name').value = defaultPlaylistName;
 
                 } catch (error) {
+                    if (run !== similarityRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     console.error('Fetch error:', error);
@@ -673,8 +537,8 @@
                             track_ids: currentTrackIds
                         }),
                     });
-                    const result = await response.json();
-                    if (!response.ok) throw new Error(result.error || `HTTP error! status: ${response.status}`);
+                    const result = await readJsonBody(response);
+                    if (!response.ok || result === null) throw new Error(apiErrorText(result, `Server returned an error (HTTP ${response.status})`));
                     playlistStatusDiv.textContent = result.message;
                     playlistStatusDiv.className = 'status-success';
                 } catch (error) {

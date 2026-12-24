@@ -16,6 +16,10 @@ Main Features:
 * Build/load/query recall, RAM bound, and int8 storage roundtrip.
 * Cross-request cell reuse, global-cache invalidation, and disk mmap paging.
 * Cell segmentation, oversized-cell splitting, and Euclidean metric.
+* Vocal map build from real bytea evidence and filtered queries after reload.
+* The item count the setup wizard shows as a coverage band comes from the
+  directory header alone, for a single-row and a segmented directory, without
+  loading the directory.
 """
 
 import os
@@ -135,6 +139,48 @@ class _CountingConn:
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
+
+
+def test_vocal_map_round_trip_with_audio_index(ivf_db, monkeypatch):
+    import config
+    from tasks import instrumental_manager as vocals, paged_ivf
+
+    monkeypatch.setattr(config, "CLAP_ENABLED", True)
+    monkeypatch.setattr(config, "LYRICS_ENABLED", True)
+    monkeypatch.setattr(config, "INDEX_NAME", "audio_vocal_test")
+    monkeypatch.setattr(vocals, "_map", None)
+    ids = ["unknown", "sung", "quiet"]
+    vectors = np.eye(3, dtype=np.float32)
+    ivf_db.autocommit = False
+    with ivf_db.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE score (item_id text, title text, mood_vector text)")
+        cur.execute("CREATE TEMP TABLE lyrics_embedding (item_id text, embedding bytea, axis_vector bytea)")
+        cur.execute("CREATE TEMP TABLE clap_embedding (item_id text, embedding bytea)")
+        prompt = vocals._text_vectors()[0]
+        for item_id in ("quiet", "sung"):
+            quiet = item_id == "quiet"
+            lyrics = config.LYRICS_INSTRUMENTAL_EMBEDDING.copy()
+            axes = np.full(vocals.LYRICS_AXES, config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32)
+            if not quiet:
+                lyrics[1] = axes[1] = 0.1
+            cur.execute("INSERT INTO score VALUES (%s, %s, 'jazz:0.6')", (item_id, item_id))
+            cur.execute("INSERT INTO lyrics_embedding VALUES (%s, %s, %s)",
+                        (item_id, lyrics.tobytes(), axes.tobytes()))
+            cur.execute("INSERT INTO clap_embedding VALUES (%s, %s)",
+                        (item_id, (-prompt if quiet else prompt).tobytes()))
+    assert paged_ivf.build_and_store_paged_ivf(ivf_db, config.INDEX_NAME, vectors, ids, 3, "angular")
+    vocals.store_map(ivf_db, ids)
+    ivf_db.commit()
+    index, id_map, reverse = paged_ivf.load_paged_ivf_index(
+        ivf_db, config.INDEX_NAME, 3, "angular", conn_factory=lambda: ivf_db,
+    )
+    vocals.load_map(ivf_db, id_map, reverse, generation=index.generation)
+    for mode, expected in [(vocals.INSTRUMENTAL, "quiet"), (vocals.VOCALS, "sung")]:
+        with vocals.use_mode(mode):
+            matches, _ = index.query(vectors[0], k=3)
+            assert [id_map[i] for i in matches] == [expected]
+            assert vocals.playlist_ids(ids) == [expected]
+    assert index.query(vectors[0], k=1)[0] == [0]
 
 
 def test_ivf_build_load_query_recall_and_ram_bound(ivf_db, monkeypatch):
@@ -620,7 +666,7 @@ def test_ivf_directory_is_segmented_under_cap(ivf_db):
 
     with ivf_db.cursor() as cur:
         cur.execute(
-            "SELECT count(*), max(octet_length(blob_data)) FROM ivf_dir WHERE name LIKE %s ESCAPE '\\'",
+            "SELECT count(*), max(octet_length(blob_data)) FROM ivf_dir WHERE name LIKE %s ESCAPE E'\\\\'",
             ("captest\\_\\_ivf\\_dir%",),
         )
         n_parts, max_blob = cur.fetchone()
@@ -704,7 +750,7 @@ def test_ivf_real_build_all_rows_under_default_cap(ivf_db):
         )
         max_cell = cur.fetchone()[0]
         cur.execute(
-            "SELECT max(octet_length(blob_data)) FROM ivf_dir WHERE name LIKE %s ESCAPE '\\'",
+            "SELECT max(octet_length(blob_data)) FROM ivf_dir WHERE name LIKE %s ESCAPE E'\\\\'",
             ("capreal\\_\\_ivf\\_dir%",),
         )
         max_blob = cur.fetchone()[0]
@@ -765,6 +811,51 @@ def test_ivf_build_splits_identical_vectors_under_cap(ivf_db, monkeypatch):
     probe_id = n_dupes + 100
     ids, _dists = index.query(x[probe_id], k=10)
     assert probe_id in [int(i) for i in ids]
+
+
+def test_ivf_item_count_reads_the_header_of_a_single_or_segmented_directory_without_loading_it(ivf_db):
+    import time
+
+    from tasks import paged_ivf
+    from tasks.index_build_helpers import load_segmented_blob
+
+    dim = 8
+    centroids = np.random.randn(1, dim).astype(np.float32)
+    cells = [(0, np.arange(3, dtype=np.int32), np.random.randn(3, dim).astype(np.float32))]
+
+    small_n = 23
+    paged_ivf.store_paged_ivf(
+        ivf_db, "smallidx", centroids, np.zeros(small_n, dtype=np.uint32),
+        [f"s{i}" for i in range(small_n)], cells, dim, "angular",
+    )
+    big_n = 400000
+    paged_ivf.store_paged_ivf(
+        ivf_db, "bigidx", centroids, np.zeros(big_n, dtype=np.uint32),
+        [f"id{i}" for i in range(big_n)], cells, dim, "angular", max_part_size_mb=1,
+    )
+    with ivf_db.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM ivf_dir WHERE name LIKE %s ESCAPE E'\\\\'",
+            ("bigidx\\_\\_ivf\\_dir\\_%\\_%",),
+        )
+        assert cur.fetchone()[0] >= 2, "the big directory must be segmented for this test to mean anything"
+
+    assert paged_ivf.paged_ivf_item_count(ivf_db, "smallidx") == small_n
+    assert paged_ivf.paged_ivf_item_count(ivf_db, "nosuchindex") == 0
+
+    started = time.perf_counter()
+    assert paged_ivf.paged_ivf_item_count(ivf_db, "bigidx") == big_n
+    header_seconds = time.perf_counter() - started
+    started = time.perf_counter()
+    whole = load_segmented_blob(ivf_db, "ivf_dir", "bigidx__ivf_dir")
+    load_seconds = time.perf_counter() - started
+
+    assert len(whole) > 1024 * 1024
+    assert header_seconds < 1.0
+    print(
+        f"header read {header_seconds * 1000:.1f} ms vs whole directory load "
+        f"{load_seconds * 1000:.1f} ms ({len(whole)} bytes in parts)"
+    )
 
 
 if __name__ == "__main__":

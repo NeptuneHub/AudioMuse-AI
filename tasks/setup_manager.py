@@ -19,8 +19,10 @@ Main Features:
   reload in two flag reads, and the no-default-server warning fires once per
   process, not once per job.
 * Reads and writes typed config overrides (casting stored strings back to the
-  default's type) and can bootstrap the table from valid environment config
-  when it is empty.
+  default's type) and, at every web start, writes each persistable parameter
+  that has no row yet with the value the process runs with (environment or
+  config.py default), never rewriting an existing row, so from then on the
+  database is the only source of that value.
 * Removes database overrides that no longer correspond to persistable
   parameters in config.py, without rewriting values that are still valid.
 * Hashes secrets with Argon2, skips re-hashing values already hashed, treats
@@ -33,6 +35,7 @@ Main Features:
 """
 
 import os
+import datetime
 import json
 import logging
 import psycopg2
@@ -158,17 +161,6 @@ class SetupManager:
             self.logger.warning("Unable to read setup config overrides from DB", exc_info=True)
             return {}
 
-    def is_config_table_empty(self):
-        try:
-            self.ensure_table()
-            with self.get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(f"SELECT EXISTS (SELECT 1 FROM {DEFAULT_CONFIG_TABLE})")
-                    return not cur.fetchone()[0]
-        except Exception:
-            self.logger.warning("Unable to determine app_config state", exc_info=True)
-            return True
-
     def get_default_music_server(self):
         """The music_servers default row, the single source of truth for the
         media-server settings config projects onto its globals. None when the
@@ -250,7 +242,7 @@ class SetupManager:
         for name, default_value in sorted(vars(config_module).items()):
             if not name.isupper() or name.startswith('_'):
                 continue
-            if name in excluded_keys:
+            if name in excluded_keys or not self.is_persistable_value(default_value):
                 continue
             values[name] = default_value
         return values
@@ -306,14 +298,90 @@ class SetupManager:
             config_module
         )
 
-    def bootstrap_env_config_if_empty(self, config_module):
-        if not self.is_config_table_empty():
-            return False
-        if not self.is_valid_env_config(config_module):
-            return False
+    def persist_missing_config_values(self, config_module):
         values = self._get_env_config_values(config_module)
-        self.save_config_values(values)
-        return True
+        if not values:
+            return {}
+        self.ensure_table()
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f"SELECT key FROM {DEFAULT_CONFIG_TABLE}")
+                    saved = {row[0] for row in cur.fetchall()}
+                    missing = {
+                        key: values[key] for key in sorted(values)
+                        if key not in saved and values[key] is not None
+                    }
+                    oidc_keys = list(getattr(config_module, '_OIDC_PROVIDER_DEFAULTS', {}))
+                    oidc_flag_seeded = False
+                    if oidc_keys and 'OIDC_ENABLED' in values:
+                        if 'OIDC_ENABLED' in missing:
+                            cur.execute(
+                                f"INSERT INTO {DEFAULT_CONFIG_TABLE} (key, value) VALUES (%s, %s) "  # nosec B608 - table name is a module constant; values are bound params
+                                "ON CONFLICT (key) DO NOTHING",
+                                ('OIDC_ENABLED', self.format_value(missing['OIDC_ENABLED'])),
+                            )
+                            oidc_flag_seeded = True
+                        cur.execute(
+                            f"SELECT value FROM {DEFAULT_CONFIG_TABLE} WHERE key = %s FOR UPDATE",  # nosec B608 - table name is a module constant; values are bound params
+                            ('OIDC_ENABLED',),
+                        )
+                        row = cur.fetchone()
+                        disabled = row is not None and not self.cast_value(False, row[0])
+                        if 'AUTH_ENABLED' in values:
+                            cur.execute(
+                                f"SELECT value FROM {DEFAULT_CONFIG_TABLE} WHERE key = %s FOR UPDATE",  # nosec B608 - table name is a module constant; values are bound params
+                                ('AUTH_ENABLED',),
+                            )
+                            auth_row = cur.fetchone()
+                            auth_enabled = (self.cast_config_value('AUTH_ENABLED', True, auth_row[0])
+                                            if auth_row else config_module.AUTH_ENABLED)
+                            if not auth_enabled and not disabled:
+                                cur.execute(
+                                    f"UPDATE {DEFAULT_CONFIG_TABLE} SET value = %s WHERE key = %s",  # nosec B608 - table name is a module constant; values are bound params
+                                    ('False', 'OIDC_ENABLED'),
+                                )
+                                disabled = True
+                        if disabled:
+                            cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))  # nosec B608 - table name is a module constant; values are bound params
+                        if disabled or not config_module.OIDC_ENABLED:
+                            missing = {key: value for key, value in missing.items() if key not in oidc_keys}
+                    for key, value in missing.items():
+                        if key == 'OIDC_ENABLED' and oidc_flag_seeded:
+                            continue
+                        cur.execute(
+                            f"INSERT INTO {DEFAULT_CONFIG_TABLE} (key, value) VALUES (%s, %s) "
+                            "ON CONFLICT (key) DO NOTHING",
+                            (key, self.format_value(value)),
+                        )
+                conn.commit()
+        except Exception:
+            self.logger.warning("Unable to persist the config parameters missing from app_config", exc_info=True)
+            raise
+        if missing:
+            self.logger.info(
+                "Saved %d config parameters that had no app_config row yet: %s",
+                len(missing), ", ".join(missing),
+            )
+        return missing
+
+    def neural_fingerprints_exist(self):
+        if self.database_url is None:
+            return False
+        try:
+            with self.get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name = 'embedding' AND column_name = 'neural_fingerprint')"
+                    )
+                    if cur.fetchone()[0] is not True:
+                        return False
+                    cur.execute("SELECT EXISTS (SELECT 1 FROM embedding WHERE neural_fingerprint IS NOT NULL)")
+                    return cur.fetchone()[0] is True
+        except Exception:
+            self.logger.warning("Unable to check the library for neural fingerprints", exc_info=True)
+            return False
 
     def prune_obsolete_config_values(self, config_module):
         config_values = self._get_env_config_values(config_module)
@@ -327,17 +395,36 @@ class SetupManager:
             | set(getattr(config_module, 'APP_CONFIG_RUNTIME_KEYS', set()))
             | {'AUDIOMUSE_USER', 'AUDIOMUSE_PASSWORD'}
         )
+        runtime_prefixes = [
+            prefix + '%'
+            for prefix in getattr(config_module, 'APP_CONFIG_RUNTIME_KEY_PREFIXES', ())
+        ]
 
         self.ensure_table()
         try:
             with self.get_connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
-                        "WHERE NOT (key = ANY(%s)) RETURNING key",
-                        (valid_keys,),
-                    )
+                    if runtime_prefixes:
+                        cur.execute(
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "  # nosec B608 - table name is a module constant; values are bound params
+                            "WHERE NOT (key = ANY(%s)) AND NOT (key LIKE ANY(%s)) RETURNING key",
+                            (valid_keys, runtime_prefixes),
+                        )
+                    else:
+                        cur.execute(
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "  # nosec B608 - table name is a module constant; values are bound params
+                            "WHERE NOT (key = ANY(%s)) RETURNING key",
+                            (valid_keys,),
+                        )
                     removed_keys = sorted(row[0] for row in cur.fetchall())
+                    unset_keys = sorted(key for key, value in config_values.items() if value is None)
+                    if unset_keys:
+                        cur.execute(
+                            f"DELETE FROM {DEFAULT_CONFIG_TABLE} "
+                            "WHERE key = ANY(%s) AND value = 'None' RETURNING key",
+                            (unset_keys,),
+                        )
+                        removed_keys.extend(sorted(row[0] for row in cur.fetchall()))
                 conn.commit()
         except Exception:
             self.logger.warning("Unable to prune obsolete setup config values", exc_info=True)
@@ -374,12 +461,27 @@ class SetupManager:
                 return default_value
         return stored_value
 
+    def cast_config_value(self, key, default_value, stored_value):
+        if key in ('AUTH_ENABLED', 'OIDC_VERIFY_TLS'):
+            return str(stored_value).strip().lower() not in ('0', 'false', 'no', 'off')
+        return self.cast_value(default_value, stored_value)
+
     def format_value(self, value):
         if isinstance(value, (list, dict)):
             return json.dumps(value)
         return str(value)
 
-    def save_config_values(self, values):
+    def is_persistable_value(self, value):
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return True
+        if isinstance(value, (list, dict)):
+            try:
+                return self.cast_value(value, self.format_value(value)) == value
+            except Exception:
+                return False
+        return False
+
+    def save_config_values(self, values, *, clear_oidc_config=False, invalidate_oidc_sessions=False):
         if not isinstance(values, dict):
             raise TypeError("Expected a dictionary of config values")
         try:
@@ -387,8 +489,16 @@ class SetupManager:
 
             media_keys = getattr(_config, 'MEDIASERVER_CONFIG_KEYS', frozenset())
         except Exception:
+            if clear_oidc_config:
+                raise
             media_keys = frozenset()
         values = {k: v for k, v in values.items() if k not in media_keys}
+        oidc_keys = list(_config._OIDC_PROVIDER_DEFAULTS) if clear_oidc_config else []
+        if clear_oidc_config:
+            values = {k: v for k, v in values.items() if k not in oidc_keys}
+            values['OIDC_ENABLED'] = False
+        if 'OIDC_ENABLED' in values:
+            values = {'OIDC_ENABLED': values['OIDC_ENABLED'], **values}
         if not values:
             return
         self.ensure_table()
@@ -414,6 +524,14 @@ class SetupManager:
                             f"INSERT INTO {DEFAULT_CONFIG_TABLE} (key, value) VALUES (%s, %s) "
                             f"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP",
                             (key, self.format_value(value)),
+                        )
+                    if clear_oidc_config:
+                        cur.execute(f"DELETE FROM {DEFAULT_CONFIG_TABLE} WHERE key = ANY(%s)", (oidc_keys,))  # nosec B608 - table name is a module constant; values are bound params
+                    if clear_oidc_config or invalidate_oidc_sessions:
+                        cur.execute(
+                            "UPDATE audiomuse_users SET password_changed_at = "
+                            "GREATEST(password_changed_at, %s) WHERE password_hash LIKE %s",
+                            (datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0), 'oidc:%'),
                         )
                 conn.commit()
         except Exception:
@@ -443,12 +561,20 @@ class SetupManager:
     def get_all_fields(self, config_module):
         raw = self.get_raw_overrides()
         fields = []
+        oidc_defaults = getattr(config_module, '_OIDC_PROVIDER_DEFAULTS', {})
+        oidc_disabled = not getattr(config_module, 'OIDC_ENABLED', False)
         for name, default_value in sorted(vars(config_module).items()):
             if not name.isupper() or name.startswith("_"):
                 continue
             value = raw.get(name, None)
-            if value is not None:
-                value = self.cast_value(default_value, value)
+            if oidc_disabled and name in oidc_defaults:
+                default_value = value = oidc_defaults[name]
+                overridden = False
+            elif name == 'OIDC_ENABLED' and oidc_disabled:
+                value = False
+                overridden = name in raw
+            elif value is not None:
+                value = self.cast_config_value(name, default_value, value)
                 overridden = True
             else:
                 value = default_value

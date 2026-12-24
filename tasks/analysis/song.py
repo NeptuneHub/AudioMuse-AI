@@ -14,12 +14,26 @@ and OOM-to-CPU retry, the CLAP and lyrics stages, and the DB writes that store
 each result under the canonical catalogue id.
 
 Main Features:
+* musicnn_embedding_for_audio: the MusiCNN embedding of an in-memory 16 kHz
+  clip through the same patches and sessions analysis uses; None when the clip
+  is too short for one patch, RuntimeError when inference itself fails.
 * analyze_track / robust_load_audio_with_fallback: decode a file and produce the
-  MusiCNN moods + embedding; a track that cannot be decoded returns None. The PyAV
-  fallback averages the channels itself rather than letting swresample downmix,
-  because swresample is power-preserving (1/sqrt(2) per channel) while librosa is
-  amplitude-preserving ((L+R)/2); the two decoders must agree or the same file
-  yields different embeddings depending on which one opened it.
+  MusiCNN moods + embedding; a track that yields no audio at all returns None,
+  while one whose packets are only partly corrupt returns however much decoded
+  cleanly. Tempo, energy and key run beside the models.
+* The PyAV fallback (tasks.pyav_decode) runs in a short-lived process, so a native
+  FFmpeg crash ends that process, never the worker or Flask. A PyAV error, or a crash
+  or hang repeated in a fresh process, comes back empty and the album marks the file
+  not analyzable, unless a clean test clip fails too (a broken decoder); a kill or a
+  temporary error raise AudioDecodeInterrupted: nothing marked, a later run retries.
+* duration_seconds is MEASURED on the audio that actually decoded, never read from
+  the container header, and two consequences follow. AUDIO_LOAD_TIMEOUT caps the
+  decode at 600s, so a track longer than that already stores a truncated duration
+  today. And a partly corrupt file stores a short duration, which makes the
+  identity duration veto (DURATION_TOLERANCE_SECONDS, 1s) split it from an intact
+  copy of the same song on another server. That split is DELIBERATE: a damaged
+  file must not share a catalogue row with a good one, otherwise replacing it with
+  a working copy would reuse the damaged embedding instead of re-analyzing it.
 * run_clap_for_track / run_lyrics_for_track: the optional per-song stages; every
   failure is recorded through the central error registry and never raised past
   the stage (a DB outage is the one exception: it re-raises so the album retries).
@@ -31,8 +45,15 @@ Main Features:
 
 import gc
 import importlib
+import json
 import logging
 import os
+import signal
+import subprocess
+import sys
+import tempfile
+import wave
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import librosa
@@ -41,6 +62,7 @@ import onnxruntime as ort  # noqa: F401
 
 from config import (
     AUDIO_LOAD_TIMEOUT,
+    AUDIO_MIN_DECODED_FRACTION,
     MUSICNN_BATCH_SIZE,
     OTHER_FEATURE_LABELS,
     PER_SONG_MODEL_RELOAD,
@@ -62,6 +84,15 @@ from error.error_dictionary import (
     ERR_DB_QUERY,
     ERR_LYRICS_TRANSCRIPTION,
     ERR_MODEL_INFERENCE,
+)
+
+from ..pyav_decode import (
+    CHILD_FLAG,
+    STATUS_OK,
+    STATUS_TRANSIENT,
+    STATUS_UNREADABLE,
+    decode_with_pyav,
+    wall_seconds,
 )
 
 from ..memory_utils import cleanup_cuda_memory, cleanup_onnx_session, comprehensive_memory_cleanup
@@ -231,10 +262,12 @@ def _estimate_key_scale(audio, sr):
 
 
 def extract_basic_features(audio, sr):
-    tempo = _estimate_tempo(audio, sr)
-    energy = _estimate_energy(audio)
-    musical_key, scale = _estimate_key_scale(audio, sr)
-    return tempo, energy, musical_key, scale
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='basic-features') as pool:
+        tempo = pool.submit(_estimate_tempo, audio, sr)
+        key = pool.submit(_estimate_key_scale, audio, sr)
+        energy = _estimate_energy(audio)
+        musical_key, scale = key.result()
+        return tempo.result(), energy, musical_key, scale
 
 
 def prepare_spectrogram_patches(audio, sr):
@@ -258,73 +291,207 @@ def prepare_spectrogram_patches(audio, sr):
     return np.array(patches).transpose(0, 2, 1).astype(np.float32)
 
 
-def _frame_to_mono_mean(rframe):
-    arr = rframe.to_ndarray()
-    if arr.ndim > 1:
-        arr = arr.mean(axis=0)
-    else:
-        arr = arr.reshape(-1)
-    return arr.astype(np.float32, copy=False)
-
-
 def _decode_audio_with_pyav(file_path, target_sr):
-    import av
+    return decode_with_pyav(file_path, target_sr, AUDIO_LOAD_TIMEOUT, AUDIO_MIN_DECODED_FRACTION)
 
-    max_samples = int(AUDIO_LOAD_TIMEOUT * target_sr) if (AUDIO_LOAD_TIMEOUT and target_sr) else None
-    chunks = []
-    total = 0
-    actual_sr = target_sr
-    with av.open(file_path) as container:
-        if not container.streams.audio:
-            return np.array([], dtype=np.float32), actual_sr
-        stream = container.streams.audio[0]
-        resampler = av.audio.resampler.AudioResampler(
-            format="fltp", layout=stream.layout, rate=target_sr
+
+class AudioDecodeInterrupted(RuntimeError):
+    pass
+
+
+_DECODE_ATTEMPTS = 2
+_CHILD_LOG_TAIL_CHARS = 4000
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_POSIX_CRASH_SIGNALS = frozenset(
+    getattr(signal, name) for name in ('SIGSEGV', 'SIGBUS', 'SIGABRT', 'SIGFPE', 'SIGTRAP')
+    if hasattr(signal, name)
+)
+_WINDOWS_CRASH_CODES = frozenset({
+    3, 0x80000003, 0xC0000005, 0xC0000094, 0xC00000FD, 0xC0000374, 0xC0000409,
+})
+_CHILD_LOG_LEVELS = (
+    ('[CRITICAL]', logging.ERROR), ('[ERROR]', logging.ERROR),
+    ('[WARNING]', logging.WARNING), ('[INFO]', logging.INFO),
+)
+_decoder_proven = False
+
+
+def _decode_command(file_path, target_sr):
+    args = [
+        os.path.abspath(file_path),
+        str(int(target_sr or 0)),
+        str(int(AUDIO_LOAD_TIMEOUT or 0)),
+        repr(float(AUDIO_MIN_DECODED_FRACTION)),
+    ]
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, CHILD_FLAG, *args], None
+    return [sys.executable, '-m', decode_with_pyav.__module__, *args], _PROJECT_ROOT
+
+
+def _exit_label(returncode):
+    if returncode < 0:
+        try:
+            return signal.Signals(-returncode).name
+        except ValueError:
+            return f"signal {-returncode}"
+    return f"exit code {returncode} (0x{returncode & 0xFFFFFFFF:08X})"
+
+
+def _relay_child_log(stderr, name):
+    text = (stderr or b'').decode('utf-8', 'replace').strip()
+    level = logging.WARNING
+    for line in text[-_CHILD_LOG_TAIL_CHARS:].splitlines():
+        level = next((lvl for tag, lvl in _CHILD_LOG_LEVELS if line.startswith(tag)), level)
+        logger.log(level, "PyAV decode process for %s: %s", name, line)
+
+
+def _decode_child_crashed(returncode):
+    if sys.platform == 'win32':
+        return (returncode & 0xFFFFFFFF) in _WINDOWS_CRASH_CODES
+    return returncode < 0 and -returncode in _POSIX_CRASH_SIGNALS
+
+
+def _decoded_reply(stdout, name):
+    start = stdout.find(b'\n') + 1
+    try:
+        reply = json.loads(stdout[:start])
+        status, sr, samples = reply['status'], reply['sr'], int(reply['samples'])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise AudioDecodeInterrupted(
+            f"The PyAV decode process for {name} sent an unreadable reply; the file is not "
+            "marked and is retried on the next run."
+        ) from exc
+    if status == STATUS_UNREADABLE:
+        return np.array([], dtype=np.float32), sr
+    if status != STATUS_OK:
+        state = 'a temporary error' if status == STATUS_TRANSIENT else f'status {status!r}'
+        raise AudioDecodeInterrupted(
+            f"The PyAV decode process reported {state} reading {name}; the file is not "
+            "marked and is retried on the next run."
         )
-        for frame in container.decode(stream):
-            for rframe in resampler.resample(frame):
-                if actual_sr is None:
-                    actual_sr = rframe.sample_rate
-                    if AUDIO_LOAD_TIMEOUT:
-                        max_samples = int(AUDIO_LOAD_TIMEOUT * actual_sr)
-                arr = _frame_to_mono_mean(rframe)
-                if arr.size:
-                    chunks.append(arr)
-                    total += arr.size
-            if max_samples and total >= max_samples:
-                break
-        for rframe in resampler.resample(None):
-            if actual_sr is None:
-                actual_sr = rframe.sample_rate
-                if AUDIO_LOAD_TIMEOUT:
-                    max_samples = int(AUDIO_LOAD_TIMEOUT * actual_sr)
-            arr = _frame_to_mono_mean(rframe)
-            if arr.size:
-                chunks.append(arr)
-    if not chunks:
-        return np.array([], dtype=np.float32), actual_sr
-    audio = np.concatenate(chunks).astype(np.float32, copy=False)
-    if max_samples:
-        audio = audio[:max_samples]
-    return audio, actual_sr
+    body = len(stdout) - start
+    if body != samples * np.dtype(np.float32).itemsize:
+        raise AudioDecodeInterrupted(
+            f"The PyAV decode process for {name} sent {body} bytes for {samples} samples; "
+            "the file is not marked and is retried on the next run."
+        )
+    return np.frombuffer(stdout, dtype=np.float32, count=samples, offset=start).copy(), sr
+
+
+def _run_child(command, cwd):
+    return subprocess.run(  # nosec B603
+        command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=wall_seconds(AUDIO_LOAD_TIMEOUT),
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+
+
+def _decoder_works(directory):
+    global _decoder_proven
+    if _decoder_proven:
+        return True
+    rate = 8000
+    tone = (np.sin(np.linspace(0, 440 * 2 * np.pi, rate)) * 12000).astype('<i2')
+    try:
+        handle, probe = tempfile.mkstemp(suffix='.wav', dir=directory)
+        os.close(handle)
+    except OSError:
+        logger.exception("Could not write the clean test clip for the PyAV decode process")
+        return False
+    try:
+        with wave.open(probe, 'wb') as clip:
+            clip.setnchannels(1)
+            clip.setsampwidth(2)
+            clip.setframerate(rate)
+            clip.writeframes(tone.tobytes())
+        child = _run_child(*_decode_command(probe, None))
+        _decoder_proven = (
+            child.returncode == 0 and _decoded_reply(child.stdout, 'probe.wav')[0].size > 0
+        )
+        if not _decoder_proven:
+            logger.error(
+                "The PyAV decode process failed on a clean test clip (%s).",
+                _exit_label(child.returncode),
+            )
+    except (OSError, subprocess.SubprocessError, AudioDecodeInterrupted):
+        logger.exception("The PyAV decode process could not decode a clean test clip")
+    finally:
+        try:
+            os.remove(probe)
+        except OSError:
+            logger.warning("Could not remove the clean test clip %s", probe, exc_info=True)
+    return _decoder_proven
+
+
+def _decode_audio_isolated(file_path, target_sr):
+    name = os.path.basename(file_path)
+    command, cwd = _decode_command(file_path, target_sr)
+    for attempt in range(1, _DECODE_ATTEMPTS + 1):
+        try:
+            child = _run_child(command, cwd)
+        except subprocess.TimeoutExpired as exc:
+            _relay_child_log(exc.stderr, name)
+            logger.exception(
+                "The PyAV decode process ran past %ss while reading %s (attempt %d of %d).",
+                exc.timeout, name, attempt, _DECODE_ATTEMPTS,
+            )
+            continue
+        except (OSError, subprocess.SubprocessError) as exc:
+            _relay_child_log(getattr(exc, 'stderr', None), name)
+            raise AudioDecodeInterrupted(
+                f"The PyAV decode process for {name} could not finish ({exc}); the file is "
+                "not marked and is retried on the next run."
+            ) from exc
+        _relay_child_log(child.stderr, name)
+        if child.returncode == 0:
+            return _decoded_reply(child.stdout, name)
+        label = _exit_label(child.returncode)
+        if not _decode_child_crashed(child.returncode):
+            raise AudioDecodeInterrupted(
+                f"The PyAV decode process for {name} ended with {label}, which is not a crash "
+                "the file causes; the file is not marked and is retried on the next run."
+            )
+        logger.error(
+            "The PyAV decode process crashed with %s while reading %s (attempt %d of %d).",
+            label, name, attempt, _DECODE_ATTEMPTS,
+        )
+    if not _decoder_works(os.path.dirname(os.path.abspath(file_path))):
+        raise AudioDecodeInterrupted(
+            f"The PyAV decode process also fails on a clean test clip, so the decoder is "
+            f"broken rather than {name}; the file is not marked and is retried on the next run."
+        )
+    logger.error(
+        "The PyAV decode process crashed or hung on every attempt for %s; it is treated as "
+        "not decodable.", name,
+    )
+    return np.array([], dtype=np.float32), None
+
+
+def _load_audio(source, target_sr):
+    audio, sr = librosa.load(
+        source, sr=target_sr, mono=True, duration=AUDIO_LOAD_TIMEOUT if AUDIO_LOAD_TIMEOUT > 0 else None,
+    )
+    if audio is None or audio.size == 0:
+        raise ValueError("Librosa returned an empty audio signal.")
+    return audio, sr
 
 
 def robust_load_audio_with_fallback(file_path, target_sr=16000):
     name = os.path.basename(file_path)
     try:
-        audio, sr = librosa.load(file_path, sr=target_sr, mono=True, duration=AUDIO_LOAD_TIMEOUT)
-        if audio is None or audio.size == 0:
-            raise ValueError("Librosa returned an empty audio signal.")
-        return audio, sr
+        return _load_audio(file_path, target_sr)
     except Exception as e:
         logger.warning(f"Direct librosa load failed for {name}: {e}. Attempting PyAV fallback.")
 
     try:
-        audio, sr = _decode_audio_with_pyav(file_path, target_sr)
+        audio, sr = _decode_audio_isolated(file_path, target_sr)
         if audio is None or audio.size == 0 or not np.any(audio):
             logger.error(f"PyAV fallback resulted in empty/silent audio for {name}.")
             return None, None
         return audio, sr
+    except AudioDecodeInterrupted:
+        logger.exception(f"PyAV fallback for {name} was interrupted")
+        raise
     except Exception:
         logger.exception(f"PyAV fallback loading also failed for {name}")
         return None, None
@@ -338,6 +505,26 @@ def resample_audio(audio, orig_sr, target_sr):
 
 def decode_audio_once(file_path):
     return robust_load_audio_with_fallback(file_path, target_sr=None)
+
+
+_PREFETCH_PCM_BYTES = 128 * 1024**2
+
+
+def decode_prefetched_audio(file_path):
+    import soundfile as sf
+
+    with sf.SoundFile(file_path) as source:
+        if not source.seekable():
+            return None
+        frames = source.frames
+        if AUDIO_LOAD_TIMEOUT > 0:
+            frames = min(frames, AUDIO_LOAD_TIMEOUT * source.samplerate)
+        mono_bytes = frames * np.dtype(np.float32).itemsize
+        if not (0 < mono_bytes <= _PREFETCH_PCM_BYTES):
+            return None
+        if mono_bytes * (source.channels + 1) > 3 * _PREFETCH_PCM_BYTES:
+            return None
+        return _load_audio(source, None)
 
 
 def _patches_for_track(audio, sr, name):
@@ -372,8 +559,6 @@ def _run_musicnn_models(final_patches, mood_labels_list, model_paths, onnx_sessi
             onnx_sessions, model_paths
         )
 
-        # Chunked so peak memory stays flat: a whole-track batch needs several
-        # GB of convolution activations, well past small worker memory caps.
         batch = MUSICNN_BATCH_SIZE if MUSICNN_BATCH_SIZE > 0 else len(final_patches)
         embedding_chunks = []
         for start in range(0, len(final_patches), batch):
@@ -409,8 +594,12 @@ def _run_musicnn_models(final_patches, mood_labels_list, model_paths, onnx_sessi
             for label, score in zip(mood_labels_list, final_mood_predictions)
         }
         return np.mean(embeddings_per_patch, axis=0), moods
-    except Exception:
-        logger.exception(f"Main model inference failed for {name}")
+    except Exception as e:
+        error_manager.record(
+            error_manager.classify(e, ERR_MODEL_INFERENCE),
+            f"MusiCNN inference failed for {name}",
+            exc=e, logger=logger,
+        )
         return None, None
     finally:
         if own_sessions:
@@ -420,6 +609,19 @@ def _run_musicnn_models(final_patches, mood_labels_list, model_paths, onnx_sessi
                 cleanup_cuda_memory(force=True)
             except Exception as cleanup_error:
                 logger.warning(f"Error during cleanup: {cleanup_error}")
+
+
+def musicnn_embedding_for_audio(audio, sr, mood_labels_list, model_paths, onnx_sessions=None,
+                                name='clip'):
+    final_patches = _patches_for_track(audio, sr, name)
+    if final_patches is None:
+        return None
+    embedding, _moods = _run_musicnn_models(
+        final_patches, mood_labels_list, model_paths, onnx_sessions, name
+    )
+    if embedding is None:
+        raise RuntimeError(f"MusiCNN inference failed for {name}")
+    return embedding
 
 
 class AudioNotDecodableError(RuntimeError):
@@ -445,15 +647,15 @@ def _analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
             raise AudioNotDecodableError(f"no decodable audio for {name}")
         return nothing
 
-    tempo, average_energy, musical_key, scale = extract_basic_features(audio, sr)
-
-    final_patches = _patches_for_track(audio, sr, name)
-    if final_patches is None:
-        return nothing
-
-    embedding, moods = _run_musicnn_models(
-        final_patches, mood_labels_list, model_paths, onnx_sessions, name
-    )
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='musicnn-features') as pool:
+        features = pool.submit(extract_basic_features, audio, sr)
+        final_patches = _patches_for_track(audio, sr, name)
+        embedding, moods = None, None
+        if final_patches is not None:
+            embedding, moods = _run_musicnn_models(
+                final_patches, mood_labels_list, model_paths, onnx_sessions, name
+            )
+        tempo, average_energy, musical_key, scale = features.result()
     if embedding is None:
         return nothing
 
@@ -650,7 +852,7 @@ def _make_lyrics_audio_loader(robust_load_fn, download_fn):
             raise RuntimeError("Failed to download audio for lyrics ASR")
         a, s = robust_load_fn(str(p), target_sr=16000)
         if a is None or a.size == 0 or s is None:
-            raise RuntimeError("Failed to load audio for lyrics ASR")
+            raise AudioNotDecodableError(f"no decodable audio for lyrics ASR of {p}")
         return a, s, str(p)
 
     return audio_loader
@@ -663,7 +865,7 @@ def _prepare_lyrics_audio(path, track_audio, track_sr, robust_load_fn, download_
         logger.info("  - Loading audio from file for lyrics analysis")
         track_audio, track_sr = robust_load_fn(str(path), target_sr=16000)
         if track_audio is None or track_audio.size == 0 or track_sr is None:
-            raise RuntimeError("Failed to load audio for lyrics analysis")
+            raise AudioNotDecodableError(f"no decodable audio for lyrics analysis of {path}")
         return track_audio, track_sr, None
     return track_audio, track_sr, _make_lyrics_audio_loader(robust_load_fn, download_fn)
 
@@ -703,7 +905,7 @@ def run_lyrics_for_track(
         save_lyrics_embedding(catalog_item_id(item), emb, result.get('axis_vector'))
         logger.info("  - Lyrics embedding saved")
         return True
-    except OperationalError:
+    except (OperationalError, AudioNotDecodableError):
         raise
     except Exception as e:
         error_manager.record(

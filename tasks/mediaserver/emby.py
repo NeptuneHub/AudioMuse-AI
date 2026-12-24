@@ -23,7 +23,7 @@ import os
 import config
 from . import context
 
-from .helper import detect_path_format, detect_download_extension, is_auth_error
+from .helper import detect_path_format, detect_download_extension, is_auth_error, safe_path_segment
 from .helper import select_best_artist as _select_best_artist
 
 logger = logging.getLogger(__name__)
@@ -203,7 +203,7 @@ def _get_recent_standalone_tracks(limit, target_library_ids=None, user_creds=Non
         start_index = 0
         page_size = 500
         while True:
-            url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+            url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
             params = {
                 "IncludeItemTypes": "Audio",
                 "SortBy": "DateCreated",
@@ -231,7 +231,7 @@ def _get_recent_standalone_tracks(limit, target_library_ids=None, user_creds=Non
                         standalone_tracks.append(track)
                     else:
                         try:
-                            parent_url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items/{parent_id}"
+                            parent_url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items/{safe_path_segment(parent_id)}"
                             parent_r = requests.get(
                                 parent_url, headers=_emby_headers_from_creds(user_creds), timeout=REQUESTS_TIMEOUT
                             )
@@ -263,7 +263,7 @@ def _get_recent_standalone_tracks(limit, target_library_ids=None, user_creds=Non
             start_index = 0
             page_size = 500
             while True:
-                url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+                url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
                 params = {
                     "IncludeItemTypes": "Audio",
                     "SortBy": "DateCreated",
@@ -293,7 +293,7 @@ def _get_recent_standalone_tracks(limit, target_library_ids=None, user_creds=Non
                         else:
                             try:
                                 parent_url = (
-                                    f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items/{parent_id}"
+                                    f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items/{safe_path_segment(parent_id)}"
                                 )
                                 parent_r = requests.get(
                                     parent_url, headers=_emby_headers_from_creds(user_creds), timeout=REQUESTS_TIMEOUT
@@ -352,7 +352,7 @@ def _get_recent_albums_only(limit, user_creds=None):
         start_index = 0
         page_size = 500
         while True:
-            url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+            url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
             params = {
                 "IncludeItemTypes": "MusicAlbum",
                 "SortBy": "DateCreated",
@@ -391,7 +391,7 @@ def _get_recent_albums_only(limit, user_creds=None):
             start_index = 0
             page_size = 500
             while True:
-                url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+                url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
                 params = {
                     "IncludeItemTypes": "MusicAlbum",
                     "SortBy": "DateCreated",
@@ -474,7 +474,7 @@ def get_tracks_from_album(album_id, user_creds=None):
     if str(album_id).startswith('standalone_'):
         real_track_id = album_id.replace('standalone_', '')
 
-        url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items/{real_track_id}"
+        url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items/{safe_path_segment(real_track_id)}"
         params = {
             "Fields": _TRACK_FIELDS
         }
@@ -503,7 +503,7 @@ def get_tracks_from_album(album_id, user_creds=None):
             )
             return []
 
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
     params = {
         "ParentId": album_id,
         "IncludeItemTypes": "Audio",
@@ -536,7 +536,7 @@ def get_tracks_from_album(album_id, user_creds=None):
 
 def download_track(temp_dir, item):
     try:
-        track_id = item['Id']
+        track_id = safe_path_segment(item['Id'])
         file_extension = detect_download_extension(item)
         download_url = f"{_emby_base_url()}/emby/Items/{track_id}/Download"
         local_filename = os.path.join(temp_dir, f"{track_id}{file_extension}")
@@ -556,7 +556,7 @@ def download_track(temp_dir, item):
 
 def _fetch_songs_paged(user_creds, library_id=None):
     user_id = user_creds.get('user_id') if user_creds else config.EMBY_USER_ID
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
     collected = []
     start_index = 0
     limit = 1000
@@ -622,7 +622,7 @@ def get_all_songs(user_creds=None, apply_filter=True):
 def search_albums(query, user_creds=None):
     user_creds = context.active_creds(user_creds)
     user_id = user_creds.get('user_id') if user_creds else config.EMBY_USER_ID
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
     params = {
         "IncludeItemTypes": "MusicAlbum",
         "Recursive": True,
@@ -658,7 +658,7 @@ def test_connection(user_creds=None):
     user_creds = context.active_creds(user_creds)
     try:
         user_id = user_creds.get('user_id') if user_creds else config.EMBY_USER_ID
-        url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+        url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
         params = {
             "IncludeItemTypes": "Audio",
             "Recursive": True,
@@ -708,7 +708,7 @@ def test_connection(user_creds=None):
 def get_playlist_by_name(playlist_name, user_creds=None):
     user_creds = context.active_creds(user_creds)
     user_id = user_creds.get('user_id') if user_creds else config.EMBY_USER_ID
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
     params = {"IncludeItemTypes": "Playlist", "Recursive": True}
     try:
         r = requests.get(url, headers=_emby_headers_from_creds(user_creds), params=params, timeout=REQUESTS_TIMEOUT)
@@ -745,7 +745,7 @@ def create_playlist(playlist_name, item_ids, user_creds=None):
             f"{_emby_base_url(user_creds)}/emby/Playlists"
             f"?Name={requests.utils.quote(final_playlist_name)}"
             f"&Ids={requests.utils.quote(ids_param)}"
-            f"&UserId={user_id}"
+            f"&UserId={safe_path_segment(user_id)}"
             f"&MediaType=Audio"
         )
 
@@ -777,7 +777,7 @@ def create_playlist(playlist_name, item_ids, user_creds=None):
 def get_all_playlists(user_creds=None):
     user_creds = context.active_creds(user_creds)
     user_id = user_creds.get('user_id') if user_creds else config.EMBY_USER_ID
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
     params = {"IncludeItemTypes": "Playlist", "Recursive": True}
     try:
         r = requests.get(url, headers=_emby_headers_from_creds(user_creds), params=params, timeout=REQUESTS_TIMEOUT)
@@ -807,7 +807,7 @@ def get_top_played_songs(limit, user_creds=None):
     if not user_id or not token:
         raise ValueError("Emby User ID and Token are required.")
 
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items"
     headers = {"X-Emby-Token": token}
     params = {
         "IncludeItemTypes": "Audio",
@@ -844,7 +844,7 @@ def get_last_played_time(item_id, user_creds=None):
     if not user_id or not token:
         raise ValueError("Emby User ID and Token are required.")
 
-    url = f"{_emby_base_url(user_creds)}/emby/Users/{user_id}/Items/{item_id}"
+    url = f"{_emby_base_url(user_creds)}/emby/Users/{safe_path_segment(user_id)}/Items/{safe_path_segment(item_id)}"
     headers = {"X-Emby-Token": token}
     params = {"Fields": "UserData"}
     try:
@@ -860,7 +860,7 @@ def get_last_played_time(item_id, user_creds=None):
 
 def get_lyrics(track_id: str, timeout: float = 2.5):
     try:
-        url = f"{_emby_base_url()}/emby/Items/{track_id}/Lyrics"
+        url = f"{_emby_base_url()}/emby/Items/{safe_path_segment(track_id)}/Lyrics"
         r = requests.get(url, headers=_emby_headers_from_creds(), timeout=timeout)
         r.raise_for_status()
         data = r.json()
@@ -880,6 +880,8 @@ def create_instant_playlist(playlist_name, item_ids, user_creds=None):
     token = (user_creds.get('token') if user_creds else None) or config.EMBY_TOKEN
     if not token:
         raise ValueError("Emby Token is required and could not be found.")
+    if user_creds and user_creds.get('user_identifier'):
+        user_id = resolve_user(user_creds['user_identifier'], token)
     if not user_id:
         raise ValueError("Emby User user_id is required and could not be found.")
 
@@ -893,7 +895,7 @@ def create_instant_playlist(playlist_name, item_ids, user_creds=None):
             f"{_emby_base_url(user_creds)}/emby/Playlists"
             f"?Name={requests.utils.quote(final_playlist_name)}"
             f"&Ids={requests.utils.quote(ids_param)}"
-            f"&UserId={user_id}"
+            f"&UserId={safe_path_segment(user_id)}"
             f"&MediaType=Audio"
         )
 
@@ -923,7 +925,7 @@ def create_instant_playlist(playlist_name, item_ids, user_creds=None):
 
 
 def _fetch_playlist_items(playlist_id, user_id, headers):
-    url = f"{_emby_base_url()}/emby/Playlists/{playlist_id}/Items"
+    url = f"{_emby_base_url()}/emby/Playlists/{safe_path_segment(playlist_id)}/Items"
     params = {"UserId": user_id}
     try:
         r = requests.get(url, headers=headers, params=params, timeout=REQUESTS_TIMEOUT)
@@ -960,7 +962,7 @@ def get_playlist_track_ids(playlist_id, user_creds=None):
 def _remove_playlist_entries(playlist_id, entry_ids, headers):
     if not entry_ids:
         return True
-    url = f"{_emby_base_url()}/emby/Playlists/{playlist_id}/Items"
+    url = f"{_emby_base_url()}/emby/Playlists/{safe_path_segment(playlist_id)}/Items"
     for i in range(0, len(entry_ids), EMBY_PLAYLIST_BATCH_SIZE):
         batch = entry_ids[i : i + EMBY_PLAYLIST_BATCH_SIZE]
         params = {"EntryIds": ",".join(batch)}
@@ -978,7 +980,7 @@ def _remove_playlist_entries(playlist_id, entry_ids, headers):
 def _add_items_to_playlist(playlist_id, item_ids, user_id, headers):
     if not item_ids:
         return True
-    url = f"{_emby_base_url()}/emby/Playlists/{playlist_id}/Items"
+    url = f"{_emby_base_url()}/emby/Playlists/{safe_path_segment(playlist_id)}/Items"
     for i in range(0, len(item_ids), EMBY_PLAYLIST_BATCH_SIZE):
         batch = item_ids[i : i + EMBY_PLAYLIST_BATCH_SIZE]
         params = {"Ids": ",".join(batch), "UserId": user_id}
@@ -1014,7 +1016,7 @@ def create_or_replace_playlist(playlist_name, item_ids, user_creds=None):
             f"{_emby_base_url(user_creds)}/emby/Playlists"
             f"?Name={requests.utils.quote(playlist_name)}"
             f"&Ids={requests.utils.quote(ids_param)}"
-            f"&UserId={user_id}"
+            f"&UserId={safe_path_segment(user_id)}"
             f"&MediaType=Audio"
         )
         try:

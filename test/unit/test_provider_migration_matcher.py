@@ -80,8 +80,8 @@ class TestNormalizePath:
 
     def test_url_decodes_file_uri(self, matcher):
         assert (
-            matcher.normalize_path('file:///music/The%20Beatles/Abbey%20Road/Come%20Together.flac')
-            == 'the beatles/abbey road/come together.flac'
+            matcher.normalize_path('file:///music/The%20Band%20A/Album%20X/Song%20Two.flac')
+            == 'the band a/album x/song two.flac'
         )
 
     def test_backslash_to_forward_slash(self, matcher):
@@ -137,19 +137,19 @@ class TestNormalizeMeta:
         assert matcher.normalize_meta('HELLO WORLD') == 'hello world'
 
     def test_leading_the_stripped_for_artist(self, matcher):
-        assert matcher.normalize_meta('The Beatles') == 'beatles'
+        assert matcher.normalize_meta('The Band A') == 'band a'
 
     def test_leading_the_stripped_case_insensitive(self, matcher):
-        assert matcher.normalize_meta('THE Beatles') == 'beatles'
+        assert matcher.normalize_meta('THE Band A') == 'band a'
 
     def test_remastered_paren_stripped(self, matcher):
-        assert matcher.normalize_meta('Hey Jude (Remastered 2009)') == 'hey jude'
+        assert matcher.normalize_meta('Song One (Remastered 2009)') == 'song one'
 
     def test_remastered_bracket_stripped(self, matcher):
-        assert matcher.normalize_meta('Hey Jude [Remastered]') == 'hey jude'
+        assert matcher.normalize_meta('Song One [Remastered]') == 'song one'
 
     def test_feat_paren_stripped(self, matcher):
-        assert matcher.normalize_meta('Love Me Do (feat. Ringo)') == 'love me do'
+        assert matcher.normalize_meta('Song Four (feat. Artist B)') == 'song four'
 
     def test_featuring_bracket_stripped(self, matcher):
         assert matcher.normalize_meta('Song [featuring Someone]') == 'song'
@@ -248,20 +248,20 @@ class TestMatchTracks:
             _old(
                 'old1',
                 file_path='/media/music/a/b/c.flac',
-                title='Yesterday',
-                author='The Beatles',
-                album='Help!',
-                album_artist='The Beatles',
+                title='Song Three',
+                author='The Band A',
+                album='Album Y!',
+                album_artist='The Band A',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Yesterday',
-                artist='The Beatles',
-                album='Help!',
-                album_artist='The Beatles',
+                title='Song Three',
+                artist='The Band A',
+                album='Album Y!',
+                album_artist='The Band A',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks)
@@ -273,20 +273,20 @@ class TestMatchTracks:
             _old(
                 'old1',
                 file_path=None,
-                title='Hey Jude (Remastered 2015)',
-                author='The Beatles',
-                album='Past Masters',
-                album_artist='The Beatles',
+                title='Song One (Remastered 2015)',
+                author='The Band A',
+                album='Album Z',
+                album_artist='The Band A',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Hey Jude',
-                artist='Beatles',
-                album='Past Masters',
-                album_artist='Beatles',
+                title='Song One',
+                artist='Band A',
+                album='Album Z',
+                album_artist='Band A',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks)
@@ -357,37 +357,37 @@ class TestMatchTracks:
         old_rows = [
             _old(
                 'nav_d1',
-                file_path='Green Day/American Idiot (Japanese Edition)/01-05 - Are We The Waiting.flac',
-                title='Are We The Waiting',
-                author='Green Day',
-                album='American Idiot (Japanese Edition)',
-                album_artist='Green Day',
+                file_path='Band B/Album V (Japanese Edition)/01-05 - Song Five.flac',
+                title='Song Five',
+                author='Band B',
+                album='Album V (Japanese Edition)',
+                album_artist='Band B',
             ),
             _old(
                 'nav_d2',
-                file_path='Green Day/American Idiot (Japanese Edition)/02-04 - Are We The Waiting.flac',
-                title='Are We The Waiting',
-                author='Green Day',
-                album='American Idiot (Japanese Edition)',
-                album_artist='Green Day',
+                file_path='Band B/Album V (Japanese Edition)/02-04 - Song Five.flac',
+                title='Song Five',
+                author='Band B',
+                album='Album V (Japanese Edition)',
+                album_artist='Band B',
             ),
         ]
         new_tracks = [
             _new(
                 'emby_d1',
-                path='/media/music/American Idiot (Japanese Edition) (2004) {CD}/1-5 Are We The Waiting.flac',
-                title='Are We The Waiting',
-                artist='Green Day',
-                album='American Idiot (Japanese Edition)',
-                album_artist='Green Day',
+                path='/media/music/Album V (Japanese Edition) (2004) {CD}/1-5 Song Five.flac',
+                title='Song Five',
+                artist='Band B',
+                album='Album V (Japanese Edition)',
+                album_artist='Band B',
             ),
             _new(
                 'emby_d2',
-                path='/media/music/American Idiot (Japanese Edition) (2004) {CD}/2-4 Are We The Waiting.flac',
-                title='Are We The Waiting',
-                artist='Green Day',
-                album='American Idiot (Japanese Edition)',
-                album_artist='Green Day',
+                path='/media/music/Album V (Japanese Edition) (2004) {CD}/2-4 Song Five.flac',
+                title='Song Five',
+                artist='Band B',
+                album='Album V (Japanese Edition)',
+                album_artist='Band B',
             ),
         ]
         result = matcher.match_tracks(old_rows, new_tracks)
@@ -395,8 +395,8 @@ class TestMatchTracks:
         assert len(result['unmatched']) == 0
 
     def test_extract_disc_track_various_formats(self, matcher):
-        assert matcher.extract_disc_track('01-05 - Are We The Waiting.flac') == (1, 5)
-        assert matcher.extract_disc_track('1-5 Are We The Waiting.flac') == (1, 5)
+        assert matcher.extract_disc_track('01-05 - Song Five.flac') == (1, 5)
+        assert matcher.extract_disc_track('1-5 Song Five.flac') == (1, 5)
         assert matcher.extract_disc_track('2.4 Song.mp3') == (2, 4)
         assert matcher.extract_disc_track('2 4 Song.mp3') == (2, 4)
         assert matcher.extract_disc_track('/music/Album/02-07 Song.flac') == (2, 7)
@@ -407,19 +407,19 @@ class TestMatchTracks:
 
     def test_unmatched_grouped_by_album(self, matcher):
         old_rows = [
-            _old('o1', album='Abbey Road', album_artist='Beatles', title='T1'),
-            _old('o2', album='Abbey Road', album_artist='Beatles', title='T2'),
-            _old('o3', album='Rumours', album_artist='Fleetwood Mac', title='T3'),
+            _old('o1', album='Album X', album_artist='Band A', title='T1'),
+            _old('o2', album='Album X', album_artist='Band A', title='T2'),
+            _old('o3', album='Album U', album_artist='Band C', title='T3'),
         ]
         new_tracks = []
         result = matcher.match_tracks(old_rows, new_tracks)
         assert result['matches'] == {}
         assert len(result['unmatched']) == 3
         by_album = result['unmatched_by_album']
-        assert ('Beatles', 'Abbey Road') in by_album
-        assert ('Fleetwood Mac', 'Rumours') in by_album
-        assert len(by_album[('Beatles', 'Abbey Road')]) == 2
-        assert len(by_album[('Fleetwood Mac', 'Rumours')]) == 1
+        assert ('Band A', 'Album X') in by_album
+        assert ('Band C', 'Album U') in by_album
+        assert len(by_album[('Band A', 'Album X')]) == 2
+        assert len(by_album[('Band C', 'Album U')]) == 1
 
 
 class TestTitleArtistTier:
@@ -428,20 +428,20 @@ class TestTitleArtistTier:
             _old(
                 'old1',
                 file_path=None,
-                title='Yesterday',
-                author='Beatles',
-                album='Help!',
-                album_artist='Beatles',
+                title='Song Three',
+                author='Band A',
+                album='Album Y!',
+                album_artist='Band A',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Yesterday',
-                artist='Beatles',
-                album='1967-1970',
-                album_artist='Beatles',
+                title='Song Three',
+                artist='Band A',
+                album='Collection W',
+                album_artist='Band A',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks)
@@ -453,20 +453,20 @@ class TestTitleArtistTier:
             _old(
                 'old1',
                 file_path=None,
-                title='Yesterday',
-                author='Beatles',
-                album='Help!',
-                album_artist='Beatles',
+                title='Song Three',
+                author='Band A',
+                album='Album Y!',
+                album_artist='Band A',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Yesterday',
-                artist='Beatles',
-                album='1967-1970',
-                album_artist='Beatles',
+                title='Song Three',
+                artist='Band A',
+                album='Collection W',
+                album_artist='Band A',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks, allow_title_artist_only=True)
@@ -478,28 +478,28 @@ class TestTitleArtistTier:
             _old(
                 'old1',
                 file_path=None,
-                title='Yesterday',
-                author='The Beatles',
-                album='Help!',
-                album_artist='The Beatles',
+                title='Song Three',
+                author='The Band A',
+                album='Album Y!',
+                album_artist='The Band A',
             )
         ]
         new_tracks = [
             _new(
                 'new_compilation',
                 path=None,
-                title='Yesterday',
-                artist='Beatles',
-                album='1967-1970',
-                album_artist='Beatles',
+                title='Song Three',
+                artist='Band A',
+                album='Collection W',
+                album_artist='Band A',
             ),
             _new(
                 'new_studio',
                 path=None,
-                title='Yesterday',
-                artist='Beatles',
-                album='Help!',
-                album_artist='Beatles',
+                title='Song Three',
+                artist='Band A',
+                album='Album Y!',
+                album_artist='Band A',
             ),
         ]
         result = matcher.match_tracks(old_rows, new_tracks, allow_title_artist_only=True)
@@ -522,8 +522,8 @@ class TestArtistHierarchy:
             _old(
                 'old1',
                 file_path=None,
-                title='Hotel California',
-                author='Eagles',
+                title='Song Six',
+                author='Band D',
                 album='Ultimate Rock Hits',
                 album_artist='Various Artists',
             )
@@ -532,8 +532,8 @@ class TestArtistHierarchy:
             _new(
                 'new1',
                 path=None,
-                title='Hotel California',
-                artist='Eagles',
+                title='Song Six',
+                artist='Band D',
                 album='Ultimate Rock Hits',
                 album_artist='Various Artists',
             )
@@ -547,8 +547,8 @@ class TestArtistHierarchy:
             _old(
                 'old1',
                 file_path=None,
-                title='Hotel California',
-                author='Eagles',
+                title='Song Six',
+                author='Band D',
                 album='Ultimate Rock Hits',
                 album_artist='Various Artists',
             )
@@ -557,10 +557,10 @@ class TestArtistHierarchy:
             _new(
                 'new1',
                 path=None,
-                title='Hotel California',
-                artist='Eagles',
-                album='Hotel California',
-                album_artist='Eagles',
+                title='Song Six',
+                artist='Band D',
+                album='Song Six',
+                album_artist='Band D',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks, allow_title_artist_only=True)
@@ -572,18 +572,18 @@ class TestArtistHierarchy:
             _old(
                 'old1',
                 file_path=None,
-                title='Stairway to Heaven',
-                author='Led Zeppelin',
+                title='Song Seven',
+                author='Band E',
                 album='Classic Rock Anthems',
-                album_artist='Led Zeppelin',
+                album_artist='Band E',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Stairway to Heaven',
-                artist='Led Zeppelin',
+                title='Song Seven',
+                artist='Band E',
                 album='Classic Rock Anthems',
                 album_artist='Various Artists',
             )
@@ -597,20 +597,20 @@ class TestArtistHierarchy:
             _old(
                 'old1',
                 file_path=None,
-                title='Bohemian Rhapsody',
+                title='Song Eight',
                 author=None,
-                album='A Night at the Opera',
-                album_artist='Queen',
+                album='Album T',
+                album_artist='Band F',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Bohemian Rhapsody',
-                artist='Queen',
-                album='A Night at the Opera',
-                album_artist='Queen',
+                title='Song Eight',
+                artist='Band F',
+                album='Album T',
+                album_artist='Band F',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks)
@@ -622,20 +622,20 @@ class TestArtistHierarchy:
             _old(
                 'old1',
                 file_path=None,
-                title='Riders on the Storm',
-                author='The Doors',
-                album='L.A. Woman',
-                album_artist='The Doors',
+                title='Song Thirteen',
+                author='The Band H',
+                album='Album R',
+                album_artist='The Band H',
             )
         ]
         new_tracks = [
             _new(
                 'new1',
                 path=None,
-                title='Riders on the Storm',
+                title='Song Thirteen',
                 artist=None,
-                album='L.A. Woman',
-                album_artist='The Doors',
+                album='Album R',
+                album_artist='The Band H',
             )
         ]
         result = matcher.match_tracks(old_rows, new_tracks)
@@ -816,11 +816,8 @@ class TestClaimStealingAcrossChunks:
         second = index.match_chunk([strong], claimed)
 
         assert first['matches'] == {'fp_weak': 'p1'}
-        # The exact-path row wins it in the next chunk...
         assert second['matches'] == {'fp_strong': 'p1'}
         assert second['match_tiers']['fp_strong'] == 'path'
-        # ...and the weak owner is left for a later sweep (the upsert moves the
-        # provider id, so the database never holds both).
         assert claimed['p1'] == index._tier_rank['path']
 
     def test_weaker_later_tier_does_not_steal(self, matcher):
@@ -845,3 +842,367 @@ class TestClaimStealingAcrossChunks:
         assert first['matches'] == {'fp_strong': 'p1'}
         assert second['matches'] == {}
         assert [row['item_id'] for row in second['unmatched']] == ['fp_weak']
+
+
+class TestDuplicateFilesOfOneSong:
+    def _tracks(self):
+        return [
+            {'id': 'n-1', 'path': '/music/Band F/II/01 Song Ten.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II', 'album_artist': 'Band F'},
+            {'id': 'n-2', 'path': '/music/Band F/II copy/01 Song Ten.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II', 'album_artist': 'Band F'},
+            {'id': 'n-3', 'path': '/other/Band F/Greatest/01 Song Ten.mp3', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'Greatest', 'album_artist': 'Band F'},
+            {'id': 'n-4', 'path': '/music/Other/Song.flac', 'title': 'Song', 'artist': 'Other', 'album': 'X', 'album_artist': 'Other'},
+        ]
+
+    def test_every_known_file_of_the_song_is_mapped(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        old = {
+            'item_id': 'fp_1', 'title': 'Song Ten', 'author': 'Band F', 'album': 'II', 'album_artist': 'Band F',
+            'file_path': '/media/Band F/II/01 Song Ten.flac',
+            'file_paths': ['/media/Band F/II/01 Song Ten.flac', '/media/Band F/II copy/01 Song Ten.flac',
+                           '/srv/music/Band F/Greatest/01 Song Ten.mp3'],
+        }
+        result = CandidateIndex(self._tracks()).match_chunk([old])
+        assert result['matches'] == {'fp_1': 'n-1'}
+        assert result['extra_matches'] == {'n-2': 'fp_1', 'n-3': 'fp_1'}
+        assert result['extra_match_tiers'] == {'n-2': 'path', 'n-3': 'tail'}
+
+    def test_a_single_file_song_has_no_extras(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        old = {'item_id': 'fp_1', 'title': 'Song Ten', 'author': 'Band F', 'album': 'II', 'album_artist': 'Band F',
+               'file_path': '/media/Band F/II/01 Song Ten.flac'}
+        result = CandidateIndex(self._tracks()).match_chunk([old])
+        assert result['matches'] == {'fp_1': 'n-1'}
+        assert result['extra_matches'] == {}
+
+    def test_a_file_another_song_owns_is_never_taken_as_an_extra(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        owner = {'item_id': 'fp_2', 'title': 'Song', 'author': 'Other', 'album': 'X', 'album_artist': 'Other',
+                 'file_path': '/media/Other/Song.flac'}
+        greedy = {'item_id': 'fp_1', 'title': 'Song Ten', 'author': 'Band F', 'album': 'II', 'album_artist': 'Band F',
+                  'file_path': '/media/Band F/II/01 Song Ten.flac',
+                  'file_paths': ['/media/Band F/II/01 Song Ten.flac', '/media/Other/Song.flac']}
+        claimed = {}
+        index = CandidateIndex(self._tracks())
+        first = index.match_chunk([owner], claimed)
+        second = index.match_chunk([greedy], claimed)
+        assert first['matches'] == {'fp_2': 'n-4'}
+        assert 'n-4' not in second['extra_matches']
+        assert second['matches'] == {'fp_1': 'n-1'}
+
+    def test_an_unmatched_song_contributes_no_extras(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        old = {'item_id': 'fp_9', 'title': 'Missing', 'author': 'Nobody', 'album': 'None', 'album_artist': 'Nobody',
+               'file_path': '/media/nowhere.flac', 'file_paths': ['/media/nowhere.flac']}
+        result = CandidateIndex(self._tracks()).match_chunk([old])
+        assert result['matches'] == {}
+        assert result['extra_matches'] == {}
+
+
+class TestExtrasNeverStealAnotherSong:
+    def test_an_ambiguous_tail_is_never_used_for_an_extra(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'band_g', 'path': '/music/Band G/Greatest Hits/CD1/01.mp3', 'title': 'Song Twelve', 'artist': 'Band G', 'album': 'Greatest Hits', 'album_artist': 'Band G'},
+            {'id': 'band_f', 'path': '/volume2/Band F/Greatest Hits/CD1/01.mp3', 'title': 'Song Eight', 'artist': 'Band F', 'album': 'Greatest Hits', 'album_artist': 'Band F'},
+        ]
+        old = {'item_id': 'fp_q', 'title': 'Song Eight', 'author': 'Band F', 'album': 'Greatest Hits', 'album_artist': 'Band F',
+               'file_path': '/volume2/Band F/Greatest Hits/CD1/01.mp3',
+               'file_paths': ['/volume2/Band F/Greatest Hits/CD1/01.mp3', '/nas2/other/Greatest Hits/CD1/01.mp3']}
+        result = CandidateIndex(tracks).match_chunk([old])
+        assert result['matches'] == {'fp_q': 'band_f'}
+        assert result['extra_matches'] == {}, 'a shared tail proves nothing, so Band G is never bound to Band F'
+
+    def test_a_later_songs_own_match_takes_back_a_file_claimed_as_an_extra(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'n-1', 'path': '/music/A/Album/01 Song.flac', 'title': 'Song', 'artist': 'A', 'album': 'Album', 'album_artist': 'A'},
+            {'id': 'n-4', 'path': '/music/B/Other/02 Tune.flac', 'title': 'Tune', 'artist': 'B', 'album': 'Other', 'album_artist': 'B'},
+        ]
+        greedy = {'item_id': 'fp_1', 'title': 'Song', 'author': 'A', 'album': 'Album', 'album_artist': 'A',
+                  'file_path': '/media/A/Album/01 Song.flac',
+                  'file_paths': ['/media/A/Album/01 Song.flac', '/media/B/Other/02 Tune.flac']}
+        owner = {'item_id': 'fp_9', 'title': 'Tune', 'author': 'B', 'album': 'Other', 'album_artist': 'B',
+                 'file_path': '/media/B/Other/02 Tune.flac'}
+        claimed = {}
+        index = CandidateIndex(tracks)
+        first = index.match_chunk([greedy], claimed)
+        second = index.match_chunk([owner], claimed)
+        assert first['extra_matches'] == {'n-4': 'fp_1'}
+        assert second['matches'] == {'fp_9': 'n-4'}, (
+            'an extra claims below every tier, so the file goes back to the song it really belongs to'
+        )
+
+
+class TestPathKeysSharedBySeveralFiles:
+    def test_copies_under_two_roots_keep_both_on_the_same_server(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'a', 'path': '/music/Band F/II/01 Song Ten.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II'},
+            {'id': 'b', 'path': '/data/Band F/II/01 Song Ten.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II'},
+        ]
+        old = {'item_id': 'fp_s', 'title': 'Song Ten', 'author': 'Band F', 'album': 'II',
+               'file_paths': ['/music/Band F/II/01 Song Ten.flac', '/data/Band F/II/01 Song Ten.flac']}
+        result = CandidateIndex(tracks).match_chunk([old])
+        assert result['matches'] == {'fp_s': 'a'}
+        assert result['extra_matches'] == {'b': 'fp_s'}
+
+    def test_two_libraries_with_the_same_layout_keep_both_copies(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'nA', 'path': '/music/A/Band F/II/01.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II'},
+            {'id': 'nB', 'path': '/music/B/Band F/II/01.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II'},
+        ]
+        old = {'item_id': 'fp_s', 'title': 'Song Ten', 'author': 'Band F', 'album': 'II',
+               'file_paths': ['/mnt/user/Music/A/Band F/II/01.flac', '/mnt/user/Music/B/Band F/II/01.flac']}
+        result = CandidateIndex(tracks).match_chunk([old])
+        assert result['matches'] == {'fp_s': 'nA'}
+        assert result['match_tiers'] == {'fp_s': 'tail'}
+        assert result['extra_matches'] == {'nB': 'fp_s'}
+
+    def test_a_tail_two_songs_share_falls_through_to_metadata(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'band_g', 'path': '/music/Band G/Greatest Hits/CD1/01.mp3', 'title': 'Song Twelve', 'artist': 'Band G', 'album': 'Greatest Hits'},
+            {'id': 'band_f', 'path': '/music/Band F/Greatest Hits/CD1/01.mp3', 'title': 'Song Eight', 'artist': 'Band F', 'album': 'Greatest Hits'},
+        ]
+        old = {'item_id': 'fp_q', 'title': 'Song Eight', 'author': 'Band F', 'album': 'Greatest Hits',
+               'file_paths': ['/nas2/Band F Collection/Greatest Hits/CD1/01.mp3']}
+        result = CandidateIndex(tracks).match_chunk([old])
+        assert result['matches'] == {'fp_q': 'band_f'}
+        assert result['match_tiers'] == {'fp_q': 'exact_meta'}, 'a tied tail never binds Band G to Band F'
+
+    def _live_tracks(self):
+        return [
+            {'id': 'F1', 'path': '/music/Band F/II/01 Song Ten.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II'},
+            {'id': 'F2', 'path': '/music/Band F/II Live/01 Song Ten.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II Live'},
+        ]
+
+    def _live_rows(self):
+        song = {'item_id': 'fp_a', 'title': 'Song Ten', 'author': 'Band F', 'album': 'II',
+                'file_paths': ['/media/Band F/II/01 Song Ten.flac', '/media/Band F/II Live/01 Song Ten.flac']}
+        guess = {'item_id': 'fp_b', 'title': 'Song Ten (Live)', 'author': 'Band F', 'album': 'II Live'}
+        return song, guess
+
+    def test_a_path_duplicate_never_takes_another_songs_metadata_match(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        song, guess = self._live_rows()
+        result = CandidateIndex(self._live_tracks()).match_chunk([song, guess])
+        assert result['matches'] == {'fp_a': 'F1', 'fp_b': 'F2'}
+        assert result['extra_matches'] == {}
+
+    def test_a_later_chunk_keeps_a_file_an_earlier_song_matched(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        song, guess = self._live_rows()
+        index = CandidateIndex(self._live_tracks())
+        claimed = {}
+        first = index.match_chunk([guess], claimed)
+        second = index.match_chunk([song], claimed)
+        assert first['matches'] == {'fp_b': 'F2'}
+        assert second['matches'] == {'fp_a': 'F1'}
+        assert second['extra_matches'] == {}
+
+    def test_the_same_title_twice_on_one_album_is_told_apart_by_track_number(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'n3', 'path': '/music/X/Album/03 - Interlude.flac', 'title': 'Interlude', 'artist': 'X', 'album': 'Album'},
+            {'id': 'n9', 'path': '/music/X/Album/09 - Interlude.flac', 'title': 'Interlude', 'artist': 'X', 'album': 'Album'},
+        ]
+        rows = [
+            {'item_id': 'fp_3', 'title': 'Interlude', 'author': 'X', 'album': 'Album', 'file_paths': ['/other/root/X-Album/03 - Interlude.flac']},
+            {'item_id': 'fp_9', 'title': 'Interlude', 'author': 'X', 'album': 'Album', 'file_paths': ['/other/root/X-Album/09 - Interlude.flac']},
+        ]
+        result = CandidateIndex(tracks).match_chunk(rows)
+        assert result['matches'] == {'fp_3': 'n3', 'fp_9': 'n9'}
+
+
+class TestTakeoverEdges:
+    def test_a_path_that_ends_with_another_path_still_maps_both_files_in_any_order(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        short = {'id': 't_short', 'path': '/media/Artist/Album/01.flac', 'title': 'S', 'artist': 'A', 'album': 'B'}
+        long_ = {'id': 't_long', 'path': '/media/media/Artist/Album/01.flac', 'title': 'S', 'artist': 'A', 'album': 'B'}
+        old = {'item_id': 'fp_A', 'title': 'S', 'author': 'A', 'album': 'B',
+               'file_paths': ['/media/Artist/Album/01.flac', '/media/media/Artist/Album/01.flac']}
+        for tracks in ([long_, short], [short, long_]):
+            result = CandidateIndex(tracks).match_chunk([dict(old)])
+            assert result['matches'] == {'fp_A': 't_short'}
+            assert result['extra_matches'] == {'t_long': 'fp_A'}
+
+    def test_an_extra_never_unbinds_the_song_that_owns_the_file(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'band_f', 'path': '/music/Band F/Greatest Hits/CD1/01.mp3', 'title': 'Song Eight', 'artist': 'Band F', 'album': 'Greatest Hits'},
+            {'id': 'band_g_own', 'path': '/music/Band G/Album S/Disc 1/01.mp3', 'title': 'Song Twelve', 'artist': 'Band G', 'album': 'Album S'},
+        ]
+        band_f = {'item_id': 'fp_q', 'title': 'Song Eight', 'author': 'Band F', 'album': 'Greatest Hits'}
+        band_g = {'item_id': 'fp_a', 'title': 'Song Twelve', 'author': 'Band G', 'album': 'Album S',
+                'file_paths': ['/music/Band G/Album S/Disc 1/01.mp3', '/nas2/Band G/Greatest Hits/CD1/01.mp3']}
+        for rows in ([band_f, band_g], [band_g, band_f]):
+            result = CandidateIndex(tracks).match_chunk([dict(r) for r in rows])
+            assert result['matches'] == {'fp_q': 'band_f', 'fp_a': 'band_g_own'}
+            assert result['extra_matches'] == {}
+            assert result['unmatched'] == []
+
+    def test_a_songs_own_later_tail_or_metadata_match_takes_back_an_extra(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'n-1', 'path': '/music/X/Album/01 X.flac', 'title': 'X', 'artist': 'X', 'album': 'Album'},
+            {'id': 'n-4', 'path': '/music/Y/Other/04 Y.flac', 'title': 'Y', 'artist': 'Y', 'album': 'Other'},
+        ]
+        greedy = {'item_id': 'fp_x', 'title': 'X', 'author': 'X', 'album': 'Album',
+                  'file_paths': ['/music/X/Album/01 X.flac', '/music/Y/Other/04 Y.flac']}
+        owner = {'item_id': 'fp_y', 'title': 'Y', 'author': 'Y', 'album': 'Other'}
+        index = CandidateIndex(tracks)
+        claimed = {}
+        first = index.match_chunk([greedy], claimed)
+        second = index.match_chunk([owner], claimed)
+        assert first['extra_matches'] == {'n-4': 'fp_x'}
+        assert second['matches'] == {'fp_y': 'n-4'}
+
+    def test_a_tail_tied_between_copies_of_the_same_song_still_matches(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'nA', 'path': '/music/A/Band F/II/01.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II'},
+            {'id': 'nB', 'path': '/music/B/Band F/II/01.flac', 'title': 'Song Ten', 'artist': 'Band F', 'album': 'II (Remaster 2011)'},
+        ]
+        old = {'item_id': 'fp_s', 'title': 'Song Ten', 'author': 'Band F', 'album': 'Band F II',
+               'file_paths': ['/mnt/user/Music/Band F/II/01.flac']}
+        result = CandidateIndex(tracks).match_chunk([old])
+        assert result['matches'] == {'fp_s': 'nA'}
+
+    def test_folder_depth_is_not_evidence_for_a_tied_tail(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'band_g', 'path': '/music/pop/Band G/Greatest Hits/CD1/01.mp3', 'title': 'Song Twelve', 'artist': 'Band G', 'album': 'Greatest Hits'},
+            {'id': 'band_f', 'path': '/music/Band F/Greatest Hits/CD1/01.mp3', 'title': 'Song Eight', 'artist': 'Band F', 'album': 'Greatest Hits'},
+        ]
+        old = {'item_id': 'fp_q', 'title': 'Song Eight', 'author': 'Band F', 'album': 'Greatest Hits',
+               'file_paths': ['/nas2/x/Band F Collection/Greatest Hits/CD1/01.mp3']}
+        result = CandidateIndex(tracks).match_chunk([old])
+        assert result['matches'] == {'fp_q': 'band_f'}
+        assert result['match_tiers'] == {'fp_q': 'exact_meta'}
+
+
+class TestCatalogueOnlyMatchingForSongsWithoutPaths:
+    def test_metadata_folding_matches_the_spellings_servers_disagree_on(self):
+        normalize_meta = _load_matcher().normalize_meta
+
+        assert normalize_meta('The Left\u2010Right') == normalize_meta('The Left-Right')
+        assert normalize_meta('Album P: The Early Studio Years') == normalize_meta('Album P - The Early Studio Years')
+        assert normalize_meta('That\u2019s Song Nine') == normalize_meta("That's Song Nine")
+        assert normalize_meta('[Unknown Artist]') == '' and normalize_meta('Unknown Album') == ''
+
+    def test_a_song_whose_album_tag_differs_matches_by_title_artist_and_duration(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'j1', 'path': '/m/ArtistK/Album O - Deeper into Album O - 18 - Bloomsong.flac', 'title': 'Bloomsong',
+             'artist': 'Artist K', 'album': 'Album O: Deeper into Album O', 'duration': 182.9},
+            {'id': 'j2', 'path': '/m/Artist M/BLOOMSONG - 19 - BLOOMSONG.mp3', 'title': 'BLOOMSONG',
+             'artist': 'Artist M', 'album': 'BLOOMSONG', 'duration': 213.6},
+        ]
+        old = {'item_id': 'fp_s', 'title': 'Bloomsong', 'author': 'Artist K', 'album': 'Album O', 'duration': 182.946667}
+        result = CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])
+        assert result['matches'] == {'fp_s': 'j1'}
+        assert result['match_tiers'] == {'fp_s': 'title_duration'}
+
+    def test_unknown_artist_and_album_placeholders_still_match_by_title_and_duration(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [{'id': 'j1', 'path': '/m/Folder/04 - Song Nineteen.mp3', 'title': '04 - Song Nineteen', 'artist': None, 'album': None, 'duration': 210.7}]
+        old = {'item_id': 'fp_w', 'title': '04 - Song Nineteen', 'author': '[Unknown Artist]', 'album': '[Unknown Album]', 'duration': 210.703673}
+        assert CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])['matches'] == {'fp_w': 'j1'}
+
+    def test_a_different_version_with_the_same_title_is_told_apart_by_duration(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 's5', 'path': '/m/Band J/Album N - 05 - Song Fourteen.flac', 'title': 'Song Fourteen', 'artist': 'Band J', 'album': 'Album N', 'duration': 262.6},
+            {'id': 's4', 'path': '/m/Band J/Album N - 04 - Song Fourteen.flac', 'title': 'Song Fourteen', 'artist': 'Band J', 'album': 'Album N', 'duration': 267.1},
+        ]
+        old = {'item_id': 'fp_st', 'title': 'Song Fourteen', 'author': 'Band J', 'album': 'Album N', 'duration': 267.119751}
+        result = CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])
+        assert result['matches'] == {'fp_st': 's4'}
+        assert result['extra_matches'] == {}, 'a version 4.5 s longer is another recording, never a duplicate'
+
+    def test_the_same_title_and_duration_by_two_different_artists_is_refused(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'a', 'path': '/m/A/Intro.mp3', 'title': 'Intro', 'artist': 'Artist A', 'album': 'X', 'duration': 60.0},
+            {'id': 'b', 'path': '/m/B/Intro.mp3', 'title': 'Intro', 'artist': 'Artist B', 'album': 'Y', 'duration': 60.2},
+        ]
+        old = {'item_id': 'fp_i', 'title': 'Intro', 'author': '[Unknown Artist]', 'album': '[Unknown Album]', 'duration': 60.1}
+        result = CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])
+        assert result['matches'] == {}
+
+    def test_every_copy_with_the_same_title_artist_and_duration_is_kept_as_a_duplicate(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'flac', 'path': '/m/Pianist/Album M II - 08 - Song Fifteen.flac', 'title': 'Song Fifteen', 'artist': 'Pianist A', 'album': 'Album M II', 'duration': 301.2},
+            {'id': 'mp3', 'path': '/m/Pianist (1)/Album M II - 08 - Song Fifteen.mp3', 'title': 'Song Fifteen', 'artist': 'Pianist A', 'album': 'Album M II (Deluxe)', 'duration': 301.4},
+        ]
+        old = {'item_id': 'fp_b', 'title': 'Song Fifteen', 'author': 'Pianist A', 'album': 'Album M II', 'duration': 301.25}
+        result = CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])
+        assert result['matches'] == {'fp_b': 'flac'}
+        assert result['extra_matches'] == {'mp3': 'fp_b'}
+        assert result['extra_match_tiers'] == {'mp3': 'title_duration'}
+
+    def test_duplicate_files_of_already_mapped_songs_only_take_unclaimed_files(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [
+            {'id': 'copy', 'path': '/m/x/Song.mp3', 'title': 'Song', 'artist': 'A', 'album': 'Al', 'duration': 200.0},
+            {'id': 'taken', 'path': '/m/y/Song.flac', 'title': 'Song', 'artist': 'A', 'album': 'Al', 'duration': 200.3},
+        ]
+        mapped = {'item_id': 'fp_m', 'title': 'Song', 'author': 'A', 'album': 'Al', 'duration': 200.1}
+        claimed = {'taken': 2}
+        result = CandidateIndex(tracks, duration_tolerance=1.0).duplicate_files([mapped], claimed)
+        assert result['matches'] == {}
+        assert result['extra_matches'] == {'copy': 'fp_m'}
+        assert claimed['taken'] == 2 and 'copy' in claimed
+
+    def test_a_file_name_title_and_a_longer_artist_credit_still_match(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+        normalize_meta = _load_matcher().normalize_meta
+
+        assert normalize_meta('24 Artist Q - Song Seventeen.mp3') == normalize_meta('24 Artist Q - Song Seventeen')
+        tracks = [{'id': 'j1', 'path': '/m/Artist S/Album L - 03 - Song Sixteen.flac', 'title': 'Song Sixteen',
+                   'artist': 'Artist S', 'album': 'Album L (Deluxe)', 'duration': 367.5}]
+        old = {'item_id': 'fp_a', 'title': 'Song Sixteen', 'author': 'Artist S featuring Artist T and the Band U',
+               'album': 'Album L', 'duration': 367.28}
+        assert CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])['matches'] == {'fp_a': 'j1'}
+
+    def test_a_different_artist_credit_on_the_same_album_and_duration_is_the_same_song(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [{'id': 'j1', 'path': '/m/Artist G/Album K - 05 - Song Eighteen.flac', 'title': 'Song Eighteen',
+                   'artist': 'Artist G', 'album': 'Album K', 'duration': 207.386122}]
+        old = {'item_id': 'fp_f', 'title': 'Song Eighteen', 'author': 'Artist P', 'album': 'Album K', 'duration': 207.386122}
+        assert CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])['matches'] == {'fp_f': 'j1'}
+
+    def test_a_title_that_is_the_file_name_matches_the_target_file_name(self):
+        CandidateIndex = _load_matcher().CandidateIndex
+
+        tracks = [{'id': 'j1', 'path': '/m/Artist D/12 Artist D - 20 night song.mp3', 'title': '20 night song',
+                   'artist': 'Artist D', 'album': 'Sampler', 'duration': 210.8}]
+        old = {'item_id': 'fp_p', 'title': '12 Artist D - 20 night song.mp3', 'author': '[Unknown Artist]',
+               'album': '[Unknown Album]', 'duration': 210.8129}
+        assert CandidateIndex(tracks, duration_tolerance=1.0).match_chunk([old])['matches'] == {'fp_p': 'j1'}

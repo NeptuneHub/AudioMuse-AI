@@ -60,11 +60,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Determine Docker image tags
+      - name: Determine Docker image tags and cache references
         id: docker_tags
         run: |
           REPO_NAME_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           ALL_TAGS=""
+          SHARED_CACHE_REF="ghcr.io/$REPO_NAME_LOWER:buildcache-nvidia"
+          CACHE_REF="$SHARED_CACHE_REF"
+          PR_CACHE_FROM=""
 
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             # When compiling from a version tag, create both the versioned tag and latest-nvidia
@@ -83,6 +86,8 @@ jobs:
             PR_NUM="${{ github.event.pull_request.number }}"
             PR_TAG="ghcr.io/$REPO_NAME_LOWER:pr-${PR_NUM}-nvidia"
             ALL_TAGS="${PR_TAG}"
+            CACHE_REF="ghcr.io/$REPO_NAME_LOWER:buildcache-nvidia-pr-${PR_NUM}"
+            PR_CACHE_FROM="type=registry,ref=$CACHE_REF"
             echo "Building PR tag: $PR_TAG"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             # Manual run with version input
@@ -99,6 +104,9 @@ jobs:
 
           # Export the tags for subsequent steps (comma-separated)
           echo "docker_tags=$ALL_TAGS" >> "$GITHUB_OUTPUT"
+          echo "shared_cache_ref=$SHARED_CACHE_REF" >> "$GITHUB_OUTPUT"
+          echo "cache_ref=$CACHE_REF" >> "$GITHUB_OUTPUT"
+          echo "pr_cache_from=$PR_CACHE_FROM" >> "$GITHUB_OUTPUT"
 
       - name: Build and Push AudioMuse AI Image
         uses: docker/build-push-action@v5
@@ -109,5 +117,8 @@ jobs:
           tags: ${{ steps.docker_tags.outputs.docker_tags }}
           build-args: |
             BASE_IMAGE=nvidia/cuda:13.3.1-cudnn-runtime-ubuntu24.04
-          cache-from: type=gha,scope=nvidia
-          cache-to: type=gha,scope=nvidia,mode=max
+          # Store intermediate layers in GHCR to avoid Actions cache upload token expiry.
+          cache-from: |
+            ${{ steps.docker_tags.outputs.pr_cache_from }}
+            type=registry,ref=${{ steps.docker_tags.outputs.shared_cache_ref }}
+          cache-to: type=registry,ref=${{ steps.docker_tags.outputs.cache_ref }},mode=max,ignore-error=true

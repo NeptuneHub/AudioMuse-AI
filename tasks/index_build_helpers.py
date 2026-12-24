@@ -56,6 +56,14 @@ def _validate_sql_identifier(ident: str, kind: str) -> None:
         raise ValueError(f"Invalid SQL {kind}: {ident!r}")
 
 
+def like_escape(name: str) -> str:
+    return name.replace("_", r"\_")
+
+
+def segment_like_pattern(name: str) -> str:
+    return like_escape(name) + r"\_%\_%"
+
+
 def _open_side_connection() -> "psycopg2.extensions.connection":
     conn = psycopg2.connect(
         config.DATABASE_URL,
@@ -153,7 +161,7 @@ def stream_embeddings_to_buffer(
                 dim,
             )
 
-        return buf, item_ids
+        return np.nan_to_num(buf, copy=False, nan=0.0, posinf=0.0, neginf=0.0), item_ids
     finally:
         try:
             side_conn.close()
@@ -201,7 +209,7 @@ def iter_embedding_batches(
                 if len(blob) != dim * 4:
                     total_skipped_dim += 1
                     continue
-                vec = np.frombuffer(blob, dtype=np.float32)
+                vec = np.nan_to_num(np.frombuffer(blob, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
                 batch_buf[write_idx] = vec
                 batch_ids.append(item_id)
                 write_idx += 1
@@ -338,9 +346,9 @@ def store_ivf_index_segmented(
     id_map_json = json.dumps(id_map)
 
     delete_sql = (
-        f"DELETE FROM {target_table} WHERE index_name = %s OR index_name LIKE %s ESCAPE '\\'"
+        f"DELETE FROM {target_table} WHERE index_name = %s OR index_name LIKE %s ESCAPE E'\\\\'"
     )
-    like_pattern = index_name.replace("_", r"\_") + r"\_%\_%"
+    like_pattern = segment_like_pattern(index_name)
 
     upsert_sql = (
         f"INSERT INTO {target_table} "
@@ -411,8 +419,8 @@ def store_segmented_blob(
     mb = config.IVF_MAX_PART_SIZE_MB if max_part_size_mb is None else int(max_part_size_mb)
     max_part_size = mb * 1024 * 1024
 
-    delete_sql = f"DELETE FROM {target_table} WHERE name = %s OR name LIKE %s ESCAPE '\\'"
-    like_pattern = name.replace("_", r"\_") + r"\_%\_%"
+    delete_sql = f"DELETE FROM {target_table} WHERE name = %s OR name LIKE %s ESCAPE E'\\\\'"
+    like_pattern = segment_like_pattern(name)
 
     upsert_sql = (
         f"INSERT INTO {target_table} (name, blob_data, created_at) "
@@ -455,6 +463,31 @@ def _segment_parts_complete(total_expected, part_numbers):
     )
 
 
+def segment_name_pattern(index_name: str):
+    return re.compile(rf"^{re.escape(index_name)}_(\d+)_(\d+)$")
+
+
+def collect_segment_names(index_name: str, names, context: str = '') -> Tuple[Optional[int], List[Tuple[int, str]]]:
+    pattern = segment_name_pattern(index_name)
+    total_expected: Optional[int] = None
+    parts: List[Tuple[int, str]] = []
+    for name in names:
+        m = pattern.match(name)
+        if not m:
+            continue
+        part_no = int(m.group(1))
+        total = int(m.group(2))
+        if total_expected is None:
+            total_expected = total
+        elif total_expected != total:
+            raise ValueError(
+                f"Segment total mismatch for '{index_name}'{context}: "
+                f"saw {total_expected} and {total}."
+            )
+        parts.append((part_no, name))
+    return total_expected, parts
+
+
 def load_segmented_blob(
     db_conn,
     target_table: str,
@@ -464,9 +497,8 @@ def load_segmented_blob(
     _validate_sql_identifier(name, "name")
 
     select_single_sql = f"SELECT blob_data FROM {target_table} WHERE name = %s"
-    select_names_sql = f"SELECT name FROM {target_table} WHERE name LIKE %s ESCAPE '\\'"
-    like_pattern = name.replace("_", r"\_") + r"\_%\_%"
-    seg_pattern = re.compile(rf"^{re.escape(name)}_(\d+)_(\d+)$")
+    select_names_sql = f"SELECT name FROM {target_table} WHERE name LIKE %s ESCAPE E'\\\\'"
+    like_pattern = segment_like_pattern(name)
 
     with db_conn.cursor() as cur:
         cur.execute(select_single_sql, (name,))
@@ -481,22 +513,9 @@ def load_segmented_blob(
     if not seg_names:
         return None
 
-    ordered: List[Tuple[int, str]] = []
-    total_expected: Optional[int] = None
-    for row_name in seg_names:
-        m = seg_pattern.match(row_name)
-        if not m:
-            continue
-        part_no = int(m.group(1))
-        total = int(m.group(2))
-        if total_expected is None:
-            total_expected = total
-        elif total_expected != total:
-            raise ValueError(
-                f"Segment total mismatch for '{name}' in {target_table}: "
-                f"saw {total_expected} and {total}."
-            )
-        ordered.append((part_no, row_name))
+    total_expected, ordered = collect_segment_names(
+        name, seg_names, context=f" in {target_table}"
+    )
 
     part_numbers = [part_no for part_no, _ in ordered]
     if total_expected is None or not _segment_parts_complete(total_expected, part_numbers):
@@ -531,7 +550,7 @@ def segmented_blob_length(
     _validate_sql_identifier(target_table, "table")
     _validate_sql_identifier(name, "name")
 
-    like_pattern = name.replace("_", r"\_") + r"\_%\_%"
+    like_pattern = segment_like_pattern(name)
 
     with db_conn.cursor() as cur:
         cur.execute(
@@ -544,7 +563,7 @@ def segmented_blob_length(
 
         cur.execute(
             f"SELECT COALESCE(SUM(octet_length(blob_data)), 0) FROM {target_table} "
-            f"WHERE name LIKE %s ESCAPE '\\'",
+            f"WHERE name LIKE %s ESCAPE E'\\\\'",
             (like_pattern,),
         )
         row = cur.fetchone()
@@ -565,9 +584,8 @@ def segmented_blob_complete(
     select_single_sql = (
         f"SELECT 1 FROM {target_table} WHERE name = %s AND blob_data IS NOT NULL"
     )
-    select_names_sql = f"SELECT name FROM {target_table} WHERE name LIKE %s ESCAPE '\\'"
-    like_pattern = name.replace("_", r"\_") + r"\_%\_%"
-    seg_pattern = re.compile(rf"^{re.escape(name)}_(\d+)_(\d+)$")
+    select_names_sql = f"SELECT name FROM {target_table} WHERE name LIKE %s ESCAPE E'\\\\'"
+    like_pattern = segment_like_pattern(name)
 
     with db_conn.cursor() as cur:
         cur.execute(select_single_sql, (name,))
@@ -576,23 +594,14 @@ def segmented_blob_complete(
         cur.execute(select_names_sql, (like_pattern,))
         seg_names = [r[0] for r in cur.fetchall()]
 
-    total_expected: Optional[int] = None
-    part_numbers: List[int] = []
-    for row_name in seg_names:
-        m = seg_pattern.match(row_name)
-        if not m:
-            continue
-        part_no = int(m.group(1))
-        total = int(m.group(2))
-        if total_expected is None:
-            total_expected = total
-        elif total_expected != total:
-            return False
-        part_numbers.append(part_no)
+    try:
+        total_expected, parts = collect_segment_names(name, seg_names)
+    except ValueError:
+        return False
 
     if total_expected is None:
         return False
-    return _segment_parts_complete(total_expected, part_numbers)
+    return _segment_parts_complete(total_expected, [part_no for part_no, _ in parts])
 
 
 _ARTIST_META_MAGIC = b"ARMD"
@@ -725,8 +734,8 @@ def unpack_artist_metadata(blob: bytes) -> Tuple[Dict[int, str], Dict[str, Dict]
         pos += weights_size
 
         artist_gmms[name] = {
-            "means": means.tolist(),
-            "weights": weights.tolist(),
+            "means": means.copy(),
+            "weights": weights.copy(),
             "n_components": int(n_components),
             "n_features": int(n_features),
             "n_tracks": int(n_tracks),

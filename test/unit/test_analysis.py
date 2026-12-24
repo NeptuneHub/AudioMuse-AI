@@ -19,16 +19,24 @@ Main Features:
   under its provider id and records the empty-string retry-stop sentinel.
 * run_analysis_task scope handling: empty enabled-server list skips instead of
   falling back to the config default server.
-* Chromaprint backfill liveness: the per-track loop writes throttled progress so
-  the task row never looks hung, and it honours revocation mid-loop instead of
-  fingerprinting thousands of tracks after a Cancel.
+* Album prefetch: downloads two ahead, fpcalc beside the download, the next
+  decode (fallback decoder included) off the main thread and never repeated; a
+  background download with no file is unavailable without a second request; a
+  stop does not wait for a download in flight.
 """
 
+import logging
+import sys
+from pathlib import Path
+from threading import Event, current_thread
+
+import librosa
 import numpy as np
 import pytest
 import config
 import taskqueue
 from unittest.mock import Mock, patch
+from error.error_dictionary import ERR_ALBUM_ANALYSIS_FAILED
 from tasks.analysis import (
     sigmoid,
     robust_load_audio_with_fallback,
@@ -43,6 +51,116 @@ from tasks.analysis.song import (
 )
 
 
+def test_the_worker_prepares_the_next_model_input_while_the_current_one_runs(monkeypatch):
+    from tasks import onnx_utils
+
+    monkeypatch.setenv(onnx_utils.ROLE_ENV, onnx_utils.WORKER_ENV_VALUE)
+    started = {number: Event() for number in (1, 2, 3)}
+
+    def prepare(number):
+        started[number].set()
+        return number * 10
+
+    with onnx_utils.prepared_inputs([1, 2, 3], prepare) as inputs:
+        assert next(inputs) == 10
+        assert started[2].wait(5)
+        assert not started[3].is_set()
+        assert list(inputs) == [20, 30]
+
+
+def test_flask_prepares_model_inputs_in_turn(monkeypatch):
+    from tasks import onnx_utils
+
+    monkeypatch.setenv(onnx_utils.ROLE_ENV, 'flask')
+    prepared = []
+
+    def prepare(number):
+        prepared.append(number)
+        return number
+
+    with onnx_utils.prepared_inputs(range(3), prepare) as inputs:
+        assert next(inputs) == 0
+        assert prepared == [0]
+        assert list(inputs) == [1, 2]
+
+
+def test_basic_features_estimate_tempo_and_key_at_once(monkeypatch):
+    from tasks.analysis import song
+
+    tempo_started, key_started = Event(), Event()
+
+    def tempo(audio, sr):
+        tempo_started.set()
+        assert key_started.wait(5)
+        return 120.0
+
+    def key(audio, sr):
+        key_started.set()
+        assert tempo_started.wait(5)
+        return 'D', 'minor'
+
+    monkeypatch.setattr(song, '_estimate_tempo', tempo)
+    monkeypatch.setattr(song, '_estimate_key_scale', key)
+    monkeypatch.setattr(song, '_estimate_energy', lambda audio: 0.25)
+    assert song.extract_basic_features(np.ones(16000, dtype=np.float32), 16000) == (120.0, 0.25, 'D', 'minor')
+
+
+def test_basic_features_match_the_estimators_in_turn():
+    from tasks.analysis import song
+
+    audio = (0.1 * np.random.default_rng(3).standard_normal(4 * 16000)).astype(np.float32)
+    in_turn = (song._estimate_tempo(audio, 16000), song._estimate_energy(audio)) + song._estimate_key_scale(audio, 16000)
+    assert song.extract_basic_features(audio, 16000) == in_turn
+
+
+def test_musicnn_features_run_beside_the_musicnn_models(monkeypatch):
+    from tasks.analysis import song
+
+    features_started, models_started = Event(), Event()
+
+    def features(audio, sr):
+        features_started.set()
+        assert models_started.wait(5)
+        return 120.0, 0.5, 'C', 'major'
+
+    def models(patches, labels, model_paths, sessions, name):
+        models_started.set()
+        assert features_started.wait(5)
+        return np.ones(200, dtype=np.float32), {'happy': 0.9}
+
+    monkeypatch.setattr(song, 'extract_basic_features', features)
+    monkeypatch.setattr(song, '_patches_for_track', lambda audio, sr, name: np.zeros((1, 187, 96), dtype=np.float32))
+    monkeypatch.setattr(song, '_run_musicnn_models', models)
+    analysis, embedding = song.analyze_track(
+        'song.mp3', ['happy'], {}, native_audio=np.ones(16000, dtype=np.float32), native_sr=16000,
+    )
+    assert (analysis['tempo'], analysis['energy'], analysis['key'], analysis['scale']) == (120.0, 0.5, 'C', 'major')
+    assert analysis['moods'] == {'happy': 0.9} and embedding.shape == (200,)
+
+
+def test_the_album_job_runs_blas_on_one_thread(monkeypatch):
+    from contextlib import contextmanager
+    from tasks.analysis import album
+
+    calls = []
+
+    @contextmanager
+    def single_thread_blas():
+        calls.append(('limit',))
+        yield
+        calls.append(('restore',))
+
+    def impl(*args):
+        calls.append(('analysis',))
+        return {'status': 'SUCCESS'}
+
+    monkeypatch.setattr(album, 'single_thread_blas', single_thread_blas)
+    monkeypatch.setattr(album, '_bind_server_context', lambda server_id: None)
+    monkeypatch.setattr(album, '_analyze_album_task_impl', impl)
+    assert album.analyze_album_task('album1', 'Album One', 5, 'parent1') == {'status': 'SUCCESS'}
+    assert calls == [('limit',), ('analysis',), ('restore',)]
+
+
 def test_union_analysis_runs_each_server_once_with_no_sweeps(monkeypatch):
     import tasks.analysis.main as analysis
     import tasks.multiserver_sync as sync
@@ -55,11 +173,6 @@ def test_union_analysis_runs_each_server_once_with_no_sweeps(monkeypatch):
     events = []
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: servers)
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr('tasks.task_run.get_task_info_from_db', lambda task_id: None)
-    monkeypatch.setattr(
-        analysis, 'get_task_statuses', lambda ids: {i: 'RUNNING' for i in ids}
-    )
-    monkeypatch.setattr(analysis, 'save_task_status', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, '_run_all_index_builds', lambda *args, **kwargs: None)
     monkeypatch.setattr(
         analysis,
@@ -85,6 +198,8 @@ def test_union_analysis_runs_each_server_once_with_no_sweeps(monkeypatch):
 
 def _union_harness(monkeypatch, phase_results):
     import tasks.analysis.main as analysis
+    import tasks.task_run as task_run
+    from taskqueue import TaskCancelled
 
     servers = [
         {'server_id': f's{i}', 'name': name, 'is_default': i == 0}
@@ -93,28 +208,34 @@ def _union_harness(monkeypatch, phase_results):
     saved = []
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: servers)
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr('tasks.task_run.get_task_info_from_db', lambda task_id: None)
-    monkeypatch.setattr(
-        analysis, 'get_task_statuses', lambda ids: {i: 'RUNNING' for i in ids}
-    )
     monkeypatch.setattr(analysis, '_run_all_index_builds', lambda *a, **k: None)
     monkeypatch.setattr(
         analysis, '_albums_per_server', lambda servers, n: [[] for _ in servers]
     )
-    monkeypatch.setattr(
-        analysis,
-        'save_task_status',
-        lambda task_id, task_type, status, **kwargs: saved.append(
-            (status, kwargs.get('details') or {})
-        ),
-    )
+
+    def _record(task_id, task_type, status, **kwargs):
+        saved.append((status, kwargs.get('details') or {}))
+        return True
+
+    monkeypatch.setattr(task_run, 'save_task_status', _record)
     by_id = {f's{i}': status for i, (_, status) in enumerate(phase_results)}
-    monkeypatch.setattr(
-        analysis,
-        'run_analysis_server_task',
-        lambda *a, server_id=None, **k: {'status': by_id[server_id]},
-    )
-    return analysis.run_analysis_task(0, 5), saved
+
+    def phase(*a, server_id=None, **k):
+        if by_id[server_id] == 'REVOKED':
+            raise TaskCancelled(f'{server_id} was revoked')
+        if by_id[server_id] == 'AUTH':
+            from error.error_dictionary import ERR_MEDIASERVER_AUTH
+
+            raise analysis.AnalysisNotRetryable(
+                ERR_MEDIASERVER_AUTH, f'{server_id} refused the credentials'
+            )
+        return {'status': by_id[server_id]}
+
+    monkeypatch.setattr(analysis, 'run_analysis_server_task', phase)
+    try:
+        return analysis.run_analysis_task(0, 5), saved
+    except Exception as exc:
+        return exc, saved
 
 
 def test_union_analysis_succeeds_when_only_some_servers_fail(monkeypatch):
@@ -124,36 +245,48 @@ def test_union_analysis_succeeds_when_only_some_servers_fail(monkeypatch):
 
     assert result['status'] == 'SUCCESS'
     assert result['failed_servers'] == ['Jellyfin']
-    status, details = saved[-1]
-    assert status == 'SUCCESS'
-    assert 'error' not in details
-    assert 'Jellyfin' in details['message']
+    assert 'Jellyfin' in result['message'], (
+        'the queue writes the recap from the returned message, so the failed '
+        'server has to be named there, not on a row the task wrote itself'
+    )
+    assert all(status == 'RUNNING' for status, _ in saved), (
+        'a task never writes its own terminal row any more'
+    )
+    assert 'error' not in saved[-1][1]
 
 
 def test_union_analysis_fails_only_when_every_server_fails(monkeypatch):
     from error.error_dictionary import ERR_ANALYSIS_SERVER_FAILED
+    from error.error_manager import AudioMuseError
 
     result, saved = _union_harness(
         monkeypatch, [('Jellyfin', 'FAIL'), ('Plex', 'FAIL')]
     )
 
-    assert result['status'] == 'FAIL'
+    assert isinstance(result, AudioMuseError), (
+        'nothing was analysed, so the run raises and the queue writes FAIL and '
+        'decides the retry; a returned dict would have been recorded as SUCCESS'
+    )
+    assert result.code == ERR_ANALYSIS_SERVER_FAILED
     status, details = saved[-1]
-    assert status == 'FAIL'
-    assert details['error']['error_code'] == ERR_ANALYSIS_SERVER_FAILED
-    assert details['error']['error_code'] != 9999
+    assert status == 'RUNNING'
+    assert details['error']['error_code'] == ERR_ANALYSIS_SERVER_FAILED, (
+        'the structured error is recorded on the last progress write so the '
+        'terminal row the queue merges over it keeps the error code'
+    )
 
 
 def test_union_analysis_treats_a_wiped_parent_row_as_revoked(monkeypatch):
     import tasks.analysis.main as analysis
+    from taskqueue import TaskCancelled
 
     servers = [
         {'server_id': 's0', 'name': 'A', 'is_default': True},
         {'server_id': 's1', 'name': 'B', 'is_default': False},
     ]
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: servers)
-    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr(analysis, 'get_task_statuses', lambda ids: {})
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'union-1')
+    monkeypatch.setattr('tasks.task_run._read_task_statuses', lambda _conn, ids: {})
     monkeypatch.setattr(
         analysis, '_albums_per_server', lambda servers, n: [[] for _ in servers]
     )
@@ -164,26 +297,27 @@ def test_union_analysis_treats_a_wiped_parent_row_as_revoked(monkeypatch):
         lambda *a, server_id=None, **k: ran.append(server_id) or {'status': 'SUCCESS'},
     )
 
-    result = analysis.run_analysis_task(0, 5)
+    with pytest.raises(TaskCancelled):
+        analysis.run_analysis_task(0, 5)
 
-    assert result['status'] == 'REVOKED'
     assert ran == [], "no phase may run after the cancel wiped the row"
 
 
 def test_dequeued_analysis_with_wiped_claim_stops_before_listing_servers(monkeypatch):
     import tasks.analysis.main as analysis
+    from taskqueue import TaskCancelled
 
     job = Mock(id='analysis-cancelled')
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: job.id)
-    monkeypatch.setattr(analysis, 'get_task_statuses', lambda ids: {})
+    monkeypatch.setattr('tasks.task_run._read_task_statuses', lambda _conn, ids: {})
     list_servers = Mock(side_effect=AssertionError('cancelled job must not do work'))
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', list_servers)
     save = Mock(side_effect=AssertionError('cancelled job must not recreate its row'))
-    monkeypatch.setattr(analysis, 'save_task_status', save)
+    monkeypatch.setattr('tasks.task_run.save_task_status', save)
 
-    result = analysis.run_analysis_task(0, 5)
+    with pytest.raises(TaskCancelled):
+        analysis.run_analysis_task(0, 5)
 
-    assert result['status'] == 'REVOKED'
     list_servers.assert_not_called()
     save.assert_not_called()
 
@@ -193,15 +327,17 @@ def test_dequeued_album_with_wiped_parent_stops_before_creating_child(monkeypatc
 
     job = Mock(id='album-cancelled')
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: job.id)
-    monkeypatch.setattr(album, 'get_task_statuses', lambda ids: {})
+    monkeypatch.setattr('tasks.task_run._read_task_statuses', lambda _conn, ids: {})
     tracks = Mock(side_effect=AssertionError('cancelled album must not fetch tracks'))
     monkeypatch.setattr(album, 'get_tracks_from_album', tracks)
     save = Mock(side_effect=AssertionError('cancelled album must not create a row'))
     monkeypatch.setattr(album, 'save_task_status', save)
 
-    result = album._analyze_album_task_impl('a1', 'Cancelled', 5, 'parent-1')
+    from taskqueue import TaskCancelled
 
-    assert result['status'] == 'REVOKED'
+    with pytest.raises(TaskCancelled):
+        album._analyze_album_task_impl('a1', 'Cancelled', 5, 'parent-1')
+
     tracks.assert_not_called()
     save.assert_not_called()
 
@@ -211,21 +347,27 @@ def test_dequeued_index_rebuild_with_wiped_parent_does_no_build(monkeypatch):
 
     job = Mock(id='index-cancelled')
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: job.id)
-    monkeypatch.setattr('database.get_task_statuses', lambda ids: {})
+    monkeypatch.setattr('tasks.task_run._read_task_statuses', lambda _conn, ids: {})
     build = Mock(side_effect=AssertionError('cancelled rebuild must not run'))
     monkeypatch.setattr(index, '_run_all_index_builds', build)
 
-    result = index.rebuild_all_indexes_task('parent-1')
+    from taskqueue import TaskCancelled
 
-    assert result['status'] == 'REVOKED'
+    with pytest.raises(TaskCancelled):
+        index.rebuild_all_indexes_task('parent-1')
+
     build.assert_not_called()
 
 
 def test_union_analysis_stops_when_a_phase_is_revoked(monkeypatch):
+    from taskqueue import TaskCancelled
+
     result, _ = _union_harness(monkeypatch, [('Jellyfin', 'REVOKED'), ('Plex', 'SUCCESS')])
 
-    assert result['status'] == 'REVOKED'
-    assert result['servers_completed'] == 1
+    assert isinstance(result, TaskCancelled), (
+        'a phase that notices the cancel raises, and the union lets it through '
+        'so the queue writes REVOKED once; there is no second phase to run'
+    )
 
 
 def test_run_analysis_task_skips_when_no_enabled_server_matches_scope(monkeypatch):
@@ -235,8 +377,7 @@ def test_run_analysis_task_skips_when_no_enabled_server_matches_scope(monkeypatc
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
     statuses = []
     monkeypatch.setattr(
-        analysis,
-        'save_task_status',
+        'tasks.task_run.save_task_status',
         lambda task_id, task_type, status, **kwargs: statuses.append(status),
     )
     server_runs = []
@@ -251,7 +392,10 @@ def test_run_analysis_task_skips_when_no_enabled_server_matches_scope(monkeypatc
     assert result['status'] == 'SKIPPED'
     assert 'default' in result['message']
     assert not server_runs
-    assert statuses == ['SUCCESS']
+    assert statuses == [], (
+        'the queue writes the terminal row from the returned message; a task that '
+        "wrote its own used to win the race and veto the queue's verdict"
+    )
 
 
 def test_enabled_analysis_servers_registry_failure_keeps_config_default(monkeypatch):
@@ -291,26 +435,31 @@ _FAKE_EMBEDDING = np.sin(np.arange(1, 201, dtype=np.float32))
 def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map_upserts,
                     analyzed_embedding=None, existing_ids_fn=None, persist_calls=None,
                     tracks=None, job=None, clap_broken=False, lyrics_enabled=False,
-                    download_fn=None):
+                    download_fn=None, decode_fn=None, chromaprint_wanted=False):
     import importlib
     import tasks.analysis.album as analysis
     import tasks.analysis.helper as helper
     import tasks.analysis.song as song
+    import tasks.task_run as task_run
     import tasks.clap_analyzer as clap
 
     registry = importlib.import_module('tasks.mediaserver.registry')
     album_tracks = tracks if tracks is not None else [item]
 
+    def fake_download(directory, track):
+        path = Path(directory) / 'track.flac'
+        path.write_bytes(b'audio')
+        return str(path)
+
     monkeypatch.setattr(
         taskqueue, 'current_task_id', lambda: job.id if job is not None else None
     )
     monkeypatch.setattr(analysis, 'save_task_status', lambda *args, **kwargs: None)
-    monkeypatch.setattr(helper, 'save_task_status', lambda *args, **kwargs: None)
+    monkeypatch.setattr(task_run, 'save_task_status', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, 'get_tracks_from_album', lambda album_id: album_tracks)
-    monkeypatch.setattr(
-        analysis, 'download_track',
-        download_fn or (lambda temp_dir, track: str(tmp_path / 'gone.flac')),
-    )
+    monkeypatch.setattr(analysis, 'TEMP_DIR', str(tmp_path))
+    monkeypatch.setattr(analysis, 'download_track', download_fn or fake_download)
+    monkeypatch.setattr(analysis, '_chromaprint_wanted', lambda: chromaprint_wanted)
     monkeypatch.setattr(song, 'load_musicnn_sessions', lambda model_paths: {})
     monkeypatch.setattr(analysis, 'cleanup_musicnn_sessions', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, 'cleanup_optional_models', lambda *args, **kwargs: None)
@@ -320,6 +469,10 @@ def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map
     monkeypatch.setattr(analysis, 'cleanup_cuda_memory', lambda *args, **kwargs: None)
     fake_embedding = (
         _FAKE_EMBEDDING if analyzed_embedding is None else analyzed_embedding
+    )
+    monkeypatch.setattr(
+        analysis, 'decode_audio_once',
+        decode_fn or (lambda path: (np.ones(16000, dtype=np.float32), 16000)),
     )
     monkeypatch.setattr(
         analysis,
@@ -420,7 +573,11 @@ def test_missing_source_file_is_skipped_and_album_still_succeeds(monkeypatch, tm
     gone = {'Id': 'prov_gone', 'Name': 'Deleted', 'AlbumArtist': 'Artist'}
 
     def _download(temp_dir, track):
-        return None if track['Id'] == 'prov_gone' else str(tmp_path / 'present.flac')
+        if track['Id'] == 'prov_gone':
+            return None
+        path = Path(temp_dir) / 'present.flac'
+        path.write_bytes(b'audio')
+        return str(path)
 
     persisted_ids, map_upserts = [], []
     result = _run_album_impl(
@@ -431,6 +588,415 @@ def test_missing_source_file_is_skipped_and_album_still_succeeds(monkeypatch, tm
     assert result['status'] == 'SUCCESS'
     assert result['tracks_analyzed'] == 1
     assert result['tracks_unavailable'] == 1
+
+
+def test_audio_prefetch_decodes_next_track_during_mixed_analysis(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album, helper
+    from tasks.mediaserver import context
+
+    tracks = [{'Id': name, 'Name': name} for name in ('lyrics', 'a', 'excluded', 'done', 'b', 'c')]
+    downloaded = {name: Event() for name in ('a', 'b', 'c')}
+    decoded = {name: Event() for name in downloaded}
+    audio = {name: np.ones(16000, dtype=np.float32) for name in downloaded}
+    downloads, analyzed = [], []
+    plans = {
+        'lyrics': helper.TrackPlan(False, False, True),
+        'a': helper.TrackPlan(True, True, False),
+        'b': helper.TrackPlan(False, False, False, base=True, neural=True),
+        'c': helper.TrackPlan(False, False, True, smart_fade=True),
+    }
+    empty_plan = helper.TrackPlan(False, False, False)
+    monkeypatch.setattr(helper, 'plan_track_stages', lambda track_id, **kwargs: plans.get(track_id, empty_plan))
+    monkeypatch.setattr(
+        helper, 'load_album_analysis_exclusions',
+        lambda tracks: {'excluded': {'title': 'excluded', 'artist': 'Unknown'}},
+    )
+
+    def download(directory, item):
+        name = item['Id']
+        downloads.append((name, context.active_server_id()))
+        path = Path(directory) / 'same-filename.flac'
+        path.write_text(name, encoding='utf-8')
+        downloaded[name].set()
+        return str(path)
+
+    def predecode(path):
+        name = Path(path).read_text(encoding='utf-8')
+        decoded[name].set()
+        return audio[name], 16000
+
+    def repeated_decode(path):
+        pytest.fail(f"Prepared audio was decoded again at {path}")
+
+    def lyrics(item, path, track_audio, track_sr, *args):
+        if item['Id'] == 'lyrics':
+            assert path is None
+            assert downloaded['a'].wait(5)
+            assert downloaded['b'].wait(5)
+            assert not decoded['a'].is_set()
+            analyzed.append('lyrics-only')
+        else:
+            assert track_audio is audio['c'] and track_sr == 16000
+            analyzed.append('lyrics-audio')
+        return True
+
+    original_musicnn = album._stage_musicnn
+
+    def chromaprint(item, path, _name, computed):
+        assert item['Id'] == 'a'
+        assert computed is album._NOT_FINGERPRINTED
+        assert Path(path).read_text(encoding='utf-8') == 'a'
+        assert downloaded['b'].wait(5)
+        analyzed.append('chromaprint')
+
+    def musicnn(path, *args, native_audio, native_sr):
+        assert Path(path).read_text(encoding='utf-8') == 'a'
+        assert native_audio is audio['a']
+        assert decoded['b'].wait(5)
+        assert downloaded['c'].wait(5)
+        assert not decoded['c'].is_set()
+        analyzed.append('musicnn')
+        return original_musicnn(path, *args, native_audio=native_audio, native_sr=native_sr)
+
+    def clap(*args, native_audio, native_sr):
+        assert native_audio is audio['a']
+        analyzed.append('clap')
+        return None, True
+
+    def neural(_track_id, _name, native_audio, _rate):
+        assert native_audio is audio['b']
+        assert decoded['c'].wait(5)
+        analyzed.append('neural')
+        return True
+
+    def base(*args, native_audio, **kwargs):
+        assert native_audio is audio['b']
+        analyzed.append('base')
+        return True
+
+    def smart_fade(_track_id, _name, native_audio, _rate):
+        assert native_audio is audio['c']
+        analyzed.append('smart_fade')
+        return True
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    monkeypatch.setattr(album, '_stage_lyrics', lyrics)
+    monkeypatch.setattr(album, '_stage_collect_chromaprint', chromaprint)
+    monkeypatch.setattr(album, '_stage_musicnn', musicnn)
+    monkeypatch.setattr(album, '_stage_clap', clap)
+    monkeypatch.setattr(album, '_stage_base', base)
+    monkeypatch.setattr(album, '_stage_neural_fingerprint', neural)
+    monkeypatch.setattr(album, '_stage_smart_fade', smart_fade)
+    with context.use_server({'server_id': 'secondary', 'server_type': 'plex'}):
+        result = _run_album_impl(
+            monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+            tracks=tracks, existing_ids_fn=lambda ids: set(ids) & {'lyrics', 'done', 'b', 'c'},
+            download_fn=download, decode_fn=repeated_decode,
+        )
+
+    assert sorted(downloads) == [('a', 'secondary'), ('b', 'secondary'), ('c', 'secondary')]
+    assert analyzed == ['lyrics-only', 'chromaprint', 'musicnn', 'clap', 'base', 'neural', 'smart_fade', 'lyrics-audio']
+    assert result['tracks_analyzed'] == 4
+    assert result['tracks_skipped'] == result['tracks_not_analyzable'] == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def _write_download(directory, item):
+    path = Path(directory) / (item['Id'] + '.flac')
+    path.write_bytes(b'audio')
+    return str(path)
+
+
+def _decoded_in(threads):
+    def decode(path):
+        threads.append((Path(path).stem, current_thread().name))
+        return np.ones(16000, dtype=np.float32), 16000
+
+    return decode
+
+
+def test_a_background_download_that_raises_is_retried_in_the_track_stage(monkeypatch, tmp_path):
+    from tasks import simhash
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    downloads = []
+
+    def download(directory, item):
+        in_background = Path(directory) != tmp_path
+        downloads.append((item['Id'], in_background))
+        if in_background:
+            raise OSError('download interrupted')
+        return _write_download(directory, item)
+
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=download,
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert sorted(downloads) == [('a', False), ('a', True), ('b', False), ('b', True)]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('failed_prefetch', ['partial', 'missing_file'])
+def test_a_background_download_without_a_file_is_unavailable_and_the_next_track_still_decodes_ahead(
+        monkeypatch, tmp_path, failed_prefetch):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    downloads = []
+
+    def download(directory, item):
+        downloads.append((item['Id'], Path(directory) != tmp_path))
+        if item['Id'] == 'b':
+            return _write_download(directory, item)
+        path = Path(directory) / 'a.flac'
+        if failed_prefetch == 'missing_file':
+            return str(path)
+        path.write_bytes(b'partial')
+        return None
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', lambda path: (np.ones(16000, dtype=np.float32), 16000))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=download,
+        decode_fn=lambda path: pytest.fail(f'{path} was decoded in its turn instead of ahead'),
+    )
+
+    assert result['tracks_analyzed'] == 1
+    assert result['tracks_unavailable'] == 1
+    assert sorted(downloads) == [('a', True), ('b', True)]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_format_the_fast_reader_refuses_is_decoded_ahead_by_the_full_decoder(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    decoded = []
+
+    def predecode(path):
+        assert Path(path).parent != tmp_path
+        raise RuntimeError('Format not recognised')
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, decode_fn=_decoded_in(decoded),
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert [name for name, _thread in decoded] == ['a', 'b']
+    assert all(thread.startswith('album-decode') for _name, thread in decoded)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize('load_timeout, predecoded', [(600, None), (0, RuntimeError('Format not recognised'))])
+def test_audio_kept_out_of_the_buffer_is_decoded_in_the_track_turn(monkeypatch, tmp_path, load_timeout, predecoded):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    decoded = []
+
+    def predecode(path):
+        if isinstance(predecoded, Exception):
+            raise predecoded
+        return predecoded
+
+    monkeypatch.setattr(album, 'AUDIO_LOAD_TIMEOUT', load_timeout)
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, decode_fn=_decoded_in(decoded),
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert decoded == [('a', 'MainThread'), ('b', 'MainThread')]
+
+
+def test_audio_the_full_decoder_gave_up_on_ahead_is_not_decoded_again(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('broken', 'good')]
+    decoded, excluded = [], []
+
+    def decode(path):
+        decoded.append(Path(path).stem)
+        if Path(path).stem == 'broken':
+            return None, None
+        return np.ones(16000, dtype=np.float32), 16000
+
+    def predecode(path):
+        raise RuntimeError('Format not recognised')
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    monkeypatch.setattr(album, 'record_analysis_exclusion', lambda server_id, provider_id, **kwargs: excluded.append(provider_id))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, decode_fn=decode,
+    )
+
+    assert decoded == ['broken', 'good']
+    assert excluded == ['broken']
+    assert result['tracks_analyzed'] == 1
+    assert result['tracks_not_analyzable'] == 1
+
+
+def test_a_stop_does_not_wait_for_a_download_in_flight(monkeypatch, tmp_path):
+    import time
+
+    from tasks import simhash
+    from tasks.analysis import album
+    from taskqueue import TaskCancelled
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b', 'c')]
+    b_started, release, b_finished = Event(), Event(), Event()
+    downloaded, checks = [], []
+
+    def cancel(force=False):
+        checks.append(force)
+        if len(checks) == 3:
+            assert b_started.wait(5)
+            raise TaskCancelled('album cancelled')
+
+    def download(directory, item):
+        downloaded.append(item['Id'])
+        if item['Id'] == 'b':
+            b_started.set()
+            assert release.wait(5)
+        path = _write_download(directory, item)
+        if item['Id'] == 'b':
+            b_finished.set()
+        return path
+
+    monkeypatch.setattr(album, 'make_cancel_check', lambda *args, **kwargs: (cancel, lambda: None))
+    monkeypatch.setattr(album, 'decode_prefetched_audio', lambda path: (np.ones(16000, dtype=np.float32), 16000))
+    try:
+        with pytest.raises(TaskCancelled, match='album cancelled'):
+            _run_album_impl(
+                monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+                tracks=tracks, download_fn=download,
+                decode_fn=lambda path: pytest.fail(f'{path} was decoded in its turn instead of ahead'),
+            )
+        assert not b_finished.is_set()
+    finally:
+        release.set()
+
+    assert b_finished.wait(5)
+    deadline = time.monotonic() + 5
+    while list(tmp_path.iterdir()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert list(tmp_path.iterdir()) == []
+    assert sorted(downloaded) == ['a', 'b', 'c']
+
+
+def test_chromaprint_runs_beside_the_download_and_the_track_stores_it(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album
+
+    tracks = [{'Id': name, 'Name': name} for name in ('a', 'b')]
+    computed, stored = [], []
+
+    def compute(path):
+        computed.append((Path(path).stem, current_thread().name))
+        return f'print-{Path(path).stem}'.encode()
+
+    monkeypatch.setattr(album.chromaprint, 'compute', compute)
+    monkeypatch.setattr(album, 'get_chromaprint', lambda server_id, provider_id: None)
+    monkeypatch.setattr(album, 'persist_chromaprint', lambda server_id, provider_id, blob: stored.append((provider_id, blob)))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, download_fn=_write_download, chromaprint_wanted=True,
+    )
+
+    assert result['tracks_analyzed'] == 2
+    assert sorted(name for name, _thread in computed) == ['a', 'b']
+    assert all(thread.startswith('album-download') for _name, thread in computed)
+    assert stored == [('a', b'print-a'), ('b', b'print-b')]
+    assert [track['_chromaprint'] for track in tracks] == [b'print-a', b'print-b']
+
+
+@pytest.mark.parametrize('computed, expected_compute', [(b'ahead', []), (None, []), ('unset', ['now'])])
+def test_the_chromaprint_stage_prefers_the_stored_row_then_the_one_made_ahead(monkeypatch, computed, expected_compute):
+    from tasks.analysis import album
+
+    calls, stored = [], []
+    if computed == 'unset':
+        computed = album._NOT_FINGERPRINTED
+    monkeypatch.setattr(album, '_chromaprint_wanted', lambda: True)
+    monkeypatch.setattr(album.chromaprint, 'compute', lambda path: calls.append('now') or b'now')
+    monkeypatch.setattr(album.registry, 'get_default_server_id', lambda conn=None: 'srv')
+    monkeypatch.setattr(album, 'persist_chromaprint', lambda server_id, provider_id, blob: stored.append(blob))
+
+    monkeypatch.setattr(album, 'get_chromaprint', lambda server_id, provider_id: b'stored')
+    item = {'Id': 'p1'}
+    album._stage_collect_chromaprint(item, 'song.flac', 'Song', computed)
+    assert item['_chromaprint'] == b'stored' and calls == [] and stored == []
+
+    monkeypatch.setattr(album, 'get_chromaprint', lambda server_id, provider_id: None)
+    item = {'Id': 'p1'}
+    album._stage_collect_chromaprint(item, 'song.flac', 'Song', computed)
+    expected = b'now' if expected_compute else computed
+    assert item['_chromaprint'] == expected
+    assert calls == expected_compute
+    assert stored == [expected]
+
+
+def test_album_downloads_two_tracks_ahead_and_decodes_only_the_next(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album, helper
+
+    names = ('a', 'b', 'c', 'd')
+    tracks = [{'Id': name, 'Name': name} for name in names]
+    started = {name: Event() for name in names}
+    decoded = {name: Event() for name in names}
+    audio = {name: np.ones(16000, dtype=np.float32) for name in names}
+    analyzed = []
+    monkeypatch.setattr(
+        helper, 'plan_track_stages',
+        lambda track_id, **kwargs: helper.TrackPlan(False, False, False, smart_fade=True),
+    )
+
+    def download(directory, item):
+        name = item['Id']
+        started[name].set()
+        if name == 'a':
+            assert started['b'].wait(5)
+        path = Path(directory) / f'{name}.flac'
+        path.write_text(name, encoding='utf-8')
+        return str(path)
+
+    def predecode(path):
+        name = Path(path).read_text(encoding='utf-8')
+        decoded[name].set()
+        return audio[name], 16000
+
+    def smart_fade(track_id, _name, native_audio, _rate):
+        name = next(key for key, value in audio.items() if value is native_audio)
+        if name == 'a':
+            assert started['c'].wait(5)
+            assert not started['d'].is_set()
+            assert decoded['b'].wait(5)
+            assert not decoded['c'].is_set()
+        analyzed.append(name)
+        return True
+
+    monkeypatch.setattr(album, 'decode_prefetched_audio', predecode)
+    monkeypatch.setattr(album, '_stage_smart_fade', smart_fade)
+    result = _run_album_impl(
+        monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
+        tracks=tracks, existing_ids_fn=lambda ids: set(ids), download_fn=download,
+        decode_fn=lambda path: pytest.fail(f'Prepared audio was decoded again at {path}'),
+    )
+
+    assert analyzed == list(names)
+    assert result['tracks_analyzed'] == 4
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_album_fails_when_every_track_source_is_unavailable(monkeypatch, tmp_path):
@@ -760,12 +1326,12 @@ def test_revocation_is_checked_once_per_album_not_once_per_track(monkeypatch, tm
         'get_task_statuses',
         lambda ids: status_calls.append(list(ids)) or {i: 'RUNNING' for i in ids if i},
     )
+    cancel_reads = []
+    monkeypatch.setattr(
+        'tasks.task_run._read_task_statuses',
+        lambda _conn, ids: cancel_reads.append(list(ids)) or {i: 'RUNNING' for i in ids},
+    )
     monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 10_000_000)
-
-    def forbidden(task_id):
-        raise AssertionError('the per-track loop must not query task info per track')
-
-    monkeypatch.setattr('tasks.task_run.get_task_info_from_db', forbidden, raising=False)
 
     result = _run_album_impl(
         monkeypatch, tmp_path, tracks[0], simhash.CatalogResolver(), [], [],
@@ -773,30 +1339,79 @@ def test_revocation_is_checked_once_per_album_not_once_per_track(monkeypatch, tm
     )
 
     assert result['status'] == 'SUCCESS'
-    assert len(status_calls) == 2
-    assert status_calls[0] == ['parent1']
-    assert status_calls[1] == ['job-1', 'parent1']
+    assert cancel_reads == [['job-1', 'parent1']], (
+        'the pre-flight parent check IS the shared cancel check forced once at '
+        'entry, throttled to ANALYSIS_MONITOR_DB_INTERVAL, so the entry check plus '
+        'four tracks cost one read of the album row and its parent, not five; the '
+        'album has no second reader of its own'
+    )
+
+
+class _AnalysisClock:
+    def __init__(self, step_minutes):
+        self.now = 1_000_000.0
+        self.step_seconds = step_minutes * 60.0
+        self.sleeps = 0
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, _seconds):
+        self.sleeps += 1
+        if self.sleeps > 2000:
+            raise AssertionError(
+                'the analysis drain loop never returned; the parent is hung on an '
+                'album job that will never finish'
+            )
+        self.now += self.step_seconds
+
+    @property
+    def elapsed_minutes(self):
+        return (self.now - 1_000_000.0) / 60.0
 
 
 def _run_parent_phase(monkeypatch, albums, tracks_by_album, work_map,
                       baseline_read_error=None, status_calls=None,
-                      expired_but_db_terminal=False, child_rows=None,
-                      extra_jobs=None):
+                      child_rows=None, extra_jobs=None, wedged=None, cancelled=None,
+                      all_live_new=False, wedge_forever=False, busy_sibling=None,
+                      neural_available=False):
     import importlib
     import tasks.analysis.main as analysis
     import tasks.analysis.helper as helper
     import tasks.clap_analyzer as clap
+    import tasks.task_run as task_run
 
     registry = importlib.import_module('tasks.mediaserver.registry')
 
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr('tasks.task_run.get_task_info_from_db', lambda task_id: None)
+
     def _record_status(*args, **kwargs):
         if status_calls is not None:
             status_calls.append(kwargs.get('details') or {})
 
-    monkeypatch.setattr(analysis, 'save_task_status', _record_status)
-    monkeypatch.setattr(helper, 'save_task_status', _record_status)
+    def _end_child(task_id, parent_task_id, status, message, error_code=None):
+        assert status == config.TASK_STATUS_FAILURE
+        assert parent_task_id == 'parent-1'
+        assert error_code == ERR_ALBUM_ANALYSIS_FAILED, (
+            'an album the stall valve gave up on must carry a structured error code '
+            'on its row, or the dashboard shows it as an unknown 9999 failure'
+        )
+        if status_calls is not None:
+            status_calls.append({'message': message})
+        if wedged is not None and task_id in wedged:
+            wedged.remove(task_id)
+            given_up.append(task_id)
+        if busy_sibling is not None and task_id == busy_sibling:
+            sibling_ended.append(task_id)
+        if cancelled is not None:
+            cancelled.append(task_id)
+        return True
+
+    monkeypatch.setattr(task_run, 'save_task_status', _record_status)
+    monkeypatch.setattr(taskqueue, 'end_child', _end_child)
     monkeypatch.setattr(analysis, 'clean_temp', lambda *args, **kwargs: None)
     monkeypatch.setattr(analysis, 'get_recent_albums', lambda limit: albums)
     monkeypatch.setattr(
@@ -805,6 +1420,9 @@ def _run_parent_phase(monkeypatch, albums, tracks_by_album, work_map,
     monkeypatch.setattr(analysis, '_run_all_index_builds', lambda *a, **k: None)
     monkeypatch.setattr(analysis, 'LYRICS_ENABLED', False)
     monkeypatch.setattr(clap, 'is_clap_available', lambda: False)
+    import tasks.neural_fingerprint as neural_fp
+
+    monkeypatch.setattr(neural_fp, 'is_available', lambda: neural_available)
     monkeypatch.setattr(registry, 'get_default_server_id', lambda conn=None: 'srv-def')
     monkeypatch.setattr(
         helper, 'load_server_work_map', lambda *args, **kwargs: work_map
@@ -842,12 +1460,47 @@ def _run_parent_phase(monkeypatch, albums, tracks_by_album, work_map,
     ]
     carried_over_read_done = []
 
+    given_up = []
+    worker_freed = []
+    sibling_ended = []
+
     def _fake_reap(parent_task_id, conn=None):
         if not carried_over_read_done:
             carried_over_read_done.append(True)
             if baseline_read_error is not None:
                 raise baseline_read_error
             return already_terminal_rows
+        if wedged is not None:
+            wedged.extend(queued_ids)
+            queued_ids.clear()
+            drained, given_up[:] = list(given_up), []
+            if drained:
+                worker_freed.append(True)
+                return [
+                    {
+                        'task_id': task_id,
+                        'status': config.TASK_STATUS_FAILURE,
+                        'sub_type_identifier': f'album-for-{task_id}',
+                        'details': {'message': 'gave up'},
+                    }
+                    for task_id in drained
+                ]
+            if sibling_ended and wedged:
+                worker_freed.append(True)
+                return [{
+                    'task_id': sibling_ended.pop(0),
+                    'status': config.TASK_STATUS_FAILURE,
+                    'sub_type_identifier': None,
+                    'details': {'message': 'gave up'},
+                }]
+            if worker_freed and wedged and not wedge_forever:
+                return [{
+                    'task_id': wedged.pop(0),
+                    'status': config.TASK_STATUS_SUCCESS,
+                    'sub_type_identifier': 'album-freed',
+                    'details': {'tracks_analyzed': 1},
+                }]
+            return []
         pending_ids.extend(queued_ids)
         queued_ids.clear()
         reaped = [
@@ -864,32 +1517,52 @@ def _run_parent_phase(monkeypatch, albums, tracks_by_album, work_map,
 
     monkeypatch.setattr(taskqueue, 'enqueue', _fake_enqueue)
     monkeypatch.setattr(taskqueue, 'reap_finished_children', _fake_reap)
-    monkeypatch.setattr(
-        taskqueue, 'live_children',
-        lambda parent_task_id, conn=None: [
+    def _fake_live_children(parent_task_id, conn=None):
+        if wedged is not None:
+            rows = [
+                {
+                    'task_id': task_id,
+                    'sub_type_identifier': f'album-for-{task_id}',
+                    'progress': 40 if index == 0 else 0,
+                    'status': (
+                        config.TASK_STATUS_NEW
+                        if all_live_new
+                        else (
+                            config.TASK_STATUS_RUNNING if index == 0
+                            else config.TASK_STATUS_NEW
+                        )
+                    ),
+                    'task_type': 'album_analysis',
+                }
+                for index, task_id in enumerate(wedged)
+            ]
+            if busy_sibling is not None and not sibling_ended:
+                rows.insert(0, {
+                    'task_id': busy_sibling,
+                    'sub_type_identifier': None,
+                    'progress': 0,
+                    'status': config.TASK_STATUS_RUNNING,
+                    'task_type': 'index_rebuild',
+                })
+            return rows
+        return [
             {'task_id': row['task_id'], 'sub_type_identifier': row['sub_type_identifier']}
             for row in (child_rows or [])
             if row['status'] in (config.TASK_STATUS_NEW, config.TASK_STATUS_RUNNING)
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(taskqueue, 'live_children', _fake_live_children)
     if child_rows:
         monkeypatch.setattr(analysis.time, 'sleep', lambda *a, **k: None)
 
-    def _statuses(ids):
-        return {
-            i: ('SUCCESS' if expired_but_db_terminal and str(i).startswith('job-')
-                else 'RUNNING')
-            for i in ids if i
-        }
+    from error.error_manager import AudioMuseError
 
-    monkeypatch.setattr(analysis, 'get_task_statuses', _statuses)
-    if expired_but_db_terminal:
-        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
-        monkeypatch.setattr(analysis.time, 'sleep', lambda *a, **k: None)
-
-    result = analysis._run_analysis_server_task_impl(
-        0, 5, server_id='srv-def', task_id='parent-1'
-    )
+    try:
+        result = analysis._run_analysis_server_task_impl(
+            0, 5, server_id='srv-def', task_id='parent-1'
+        )
+    except AudioMuseError as exc:
+        result = {'status': 'FAIL', 'message': str(exc)}
     return result, enqueued
 
 
@@ -903,11 +1576,6 @@ def test_union_run_counts_albums_across_every_server(monkeypatch):
     albums_by_server = {'a': [{'Id': 'a1'}, {'Id': 'a2'}], 'b': [{'Id': 'b1'}]}
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: servers)
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr('tasks.task_run.get_task_info_from_db', lambda task_id: None)
-    monkeypatch.setattr(
-        analysis, 'get_task_statuses', lambda ids: {i: 'RUNNING' for i in ids}
-    )
-    monkeypatch.setattr(analysis, 'save_task_status', lambda *a, **k: None)
     monkeypatch.setattr(analysis, '_run_all_index_builds', lambda *a, **k: None)
     monkeypatch.setattr(
         analysis,
@@ -947,6 +1615,30 @@ def test_settled_library_enqueues_nothing_and_never_queries_per_album(monkeypatc
     assert result['status'] == 'SUCCESS'
     assert enqueued == []
     assert result['message'] == 'Albums 3/3'
+
+
+def test_a_track_without_its_neural_fingerprint_gets_its_album_enqueued_only_when_the_model_exists(monkeypatch):
+    import tasks.analysis.helper as helper
+
+    albums = [{'Id': 'al0', 'Name': 'Album 0'}]
+    tracks_by_album = {'al0': [{'Id': 'done', 'Name': 't'}, {'Id': 'no-neural', 'Name': 't'}]}
+    work_map = {
+        'done': helper.WORK_MUSICNN | helper.WORK_BASE | helper.WORK_NEURAL,
+        'no-neural': helper.WORK_MUSICNN | helper.WORK_BASE,
+    }
+
+    result, enqueued = _run_parent_phase(monkeypatch, albums, tracks_by_album, dict(work_map))
+    assert result['status'] == 'SUCCESS'
+    assert enqueued == []
+
+    result, enqueued = _run_parent_phase(
+        monkeypatch, albums, tracks_by_album, dict(work_map), neural_available=True
+    )
+    assert result['status'] == 'SUCCESS'
+    assert [args[0] for args in enqueued] == ['al0']
+    assert helper.work_done_bits(False, False, True) == (
+        helper.WORK_MUSICNN | helper.WORK_BASE | helper.WORK_NEURAL
+    )
 
 
 def test_album_with_one_unanalyzed_track_is_still_enqueued(monkeypatch):
@@ -1056,6 +1748,237 @@ def test_retry_adopts_previous_attempts_running_album_instead_of_duplicating(mon
     assert result['message'] == 'Albums 1/1'
 
 
+def test_the_monitor_lists_the_live_children_inside_the_reap_transaction(monkeypatch):
+    from unittest.mock import MagicMock
+    import tasks.analysis.main as analysis
+    from tasks import recovery
+
+    db = MagicMock()
+    monkeypatch.setattr(analysis, 'get_db', lambda: db)
+    seen = []
+
+    def spy(parent_task_id, prefix=None, conn=None):
+        seen.append(conn)
+        return recovery.child_marks(parent_task_id, prefix=prefix, conn=conn)
+
+    monkeypatch.setattr(analysis, 'child_marks', spy)
+    clock = _AnalysisClock(step_minutes=30)
+    monkeypatch.setattr(analysis, 'time', clock)
+    monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+    wedged, cancelled = [], []
+    _run_parent_phase(
+        monkeypatch,
+        [{'Id': 'al0', 'Name': 'Album 0'}],
+        {'al0': [{'Id': 'p0', 'Name': 't'}]},
+        {},
+        child_rows=[],
+        wedged=wedged,
+        cancelled=cancelled,
+    )
+
+    assert seen
+    assert all(conn is db for conn in seen), (
+        'the reap and the list of live children are one transaction: listing on '
+        'its own connection resolves get_db(), the SAME Flask connection the reap '
+        'is open on, and COMMITS it, so the rollback the monitor promises on a '
+        'later failure undoes nothing while the restored counters forget the '
+        'albums the committed reap already deleted'
+    )
+
+
+class TestAnalysisStallValve:
+    @staticmethod
+    def _drive(monkeypatch, step_minutes):
+        import tasks.analysis.main as analysis
+
+        clock = _AnalysisClock(step_minutes=step_minutes)
+        monkeypatch.setattr(analysis, 'time', clock)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+        wedged, cancelled, status_calls = [], [], []
+        result, enqueued = _run_parent_phase(
+            monkeypatch,
+            [{'Id': 'al0', 'Name': 'Album 0'}],
+            {'al0': [{'Id': 'p0', 'Name': 't'}]},
+            {},
+            child_rows=[],
+            wedged=wedged,
+            cancelled=cancelled,
+            status_calls=status_calls,
+        )
+        return result, cancelled, clock, status_calls
+
+    def test_an_album_that_never_returns_is_given_up_on_and_the_run_finishes(
+        self, monkeypatch
+    ):
+        result, cancelled, clock, status_calls = self._drive(monkeypatch, 30)
+
+        assert len(cancelled) == 1, (
+            'the album job holds its advisory lock while its worker is alive, so '
+            'reclaim will never take it and only the parent can end this wait'
+        )
+        assert clock.elapsed_minutes >= config.ANALYSIS_STALL_TIMEOUT_MINUTES
+        assert any(
+            'gave up on this job' in str(details.get('message', ''))
+            for details in status_calls
+        ), 'the album row has to say why it was ended, not just stop'
+
+    def test_a_wedge_while_the_dispatch_queue_is_full_is_given_up_on_too(
+        self, monkeypatch
+    ):
+        import tasks.analysis.main as analysis
+
+        monkeypatch.setattr(analysis, 'MAX_QUEUED_ANALYSIS_JOBS', 1)
+        clock = _AnalysisClock(step_minutes=30)
+        monkeypatch.setattr(analysis, 'time', clock)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+        wedged, cancelled = [], []
+
+        _run_parent_phase(
+            monkeypatch,
+            [{'Id': 'al0', 'Name': 'Album 0'}, {'Id': 'al1', 'Name': 'Album 1'}],
+            {'al0': [{'Id': 'p0', 'Name': 't'}], 'al1': [{'Id': 'p1', 'Name': 't'}]},
+            {},
+            child_rows=[], wedged=wedged, cancelled=cancelled,
+        )
+
+        assert cancelled, (
+            'the parent blocks here, not in the tail drain, for any library bigger '
+            'than MAX_QUEUED_ANALYSIS_JOBS: the queue fills, one album wedges, and '
+            'no later album is ever dispatched, so a valve on the tail alone never '
+            'runs. Its own progress writes also keep the parent row fresh, so the '
+            'wedged-main nudge cannot see this either'
+        )
+
+    def test_only_the_album_holding_the_worker_is_given_up_on(self, monkeypatch):
+        import tasks.analysis.main as analysis
+
+        clock = _AnalysisClock(step_minutes=30)
+        monkeypatch.setattr(analysis, 'time', clock)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+        albums = [{'Id': f'al{i}', 'Name': f'Album {i}'} for i in range(3)]
+        wedged, cancelled = [], []
+
+        result, _enqueued = _run_parent_phase(
+            monkeypatch,
+            albums,
+            {a['Id']: [{'Id': f"p{a['Id']}", 'Name': 't'}] for a in albums},
+            {},
+            child_rows=[], wedged=wedged, cancelled=cancelled,
+        )
+
+        assert len(cancelled) == 1, (
+            'only one album is held by a worker; the other two are queued behind it '
+            'and are not wedged at all. Failing them too would burn a whole '
+            'MAX_QUEUED_ANALYSIS_JOBS window of albums nothing had even started, and '
+            'save_task_status NULLs func/payload on a terminal row so they could '
+            'never be claimed again'
+        )
+        assert '2 could not be analyzed' not in result['message']
+        assert result['message'].startswith('Albums 3/3'), (
+            'once the album holding the worker is ended the worker is free, so the '
+            'albums queued behind it still get analysed in this same run'
+        )
+
+    def test_the_index_rebuild_hogging_the_only_worker_is_the_victim(
+        self, monkeypatch
+    ):
+        import tasks.analysis.main as analysis
+
+        clock = _AnalysisClock(step_minutes=30)
+        monkeypatch.setattr(analysis, 'time', clock)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+        albums = [{'Id': f'al{i}', 'Name': f'Album {i}'} for i in range(3)]
+        wedged, cancelled = [], []
+
+        result, _enqueued = _run_parent_phase(
+            monkeypatch,
+            albums,
+            {a['Id']: [{'Id': f"p{a['Id']}", 'Name': 't'}] for a in albums},
+            {},
+            child_rows=[], wedged=wedged, cancelled=cancelled,
+            all_live_new=True, busy_sibling='rebuild-1',
+        )
+
+        assert cancelled == ['rebuild-1'], (
+            'this task puts index_rebuild children on the SAME single-worker default '
+            'queue as its albums, so while one runs no album can start. Counting only '
+            'the albums made that look like total silence and failed every queued '
+            'album instead of the rebuild that was starving them'
+        )
+        assert result['message'].startswith('Albums 3/3'), (
+            'ending the rebuild frees the one worker, so the albums it was starving '
+            'are analysed in this same run'
+        )
+
+    def test_the_abandoned_album_is_reported_as_a_failure_not_as_analysed(
+        self, monkeypatch
+    ):
+        result, _cancelled, _clock, _status = self._drive(monkeypatch, 30)
+
+        assert 'could not be analyzed' in result['message'], (
+            'giving up on an album must land in the failure tally the run reports; '
+            'counting it as done would claim a library was analysed when it was not'
+        )
+
+    def test_a_worker_that_wedges_on_every_album_ends_the_run_at_the_cap(
+        self, monkeypatch
+    ):
+        import tasks.analysis.main as analysis
+
+        monkeypatch.setattr(analysis, 'MAX_QUEUED_ANALYSIS_JOBS', 1)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MAX_STALL_GIVE_UPS', 2)
+        clock = _AnalysisClock(step_minutes=30)
+        monkeypatch.setattr(analysis, 'time', clock)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+        albums = [{'Id': f'al{i}', 'Name': f'Album {i}'} for i in range(10)]
+        wedged, cancelled = [], []
+
+        result, enqueued = _run_parent_phase(
+            monkeypatch,
+            albums,
+            {a['Id']: [{'Id': f"p{a['Id']}", 'Name': 't'}] for a in albums},
+            {},
+            child_rows=[], wedged=wedged, cancelled=cancelled,
+            wedge_forever=True,
+        )
+
+        assert len(enqueued) <= 3, (
+            'every album this worker claims wedges, so without a bound the valve '
+            'just fires once per album and the run lasts one stall window times '
+            'the whole library instead of ending; the parent keeps its own row '
+            'fresh while it waits, so the wedged-main nudge never sees it either'
+        )
+        assert 'Albums ' in result['message'], (
+            'the run has to finish and report what it did analyse, not hang'
+        )
+        assert clock.sleeps < 2000
+
+    def test_all_queued_albums_with_nothing_running_are_cleared_out(self, monkeypatch):
+        import tasks.analysis.main as analysis
+
+        clock = _AnalysisClock(step_minutes=30)
+        monkeypatch.setattr(analysis, 'time', clock)
+        monkeypatch.setattr(analysis, 'ANALYSIS_MONITOR_DB_INTERVAL', 0)
+        albums = [{'Id': f'al{i}', 'Name': f'Album {i}'} for i in range(3)]
+        wedged, cancelled = [], []
+
+        result, _enqueued = _run_parent_phase(
+            monkeypatch,
+            albums,
+            {a['Id']: [{'Id': f"p{a['Id']}", 'Name': 't'}] for a in albums},
+            {},
+            child_rows=[], wedged=wedged, cancelled=cancelled,
+            all_live_new=True,
+        )
+
+        assert len(cancelled) == 3, (
+            'with nothing RUNNING and nothing progressing for the whole window, '
+            'the queue itself is the wedge: every queued album is failed so the '
+            'run ends instead of waiting forever on workers that never pick them up'
+        )
+        assert '3 could not be analyzed' in result['message']
+
+
 def test_retry_reenqueues_an_album_whose_child_row_is_gone(monkeypatch):
     albums = [{'Id': 'al0', 'Name': 'Album 0'}]
     tracks_by_album = {'al0': [{'Id': 'p0', 'Name': 't'}]}
@@ -1071,7 +1994,7 @@ def test_retry_reenqueues_an_album_whose_child_row_is_gone(monkeypatch):
 
 
 def test_unknown_catalogue_track_requires_real_musicnn_analysis():
-    from tasks.analysis.helper import plan_track_stages
+    from tasks.analysis.helper import TrackPlan, plan_track_stages
 
     assert plan_track_stages(
         'provider-new',
@@ -1080,7 +2003,7 @@ def test_unknown_catalogue_track_requires_real_musicnn_analysis():
         missing_lyrics_ids={'provider-new'},
         missing_base_ids=set(),
         lyrics_enabled=True,
-    ) == (True, True, True, False)
+    ) == TrackPlan(musicnn=True, clap=True, lyrics=True)
 
 
 class TestFindOnnxName:
@@ -1386,7 +2309,7 @@ class TestRobustLoadAudioWithFallback:
         mock_librosa_load.assert_called_once_with('test.wav', sr=22050, mono=True, duration=600)
 
     @patch('tasks.analysis.song.librosa.load')
-    @patch('tasks.analysis.song._decode_audio_with_pyav')
+    @patch('tasks.analysis.song._decode_audio_isolated')
     def test_fallback_on_librosa_failure(self, mock_pyav_decode, mock_librosa_load):
         mock_librosa_load.side_effect = Exception("Librosa failed")
         mock_pyav_decode.return_value = (np.random.rand(16000).astype(np.float32), 16000)
@@ -1398,8 +2321,10 @@ class TestRobustLoadAudioWithFallback:
         mock_pyav_decode.assert_called_once_with('corrupted.mp3', 16000)
 
     @patch('tasks.analysis.song.librosa.load')
-    def test_returns_none_on_empty_audio(self, mock_librosa_load):
+    @patch('tasks.analysis.song._decode_audio_isolated')
+    def test_returns_none_on_empty_audio(self, mock_pyav_decode, mock_librosa_load):
         mock_librosa_load.return_value = (np.array([]), 16000)
+        mock_pyav_decode.return_value = (np.array([], dtype=np.float32), None)
 
         audio, sr = robust_load_audio_with_fallback('empty.mp3')
 
@@ -1407,8 +2332,10 @@ class TestRobustLoadAudioWithFallback:
         assert sr is None
 
     @patch('tasks.analysis.song.librosa.load')
-    def test_returns_none_on_none_audio(self, mock_librosa_load):
+    @patch('tasks.analysis.song._decode_audio_isolated')
+    def test_returns_none_on_none_audio(self, mock_pyav_decode, mock_librosa_load):
         mock_librosa_load.return_value = (None, 16000)
+        mock_pyav_decode.return_value = (np.array([], dtype=np.float32), None)
 
         audio, sr = robust_load_audio_with_fallback('invalid.mp3')
 
@@ -1416,7 +2343,7 @@ class TestRobustLoadAudioWithFallback:
         assert sr is None
 
     @patch('tasks.analysis.song.librosa.load')
-    @patch('tasks.analysis.song._decode_audio_with_pyav')
+    @patch('tasks.analysis.song._decode_audio_isolated')
     def test_fallback_handles_silent_audio(self, mock_pyav_decode, mock_librosa_load):
         mock_librosa_load.side_effect = Exception("Librosa failed")
         mock_pyav_decode.return_value = (np.zeros(16000, dtype=np.float32), 16000)
@@ -1427,7 +2354,7 @@ class TestRobustLoadAudioWithFallback:
         assert sr is None
 
     @patch('tasks.analysis.song.librosa.load')
-    @patch('tasks.analysis.song._decode_audio_with_pyav')
+    @patch('tasks.analysis.song._decode_audio_isolated')
     def test_fallback_handles_decode_failure(self, mock_pyav_decode, mock_librosa_load):
         mock_librosa_load.side_effect = Exception("Librosa failed")
         mock_pyav_decode.side_effect = Exception("PyAV failed")
@@ -1438,6 +2365,19 @@ class TestRobustLoadAudioWithFallback:
         assert sr is None
 
     @patch('tasks.analysis.song.librosa.load')
+    @patch('tasks.analysis.song._decode_audio_isolated')
+    def test_an_interrupted_decode_is_raised_instead_of_reported_unreadable(
+        self, mock_pyav_decode, mock_librosa_load
+    ):
+        from tasks.analysis.song import AudioDecodeInterrupted
+
+        mock_librosa_load.side_effect = Exception("Librosa failed")
+        mock_pyav_decode.side_effect = AudioDecodeInterrupted("killed")
+
+        with pytest.raises(AudioDecodeInterrupted):
+            robust_load_audio_with_fallback('corrupted.mp3')
+
+    @patch('tasks.analysis.song.librosa.load')
     def test_uses_audio_load_timeout_config(self, mock_librosa_load):
         mock_librosa_load.return_value = (np.random.rand(16000), 16000)
 
@@ -1446,6 +2386,303 @@ class TestRobustLoadAudioWithFallback:
         call_args = mock_librosa_load.call_args
         assert 'duration' in call_args.kwargs
         assert call_args.kwargs['duration'] == 600
+
+
+class TestPyAVRejectsWhatIsMostlyLost:
+    RATE = 44100
+
+    def _write_mp3(self, path, seconds):
+        import av
+
+        with av.open(str(path), 'w') as container:
+            stream = container.add_stream('mp3', rate=self.RATE)
+            stream.layout = 'stereo'
+            n = int(self.RATE * seconds)
+            t = np.arange(n, dtype=np.float32) / self.RATE
+            data = np.vstack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 660 * t)])
+            data = (data * 0.5 * 32767).astype(np.int16)
+            frame = av.AudioFrame.from_ndarray(
+                data.T.reshape(1, -1), format='s16', layout='stereo'
+            )
+            frame.sample_rate = self.RATE
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+
+    def test_a_lightly_damaged_file_stays_above_the_floor(self, tmp_path):
+        good = tmp_path / 'good.mp3'
+        bad = tmp_path / 'nicked.mp3'
+        self._write_mp3(good, 10.0)
+        raw = bytearray(good.read_bytes())
+        offset = len(raw) // 2
+        raw[offset:offset + 383] = (bytes([0x0b, 0x4e, 0x88, 0xf9]) * 383)[:383]
+        bad.write_bytes(bytes(raw))
+
+        audio, sr = _decode_audio_with_pyav(str(bad), None)
+
+        assert audio.size / sr > 9.0
+
+    def test_losing_most_of_the_declared_duration_is_rejected(self, tmp_path, caplog):
+        good = tmp_path / 'good.mp3'
+        stump = tmp_path / 'stump.mp3'
+        self._write_mp3(good, 10.0)
+        raw = good.read_bytes()
+        stump.write_bytes(raw[: len(raw) // 4])
+
+        with caplog.at_level(logging.ERROR, logger='tasks.pyav_decode'):
+            audio, _sr = _decode_audio_with_pyav(str(stump), None)
+
+        assert audio.size == 0
+        assert 'not decodable' in caplog.text
+
+    def test_the_floor_only_applies_once_librosa_has_given_up(self, tmp_path):
+        good = tmp_path / 'good.mp3'
+        stump = tmp_path / 'stump.mp3'
+        self._write_mp3(good, 10.0)
+        raw = good.read_bytes()
+        stump.write_bytes(raw[: len(raw) // 4])
+
+        kept, _sr = robust_load_audio_with_fallback(str(stump), target_sr=None)
+        assert kept is not None
+        assert kept.size > 0
+
+        with patch('tasks.analysis.song.librosa.load', side_effect=RuntimeError('boom')):
+            audio, sr = robust_load_audio_with_fallback(str(stump), target_sr=None)
+
+        assert audio is None
+        assert sr is None
+
+    def test_lowering_the_floor_to_zero_accepts_anything_that_decodes(self, tmp_path):
+        from tasks.analysis import song as song_mod
+
+        good = tmp_path / 'good.mp3'
+        stump = tmp_path / 'stump.mp3'
+        self._write_mp3(good, 10.0)
+        raw = good.read_bytes()
+        stump.write_bytes(raw[: len(raw) // 4])
+
+        with patch.object(song_mod, 'AUDIO_MIN_DECODED_FRACTION', 0.0):
+            audio, _sr = _decode_audio_with_pyav(str(stump), None)
+
+        assert audio.size > 0
+
+    def test_the_load_timeout_cap_is_not_mistaken_for_a_loss(self, tmp_path):
+        from tasks.analysis import song as song_mod
+
+        path = tmp_path / 'long.mp3'
+        self._write_mp3(path, 4.0)
+        with patch.object(song_mod, 'AUDIO_LOAD_TIMEOUT', 2):
+            audio, sr = _decode_audio_with_pyav(str(path), None)
+
+        assert audio.size > 0
+        assert audio.size / sr <= 2.5
+
+    def test_an_unknown_declared_duration_never_rejects(self):
+        from tasks import pyav_decode
+
+        assert pyav_decode._enough_survived(np.ones(10, dtype=np.float32), 10, None, 'x', 0.5)
+
+
+class TestPyAVSurvivesCorruptPackets:
+    RATE = 44100
+
+    def _write_mp3(self, path, seconds):
+        import av
+
+        with av.open(str(path), 'w') as container:
+            stream = container.add_stream('mp3', rate=self.RATE)
+            stream.layout = 'stereo'
+            n = int(self.RATE * seconds)
+            t = np.arange(n, dtype=np.float32) / self.RATE
+            data = np.vstack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 660 * t)])
+            data = (data * 0.5 * 32767).astype(np.int16)
+            frame = av.AudioFrame.from_ndarray(
+                data.T.reshape(1, -1), format='s16', layout='stereo'
+            )
+            frame.sample_rate = self.RATE
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+
+    def _corrupt_middle(self, src, dst, nbytes=383):
+        raw = bytearray(src.read_bytes())
+        offset = len(raw) // 2
+        pattern = bytes([0x0b, 0x4e, 0x88, 0xf9])
+        raw[offset:offset + nbytes] = (pattern * nbytes)[:nbytes]
+        dst.write_bytes(bytes(raw))
+
+    def test_a_corrupt_packet_mid_file_keeps_the_audio_that_decoded(self, tmp_path, caplog):
+        good = tmp_path / 'good.mp3'
+        bad = tmp_path / 'bad.mp3'
+        self._write_mp3(good, 10.0)
+        self._corrupt_middle(good, bad)
+
+        with caplog.at_level(logging.WARNING, logger='tasks.pyav_decode'):
+            audio, sr = _decode_audio_with_pyav(str(bad), None)
+
+        assert 'corrupt audio packet' in caplog.text
+        assert audio.size > 0
+        assert sr == self.RATE
+        assert audio.size / sr > 5.0
+
+    def test_a_clean_file_matches_a_plain_librosa_decode_and_skips_nothing(self, tmp_path, caplog):
+        good = tmp_path / 'clean.mp3'
+        self._write_mp3(good, 2.0)
+
+        with caplog.at_level(logging.WARNING, logger='tasks.pyav_decode'):
+            audio, sr = _decode_audio_with_pyav(str(good), None)
+        reference, ref_sr = librosa.load(str(good), sr=None, mono=True)
+
+        assert 'corrupt audio packet' not in caplog.text
+        assert sr == ref_sr
+        assert audio.size == reference.size
+        np.testing.assert_allclose(audio, reference, atol=1e-4)
+
+
+class TestPyAVSkipsFramesOfAnotherLayout:
+    RATE = 44100
+
+    def _write_adts(self, path, layout, channels, seconds, rate=RATE, bit_rate=None, noise=None):
+        import av
+
+        with av.open(str(path), 'w', format='adts') as container:
+            stream = container.add_stream('aac', rate=rate, layout=layout)
+            if bit_rate:
+                stream.bit_rate = bit_rate
+            t = np.arange(int(rate * seconds), dtype=np.float32) / rate
+            if noise is None:
+                data = np.stack(
+                    [0.3 * np.sin(2 * np.pi * 220 * (i + 1) * t) for i in range(channels)]
+                ).astype(np.float32)
+            else:
+                data = np.random.default_rng(7).uniform(
+                    -noise, noise, size=(channels, t.size)
+                ).astype(np.float32)
+            frame = av.AudioFrame.from_ndarray(
+                np.ascontiguousarray(data.T).reshape(1, -1), format='flt', layout=layout
+            )
+            frame.sample_rate = rate
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode(None):
+                container.mux(packet)
+
+    def _stereo_then_surround(self, tmp_path):
+        stereo = tmp_path / 'stereo.aac'
+        surround = tmp_path / 'surround.aac'
+        switched = tmp_path / 'switched.aac'
+        self._write_adts(stereo, 'stereo', 2, 6.0)
+        self._write_adts(surround, '5.1', 6, 3.0)
+        switched.write_bytes(stereo.read_bytes() + surround.read_bytes())
+        return switched
+
+    @pytest.mark.parametrize('target_sr', [None, 16000])
+    def test_frames_after_a_layout_switch_are_skipped_as_corrupt(self, tmp_path, caplog, target_sr):
+        from tasks.analysis import song as song_mod
+
+        path = self._stereo_then_surround(tmp_path)
+
+        with patch.object(song_mod, 'AUDIO_MIN_DECODED_FRACTION', 0.0), \
+                caplog.at_level(logging.WARNING, logger='tasks.pyav_decode'):
+            audio, sr = _decode_audio_with_pyav(str(path), target_sr)
+
+        assert 'corrupt audio packet' in caplog.text
+        assert sr == (target_sr or self.RATE)
+        assert 5.9 < audio.size / sr < 6.2
+
+    def test_a_frame_claiming_another_channel_count_is_skipped(self):
+        from tasks import pyav_decode
+
+        def frame(channels):
+            return Mock(layout=Mock(channels=[Mock()] * channels))
+
+        good, torn = frame(2), frame(42)
+        packet = Mock(decode=Mock(return_value=[good, torn, good]))
+        container = Mock(demux=Mock(return_value=[packet]))
+        stats = {'packets': 0, 'skipped': 0}
+
+        frames = list(pyav_decode._tolerant_frames(container, Mock(), stats))
+
+        assert frames == [good, good]
+        assert stats == {'packets': 1, 'skipped': 1}
+
+    def test_a_damaged_first_frame_does_not_become_the_reference(self):
+        from tasks import pyav_decode
+
+        torn = Mock(layout=Mock(channels=[Mock()] * 42))
+        goods = [Mock(layout=Mock(channels=[Mock()] * 2)) for _ in range(12)]
+        container = Mock(demux=Mock(return_value=[
+            Mock(decode=Mock(return_value=[item])) for item in [torn, *goods]
+        ]))
+        stats = {'packets': 0, 'skipped': 0}
+
+        frames = list(pyav_decode._tolerant_frames(container, Mock(), stats))
+
+        assert frames == goods
+        assert stats == {'packets': 13, 'skipped': 1}
+
+    def test_raw_adts_with_a_corrupt_packet_is_judged_by_its_packets(self, tmp_path, caplog):
+        import av
+
+        quiet, loud, joined = tmp_path / 'q.aac', tmp_path / 'l.aac', tmp_path / 'ql.aac'
+        self._write_adts(quiet, 'stereo', 2, 3.0, bit_rate=32000, noise=0.002)
+        self._write_adts(loud, 'stereo', 2, 9.0, bit_rate=256000, noise=0.5)
+        raw = bytearray(quiet.read_bytes() + loud.read_bytes())
+        middle = len(raw) * 3 // 4
+        raw[middle:middle + 400] = (bytes([0x0b, 0x4e, 0x88, 0xf9]) * 100)
+        joined.write_bytes(bytes(raw))
+        with av.open(str(joined)) as container:
+            declared = container.duration / av.time_base
+        if declared < 24.0:
+            pytest.skip(f'this FFmpeg estimates {declared:.1f}s, close enough to the real 12s')
+
+        with caplog.at_level(logging.WARNING, logger='tasks.pyav_decode'):
+            audio, sr = _decode_audio_with_pyav(str(joined), None)
+
+        assert 'corrupt audio packet' in caplog.text
+        assert 11.0 < audio.size / sr < 12.2
+
+    def test_a_valid_7_1_stream_decodes_instead_of_crashing(self, tmp_path):
+        from tasks.analysis import song as song_mod
+
+        path = tmp_path / 'surround71.aac'
+        self._write_adts(path, '7.1', 8, 3.0)
+
+        audio, sr = song_mod._decode_audio_isolated(str(path), None)
+
+        assert sr == self.RATE
+        assert 2.9 < audio.size / sr < 3.1
+        assert np.isfinite(audio).all()
+
+    @pytest.mark.parametrize('target_sr', [None, 16000])
+    def test_a_sample_rate_change_mid_stream_keeps_the_timeline(self, tmp_path, target_sr):
+        first, second, joined = tmp_path / 'a.aac', tmp_path / 'b.aac', tmp_path / 'ab.aac'
+        self._write_adts(first, 'stereo', 2, 3.0, rate=44100)
+        self._write_adts(second, 'stereo', 2, 3.0, rate=48000)
+        joined.write_bytes(first.read_bytes() + second.read_bytes())
+
+        audio, sr = _decode_audio_with_pyav(str(joined), target_sr)
+
+        assert sr == (target_sr or 44100)
+        assert 5.9 < audio.size / sr < 6.2
+
+    def test_a_clean_stream_with_a_far_too_long_declared_duration_is_kept(self, tmp_path):
+        import av
+
+        quiet, loud, joined = tmp_path / 'q.aac', tmp_path / 'l.aac', tmp_path / 'ql.aac'
+        self._write_adts(quiet, 'stereo', 2, 3.0, bit_rate=32000, noise=0.002)
+        self._write_adts(loud, 'stereo', 2, 9.0, bit_rate=256000, noise=0.5)
+        joined.write_bytes(quiet.read_bytes() + loud.read_bytes())
+        with av.open(str(joined)) as container:
+            declared = container.duration / av.time_base
+        if declared < 24.0:
+            pytest.skip(f'this FFmpeg estimates {declared:.1f}s, close enough to the real 12s')
+
+        audio, sr = _decode_audio_with_pyav(str(joined), None)
+
+        assert 11.8 < audio.size / sr < 12.2
 
 
 class TestPyAVDecodeDownmix:
@@ -1865,6 +3102,76 @@ class TestAnalyzeTrack:
         assert isinstance(result['energy'], float)
 
 
+def _named_session(output_rows):
+    session = Mock()
+    session.get_inputs.return_value = [Mock()]
+    session.get_inputs.return_value[0].name = 'input'
+    session.get_outputs.return_value = [Mock()]
+    session.get_outputs.return_value[0].name = 'output'
+    session.run.return_value = [output_rows]
+    return session
+
+
+def test_a_cuda_out_of_memory_raised_as_fail_still_falls_back_to_cpu():
+    import onnxruntime as ort
+    from tasks import onnx_utils
+
+    gpu = _named_session(None)
+    gpu.run.side_effect = ort.capi.onnxruntime_pybind11_state.Fail(
+        '[ONNXRuntimeError] : 1 : FAIL : CUDA failure 2: out of memory ; GPU=0'
+    )
+    cpu = _named_session(np.ones((2, 3)))
+
+    with patch.object(onnx_utils.ort, 'InferenceSession', return_value=cpu) as make_session, \
+            patch.object(onnx_utils, 'comprehensive_memory_cleanup'):
+        result, session = onnx_utils.run_inference_with_oom_fallback(
+            gpu, {'input': np.zeros((2, 3))}, 'output', '/m.onnx', 'embedding', 'a.flac'
+        )
+
+    assert session is cpu, (
+        'onnxruntime reports a cuDNN out-of-memory as Fail, not RuntimeException; '
+        'catching only the latter let it escape and the track lost its analysis'
+    )
+    assert make_session.call_args.kwargs['providers'] == ['CPUExecutionProvider']
+    assert result.shape == (2, 3)
+
+
+def test_a_non_memory_onnx_failure_is_not_retried_on_cpu():
+    import onnxruntime as ort
+    from tasks import onnx_utils
+
+    gpu = _named_session(None)
+    gpu.run.side_effect = ort.capi.onnxruntime_pybind11_state.InvalidArgument(
+        'Got invalid dimensions for input'
+    )
+
+    with patch.object(onnx_utils.ort, 'InferenceSession') as make_session:
+        with pytest.raises(ort.capi.onnxruntime_pybind11_state.InvalidArgument):
+            onnx_utils.run_inference_with_oom_fallback(
+                gpu, {'input': np.zeros((2, 3))}, 'output', '/m.onnx', 'embedding', 'a.flac'
+            )
+
+    make_session.assert_not_called()
+
+
+def test_host_ram_running_out_does_not_load_a_second_session():
+    from tasks import onnx_utils
+
+    session = _named_session(None)
+    session.run.side_effect = MemoryError()
+
+    with patch.object(onnx_utils.ort, 'InferenceSession') as make_session:
+        with pytest.raises(MemoryError):
+            onnx_utils.run_inference_with_oom_fallback(
+                session, {'input': np.zeros((2, 3))}, 'output', '/m.onnx', 'embedding', 'a.flac'
+            )
+
+    assert make_session.call_count == 0, (
+        'a MemoryError is the host itself out of RAM: nothing the runtime owns is freed, '
+        'so a CPU session would only load into memory that is already exhausted'
+    )
+
+
 class TestOOMFallback:
     @patch('tasks.analysis.song.ort.InferenceSession')
     @patch('tasks.analysis.song._estimate_key_scale')
@@ -2243,9 +3550,11 @@ class TestMediaServerProbe:
 @pytest.mark.parametrize('terminal_status', ['REVOKED', 'FAIL', 'SUCCESS'])
 def test_a_requeued_job_refuses_to_rerun_a_terminal_task(monkeypatch, terminal_status):
     import tasks.analysis.main as analysis
+    from taskqueue import TaskCancelled
 
     monkeypatch.setattr(
-        analysis, 'get_task_statuses', lambda ids: {i: terminal_status for i in ids}
+        'tasks.task_run._read_task_statuses',
+        lambda _conn, ids: {i: terminal_status for i in ids},
     )
 
     def forbidden(*args, **kwargs):
@@ -2255,27 +3564,27 @@ def test_a_requeued_job_refuses_to_rerun_a_terminal_task(monkeypatch, terminal_s
 
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', forbidden)
     monkeypatch.setattr(analysis, '_run_all_index_builds', forbidden)
-    monkeypatch.setattr(analysis, '_run_chromaprint_backfill', forbidden)
-    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'root-1')
 
-    result = analysis.run_analysis_task(0, 5)
-
-    assert result['status'] == terminal_status
+    with pytest.raises(TaskCancelled):
+        analysis.run_analysis_task(0, 5)
 
 
-def test_a_run_cancelled_during_the_album_phases_never_reaches_chromaprint(monkeypatch):
+def test_a_run_cancelled_during_the_album_phases_never_reaches_the_index_rebuild(monkeypatch):
     import tasks.analysis.main as analysis
 
     servers = [
         {'server_id': 'a', 'name': 'A', 'is_default': True},
         {'server_id': 'b', 'name': 'B', 'is_default': False},
     ]
+    from taskqueue import TaskCancelled
+
     statuses = {'value': 'RUNNING'}
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: servers)
-    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr(analysis, 'save_task_status', lambda *a, **k: None)
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'union-2')
     monkeypatch.setattr(
-        analysis, 'get_task_statuses', lambda ids: {i: statuses['value'] for i in ids}
+        'tasks.task_run._read_task_statuses',
+        lambda _conn, ids: {i: statuses['value'] for i in ids},
     )
     monkeypatch.setattr(
         analysis, '_albums_per_server', lambda servers_, limit: [[], []]
@@ -2291,21 +3600,19 @@ def test_a_run_cancelled_during_the_album_phases_never_reaches_chromaprint(monke
         raise AssertionError('the tail phases must not run after a cancel')
 
     monkeypatch.setattr(analysis, '_run_all_index_builds', forbidden)
-    monkeypatch.setattr(analysis, '_run_chromaprint_backfill', forbidden)
 
-    result = analysis.run_analysis_task(0, 5)
-
-    assert result['status'] == 'REVOKED'
+    with pytest.raises(TaskCancelled):
+        analysis.run_analysis_task(0, 5)
 
 
 def test_a_live_run_is_not_blocked_by_the_terminal_guard(monkeypatch):
     import tasks.analysis.main as analysis
 
     monkeypatch.setattr(
-        analysis, 'get_task_statuses', lambda ids: {i: 'RUNNING' for i in ids}
+        'tasks.task_run._read_task_statuses',
+        lambda _conn, ids: {i: 'RUNNING' for i in ids},
     )
-    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr(analysis, 'save_task_status', lambda *a, **k: None)
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'root-1')
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: [])
 
     result = analysis.run_analysis_task(0, 5)
@@ -2316,127 +3623,19 @@ def test_a_live_run_is_not_blocked_by_the_terminal_guard(monkeypatch):
 def test_an_unreadable_status_lets_the_run_proceed_rather_than_stalling(monkeypatch):
     import tasks.analysis.main as analysis
 
-    def boom(ids):
+    def boom(_conn, ids):
         raise RuntimeError('db down')
 
-    monkeypatch.setattr(analysis, 'get_task_statuses', boom)
-    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: None)
-    monkeypatch.setattr(analysis, 'save_task_status', lambda *a, **k: None)
+    monkeypatch.setattr('tasks.task_run._read_task_statuses', boom)
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'root-1')
     monkeypatch.setattr(analysis, '_enabled_analysis_servers', lambda scope: [])
 
     result = analysis.run_analysis_task(0, 5)
 
-    assert result['status'] == 'SKIPPED'
-
-
-def _chromaprint_backfill_harness(monkeypatch, targets_by_server, report_seconds=0):
-    import contextlib
-    import tasks.analysis.main as analysis
-    from tasks.mediaserver import context as server_context
-
-    monkeypatch.setattr(analysis, 'CHROMAPRINT_COLLECTION_ENABLED', True)
-    monkeypatch.setattr(
-        analysis, 'CHROMAPRINT_BACKFILL_REPORT_SECONDS', report_seconds
+    assert result['status'] == 'SKIPPED', (
+        'a database blip is not a cancel: the shared cancel check reads nothing '
+        'and lets the run go on, exactly as the old guard did'
     )
-    monkeypatch.setattr(analysis.chromaprint, 'is_available', lambda: True)
-    monkeypatch.setattr(analysis, '_bind_server_context', lambda server_id: server_id)
-    monkeypatch.setattr(
-        server_context, 'use_server', lambda *a, **k: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(
-        analysis,
-        '_chromaprint_backfill_targets',
-        lambda server_id, limit: list(targets_by_server.get(server_id, [])),
-    )
-    processed = []
-    monkeypatch.setattr(
-        analysis,
-        '_backfill_one_track',
-        lambda server_id, track_id, path: processed.append((server_id, track_id)) or True,
-    )
-    return analysis, processed
-
-
-def _fake_targets(count, prefix='t'):
-    return [(f'{prefix}{i}', f'/music/{prefix}{i}.flac') for i in range(count)]
-
-
-def test_chromaprint_backfill_writes_progress_during_the_loop_not_only_before_it(
-    monkeypatch,
-):
-    analysis, processed = _chromaprint_backfill_harness(
-        monkeypatch, {'srv': _fake_targets(5)}
-    )
-    reports = []
-
-    analysis._run_chromaprint_backfill(
-        ['srv'], log_fn=lambda message, progress=99: reports.append(message)
-    )
-
-    assert len(processed) == 5
-    assert len(reports) == 6
-    assert '5/5 track(s)' in reports[-1]
-
-
-def test_chromaprint_backfill_throttles_progress_writes_to_the_configured_interval(
-    monkeypatch,
-):
-    analysis, processed = _chromaprint_backfill_harness(
-        monkeypatch, {'srv': _fake_targets(5)}, report_seconds=3600
-    )
-    reports = []
-
-    analysis._run_chromaprint_backfill(
-        ['srv'], log_fn=lambda message, progress=99: reports.append(message)
-    )
-
-    assert len(processed) == 5
-    assert len(reports) == 1
-
-
-def test_chromaprint_backfill_stops_mid_loop_once_the_run_is_revoked(monkeypatch):
-    analysis, processed = _chromaprint_backfill_harness(
-        monkeypatch, {'srv': _fake_targets(10)}
-    )
-
-    analysis._run_chromaprint_backfill(
-        ['srv'],
-        log_fn=lambda message, progress=99: None,
-        should_stop=lambda: len(processed) >= 3,
-    )
-
-    assert len(processed) == 3
-
-
-def test_chromaprint_backfill_leaves_remaining_servers_untouched_once_revoked(
-    monkeypatch,
-):
-    analysis, processed = _chromaprint_backfill_harness(
-        monkeypatch,
-        {'srv-a': _fake_targets(2, 'a'), 'srv-b': _fake_targets(2, 'b'),
-         'srv-c': _fake_targets(2, 'c')},
-    )
-
-    analysis._run_chromaprint_backfill(
-        ['srv-a', 'srv-b', 'srv-c'],
-        log_fn=lambda message, progress=99: None,
-        should_stop=lambda: len(processed) >= 2,
-    )
-
-    assert {server_id for server_id, _ in processed} == {'srv-a'}
-
-
-def test_chromaprint_backfill_covers_every_server_when_nothing_is_revoked(monkeypatch):
-    analysis, processed = _chromaprint_backfill_harness(
-        monkeypatch,
-        {'srv-a': _fake_targets(2, 'a'), 'srv-b': [], 'srv-c': _fake_targets(1, 'c')},
-    )
-
-    analysis._run_chromaprint_backfill(
-        ['srv-a', 'srv-b', 'srv-c'], log_fn=lambda message, progress=99: None
-    )
-
-    assert {server_id for server_id, _ in processed} == {'srv-a', 'srv-c'}
 
 
 def test_index_rebuild_reports_as_a_child_of_the_analysis_that_spawned_it(monkeypatch):
@@ -2680,7 +3879,7 @@ class _StageCalls:
         return ('NATIVE_AUDIO', 44100)
 
 
-def _run_single_track(plan, calls, monkeypatch):
+def _run_single_track(plan, calls, monkeypatch, overrides=None):
     from tasks.analysis import album as album_mod
     from tasks.analysis.helper import TrackPlan
 
@@ -2694,7 +3893,8 @@ def _run_single_track(plan, calls, monkeypatch):
 
     def fake_musicnn(path, name, plan_, *a, native_audio=None, native_sr=None, **k):
         calls.native_seen['musicnn'] = (native_audio, native_sr)
-        return (None, {'duration_seconds': 1.0}, 'EMB', None, None)
+        track_audio, track_sr = ('MUSICNN_AUDIO', 16000) if plan_.lyrics else (None, None)
+        return (None, {'duration_seconds': 1.0}, 'EMB', track_audio, track_sr)
 
     def fake_identity(item, plan_, name, emb, index, pending, track_duration=None):
         return index, plan_, 'track-1', True
@@ -2717,12 +3917,63 @@ def _run_single_track(plan, calls, monkeypatch):
     monkeypatch.setattr(album_mod, '_stage_clap', fake_clap)
     monkeypatch.setattr(album_mod, '_stage_lyrics', fake_lyrics)
 
+    for _name, _fake in (overrides or {}).items():
+        monkeypatch.setattr(album_mod, _name, _fake)
+
     assert isinstance(plan, TrackPlan)
     album_mod._analyze_single_track(
         {'Id': 'x', 'Name': 'x'}, plan, 'Artist - Track', 'album-1', 'Album',
         'parent-1', 3, {}, Mock(), None, None, None, {}, {},
     )
     return calls
+
+
+def test_successful_smart_fade_save_logs_bpm_and_key_once_without_reading_a_stored_profile(monkeypatch, caplog):
+    import logging
+
+    from tasks.analysis import album
+
+    profile = {'summary': {'bpm': 104.0, 'key': ['C', 'major', 0.2]}}
+    seen = []
+    monkeypatch.setattr(album.smart_fade_analysis, 'stored', lambda ids: pytest.fail('the stage must not read a stored profile'))
+
+    def analyze(audio, rate, complete):
+        seen.append(complete)
+        return profile
+
+    monkeypatch.setattr(album.smart_fade_analysis, 'analyze', analyze)
+    monkeypatch.setattr(album.smart_fade_analysis, 'persist', lambda item_id, profile: True)
+    with caplog.at_level(logging.INFO):
+        assert album._stage_smart_fade('track-1', 'Song 1', np.zeros(22_050, dtype=np.float32), 22_050)
+    assert seen == [True]
+    assert [record.getMessage().strip() for record in caplog.records] == [
+        "- Smart Fade BPM saved for 'Song 1' (104.00)",
+        "- Smart Fade key saved for 'Song 1' (C major)",
+    ]
+
+
+def test_a_song_cut_at_the_load_timeout_is_analysed_as_incomplete_and_a_missing_score_row_is_logged(monkeypatch, caplog):
+    import logging
+
+    from tasks.analysis import album
+
+    seen = []
+    monkeypatch.setattr(album, 'AUDIO_LOAD_TIMEOUT', 600)
+    monkeypatch.setattr(album.smart_fade_analysis, 'analyze',
+                        lambda audio, rate, complete: seen.append(complete) or {'summary': {'bpm': None, 'key': None}})
+    monkeypatch.setattr(album.smart_fade_analysis, 'persist', lambda item_id, profile: False)
+    with caplog.at_level(logging.WARNING):
+        assert not album._stage_smart_fade('track-1', 'Song 1', np.zeros(600 * 100, dtype=np.float32), 100)
+    assert seen == [False]
+    assert "Smart Fade analysis of 'Song 1' was not saved: no score row for track-1" in caplog.text
+
+
+def test_the_analysis_accepts_only_the_current_smart_fade_profile():
+    from tasks.analysis import helper
+    from tasks.smart_fade_analysis import VERSION
+
+    for sql in helper._work_sql(False, False, False, True):
+        assert f"smart_fade_analysis->>'version' = '{VERSION}'" in sql
 
 
 class TestAudioIsFetchedOncePerTrack:
@@ -2745,6 +3996,23 @@ class TestAudioIsFetchedOncePerTrack:
         )
         assert calls.downloads == 1
         assert calls.decodes == 1
+
+    def test_existing_track_with_missing_smart_fade_only_reuses_the_normal_decode(self, monkeypatch):
+        from tasks.analysis.helper import WORK_SMART_FADE, plan_track_stages, work_done_bits
+
+        saved = []
+        plan = plan_track_stages('track-1', {'track-1'}, set(), set(), set(), False,
+                                 missing_smart_fade_ids={'track-1'})
+        assert plan.smart_fade and not plan.musicnn and not plan.base
+        assert work_done_bits(False, False, smart_fade_available=True) & WORK_SMART_FADE
+
+        def stage(item_id, name, audio, rate):
+            saved.append((item_id, audio, rate))
+            return True
+
+        calls = _run_single_track(plan, _StageCalls(), monkeypatch, {'_stage_smart_fade': stage})
+        assert calls.downloads == calls.decodes == 1
+        assert saved == [('track-1', 'NATIVE_AUDIO', 44100)]
 
     def test_base_plus_clap_reanalysis_downloads_once_and_decodes_once(self, monkeypatch):
         from tasks.analysis.helper import TrackPlan
@@ -2778,12 +4046,230 @@ class TestAudioIsFetchedOncePerTrack:
         assert calls.downloads == 1
         assert calls.decodes == 0
 
-    def test_base_stage_is_counted_as_needing_audio(self):
+
+class _UndecodableCalls(_StageCalls):
+    def decode(self, path):
+        self.decodes += 1
+        return (None, None)
+
+
+class TestEverySingleStageRerunHandlesUndecodableAudio:
+    PLANS = {
+        'musicnn only': dict(musicnn=True, clap=False, lyrics=False, base=False),
+        'base only': dict(musicnn=False, clap=False, lyrics=False, base=True),
+        'clap only': dict(musicnn=False, clap=True, lyrics=False, base=False),
+        'lyrics only': dict(musicnn=False, clap=False, lyrics=True, base=False),
+    }
+
+    def _plan(self, name):
         from tasks.analysis.helper import TrackPlan
 
-        assert TrackPlan(musicnn=False, clap=False, lyrics=False, base=True).needs_audio
-        assert TrackPlan(musicnn=False, clap=False, lyrics=True, base=False).needs_audio is False
+        return TrackPlan(**self.PLANS[name])
 
+    @pytest.mark.parametrize('plan_name', ['base only', 'clap only'])
+    def test_an_undecodable_file_is_marked_cacheable_on_the_audio_only_stages(
+        self, plan_name, monkeypatch
+    ):
+        from tasks.analysis import album as album_mod
+
+        overrides = {
+            '_stage_base': lambda *a, **k: False,
+            '_stage_clap': lambda *a, **k: (None, False),
+        }
+        monkeypatch.setattr(
+            album_mod, 'robust_load_audio_with_fallback', lambda *a, **k: (None, None)
+        )
+        plan = self._plan(plan_name)
+        calls = _UndecodableCalls()
+        with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
+            _run_single_track(plan, calls, monkeypatch, overrides)
+
+        assert excinfo.value.cacheable is True, f"{plan_name} would loop forever"
+
+    def test_the_musicnn_stage_turns_an_undecodable_file_into_a_cacheable_mark(self, monkeypatch):
+        from tasks.analysis import album as album_mod
+        from tasks.analysis.helper import TrackPlan
+        from tasks.analysis.song import AudioNotDecodableError
+
+        def dead_analyze(*a, **k):
+            raise AudioNotDecodableError('no decodable audio')
+
+        monkeypatch.setattr(album_mod._ah, 'ensure_musicnn_sessions', lambda *a, **k: {})
+        monkeypatch.setattr(album_mod, 'analyze_track', dead_analyze)
+        plan = TrackPlan(musicnn=True, clap=False, lyrics=False, base=False)
+        recycler = Mock()
+        with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
+            album_mod._stage_musicnn(
+                '/nonexistent.mp3', 'Artist - Track', plan, {}, recycler, None, 'Album',
+            )
+
+        assert excinfo.value.cacheable is True
+
+    def test_the_lyrics_stage_turns_an_undecodable_file_into_a_cacheable_mark(self, monkeypatch):
+        from tasks.analysis import album as album_mod
+        from tasks.analysis.song import AudioNotDecodableError
+
+        def dead_lyrics(*a, **k):
+            raise AudioNotDecodableError('no decodable audio for lyrics ASR')
+
+        monkeypatch.setattr(album_mod._ah, 'run_lyrics_for_track', dead_lyrics)
+        with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
+            album_mod._stage_lyrics(
+                {'Id': 'x'}, None, None, None, 'Artist - Track', None, lambda: None
+            )
+
+        assert excinfo.value.cacheable is True
+
+    def test_lyrics_that_simply_are_not_found_is_not_a_cacheable_mark(self, monkeypatch):
+        from tasks.analysis import album as album_mod
+
+        monkeypatch.setattr(album_mod._ah, 'run_lyrics_for_track', lambda *a, **k: False)
+        assert album_mod._stage_lyrics(
+            {'Id': 'x'}, None, None, None, 'Artist - Track', None, lambda: None
+        ) is False
+
+    @pytest.mark.parametrize('plan_name', list(PLANS))
+    def test_a_single_stage_rerun_reads_the_file_at_most_once(self, plan_name, monkeypatch):
+        from tasks.analysis import album as album_mod
+
+        reloads = []
+        monkeypatch.setattr(
+            album_mod, 'robust_load_audio_with_fallback',
+            lambda *a, **k: reloads.append(a[0] if a else None) or (
+                np.ones(160, dtype=np.float32), 16000
+            ),
+        )
+        calls = _run_single_track(self._plan(plan_name), _StageCalls(), monkeypatch)
+
+        assert calls.decodes + len(reloads) <= 1, (
+            f"{plan_name} read the audio {calls.decodes + len(reloads)} times"
+        )
+
+
+class TestAudioIsReadFromDiskOnlyOnce:
+    def test_a_failed_decode_reaches_no_stage_at_all(self, monkeypatch):
+        from tasks.analysis import album as album_mod
+        from tasks.analysis.helper import TrackPlan
+
+        def boom(name):
+            def _fail(*a, **k):
+                pytest.fail(f"{name} ran on undecodable audio")
+            return _fail
+
+        calls = _UndecodableCalls()
+        plan = TrackPlan(musicnn=True, clap=True, lyrics=True, base=False)
+        overrides = {
+            '_stage_musicnn': boom('musicnn'),
+            '_stage_base': boom('base'),
+            '_stage_clap': boom('clap'),
+            '_stage_lyrics': boom('lyrics'),
+        }
+        with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
+            _run_single_track(plan, calls, monkeypatch, overrides)
+
+        assert calls.decodes == 1
+        assert excinfo.value.cacheable is True
+
+    @pytest.mark.parametrize('plan_kwargs', [
+        dict(musicnn=False, clap=False, lyrics=False, base=True),
+        dict(musicnn=False, clap=True, lyrics=False, base=False),
+        dict(musicnn=False, clap=True, lyrics=True, base=True),
+    ])
+    def test_no_stage_runs_after_a_failed_decode_whatever_the_plan(self, plan_kwargs, monkeypatch):
+        from tasks.analysis import album as album_mod
+        from tasks.analysis.helper import TrackPlan
+
+        def boom(*a, **k):
+            pytest.fail('a stage ran on undecodable audio')
+
+        calls = _UndecodableCalls()
+        plan = TrackPlan(**plan_kwargs)
+        overrides = {'_stage_base': boom, '_stage_clap': boom, '_stage_lyrics': boom}
+        with pytest.raises(album_mod.TrackNotAnalyzable):
+            _run_single_track(plan, calls, monkeypatch, overrides)
+        assert calls.decodes == 1
+
+    def test_lyrics_reuses_the_single_decode_instead_of_reading_the_file_again(self, monkeypatch):
+        from tasks.analysis import album as album_mod
+        from tasks.analysis.helper import TrackPlan
+
+        monkeypatch.setattr(album_mod, 'resample_audio', lambda a, o, t: 'RESAMPLED')
+        seen = {}
+
+        def fake_lyrics(item, path, audio, sr, name, moods, ensure_download):
+            seen['audio'] = audio
+            seen['sr'] = sr
+            return True
+
+        calls = _run_single_track(
+            TrackPlan(musicnn=False, clap=False, lyrics=True, base=True),
+            _StageCalls(), monkeypatch, {'_stage_lyrics': fake_lyrics},
+        )
+
+        assert calls.decodes == 1
+        assert seen['audio'] == 'RESAMPLED'
+        assert seen['sr'] == 16000
+
+    def test_the_native_buffer_is_released_before_the_lyrics_stage_runs(self, monkeypatch):
+        from tasks.analysis import album as album_mod
+        from tasks.analysis.helper import TrackPlan
+
+        monkeypatch.setattr(album_mod, 'resample_audio', lambda a, o, t: 'RESAMPLED')
+        seen = {}
+
+        def fake_lyrics(item, path, audio, sr, name, moods, ensure_download):
+            frame = sys._getframe(1)
+            seen['native_audio'] = frame.f_locals.get('native_audio')
+            return True
+
+        _run_single_track(
+            TrackPlan(musicnn=False, clap=False, lyrics=True, base=True),
+            _StageCalls(), monkeypatch, {'_stage_lyrics': fake_lyrics},
+        )
+
+        assert seen['native_audio'] is None
+
+
+class TestUndecodableAudioOnAReanalysisIsMarkedNotAnalyzable:
+    _BARREN = {
+        '_stage_base': lambda *a, **k: False,
+        '_stage_clap': lambda *a, **k: (None, False),
+        '_stage_lyrics': lambda *a, **k: False,
+    }
+
+    def _run(self, plan, calls, monkeypatch, overrides=None):
+        from tasks.analysis import album as album_mod
+
+        with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
+            _run_single_track(plan, calls, monkeypatch, overrides or self._BARREN)
+        return excinfo.value
+
+    def test_a_base_only_reanalysis_that_cannot_decode_is_cacheable(self, monkeypatch):
+        from tasks.analysis.helper import TrackPlan
+
+        error = self._run(
+            TrackPlan(musicnn=False, clap=False, lyrics=False, base=True),
+            _UndecodableCalls(), monkeypatch,
+        )
+        assert error.cacheable is True
+
+    def test_a_clap_only_reanalysis_that_cannot_decode_is_cacheable(self, monkeypatch):
+        from tasks.analysis.helper import TrackPlan
+
+        error = self._run(
+            TrackPlan(musicnn=False, clap=True, lyrics=False, base=False),
+            _UndecodableCalls(), monkeypatch,
+        )
+        assert error.cacheable is True
+
+    def test_a_barren_stage_on_decodable_audio_stays_uncacheable(self, monkeypatch):
+        from tasks.analysis.helper import TrackPlan
+
+        error = self._run(
+            TrackPlan(musicnn=False, clap=False, lyrics=False, base=True),
+            _StageCalls(), monkeypatch,
+        )
+        assert error.cacheable is False
 
 class _BaseCalls:
     def __init__(self):
@@ -2943,6 +4429,9 @@ def test_index_builds_recycle_the_db_connection_between_steps(monkeypatch):
     monkeypatch.setattr(
         "tasks.hyperbolic_index.build_and_store_hyperbolic_index", stub("hyper_index")
     )
+    monkeypatch.setattr(
+        "tasks.neural_fingerprint_index.build_and_store_neural_fingerprint_index", stub("neural")
+    )
 
     monkeypatch.setattr(index, "get_db", lambda: object())
     monkeypatch.setattr(index, "close_db", lambda: order.append("close_db"))
@@ -2955,9 +4444,7 @@ def test_index_builds_recycle_the_db_connection_between_steps(monkeypatch):
     builds = [entry for entry in order if entry.startswith("build:")]
     closes = [entry for entry in order if entry == "close_db"]
     assert builds, "no build step ran"
-    # one recycle per STEP (the hyperbolic step runs three builds itself)
-    assert len(closes) == 9
-    # and every step is followed by a recycle, never two builds back to back
+    assert len(closes) == 10
     assert order[-1] == "close_db"
 
 
@@ -3065,6 +4552,9 @@ def test_index_builds_end_with_a_database_checkpoint(monkeypatch):
     monkeypatch.setattr(
         "tasks.hyperbolic_index.build_and_store_hyperbolic_index", stub("hyper_index")
     )
+    monkeypatch.setattr(
+        "tasks.neural_fingerprint_index.build_and_store_neural_fingerprint_index", stub("neural")
+    )
     monkeypatch.setattr(index, "get_db", lambda: object())
     monkeypatch.setattr(index, "close_db", lambda: order.append("close_db"))
     monkeypatch.setattr(index, "_checkpoint_postgres", lambda: order.append("checkpoint"))
@@ -3074,6 +4564,61 @@ def test_index_builds_end_with_a_database_checkpoint(monkeypatch):
     index._run_all_index_builds()
 
     assert order[-1] == "checkpoint"
-    # 8 single builds + the hyperbolic step's three internal builds
-    assert sum(1 for e in order if e.startswith("build:")) == 11
-    assert order.count("close_db") == 9
+    assert sum(1 for e in order if e.startswith("build:")) == 12
+    assert order.count("close_db") == 10
+
+
+def test_union_analysis_where_every_server_refused_the_credentials_is_never_retried(
+    monkeypatch
+):
+    from taskqueue import TaskFailed
+    from error.error_dictionary import ERR_ANALYSIS_SERVER_FAILED
+
+    result, _saved = _union_harness(monkeypatch, [('Jellyfin', 'AUTH'), ('Plex', 'AUTH')])
+
+    assert isinstance(result, TaskFailed), (
+        'bad credentials do not heal on a retry, so the queue fails the row once and '
+        'the next scheduled run is the retry, as cleaning already does'
+    )
+    assert result.code == ERR_ANALYSIS_SERVER_FAILED
+
+
+def test_union_analysis_with_a_server_down_for_another_reason_keeps_the_retry(monkeypatch):
+    from taskqueue import TaskFailed
+    from error.error_manager import AudioMuseError
+
+    result, _saved = _union_harness(monkeypatch, [('Jellyfin', 'AUTH'), ('Plex', 'FAIL')])
+
+    assert isinstance(result, AudioMuseError)
+    assert not isinstance(result, TaskFailed), (
+        'a server that failed for a reason a retry may fix keeps the backed-off retry'
+    )
+
+
+def test_a_media_server_that_refuses_the_credentials_is_a_permanent_failure(monkeypatch):
+    import tasks.analysis.main as analysis
+    from taskqueue import TaskFailed
+
+    monkeypatch.setattr(
+        analysis, 'mediaserver_test_connection',
+        lambda: {'ok': False, 'auth_failed': True, 'error': '401 Unauthorized'},
+    )
+
+    with pytest.raises(TaskFailed):
+        analysis._verify_media_server_reachable()
+
+
+def test_a_media_server_that_is_unreachable_is_still_retried(monkeypatch):
+    import tasks.analysis.main as analysis
+    from taskqueue import TaskFailed
+    from error.error_manager import AudioMuseError
+
+    monkeypatch.setattr(
+        analysis, 'mediaserver_test_connection',
+        lambda: {'ok': False, 'error': 'connection refused'},
+    )
+
+    with pytest.raises(AudioMuseError) as raised:
+        analysis._verify_media_server_reachable()
+
+    assert not isinstance(raised.value, TaskFailed)

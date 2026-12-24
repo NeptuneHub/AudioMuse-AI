@@ -322,6 +322,15 @@
             transform: scale(1.15);
         }
         .mig-checkbox-row label { font-size: 1rem; }
+        .mig-loose-label { min-height: 44px; }
+        #mig-loose-match {
+            width: 22px;
+            height: 22px;
+            min-width: 22px;
+            flex: 0 0 auto;
+            margin: 0;
+            accent-color: var(--color-primary, #3b82f6);
+        }
         #main-content-inner,
         .mig-card,
         .mig-card * {
@@ -406,32 +415,32 @@
             <!-- Jellyfin creds -->
             <div class="mig-cred-field" data-for="jellyfin">
                 <div class="mig-row">
-                    <label>Server URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://jellyfin.local:8096">
+                    <label for="mig-jf-url">Server URL:</label>
+                    <input id="mig-jf-url" type="text" data-cred="url" placeholder="http://jellyfin.local:8096">
                 </div>
                 <div class="mig-row">
-                    <label>User ID:</label>
-                    <input type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
+                    <label for="mig-jf-user-id">User ID:</label>
+                    <input id="mig-jf-user-id" type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
                 </div>
                 <div class="mig-row">
-                    <label>API Token:</label>
-                    <input type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
+                    <label for="mig-jf-token">API Token:</label>
+                    <input id="mig-jf-token" type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
                 </div>
             </div>
 
             <!-- Emby creds -->
             <div class="mig-cred-field" data-for="emby">
                 <div class="mig-row">
-                    <label>Server URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://emby.local:8096">
+                    <label for="mig-emby-url">Server URL:</label>
+                    <input id="mig-emby-url" type="text" data-cred="url" placeholder="http://emby.local:8096">
                 </div>
                 <div class="mig-row">
-                    <label>User ID:</label>
-                    <input type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
+                    <label for="mig-emby-user-id">User ID:</label>
+                    <input id="mig-emby-user-id" type="text" data-cred="user_id" placeholder="0721e115a43d4898ae06676d86b9e4f2">
                 </div>
                 <div class="mig-row">
-                    <label>API Token:</label>
-                    <input type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
+                    <label for="mig-emby-token">API Token:</label>
+                    <input id="mig-emby-token" type="password" data-cred="token" placeholder="35a447f357ff47939a953101bc3ace35">
                 </div>
             </div>
 
@@ -469,28 +478,28 @@
 
             <div class="mig-cred-field" data-for="lyrion">
                 <div class="mig-row">
-                    <label>LMS URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://lms.local:9000">
+                    <label for="mig-lms-url">LMS URL:</label>
+                    <input id="mig-lms-url" type="text" data-cred="url" placeholder="http://lms.local:9000">
                 </div>
                 <div class="mig-row">
-                    <label>Username:</label>
-                    <input type="text" data-cred="user" placeholder="(leave blank if no auth)">
+                    <label for="mig-lms-user">Username:</label>
+                    <input id="mig-lms-user" type="text" data-cred="user" placeholder="(leave blank if no auth)">
                 </div>
                 <div class="mig-row">
-                    <label>Password:</label>
-                    <input type="password" data-cred="password" placeholder="(leave blank if no auth)">
+                    <label for="mig-lms-password">Password:</label>
+                    <input id="mig-lms-password" type="password" data-cred="password" placeholder="(leave blank if no auth)">
                 </div>
             </div>
 
             <!-- Plex creds -->
             <div class="mig-cred-field" data-for="plex">
                 <div class="mig-row">
-                    <label>Server URL:</label>
-                    <input type="text" data-cred="url" placeholder="http://plex.local:32400">
+                    <label for="mig-plex-url">Server URL:</label>
+                    <input id="mig-plex-url" type="text" data-cred="url" placeholder="http://plex.local:32400">
                 </div>
                 <div class="mig-row">
-                    <label>API Token:</label>
-                    <input type="password" data-cred="token" placeholder="your-plex-token">
+                    <label for="mig-plex-token">API Token:</label>
+                    <input id="mig-plex-token" type="password" data-cred="token" placeholder="your-plex-token">
                 </div>
                 <div class="mig-row" id="mig-plex-pin" style="flex-direction:column; align-items:flex-start;"></div>
             </div>
@@ -517,7 +526,7 @@
                 &ldquo;Report Real Path&rdquo; setting).
             </p>
             <div class="mig-row" style="align-items:center;">
-                <label style="display:flex; align-items:center; gap:0.4rem; margin:0;">
+                <label class="mig-loose-label" style="display:flex; align-items:center; gap:0.4rem; margin:0;">
                     <input type="checkbox" id="mig-loose-match">
                     <span id="mig-loose-match-label">Also match by title + artist (ignore album)</span>
                 </label>
@@ -608,7 +617,7 @@
                     </label>
                 </div>
                 <div class="mig-row">
-                    <label style="min-width:auto;">Type exactly:</label>
+                    <label for="mig-confirm-phrase" style="min-width:auto;">Type exactly:</label>
                     <span id="mig-expected-phrase" class="mig-confirm-phrase"></span>
                 </div>
                 <div class="mig-row">
@@ -639,6 +648,7 @@
 (function() {
     // ---------- State ----------
     let sessionId   = null;
+    let sessionTarget = null;
     let targetType  = '';
     let targetCreds = {};
     let unmatchedAlbums = [];
@@ -657,6 +667,7 @@
         exact_meta:   'via exact metadata',
         title_artist: 'via title + artist only',
         norm_meta:  'via normalized metadata',
+        title_duration: 'via title + artist + duration',
         manual:     'manually re-targeted',
         unknown:    '',
     };
@@ -703,7 +714,7 @@
             // raw HTML is unreadable in dark mode. Surface a short summary.
             data = { error: 'Server error (HTTP ' + res.status + '). Check the server logs for details.' };
         }
-        if (!res.ok) throw new Error(data.error || 'Request failed: ' + res.status);
+        if (!res.ok) throw new Error(apiErrorText(data, 'Request failed: ' + res.status));
         return data;
     }
 
@@ -786,7 +797,8 @@
             let anyMatch = false;
             for (const lib of libraries) {
                 const n = (lib && lib.name) ? String(lib.name).toLowerCase() : '';
-                if (n && selectedLower.has(n)) { anyMatch = true; break; }
+                const v = (lib && lib.value) ? String(lib.value).toLowerCase() : '';
+                if ((n && selectedLower.has(n)) || (v && selectedLower.has(v))) { anyMatch = true; break; }
             }
             if (!anyMatch) noRestriction = true;
         }
@@ -807,18 +819,20 @@
             'No restriction (scan all libraries, including ones added later)'));
         list.appendChild(noRow);
 
-        libraries.forEach(lib => {
+        libraries.forEach((lib, index) => {
             const name = (lib && lib.name) ? String(lib.name) : '';
             if (!name) return;
+            const value = lib.value && !(selectedLower && selectedLower.has(name.toLowerCase())) ? String(lib.value) : name;
             const row = document.createElement('label');
             row.style.display = 'flex';
             row.style.alignItems = 'center';
             row.style.gap = '0.5rem';
             row.style.fontWeight = '400';
             const cb = document.createElement('input');
+            cb.id = `mig-library-${index}`;
             cb.type = 'checkbox';
-            cb.checked = noRestriction ? false : selectedLower.has(name.toLowerCase());
-            cb.dataset.libraryName = name;
+            cb.checked = noRestriction ? false : selectedLower.has(value.toLowerCase());
+            cb.dataset.libraryName = value;
             cb.addEventListener('change', onMigLibraryChange);
             row.appendChild(cb);
             row.appendChild(document.createTextNode(name));
@@ -972,8 +986,9 @@
                 body: JSON.stringify({ type: targetType, creds: targetCreds })
             });
             if (!result.ok) {
-                showError($('mig-probe-result'),
-                    'Connection failed: ' + (result.error || 'unknown'));
+                showError($('mig-probe-result'), result.incomplete_creds
+                    ? result.error
+                    : 'Connection failed: ' + apiErrorText(result, 'unknown'));
                 resetFromStep(3);
                 return;
             }
@@ -987,14 +1002,18 @@
             }
             $('mig-probe-result').innerHTML = html;
 
-            // Create/reuse session
-            if (!sessionId) {
+            // Reuse the session only while it targets exactly what was just tested;
+            // a changed provider, URL or credential starts a fresh one.
+            const testedTarget = JSON.stringify([targetType, targetCreds]);
+            if (!sessionId || sessionTarget !== testedTarget) {
+                if (sessionId) resetFromStep(3);
                 const s = await jsonFetch("{{ url_for('migration_bp.session_start') }}", {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ target_type: targetType, target_creds: targetCreds })
                 });
                 sessionId = s.session_id;
+                sessionTarget = testedTarget;
             }
             // Populate the library checkbox list once we have a session. Hidden
             // for providers without a listable folder API.
@@ -1048,7 +1067,7 @@
             renderSourceRefreshPanel(data);
             throw new Error('__source_refresh__');  // caught below, message discarded
         }
-        if (!res.ok) throw new Error(data.error || 'Request failed: ' + res.status);
+        if (!res.ok) throw new Error(apiErrorText(data, 'Request failed: ' + res.status));
         // The heavy fetch+match runs in a queue worker now; poll for the result.
         if (data.task_id) {
             return await pollMigrationJob(data.task_id);
@@ -1070,7 +1089,7 @@
                 return r;
             }
             if (AudioMuseTaskStatus.isFailure(s) || AudioMuseTaskStatus.isRevoked(s)) {
-                throw new Error(res.error || 'Background job failed. Check the container logs for details.');
+                throw new Error(apiErrorText(res, 'Background job failed. Check the container logs for details.'));
             }
             await new Promise(r => setTimeout(r, 2000));
         }
@@ -1140,6 +1159,9 @@
         html += '<div class="mig-tier-cell mig-tier-clickable" data-tier="tail"><span class="mig-tier-num">' + (tc.tail || 0) + '</span>matched by path tail</div>';
         html += '<div class="mig-tier-cell mig-tier-clickable" data-tier="exact_meta"><span class="mig-tier-num">' + (tc.exact_meta || 0) + '</span>matched by exact metadata</div>';
         html += '<div class="mig-tier-cell mig-tier-clickable" data-tier="norm_meta"><span class="mig-tier-num">' + (tc.norm_meta || 0) + '</span>matched by normalized metadata</div>';
+        if (tc.title_duration) {
+            html += '<div class="mig-tier-cell mig-tier-clickable" data-tier="title_duration"><span class="mig-tier-num">' + tc.title_duration + '</span>matched by title + artist + duration</div>';
+        }
         if ('title_artist' in tc) {
             html += '<div class="mig-tier-cell mig-tier-clickable" data-tier="title_artist"><span class="mig-tier-num">' + (tc.title_artist || 0) + '</span>matched by title + artist only</div>';
         }
@@ -1573,7 +1595,8 @@
             try {
                 const res = await jsonFetch(statusUrl);
                 const s = res.status || 'unknown';
-                statusEl.innerHTML = '<div class="mig-status">Status: <strong>' + esc(s) + '</strong></div>';
+                statusEl.innerHTML = '<div class="mig-status">Status: <strong>' + esc(s) + '</strong>' +
+                    (res.message ? ' - ' + esc(res.message) : '') + '</div>';
                 if (AudioMuseTaskStatus.isSuccess(s)) {
                     const r = res.result || {};
                     const indexNote = r.index_rebuild_needed
@@ -1615,7 +1638,7 @@
                 if (AudioMuseTaskStatus.isFailure(s) || AudioMuseTaskStatus.isRevoked(s)) {
                     showError(statusEl,
                         '<strong>Migration failed.</strong><br>' +
-                        (res.error || 'Unknown error') +
+                        apiErrorText(res, 'Unknown error') +
                         '<br><br>Your database is unchanged (transaction rolled back). ' +
                         'Fix the issue and re-run the wizard. If you see corruption, ' +
                         'restore from the backup you made in step 1.'

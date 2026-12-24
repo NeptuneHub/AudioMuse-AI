@@ -22,8 +22,15 @@ hands back a connection mapping instead of a URL.
 Main Features:
 * Ordered boot behind a stop flag that is re-checked before every step
 * Child termination that escalates SIGTERM to SIGKILL and closes the log pipe
+* stop_all reaches the stopped state even when a stop step fails, so a
+  relaunch is never blocked waiting on it
+* Startup reaps --role= children of this executable that a dead supervisor left
+  behind, restarted ones included, not only the pids of the last pid file
 * Orphan reaping from the pid file left by a previous run, plus any server still
   holding our data directory
+* A per-platform cache-clearing hook that runs after the orphan reap and before
+  anything boots, so no child of ours is alive to be using that cache; it does
+  nothing here and macOS overrides it
 """
 
 import json
@@ -36,7 +43,12 @@ import threading
 
 import service_roles
 from native_common.control_ipc import ControlServer
-from native_common.supervisor_common import SupervisorCommonMixin
+from native_common.supervisor_common import (
+    SupervisorCommonMixin,
+    own_executables,
+    references_pgdata,
+    stale_role_child,
+)
 from native_common.supervisor_health import HealthLoopMixin
 
 logger = logging.getLogger("audiomuse.supervisor")
@@ -72,6 +84,7 @@ class PosixSupervisor(SupervisorCommonMixin, HealthLoopMixin):
         self._log.info("=== AudioMuse-AI starting ===")
         try:
             self._reap_orphans()
+            self._clear_platform_caches()
             self._control.start()
             if self._stop_requested.is_set():
                 return
@@ -106,18 +119,20 @@ class PosixSupervisor(SupervisorCommonMixin, HealthLoopMixin):
             self._stop_requested.set()
             self._desired.clear()
         self._health_stop.set()
-        self._join_workers()
-        self._close_probe_conn()
-        for name in reversed(BOOT_ORDER):
-            self._terminate_named(name)
         try:
-            self.db_backend.stop_embedded()
-        except Exception:
-            logger.exception("Error stopping embedded PostgreSQL")
-        self._control.stop()
-        self._clear_pidfile()
-        with self._lock:
-            self._state = "stopped"
+            self._join_workers()
+            self._close_probe_conn()
+            for name in reversed(BOOT_ORDER):
+                self._terminate_named(name)
+            try:
+                self.db_backend.stop_embedded()
+            except Exception:
+                logger.exception("Error stopping embedded PostgreSQL")
+            self._control.stop()
+            self._clear_pidfile()
+        finally:
+            with self._lock:
+                self._state = "stopped"
         self._log.info("=== AudioMuse-AI stopped ===")
 
     def start_child(self, name):
@@ -260,6 +275,9 @@ class PosixSupervisor(SupervisorCommonMixin, HealthLoopMixin):
         except Exception:
             self._log.exception("Failed to restart embedded PostgreSQL")
 
+    def _clear_platform_caches(self):
+        return None
+
     def _is_ours(self, cmdline):
         return (
             self.paths.APP_NAME in cmdline
@@ -305,22 +323,39 @@ class PosixSupervisor(SupervisorCommonMixin, HealthLoopMixin):
             return
         me = os.getpid()
         pg_marker = self.paths.pgdata_dir()
+        own_exes = own_executables()
+        with self._lock:
+            live_children = {
+                proc.pid for proc in self._children.values() if proc.poll() is None
+            }
         terminated = []
         for proc in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
-                if proc.info["pid"] == me:
+                pid = proc.info["pid"]
+                if pid == me or pid in live_children:
                     continue
-                cmd = " ".join(proc.info.get("cmdline") or [])
+                argv = proc.info.get("cmdline") or []
+                cmd = " ".join(argv)
                 if not cmd:
                     continue
-                if ("postgres" in cmd or "pg_ctl" in cmd) and pg_marker in cmd:
+                if ("postgres" in cmd or "pg_ctl" in cmd) and references_pgdata(argv, pg_marker):
                     proc.terminate()
                     terminated.append(proc)
                     self._log.info(
                         "Reaped stale %s (pid %s) referencing our data dir",
                         proc.info.get("name"),
-                        proc.info["pid"],
+                        pid,
                     )
+                else:
+                    role = stale_role_child(argv, own_exes, ROLE_OF.values(), proc.exe)
+                    if role:
+                        proc.terminate()
+                        terminated.append(proc)
+                        self._log.warning(
+                            "Reaped orphan --role=%s (pid %s) left behind by an earlier supervisor",
+                            role,
+                            pid,
+                        )
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
             except Exception:

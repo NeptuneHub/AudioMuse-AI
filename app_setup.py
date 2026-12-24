@@ -19,8 +19,12 @@ Main Features:
   "keep the stored value" except where blank has its own meaning.
 * Validates enum fields against fixed option sets, tests the media-server
   connection, and lists provider libraries so the wizard can populate itself.
+* Hands the Machine Learning Models section, on every open, the band (0 to 4)
+  of the library each model's index can find right now: two indexed counts plus
+  one directory-header read per index, never an index load, and never a number.
 """
 
+import math
 import re
 import types
 import requests
@@ -28,17 +32,34 @@ from flask import request, jsonify, render_template, make_response
 import config
 from flask_app import app
 from tasks.setup_manager import setup_manager
-from app_auth import check_setup_needed
+from tasks import instrumental_manager, naming_preview
+from tasks.ai import prompts as ai_prompts
+from app_auth import (
+    check_setup_needed,
+    oidc_issuer_from_input,
+    oidc_url_problem,
+    oidc_auto_callback_url,
+    oidc_auto_backchannel_logout_url,
+    provider_certificate_problem,
+)
 from ssrf_guard import validate_outbound_url
 import restart_manager
 import tasks.mediaserver as mediaserver
 from error import error_manager
 from error.error_manager import AudioMuseError
 from error.error_dictionary import (
-    ERR_MEDIASERVER_UNREACHABLE,
     ERR_CONFIG_MEDIASERVER_CREDENTIALS,
     ERR_DB_QUERY,
+    ERR_INVALID_REQUEST,
+    ERR_MEDIASERVER_AUTH,
+    ERR_MEDIASERVER_TEST_FAILED,
+    ERR_MEDIASERVER_UNREACHABLE,
+    ERR_NAMING_PREVIEW_FAILED,
+    ERR_TASK_ENQUEUE_FAILED,
+    ERR_TASK_IN_PROGRESS,
+    UNKNOWN_ERROR_CODE,
 )
+from error.responses import json_error, json_exception
 
 BASIC_SERVER_FIELDS = ["MEDIASERVER_TYPE"] + [
     field for fields in config.MEDIASERVER_FIELDS_BY_TYPE.values() for field in fields
@@ -66,17 +87,34 @@ def _plex_pin_headers(client_id):
     }
 
 
-AUTH_FIELDS = ["AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET"]
+OIDC_FIELDS = [
+    "OIDC_ENABLED",
+    "OIDC_ISSUER_URL",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_USER_GROUP",
+    "OIDC_ADMIN_GROUP",
+    "OIDC_BUTTON_LABEL",
+    "OIDC_REDIRECT_URI",
+    "OIDC_VERIFY_TLS",
+    "OIDC_CA_CERT",
+]
+AUTH_FIELDS = [
+    "AUTH_ENABLED", "AUDIOMUSE_USER", "AUDIOMUSE_PASSWORD", "API_TOKEN", "JWT_SECRET",
+] + OIDC_FIELDS
 SECRET_FIELDS = {
     "AUDIOMUSE_PASSWORD",
     "API_TOKEN",
+    "OIDC_CLIENT_SECRET",
     "JELLYFIN_TOKEN",
     "EMBY_TOKEN",
     "NAVIDROME_PASSWORD",
     "NAVIDROME_API_KEY",
     "PLEX_TOKEN",
     "JWT_SECRET",
-    "AI_CHAT_DB_USER_PASSWORD",
     "LYRICS_API_1_APIKEY_VALUE",
     "LYRICS_API_2_APIKEY_VALUE",
 }
@@ -104,12 +142,25 @@ LYRICS_API_CONFIG_FIELDS = [
     'LYRICS_API_2_TIMEOUT',
 ]
 
+AI_PROMPT_CONFIG_FIELDS = [
+    'AI_NAMING_PROMPT_MODE',
+    'AI_NAMING_TITLE_PROMPT',
+]
+AI_TITLE_PROMPT_MAX_CHARS = 20000
+AI_PROMPT_EXAMPLE_SONGS = (
+    ('', 'Song 1', 'Artist A'),
+    ('', 'Song 2', 'Artist B'),
+    ('', 'Song 3', 'Artist C'),
+)
+
 # Advanced fields whose value must be one of a fixed set. The wizard renders
 # these as <select> dropdowns and the save path normalizes the value to the
 # canonical casing so legacy free-text entries (e.g. "DBSCAN") are cleaned up.
 ENUM_FIELD_OPTIONS = {
     'AI_MODEL_PROVIDER': ['NONE', 'OLLAMA', 'OPENAI', 'GEMINI', 'MISTRAL'],
     'CLUSTER_ALGORITHM': ['kmeans', 'dbscan', 'gmm', 'spectral'],
+    'AI_NAMING_PROMPT_MODE': ['concept', 'title'],
+    'INSTRUMENTAL_FILTER_DEFAULT': list(instrumental_manager.MODES),
     'PATH_DISTANCE_METRIC': ['angular', 'euclidean'],
     'IVF_METRIC': ['angular', 'euclidean', 'dot'],
 }
@@ -120,8 +171,12 @@ HIDDEN_ADVANCED_FIELDS = {
     # every import, so editing them in the wizard changes nothing while making
     # the advanced list look like they are tunable.
     'QUEUE_BLOCKING_TASK_TYPES',
+    'CLAP_SAE_ALPHA_STEPS',
     'MEDIASERVER_CONFIG_KEYS',
     'APP_CONFIG_RUNTIME_KEYS',
+    'OIDC_REVOCATION_KEY_PREFIX',
+    'SESSION_REVOKED_KEY_PREFIX',
+    'APP_CONFIG_RUNTIME_KEY_PREFIXES',
     'QUEUE_CONTROL_ACTION_WINDOW_SECONDS',
     'DB_OVERRIDES_LOADED',
     'DB_DEFAULT_SERVER_PROJECTED',
@@ -130,6 +185,14 @@ HIDDEN_ADVANCED_FIELDS = {
     # the browser only breaks the install, so they are never user-editable.
     'GENRE_SUBGENRE_FILE',
     'PLUGINS_DIR',
+    'EMBEDDING_MODEL_PATH',
+    'PREDICTION_MODEL_PATH',
+    'CLAP_AUDIO_MODEL_PATH',
+    'CLAP_TEXT_MODEL_PATH',
+    'CLAP_SAE_ENCODER_PATH',
+    'CLAP_SAE_MODEL_PATH',
+    'CLAP_SAE_CONCEPTS_PATH',
+    'BEAT_THIS_MODEL_PATH',
     'DURATION_TOLERANCE_SECONDS',
     'FPCALC_BINARY',
     'CHROMAPRINT_MAX_ALIGN_OFFSET',
@@ -142,8 +205,6 @@ HIDDEN_ADVANCED_FIELDS = {
     'AI_BRAINSTORM_SIMILAR_ARTISTS_PER_SEED',
     'AI_BRAINSTORM_SOUND_DESCRIPTIONS_MAX',
     'AI_BRAINSTORM_USE_ARTIST_SEEDS',
-    'AI_CHAT_DB_USER_NAME',
-    'AI_CHAT_DB_USER_PASSWORD',
     'AI_FALLBACK_GENRES',
     'AI_NAMING_CANDIDATES',
     'AI_NAMING_MAX_ATTEMPTS',
@@ -162,11 +223,40 @@ HIDDEN_ADVANCED_FIELDS = {
     'MEDIASERVER_OBSOLETE_FIELDS_BY_TYPE',
     'MEDIASERVER_CRED_KEY_BY_FIELD',
     'SETUP_BOOTSTRAP_EXCLUDED_KEYS',
-    'CHROMAPRINT_BACKFILL_REPORT_SECONDS',
+    # Per-endpoint result-count defaults. Each search page renders one of them into
+    # its count input's value= attribute, so they ARE the UI's starting number, and
+    # they are also the fallback for a direct API call that sends no count. Hidden
+    # here and excluded in SETUP_BOOTSTRAP_EXCLUDED_KEYS so they stay env-only: see
+    # the comment there for why half-hiding one would strand it beyond any reach.
+    'SIMILARITY_DEFAULT_N_RESULTS',
+    'ARTIST_SIMILARITY_DEFAULT_N_RESULTS',
+    'CLAP_SEARCH_DEFAULT_LIMIT',
+    'RECORDING_SEARCH_DEFAULT_N_RESULTS',
+    'RECORDING_SEARCH_RECORD_SECONDS',
+    'RECORDING_SEARCH_MAX_CLIP_SECONDS',
+    'RECORDING_SEARCH_MAX_UPLOAD_MB',
+    'RECORDING_SEARCH_TARGET_LEVEL_DB',
+    'RECORDING_SEARCH_WARMUP_DURATION',
+    'FLASK_BUILTIN_HTTPS',
+    'FLASK_HTTPS_CERT_DIR',
+    'NEURAL_FINGERPRINT_MODEL_PATH',
+    'NEURAL_FINGERPRINT_CODEBOOK_PATH',
+    'NEURAL_FINGERPRINT_NPROBE',
+    'NEURAL_FINGERPRINT_TRAIN_ROWS',
+    'NEURAL_FINGERPRINT_RETRAIN_GROWTH',
+    'NEURAL_FINGERPRINT_MIN_SCORE',
+    'NEURAL_FINGERPRINT_MIN_LEAD',
+    'NEURAL_FINGERPRINT_INDEX_STRIDE',
+    'NEURAL_FINGERPRINT_QUERY_THREADS',
+    'NEURAL_FINGERPRINT_CACHE_MB',
+    'LYRICS_AXES_DEFAULT_LIMIT',
+    'LYRICS_TEXT_DEFAULT_LIMIT',
+    'SEM_GROVE_DEFAULT_LIMIT',
     'MOOD_LABELS',
     'APP_VERSION',
     'TEMP_DIR',
     'APP_DATA_DIR',
+    'COREML_MODEL_CACHE_DIR',
     'CLAP_AUDIO_FMAX',
     'CLAP_AUDIO_FMIN',
     'CLAP_AUDIO_HOP_LENGTH',
@@ -234,9 +324,9 @@ HIDDEN_ADVANCED_FIELDS = {
     'ALCHEMY_PLAYLIST_MAX_SONGS',
     'ALCHEMY_PLAYLIST_MAX_CENTROIDS',
     'ALCHEMY_MAX_ANCHOR_POINTS',
+    'ALCHEMY_ANCHOR_MAX_STORED_POINTS',
     'ALCHEMY_SUBTRACT_DISTANCE_ANGULAR',
     'ALCHEMY_SUBTRACT_DISTANCE_EUCLIDEAN',
-    'DUPLICATE_DISTANCE_THRESHOLD_COSINE_LYRICS',
     # Worker / queue / batch-orchestration infra knobs (operator-level)
     'QUEUE_POLL_INTERVAL_SECONDS',
     'QUEUE_MAX_ATTEMPTS',
@@ -255,6 +345,12 @@ HIDDEN_ADVANCED_FIELDS = {
     'QUEUE_INLINE_STALE_SECONDS',
     'QUEUE_CONTROL_ADVISORY_TIMEOUT_SECONDS',
     'QUEUE_CONTROL_POLL_INTERVAL_SECONDS',
+    'QUEUE_WEDGED_MAIN_TASK_MINUTES',
+    'QUEUE_WEDGED_ESCALATE_FACTOR',
+    'QUEUE_RETRY_BASE_SECONDS',
+    'QUEUE_RETRY_MAX_SECONDS',
+    'QUEUE_CANCEL_CHECK_SECONDS',
+    'CHROMAPRINT_INHERIT_BATCH_SIZE',
     'CONTROL_IPC_TIMEOUT_SECONDS',
     'AUDIO_MUSE_LISTENER_ID',
     'SUPERVISORCTL_CMD',
@@ -275,6 +371,10 @@ HIDDEN_ADVANCED_FIELDS = {
     'PATH_AVG_JUMP_SAMPLE_SIZE',
     'PATH_CANDIDATES_PER_STEP',
     'PATH_LCORE_MULTIPLIER',
+    # The clustering naming style and its title prompt are edited in the dedicated
+    # AI Prompt section, so they are kept out of the generic advanced list.
+    'AI_NAMING_PROMPT_MODE',
+    'AI_NAMING_TITLE_PROMPT',
     # Lyrics API config fields are handled by the dedicated /api/setup/lyrics-api routes
     'LYRICS_API_1_URL_TEMPLATE',
     'LYRICS_API_1_ARTIST_PARAM',
@@ -297,6 +397,10 @@ TEST_CONFIG_KEYS = set(BASIC_SERVER_FIELDS + ['MUSIC_LIBRARIES'])
 
 def _normalize_config_value(key, value):
     if isinstance(value, str) and hasattr(config, key):
+        if key in OIDC_FIELDS and key not in ('OIDC_CLIENT_SECRET', 'OIDC_CA_CERT'):
+            value = value.strip()
+        if key == 'OIDC_ISSUER_URL':
+            value = oidc_issuer_from_input(value)
         default_value = getattr(config, key)
         if isinstance(default_value, bool):
             normalized = value.strip().lower()
@@ -381,12 +485,11 @@ def _test_media_server_connection(filtered_values, navidrome_auth_mode=''):
         media_type = test_config.get('MEDIASERVER_TYPE', 'jellyfin')
         result = mediaserver.test_connection() or {}
         if not result.get('ok'):
+            app.logger.warning(
+                'Media server connection test failed for %s: %s', media_type, result.get('error')
+            )
             raise AudioMuseError(
-                ERR_CONFIG_MEDIASERVER_CREDENTIALS
-                if result.get('auth_failed')
-                else ERR_MEDIASERVER_UNREACHABLE,
-                result.get('error')
-                or f"Could not reach {media_type.capitalize()}; check the URL and credentials.",
+                ERR_MEDIASERVER_AUTH if result.get('auth_failed') else ERR_MEDIASERVER_TEST_FAILED
             )
         return {
             'type': media_type,
@@ -396,11 +499,11 @@ def _test_media_server_connection(filtered_values, navidrome_auth_mode=''):
         raise
     except ValueError as exc:
         raise AudioMuseError(
-            ERR_CONFIG_MEDIASERVER_CREDENTIALS, str(exc), cause=exc
+            ERR_CONFIG_MEDIASERVER_CREDENTIALS, cause=exc
         ) from exc
     except Exception as exc:
         raise AudioMuseError(
-            error_manager.classify(exc, ERR_MEDIASERVER_UNREACHABLE), str(exc), cause=exc
+            error_manager.classify(exc, ERR_MEDIASERVER_TEST_FAILED), cause=exc
         ) from exc
     finally:
         _restore_config(original_config)
@@ -429,6 +532,110 @@ def should_show_advanced(name):
     return True
 
 
+def _build_ai_prompt_payload():
+    return {
+        'mode': ai_prompts.normalize_naming_mode(config.AI_NAMING_PROMPT_MODE),
+        'title_prompt': config.AI_NAMING_TITLE_PROMPT,
+        'title_prompt_default': config._AI_NAMING_TITLE_PROMPT_DEFAULT,
+        'max_songs': config.MAX_SONGS_IN_AI_PROMPT,
+        'example_song_block': ai_prompts.title_prompt_song_block(
+            AI_PROMPT_EXAMPLE_SONGS, config.MAX_SONGS_IN_AI_PROMPT
+        ),
+        'preview_max_songs': naming_preview.PREVIEW_MAX_SONGS,
+    }
+
+
+def _ai_title_prompt_problem(text):
+    if not isinstance(text, str) or not text.strip():
+        return 'The title prompt cannot be empty. Use Reset to default to restore it.'
+    if len(text) > AI_TITLE_PROMPT_MAX_CHARS:
+        return 'The title prompt is too long (max %d characters).' % AI_TITLE_PROMPT_MAX_CHARS
+    return None
+
+
+def _validate_ai_prompt_values(filtered_values):
+    if 'AI_NAMING_PROMPT_MODE' in filtered_values:
+        mode = str(filtered_values['AI_NAMING_PROMPT_MODE'] or '').strip().lower()
+        if mode not in ai_prompts.NAMING_MODES:
+            return 'The playlist naming style must be concept or title.'
+        filtered_values['AI_NAMING_PROMPT_MODE'] = mode
+    if 'AI_NAMING_TITLE_PROMPT' in filtered_values:
+        text = filtered_values['AI_NAMING_TITLE_PROMPT']
+        if isinstance(text, str):
+            text = text.replace('\r\n', '\n')
+            filtered_values['AI_NAMING_TITLE_PROMPT'] = text
+        mode = filtered_values.get('AI_NAMING_PROMPT_MODE', config.AI_NAMING_PROMPT_MODE)
+        if mode == 'concept' and not (text or '').strip():
+            filtered_values.pop('AI_NAMING_TITLE_PROMPT')
+            return None
+        return _ai_title_prompt_problem(text)
+    return None
+
+
+def _song_demo_seconds_problem(filtered_values):
+    from tasks.demo_manager import MIN_SECONDS
+
+    if 'SONG_DEMO_SECONDS' not in filtered_values:
+        return None
+    try:
+        seconds = float(filtered_values['SONG_DEMO_SECONDS'])
+    except (TypeError, ValueError):
+        seconds = math.nan
+    if math.isfinite(seconds) and seconds >= MIN_SECONDS:
+        return None
+    return 'The song demo length (SONG_DEMO_SECONDS) must be a number of at least %g seconds.' % MIN_SECONDS
+
+
+def _oidc_client_changed(values):
+    for key in ('OIDC_ISSUER_URL', 'OIDC_CLIENT_ID'):
+        if key not in values:
+            continue
+        stored = str(getattr(config, key, '') or '').strip()
+        incoming = str(values[key] or '').strip()
+        if key == 'OIDC_ISSUER_URL':
+            stored = oidc_issuer_from_input(stored).rstrip('/')
+            incoming = oidc_issuer_from_input(incoming).rstrip('/')
+        if incoming != stored and stored:
+            return True
+    return False
+
+
+def _oidc_problem(simulated, auth_will_be_enabled):
+    enabled = simulated.OIDC_ENABLED
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() == 'true'
+    if not (auth_will_be_enabled and enabled):
+        return None
+    issuer = str(simulated.OIDC_ISSUER_URL or '').strip()
+    if not issuer:
+        return 'Single sign-on needs the issuer URL of your provider (OIDC_ISSUER_URL).'
+    if not str(simulated.OIDC_CLIENT_ID or '').strip():
+        return 'Single sign-on needs the client ID registered at your provider (OIDC_CLIENT_ID).'
+    if not str(simulated.OIDC_USERNAME_CLAIM or '').strip():
+        return 'Single sign-on needs the claim that holds the username (OIDC_USERNAME_CLAIM).'
+    if not str(simulated.OIDC_GROUPS_CLAIM or '').strip():
+        return 'Single sign-on needs the groups claim (OIDC_GROUPS_CLAIM).'
+    user_group = str(simulated.OIDC_USER_GROUP or '').strip()
+    admin_group = str(simulated.OIDC_ADMIN_GROUP or '').strip()
+    if not user_group or not admin_group:
+        return 'Single sign-on needs both a User group (OIDC_USER_GROUP) and an Admin group (OIDC_ADMIN_GROUP).'
+    if user_group == admin_group:
+        return 'The single sign-on User group and Admin group must have different names.'
+    problem = oidc_url_problem(issuer, 'single sign-on issuer URL', issuer=True)
+    if problem:
+        return problem
+    redirect_uri = str(simulated.OIDC_REDIRECT_URI or '').strip()
+    if not redirect_uri:
+        return 'Single sign-on needs the redirect URL to register at your provider (OIDC_REDIRECT_URI).'
+    problem = oidc_url_problem(redirect_uri, 'single sign-on redirect URL')
+    if problem:
+        return problem
+    certificate = str(simulated.OIDC_CA_CERT or '').strip()
+    if certificate:
+        return provider_certificate_problem(certificate)
+    return None
+
+
 def _get_allowed_setup_keys():
     allowed_keys = set()
     for f in setup_manager.get_all_fields(config):
@@ -437,7 +644,48 @@ def _get_allowed_setup_keys():
     # Always allow the lyrics API config fields (hidden from advanced section
     # but still user-editable via the dedicated Lyrics API section).
     allowed_keys.update(LYRICS_API_CONFIG_FIELDS)
+    allowed_keys.update(AI_PROMPT_CONFIG_FIELDS)
     return allowed_keys
+
+
+MODEL_COVERAGE_BANDS = (0.2, 0.6, 0.8, 0.95)
+MODEL_COVERAGE_MODELS = ('musicnn', 'clap', 'lyrics', 'neural-fingerprint')
+
+
+def model_coverage_level(indexed, eligible):
+    if not indexed or not eligible:
+        return 0
+    ratio = indexed / eligible
+    return 1 + sum(1 for edge in MODEL_COVERAGE_BANDS if ratio >= edge)
+
+
+def model_coverage_levels():
+    from database import get_db
+    from tasks.model_coverage import model_coverage_pairs
+
+    try:
+        db = get_db()
+    except Exception:
+        app.logger.exception('Model coverage could not open the database for the setup wizard')
+        return {}
+    try:
+        pairs = model_coverage_pairs(db)
+        # Preserve the wizard's unloaded-neural empty band; the client API
+        # retains None so unknown coverage is not reported as known zero.
+        count, total = pairs['neural-fingerprint']
+        pairs['neural-fingerprint'] = (count or 0, total)
+    except Exception:
+        app.logger.exception('Model coverage could not be read for the setup wizard')
+        try:
+            db.rollback()
+        except Exception:
+            app.logger.exception('Model coverage rollback failed for the setup wizard')
+        return {}
+    return {
+        model: model_coverage_level(*pairs[model])
+        for model in MODEL_COVERAGE_MODELS
+        if pairs[model][0] is not None
+    }
 
 
 def _has_admin_user():
@@ -487,11 +735,14 @@ def setup_api():
     description: |
       The GET response separates fields into `basic` and `advanced` lists,
       hides values for inactive media-server types, and masks any field whose
-      name is in SECRET_FIELDS or ends with `_API_KEY`.
+      name is in SECRET_FIELDS or ends with `_API_KEY`. `model_coverage` maps
+      each model to the band (0 to 4) of the library its index can find right
+      now, computed on every request; it never carries a count.
 
       The POST body should contain `{key: value}` pairs for the keys returned
       by GET. Empty strings on secret fields keep the previously stored value;
-      a literal `********` placeholder also preserves the stored value.
+      use `clear_oidc_client_secret: true` at the top level to explicitly
+      remove a saved OIDC client secret when switching to a public client.
     requestBody:
       required: false
       content:
@@ -528,6 +779,7 @@ def setup_api():
                 f['secret'] = True
                 f['has_value'] = bool(f.get('value')) and f['name'] not in inactive_server_fields
                 f['value'] = ''
+                f['default'] = ''
             else:
                 f['secret'] = False
                 f['has_value'] = bool(f.get('overridden', False))
@@ -573,15 +825,19 @@ def setup_api():
                 'advanced_fields': advanced_fields,
                 'music_libraries': music_libraries_value,
                 'lyrics_api_fields': lyrics_api_data,
+                'ai_prompt_fields': _build_ai_prompt_payload(),
                 'setup_saved': not check_setup_needed(),
                 'has_admin_user': _has_admin_user(),
+                'model_coverage': model_coverage_levels(),
+                'oidc_callback_url': oidc_auto_callback_url(),
+                'oidc_backchannel_logout_url': oidc_auto_backchannel_logout_url(),
             }
         )
 
     data = request.get_json(silent=True) or {}
     config_values = data.get('config')
     if not isinstance(config_values, dict):
-        return jsonify({'error': 'Missing config data'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Missing config data')
 
     allowed_setup_keys = _get_allowed_setup_keys()
     filtered_values = {}
@@ -590,19 +846,34 @@ def setup_api():
             continue
         filtered_values[key] = _normalize_config_value(key, value)
 
+    for key in ('AUTH_ENABLED', 'OIDC_ENABLED', 'OIDC_VERIFY_TLS'):
+        if key in filtered_values and not isinstance(filtered_values[key], bool):
+            return json_error(ERR_INVALID_REQUEST, f'{key} must be true or false.')
+    for key in config._OIDC_PROVIDER_DEFAULTS:
+        if key != 'OIDC_VERIFY_TLS' and key in filtered_values and not isinstance(filtered_values[key], str):
+            return json_error(ERR_INVALID_REQUEST, f'{key} must be a string.')
+
     is_test_connection = bool(data.get('test_connection', False))
     navidrome_auth_mode = _normalize_navidrome_auth_mode(data.get('navidrome_auth_mode'))
-    if not filtered_values and not is_test_connection:
-        return jsonify({'error': 'No valid configuration values were provided'}), 400
+    clear_oidc_secret = data.get('clear_oidc_client_secret') is True and 'OIDC_CLIENT_SECRET' in allowed_setup_keys
+    if not filtered_values and not is_test_connection and not clear_oidc_secret:
+        return json_error(ERR_INVALID_REQUEST, 'No valid configuration values were provided')
 
     if not is_test_connection:
+        if filtered_values.get('OIDC_ENABLED') is False or filtered_values.get('AUTH_ENABLED') is False:
+            # Disabling the feature must discard even values submitted by an
+            # older wizard which still contains the previous credentials.
+            for key in config._OIDC_PROVIDER_DEFAULTS:
+                filtered_values.pop(key, None)
+            filtered_values['OIDC_ENABLED'] = False
+            clear_oidc_secret = False
         for key, value in filtered_values.items():
             if (key in SECRET_FIELDS or key.endswith('_API_KEY')) and value == SECRET_PLACEHOLDER:
-                return jsonify(
-                    {
-                        'error': 'Placeholder secret values are not accepted on save. Enter the real secret or leave the field blank.'
-                    }
-                ), 400
+                return json_error(
+                    ERR_INVALID_REQUEST,
+                    'Placeholder secret values are not accepted on save. '
+                    'Enter the real secret or leave the field blank.',
+                )
 
         # A blank secret means "keep the stored value" so re-saving the wizard
         # (e.g. to add an API token) never wipes an already-configured
@@ -614,6 +885,34 @@ def setup_api():
                 value = filtered_values[key]
                 if value is None or (isinstance(value, str) and not value.strip()):
                     del filtered_values[key]
+        if 'OIDC_CLIENT_SECRET' not in filtered_values and _oidc_client_changed(filtered_values):
+            filtered_values['OIDC_CLIENT_SECRET'] = ''
+        if clear_oidc_secret:
+            if filtered_values.get('OIDC_CLIENT_SECRET'):
+                return json_error(ERR_INVALID_REQUEST, 'Choose either a new client secret or remove the saved secret.')
+            filtered_values['OIDC_CLIENT_SECRET'] = ''
+        if filtered_values.get('OIDC_ENABLED') is True and not config.OIDC_ENABLED:
+            # Save the complete fresh provider configuration when enabling.
+            # Otherwise deleted keys could be re-seeded from old environment
+            # values when the process reloads with SSO enabled.
+            for key, default in config._OIDC_PROVIDER_DEFAULTS.items():
+                filtered_values.setdefault(key, default)
+
+        prompt_problem = _validate_ai_prompt_values(filtered_values)
+        if prompt_problem:
+            return json_error(ERR_INVALID_REQUEST, prompt_problem)
+
+        demo_problem = _song_demo_seconds_problem(filtered_values)
+        if demo_problem:
+            return json_error(ERR_INVALID_REQUEST, demo_problem)
+
+        # The Instrumental switch default is used on every page and schedule, so a typo never reaches the DB.
+        vocal_default = filtered_values.get('INSTRUMENTAL_FILTER_DEFAULT', instrumental_manager.MIXED)
+        if vocal_default not in instrumental_manager.MODES:
+            return json_error(
+                ERR_INVALID_REQUEST,
+                'INSTRUMENTAL_FILTER_DEFAULT must be mixed, instrumental_only or vocals_only.',
+            )
 
         # Validate any Lyrics API URL templates before persisting them.
         for slot in (1, 2):
@@ -623,9 +922,10 @@ def setup_api():
                 if url_val:
                     is_safe, reason = validate_outbound_url(url_val)
                     if not is_safe:
-                        return jsonify(
-                            {'error': f'Lyrics API slot {slot} URL is not allowed: {reason}'}
-                        ), 400
+                        return json_error(
+                            ERR_INVALID_REQUEST,
+                            f'Lyrics API slot {slot} URL is not allowed: {reason}',
+                        )
 
     try:
         if is_test_connection:
@@ -683,12 +983,14 @@ def setup_api():
             simulated.NAVIDROME_API_KEY = ''
 
         if not setup_manager._is_valid_server_config(simulated):
-            return jsonify({'error': 'Cannot save: media server configuration is incomplete.'}), 400
+            return json_error(
+                ERR_INVALID_REQUEST, 'Cannot save: media server configuration is incomplete.'
+            )
 
         # If auth will remain enabled we need an admin after the save. That
         # admin must either already exist in audiomuse_users or be provided
         # via the form (new_admin_user + new_admin_password).
-        from app_auth import count_admin_users, upsert_admin_user
+        from app_auth import count_admin_users, count_local_admin_users, upsert_admin_user
         from database import get_db
 
         auth_will_be_enabled = not auth_being_disabled
@@ -696,20 +998,32 @@ def setup_api():
             auth_will_be_enabled = simulated.AUTH_ENABLED.strip().lower() == 'true'
         else:
             auth_will_be_enabled = bool(simulated.AUTH_ENABLED)
+        oidc_problem = _oidc_problem(simulated, auth_will_be_enabled)
+        if oidc_problem:
+            return json_error(ERR_INVALID_REQUEST, oidc_problem)
+        oidc_will_be_enabled = auth_will_be_enabled and (
+            simulated.OIDC_ENABLED is True or str(simulated.OIDC_ENABLED).strip().lower() == 'true'
+        )
+        clear_oidc_config = not oidc_will_be_enabled and (
+            not auth_will_be_enabled or any(key in filtered_values for key in OIDC_FIELDS)
+        )
         if auth_will_be_enabled:
             try:
                 existing_admins = count_admin_users()
+                if clear_oidc_config and config.OIDC_ENABLED and count_local_admin_users() <= 0:
+                    return json_error(
+                        ERR_INVALID_REQUEST,
+                        'Create an active local administrator account before disabling single sign-on.',
+                    )
             except Exception as exc:
                 app.logger.exception('Failed to count admin users during setup save')
-                err, status = error_manager.error_response(
-                    error_manager.classify(exc, ERR_DB_QUERY)
-                )
-                return jsonify(err), status
+                return json_exception(exc, ERR_DB_QUERY)
             provided_admin = bool(new_admin_user and new_admin_password)
             if existing_admins <= 0 and not provided_admin:
-                return jsonify(
-                    {'error': 'Cannot save: auth is enabled but no admin account was provided.'}
-                ), 400
+                return json_error(
+                    ERR_INVALID_REQUEST,
+                    'Cannot save: auth is enabled but no admin account was provided.',
+                )
 
         # Validation passed - apply changes to the database
         if obsolete_fields:
@@ -730,21 +1044,24 @@ def setup_api():
         elif new_admin_user and new_admin_password:
             try:
                 if count_admin_users() > 0:
-                    return jsonify({'error': 'Cannot save: an admin account already exists.'}), 400
+                    return json_error(
+                        ERR_INVALID_REQUEST, 'Cannot save: an admin account already exists.'
+                    )
             except Exception as exc:
                 app.logger.error(
                     'Unable to verify existing admin accounts before setup save: %s',
                     exc,
                     exc_info=True,
                 )
-                return jsonify(
-                    {
-                        'error': 'Unable to verify existing admin accounts. Check the server log and try again later.'
-                    }
-                ), 500
+                return json_exception(
+                    exc,
+                    ERR_DB_QUERY,
+                    'Unable to verify existing admin accounts. '
+                    'Check the server log and try again later.',
+                )
             ok, err = upsert_admin_user(new_admin_user, new_admin_password)
             if not ok:
-                return jsonify({'error': err or 'Failed to save admin account.'}), 400
+                return json_error(ERR_INVALID_REQUEST, err or 'Failed to save admin account.')
 
         # Media-server settings go to the music_servers registry, their ONLY
         # persistent home; everything else still lands in app_config. The
@@ -774,7 +1091,17 @@ def setup_api():
                 ),
             )
 
-        setup_manager.save_config_values(filtered_values)
+        if clear_oidc_config:
+            setup_manager.save_config_values(filtered_values, clear_oidc_config=True)
+        elif oidc_will_be_enabled and (
+            not config.OIDC_ENABLED or any(
+                key in filtered_values and filtered_values[key] != getattr(config, key)
+                for key in config._OIDC_PROVIDER_DEFAULTS if key != 'OIDC_BUTTON_LABEL'
+            )
+        ):
+            setup_manager.save_config_values(filtered_values, invalidate_oidc_sessions=True)
+        else:
+            setup_manager.save_config_values(filtered_values)
         config.refresh_config()
 
         # The configuration is already durable at this point.  A publish return
@@ -784,6 +1111,9 @@ def setup_api():
         # Flask is restarted below either way so this process reloads its own
         # configuration; the response clearly distinguishes a fully applied save
         # from a durable save which still needs worker recovery.
+        from app_helper import stop_plugin_tasks_before_restart
+
+        stop_plugin_tasks_before_restart()
         try:
             worker_restart_acknowledged = bool(
                 restart_manager.publish_restart_request(
@@ -796,17 +1126,18 @@ def setup_api():
                 'Configuration was saved, but requesting the worker restart failed'
             )
     except AudioMuseError as ae:
-        app.logger.error('Setup media server check failed: %s', ae, exc_info=ae.cause)
-        return jsonify(ae.to_dict()), error_manager.http_status_for_code(ae.code)
+        return json_exception(ae, ae.code)
     except Exception as exc:
         app.logger.error('Setup save failed: %s', exc, exc_info=True)
         if is_test_connection:
-            return jsonify(
-                {'error': 'Unable to get top player song. Check the server log for details.'}
-            ), 500
-        return jsonify(
-            {'error': 'Unable to save configuration. Check the server log for details.'}
-        ), 500
+            return json_exception(
+                exc, UNKNOWN_ERROR_CODE,
+                'Unable to get top player song. Check the server log for details.',
+            )
+        return json_exception(
+            exc, UNKNOWN_ERROR_CODE,
+            'Unable to save configuration. Check the server log for details.',
+        )
 
     try:
         # The timer is delayed, so arming it now still lets this response leave
@@ -897,7 +1228,7 @@ def setup_provider_libraries_api():
     data = request.get_json(silent=True) or {}
     config_values = data.get('config') or {}
     if not isinstance(config_values, dict):
-        return jsonify({'error': 'Missing config data'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Missing config data')
 
     navidrome_auth_mode = _normalize_navidrome_auth_mode(data.get('navidrome_auth_mode'))
     allowed_setup_keys = _get_allowed_setup_keys()
@@ -911,9 +1242,10 @@ def setup_provider_libraries_api():
         result = _list_provider_libraries(filtered_values, navidrome_auth_mode)
     except Exception as exc:
         app.logger.error('setup_provider_libraries_api failed: %s', exc, exc_info=True)
-        return jsonify(
-            {'error': 'Unable to list libraries. Check the server log for details.'}
-        ), 500
+        return json_exception(
+            exc, UNKNOWN_ERROR_CODE,
+            'Unable to list libraries. Check the server log for details.',
+        )
 
     return jsonify(
         {
@@ -968,7 +1300,7 @@ def setup_plex_pin_create():
     data = request.get_json(silent=True) or {}
     client_id = str(data.get('client_id') or '').strip()
     if not client_id:
-        return jsonify({'error': 'client_id is required'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'client_id is required')
 
     try:
         resp = requests.post(
@@ -979,14 +1311,17 @@ def setup_plex_pin_create():
         )
         resp.raise_for_status()
         payload = resp.json()
-    except Exception:
+    except Exception as exc:
         app.logger.exception('Plex PIN creation failed')
-        return jsonify({'error': 'Unable to reach Plex to start linking. Check the server log.'}), 502
+        return json_exception(
+            exc, ERR_MEDIASERVER_UNREACHABLE,
+            'Unable to reach Plex to start linking. Check the server log.',
+        )
 
     pin_id = payload.get('id')
     code = payload.get('code')
     if not pin_id or not code:
-        return jsonify({'error': 'Plex did not return a linking code.'}), 502
+        return json_error(ERR_MEDIASERVER_UNREACHABLE, 'Plex did not return a linking code.')
     return jsonify({'id': pin_id, 'code': code}), 200
 
 
@@ -1031,10 +1366,10 @@ def setup_plex_pin_poll(pin_id):
     """
     client_id = str(request.args.get('client_id') or '').strip()
     if not client_id:
-        return jsonify({'error': 'client_id is required'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'client_id is required')
     # PIN ids are numeric; reject anything else so it can't alter the plex.tv path.
     if not str(pin_id).isdigit():
-        return jsonify({'error': 'Invalid PIN id'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid PIN id')
 
     try:
         resp = requests.get(
@@ -1044,15 +1379,62 @@ def setup_plex_pin_poll(pin_id):
         )
         resp.raise_for_status()
         payload = resp.json()
-    except Exception:
+    except Exception as exc:
         app.logger.exception('Plex PIN poll failed')
-        return jsonify({'error': 'Unable to reach Plex while checking link status.'}), 502
+        return json_exception(
+            exc, ERR_MEDIASERVER_UNREACHABLE, 'Unable to reach Plex while checking link status.'
+        )
 
     # The browser polls this URL repeatedly; no-store stops it serving a stale
     # "token is still null" response from cache once linking completes.
     poll_response = jsonify({'token': payload.get('authToken')})
     poll_response.headers['Cache-Control'] = 'no-store'
     return poll_response, 200
+
+
+@app.route('/api/setup/ai-prompt/preview', methods=['GET', 'POST'])
+def setup_ai_prompt_preview():
+    if request.method == 'GET':
+        try:
+            return jsonify(naming_preview.preview_status()), 200
+        except Exception as exc:
+            app.logger.exception('Could not read the playlist naming preview status')
+            return json_exception(
+                exc,
+                ERR_NAMING_PREVIEW_FAILED,
+                'Could not read the preview. Check the container logs.',
+            )
+    data = request.get_json(silent=True) or {}
+    mode = ai_prompts.normalize_naming_mode(data.get('mode'))
+    instructions = None
+    if mode == 'title':
+        instructions = data.get('instructions')
+        if isinstance(instructions, str):
+            instructions = instructions.replace('\r\n', '\n')
+        problem = _ai_title_prompt_problem(instructions)
+        if problem:
+            return json_error(ERR_INVALID_REQUEST, problem)
+    if (config.AI_MODEL_PROVIDER or 'NONE').upper() == 'NONE':
+        return json_error(
+            ERR_INVALID_REQUEST,
+            'No AI provider is configured. '
+            'Select one under AI Provider & Playlist Naming and save first.',
+        )
+    try:
+        task_id, refusal = naming_preview.start_preview(mode, instructions)
+    except Exception as exc:
+        app.logger.exception('Could not queue the playlist naming preview')
+        return json_exception(
+            exc, ERR_TASK_ENQUEUE_FAILED, 'Could not start the preview. Check the container logs.'
+        )
+    if not task_id:
+        return json_error(
+            ERR_TASK_IN_PROGRESS,
+            refusal,
+            preview_running=refusal == naming_preview.PREVIEW_RUNNING_MESSAGE,
+        )
+    return jsonify({'status': 'running', 'task_id': task_id, 'message': naming_preview.PREVIEW_WAITING_MESSAGE,
+                    'titles': [], 'done': 0, 'total': 0}), 202
 
 
 @app.route('/api/setup/lyrics-api/analyze', methods=['POST'])
@@ -1078,7 +1460,7 @@ def setup_lyrics_api_analyze():
             properties:
               example_url:
                 type: string
-                example: "https://api.example.com/lyrics?artist=RHCP&track=By+the+Way"
+                example: "https://api.example.com/lyrics?artist=Artist+A&track=Song+1"
     responses:
       200:
         description: Parsed sample response and detected parameter roles.
@@ -1119,12 +1501,12 @@ def setup_lyrics_api_analyze():
     data = request.get_json(silent=True) or {}
     example_url = str(data.get('example_url') or '').strip()
     if not example_url:
-        return jsonify({'error': 'example_url is required'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'example_url is required')
 
     # Validate scheme and destination safety (SSRF guard)
     is_safe_url, unsafe_reason = validate_outbound_url(example_url)
     if not is_safe_url:
-        return jsonify({'error': unsafe_reason}), 400
+        return json_error(ERR_INVALID_REQUEST, unsafe_reason)
 
     # Parse query params
     try:
@@ -1132,7 +1514,7 @@ def setup_lyrics_api_analyze():
         qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         flat_params = {k: v[0] if len(v) == 1 else ','.join(v) for k, v in qs.items()}
     except Exception:
-        return jsonify({'error': 'Invalid URL'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid URL')
 
     # Auto-detect likely roles for each query param
     _ARTIST = {'artist', 'artist_name', 'artistname', 'ar', 'singer', 'performer', 'band'}

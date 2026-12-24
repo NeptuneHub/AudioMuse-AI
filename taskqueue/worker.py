@@ -8,62 +8,48 @@
 
 """One worker process: claim a task, run it, finish it, repeat.
 
-Run as python -m taskqueue.worker --queue high or --queue default. The
-claim is a single UPDATE whose subquery takes FOR UPDATE SKIP LOCKED, so N
-workers racing need no coordination.
-
-In the container (a non-frozen Linux process) the job runs in a FORKED CHILD
-that reports its outcome over a pipe and exits, so all the memory the job
-allocated - ONNX models, the transformers stack, numpy buffers - is returned
-to the OS the moment the job ends, exactly like the old RQ fork-per-job
-worker. The child inherits the claim by copy but only
-the parent ever touches the claim connection and the advisory lock; the child
-opens its own database connections through the task's app context and leaves
-through os._exit, so the parent's sockets are never written or closed by the
-child. A child that dies without reporting (OOM kill, segfault) fails the job
-with its signal or exit code instead of taking the whole worker down. The
-child binds itself to the parent's death (PR_SET_PDEATHSIG on Linux; a
-getppid() watchdog thread on other POSIX platforms), so a worker killed
-uncleanly cannot leave an orphaned job still writing after the task's
-advisory lock died with the parent and reclaim handed the row to another
-worker. Config is hydrated in the parent before forking so a first-success
-refresh latches in the worker instead of being thrown away with the child.
-
-Frozen native builds (Windows, macOS, Linux) run the job in the worker
-process itself (the shape the old SimpleWorker had) instead of forking:
-macOS cannot fork and keep its CoreML/Metal sessions alive, and Windows
-cannot fork at all. Any heavy analysis models the job loaded are unloaded
-again when it finishes (_unload_job_models): the sessions are dropped and
-the heap trimmed, keeping an idle worker at the library floor instead of the
-loaded-model footprint. Either way cancelling means ending the worker's
-process tree, which includes the job child, and the worker recycles after
-QUEUE_MAX_JOBS.
-
-Liveness is the advisory lock held on the task's own connection; if the process
-dies the lock dies with it, so no heartbeat is needed. ensure_hold retakes
-the lock the moment the listener reconnects after a Postgres restart or failover,
-before reclaim can hand the still-running task elsewhere.
-
-Thread caps at the bottom of this module must be applied BEFORE numpy/ONNX/BLAS
-import, so heavy imports are deferred into main, and
-service_roles.declare_worker_role runs before import config for the same
-ordering reason.
+Run as python -m taskqueue.worker --queue high|default. The claim is a single
+UPDATE whose subquery takes FOR UPDATE SKIP LOCKED, so N workers racing need no
+coordination. Liveness is the advisory lock on the task's own connection: it
+dies with the process, so no heartbeat is needed, and ensure_hold retakes it as
+soon as the listener reconnects, before reclaim can move a running task. Thread
+caps must be applied BEFORE numpy/ONNX/BLAS import, so heavy imports are
+deferred into main; declare_worker_role runs before import config likewise.
 
 Main Features:
-* Claim/drain loop that blocks on LISTEN when no work exists
-* Fork-per-job in the container gives every byte of job memory back to the
-  OS; frozen native builds run the job in-process and unload the models
-  after each job
-* A cancel notification ends the process tree in about 50ms
-* Boot reclaims orphaned tasks bounded by QUEUE_MAX_ATTEMPTS
-* A lost connection (SQLSTATE class 08, 57Pxx, InterfaceError) requeues the row
-  without charging an attempt, up to UNCHARGED_REQUEUE_LIMIT free passes,
-  then charges and fails as usual
+* Claim/drain loop blocking on LISTEN when idle, recycling after QUEUE_MAX_JOBS
+* In the container the job runs in a FORKED CHILD that reports over a pipe and
+  leaves through os._exit, giving the OS back every byte it allocated. Only the
+  parent touches the claim connection and the lock, config is hydrated before
+  the fork, and the child binds itself to the parent's death (PR_SET_PDEATHSIG,
+  or a getppid watchdog) so no orphan writes after reclaim. A cancel ends the
+  whole tree; a stopping worker claims nothing
+* Frozen native builds run the job in-process (macOS cannot fork and keep CoreML
+  alive, Windows cannot fork) and unload its models afterwards
+* The claim connection is re-checked at every listener poll: a dropped Postgres
+  is reopened and the lock retaken; a lock gone to a reclaim ends this worker
+* Boot reclaims orphans bounded by QUEUE_MAX_ATTEMPTS; a lost connection
+  (SQLSTATE 08, 57Pxx) requeues uncharged UNCHARGED_REQUEUE_LIMIT times
+* The queue writes EVERY terminal row and decides EVERY retry (taskqueue.retry):
+  a raise is requeued with backoff, TaskFailed fails at once, TaskCancelled is
+  revoked, a killed child is retried. The requeue waits until the hold is
+  dropped, whose notice would otherwise end this very worker
+* The terminal row is COMMITTED before task_history and the recap collapse; an
+  outcome whose write failed is re-written every loop, the job never re-run
+* A payload that does not match the signature, a func outside ALLOWED_FUNCS and
+  a vanished shared payload are permanent failures, never retries
+* Every FAIL carries a record from error.error_manager, and a child that died
+  without reporting is diagnosed from its signal: SIGKILL is ERR_OUT_OF_MEMORY
+  when /dev/kmsg names this pid, else the cgroup oom counter decides; SIGSEGV
+  and friends are ERR_PROCESS_CRASHED, anything else ERR_JOB_PROCESS_DIED
 """
 
+import errno
+import inspect
 import logging
 import os
 import pickle
+import re
 import signal
 import sys
 import threading
@@ -73,6 +59,15 @@ import queue_names
 import service_roles
 
 from cpu_budget import detect_cpu_count
+from error import error_manager
+from error.error_dictionary import (
+    ERR_DB_CONNECTION,
+    ERR_JOB_PROCESS_DIED,
+    ERR_OUT_OF_MEMORY,
+    ERR_PROCESS_CRASHED,
+    ERR_WORKER_LOST,
+    UNKNOWN_ERROR_CODE,
+)
 
 _QUEUE_FLAG = '--queue'
 
@@ -122,9 +117,14 @@ service_roles.declare_worker_role(force=True)
 THREAD_CAP = _apply_thread_caps(QUEUE)
 
 import config  # noqa: E402
+from . import error_summary as _error_summary, failure_record  # noqa: E402
+from . import ERROR_AT_CLAIM_UNREAD as _UNREAD  # noqa: E402
+from . import terminal_details as _terminal_details  # noqa: E402
+from . import retry  # noqa: E402
 from . import sql  # noqa: E402
+from .errors import TaskCancelled, TaskFailed  # noqa: E402
 from .listen import Listener  # noqa: E402
-from .process import stop_hard, sweep_stale_temp_dirs  # noqa: E402
+from .process import stop_hard, stopping_reason, sweep_stale_temp_dirs  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +166,7 @@ class Worker:
         self._jobs_done = 0
         self._shared_cache = {}
         self._abandoned = []
+        self._unwritten = []
         self._uncharged = {}
         self._claim_txn = threading.Lock()
         self._fork_jobs = hasattr(os, 'fork') and not getattr(sys, 'frozen', False)
@@ -204,22 +205,24 @@ class Worker:
             return
         if channel != sql.CHANNEL_CANCEL:
             return
-        held = self._held_task_id
-        if held is None:
-            return
-        if payload in (sql.CANCEL_ALL, held, self._held_parent_id):
-            stop_hard(f"task {held} was cancelled")
+        with self._claim_txn:
+            held = self._held_task_id
+            if held is None:
+                return
+            if payload in (sql.CANCEL_ALL, held, self._held_parent_id):
+                stop_hard(f"task {held} was cancelled")
 
     def on_reclaimed(self, payload):
         notice = sql.decode_reclaim(payload)
         if notice is None:
             return
-        held = self._held_task_id
-        if held is None or notice['task_id'] != held:
-            return
-        if notice['worker_id'] != self.identity or notice['attempts'] != self._held_attempts:
-            return
-        stop_hard(f"task {held} was reclaimed while this worker was still running it")
+        with self._claim_txn:
+            held = self._held_task_id
+            if held is None or notice['task_id'] != held:
+                return
+            if notice['worker_id'] != self.identity or notice['attempts'] != self._held_attempts:
+                return
+            stop_hard(f"task {held} was reclaimed while this worker was still running it")
 
     def on_listener_ready(self, conn):
         with self._claim_txn:
@@ -265,6 +268,12 @@ class Worker:
             stop_hard(f"task {task_id} was reclaimed while this worker's connection was down")
         return True
 
+    def on_listener_idle(self):
+        with self._claim_txn:
+            held = self._held_task_id
+            if held is not None:
+                self.ensure_hold(held)
+
     def start_listener(self):
         self._listener = Listener(
             (sql.CHANNEL_JOB, sql.CHANNEL_CANCEL, sql.CHANNEL_RECLAIM),
@@ -272,15 +281,19 @@ class Worker:
             application_name=f"{self.identity}{sql.WORKER_LISTEN_SUFFIX}",
             name=f"listen-{self.queue}",
             on_ready=self.on_listener_ready,
+            on_idle=self.on_listener_idle,
         )
         self._listener.start()
 
     def claim(self):
         with self._claim_txn:
+            if stopping_reason() is not None:
+                return None
             try:
                 with self._conn.cursor() as cur:
                     job = sql.claim(cur, self.queue, time.time(), worker_id=self.identity)
                     if job is not None:
+                        job['error_at_claim'] = sql.current_details(cur, job['task_id']).get('error')
                         sql.hold(cur, job['task_id'])
                         self._held_task_id = job['task_id']
                         self._held_parent_id = job['parent_task_id']
@@ -306,16 +319,14 @@ class Worker:
         return False
 
     def _requeue_charging_an_attempt(self, cur, task_id):
-        row = sql.current_row(cur, task_id)
-        if (
-            row is None
-            or row['status'] != config.TASK_STATUS_RUNNING
-            or row['worker_id'] not in (None, self.identity)
-        ):
+        if not self._still_mine(sql.current_row(cur, task_id)):
             return self._forget_abandoned(task_id)
         status = sql.requeue_or_fail(
             cur, task_id, time.time(),
-            _terminal_details(config.TASK_STATUS_FAIL, _LOST_CONNECTION_SUMMARY, None),
+            _terminal_details(
+                config.TASK_STATUS_FAIL, _LOST_CONNECTION_SUMMARY,
+                error_manager.build(ERR_DB_CONNECTION, _LOST_CONNECTION_SUMMARY),
+            ),
         )
         if status == config.TASK_STATUS_NEW:
             logger.error(
@@ -401,8 +412,24 @@ class Worker:
             )
             self._safe_rollback()
 
+    def _remember_unwritten(self, task_id, write):
+        logger.error(
+            "The outcome of %s is known but could not be written; the write is retried "
+            "on every worker loop until the database answers, and the task is not run again",
+            task_id,
+        )
+        self._unwritten.append((task_id, write))
+
+    def retry_unwritten(self):
+        pending, self._unwritten = self._unwritten, []
+        for task_id, write in pending:
+            logger.warning("Retrying the outcome write for %s", task_id)
+            with self._claim_txn:
+                write()
+
     def run_forever(self):
         while True:
+            self.retry_unwritten()
             self.requeue_abandoned()
             try:
                 job = self.claim()
@@ -432,8 +459,8 @@ class Worker:
         task_id = job['task_id']
         set_current_task_id(task_id)
         logger.info(
-            "Running %s (%s) after %d worker loss(es) of an allowed %d",
-            task_id, job['func'], job['attempts'], job['max_attempts'],
+            "Running %s (%s), attempt %d; %d restart(s) allowed",
+            task_id, job['func'], job['attempts'] + 1, job['max_attempts'],
         )
         started = time.time()
         outcome, summary, result = self._execute(job)
@@ -442,12 +469,17 @@ class Worker:
                 self._abandoned.append(task_id)
         else:
             self._uncharged.pop(task_id, None)
+        verdict = retry.decide(job, outcome)
+        if outcome == retry.FAIL_RETRYABLE and verdict != retry.RETRY and stopping_reason() is None:
+            _log_retry_verdict(job, summary, config.TASK_STATUS_FAIL, 0.0)
         try:
             with self._claim_txn:
-                if outcome is not None:
-                    self.finalize(job, outcome, summary, result=result)
+                if outcome is not None and verdict != retry.RETRY:
+                    self.finalize(job, retry.row_status(outcome), summary, result=result)
                 set_current_task_id(None)
                 self._clear_held()
+                if verdict == retry.RETRY:
+                    self._requeue_for_retry(job, summary, result)
                 try:
                     with self._conn.cursor() as cur:
                         sql.release(cur, task_id)
@@ -461,9 +493,11 @@ class Worker:
         task_id = job['task_id']
         try:
             kwargs = self.hydrate_shared(job['kwargs'])
+        except sql.SharedPayloadUnavailable as exc:
+            return self._failure(job, TaskFailed(str(exc)))
         except Exception as exc:
-            logger.exception("Task %s raised", task_id)
-            return self._failure(task_id, exc)
+            _log_raised(task_id, exc)
+            return self._failure(job, exc)
         if self._fork_jobs:
             return self._run_in_child(job, kwargs)
         try:
@@ -472,27 +506,81 @@ class Worker:
             self._unload_job_models()
 
     def _attempt(self, job, kwargs, hydrate=True):
-        from . import resolve_func
-
         task_id = job['task_id']
         try:
             if hydrate:
                 self.hydrate_config()
-            func = resolve_func(job['func'])
+            func = _callable_for(job, kwargs)
             result = func(*job['args'], **kwargs)
         except Exception as exc:
-            logger.exception("Task %s raised", task_id)
-            return self._failure(task_id, exc)
+            _log_raised(task_id, exc)
+            return self._failure(job, exc)
         return config.TASK_STATUS_SUCCESS, None, result
 
-    def _failure(self, task_id, exc):
+    def _failure(self, job, exc):
+        task_id = job['task_id']
         if _is_connectivity_error(exc):
             logger.warning(
                 "Task %s lost its database connection; putting its row back "
                 "on the queue instead of failing it.", task_id,
             )
             return None, _error_summary(exc), None
-        return config.TASK_STATUS_FAIL, _error_summary(exc), None
+        if isinstance(exc, TaskCancelled):
+            logger.info("Task %s stopped at its cancel check: %s", task_id, exc)
+            return retry.REVOKED_BY_TASK, _error_summary(exc), None
+        record = _error_record(job, exc)
+        if isinstance(exc, TaskFailed):
+            logger.error(
+                "Task %s failed permanently and will not be retried: %s", task_id, exc
+            )
+            return retry.FAIL_PERMANENT, _error_summary(exc), record
+        return retry.FAIL_RETRYABLE, _error_summary(exc), record
+
+    def _requeue_for_retry(self, job, summary, record=None):
+        task_id = job['task_id']
+        delay = retry.backoff_seconds(job['attempts'] + 1)
+        details = _terminal_details(config.TASK_STATUS_FAIL, summary, record)
+        for attempt in (1, 2):
+            try:
+                if self._conn is None or self._conn.closed:
+                    self.connect()
+                with self._conn.cursor() as cur:
+                    row = sql.current_row(cur, task_id)
+                    if not self._still_mine(row):
+                        (logger.error if stopping_reason() is None else logger.info)(
+                            "Not retrying %s: its row is no longer this worker's RUNNING "
+                            "row (%s), so something else already decided its fate.",
+                            task_id, row and row['status'],
+                        )
+                        self._safe_rollback()
+                        return
+                    status = sql.requeue_or_fail(
+                        cur, task_id, time.time(), details, delay_seconds=delay,
+                    )
+            except Exception:
+                self._safe_rollback()
+                if attempt == 1:
+                    logger.warning(
+                        "Could not requeue %s for a retry; retrying once on a fresh "
+                        "connection", task_id, exc_info=True,
+                    )
+                    self._drop_claim_conn()
+                    continue
+                logger.exception("Could not requeue %s for a retry", task_id)
+                self._remember_unwritten(
+                    task_id, lambda: self._requeue_for_retry(job, summary, record)
+                )
+                return
+            self._safe_commit()
+            _log_retry_verdict(job, summary, status, delay)
+            return
+
+    def _still_mine(self, row):
+        return (
+            row is not None
+            and row['status'] == config.TASK_STATUS_RUNNING
+            and row['worker_id'] in (None, self.identity)
+        )
 
     def _run_in_child(self, job, kwargs):
         task_id = job['task_id']
@@ -501,19 +589,22 @@ class Worker:
             read_fd, write_fd = os.pipe()
         except OSError as exc:
             logger.exception("Could not open the report pipe for %s", task_id)
-            return config.TASK_STATUS_FAIL, _error_summary(exc), None
+            return retry.FAIL_RETRYABLE, _error_summary(exc), None
         parent_pid = os.getpid()
+        oom_baseline = _oom_baseline()
         try:
             pid = os.fork()
         except OSError as exc:
             os.close(read_fd)
             os.close(write_fd)
             logger.exception("Could not fork the job process for %s", task_id)
-            return config.TASK_STATUS_FAIL, _error_summary(exc), None
+            return retry.FAIL_RETRYABLE, _error_summary(exc), None
         if pid == 0:
             self._child_main(job, kwargs, read_fd, write_fd, parent_pid)
+        oom_baseline['pid'] = pid
         os.close(write_fd)
         payload = b''
+        killed_by_worker = False
         try:
             with os.fdopen(read_fd, 'rb') as pipe:
                 payload = pipe.read()
@@ -521,6 +612,7 @@ class Worker:
             logger.exception("Reading the job process report for %s failed", task_id)
             try:
                 os.kill(pid, signal.SIGKILL)
+                killed_by_worker = True
             except Exception:
                 logger.debug("SIGKILL to the job process failed", exc_info=True)
         try:
@@ -528,7 +620,9 @@ class Worker:
         except OSError:
             logger.exception("Could not reap the job process for %s", task_id)
             status = 0
-        return self._child_outcome(task_id, status, payload)
+        return self._child_outcome(
+            task_id, status, payload, oom_baseline, killed_by_worker=killed_by_worker,
+        )
 
     def _child_main(self, job, kwargs, read_fd, write_fd, parent_pid):
         exit_code = 1
@@ -536,8 +630,6 @@ class Worker:
             _bind_to_parent_death(parent_pid)
             os.close(read_fd)
             _close_inherited_sockets(self)
-            # The parent already hydrated the worker config before forking;
-            # hydrating again here would throw that refresh away with the child.
             payload = _encode_outcome(self._attempt(job, kwargs, hydrate=False))
             with os.fdopen(write_fd, 'wb') as pipe:
                 pipe.write(payload)
@@ -552,7 +644,8 @@ class Worker:
         finally:
             os._exit(exit_code)
 
-    def _child_outcome(self, task_id, status, payload):
+    def _child_outcome(self, task_id, status, payload, oom_baseline=None,
+                       killed_by_worker=False):
         if payload:
             try:
                 outcome = pickle.loads(payload)
@@ -562,9 +655,21 @@ class Worker:
                 if isinstance(outcome, tuple) and len(outcome) == 3:
                     return outcome
                 logger.error("The job process report for %s is malformed", task_id)
-        summary = _child_death_summary(status)
+        reason = stopping_reason()
+        if reason is not None:
+            logger.info("Task %s: its job process was stopped by this worker (%s)", task_id, reason)
+            summary = f"The job process was stopped by this worker: {reason}"
+            return retry.FAIL_RETRYABLE, summary, error_manager.build(ERR_WORKER_LOST, summary)
+        if killed_by_worker:
+            summary = (
+                "The worker killed its job process because the job's report could not be "
+                "read. Check the container logs for details."
+            )
+            record = error_manager.build(ERR_JOB_PROCESS_DIED, summary)
+        else:
+            summary, record = _child_death(status, oom_baseline)
         logger.error("Task %s: %s", task_id, summary)
-        return config.TASK_STATUS_FAIL, summary, None
+        return retry.FAIL_RETRYABLE, summary, record
 
     def _unload_job_models(self):
         if not self._unload_resident_models():
@@ -608,14 +713,18 @@ class Worker:
             logger.debug("Closing the dead claim connection failed", exc_info=True)
         self._conn = None
 
-    def _write_terminal_row(self, task_id, status, error, result):
+    def _write_terminal_row(self, task_id, status, error, result, error_at_claim=_UNREAD):
         with self._conn.cursor() as cur:
             row = sql.current_row(cur, task_id)
             if row is None or row['status'] != config.TASK_STATUS_RUNNING:
-                return False
+                _report_foreign_terminal(task_id, status, row)
+                return None
+            previous = sql.current_details(cur, task_id)
+            details = _terminal_details(
+                status, error, result, previous=previous, error_at_claim=error_at_claim,
+            )
             written = sql.finish_task(
-                cur, task_id, status, _terminal_details(status, error, result),
-                time.time(), worker_id=self.identity,
+                cur, task_id, status, details, time.time(), worker_id=self.identity,
             )
         if written is None:
             logger.error(
@@ -623,7 +732,23 @@ class Worker:
                 "reclaimed and restarted elsewhere while this process was still on it.",
                 task_id,
             )
-        return True
+            return None
+        return row, details
+
+    def _record_and_collapse(self, task_id, row, status, details):
+        try:
+            from database import record_root_recap
+
+            record_root_recap(
+                self._conn, task_id, row.get('task_type'), row.get('parent_task_id'),
+                status, details,
+            )
+        except Exception:
+            logger.exception(
+                "Finished %s as %s but could not record its history or collapse the "
+                "table; the recap row itself is already committed", task_id, status,
+            )
+            self._safe_rollback()
 
     def finalize(self, job, status, error, result=None):
         task_id = job['task_id']
@@ -635,8 +760,11 @@ class Worker:
                         task_id,
                     )
                     self.connect()
-                if not self._write_terminal_row(task_id, status, error, result):
-                    return
+                recap = self._write_terminal_row(
+                    task_id, status, error, result,
+                    error_at_claim=job.get('error_at_claim', _UNREAD),
+                )
+                self._conn.commit()
             except Exception:
                 self._safe_rollback()
                 if attempt == 1:
@@ -647,8 +775,12 @@ class Worker:
                     self._drop_claim_conn()
                     continue
                 logger.exception("Could not write the terminal row for %s", task_id)
-            else:
-                self._safe_commit()
+                self._remember_unwritten(
+                    task_id, lambda: self.finalize(job, status, error, result=result)
+                )
+                return
+            if recap is not None:
+                self._record_and_collapse(task_id, recap[0], status, recap[1])
             return
 
     def _safe_rollback(self):
@@ -720,19 +852,87 @@ class Worker:
         return reclaim_orphans(self._conn, grace_seconds=0)
 
 
-def _final_message(status, error):
-    if status == config.TASK_STATUS_SUCCESS:
-        return "Task completed successfully."
-    return error or "Task failed. Check the container logs for details."
+def _callable_for(job, kwargs):
+    from . import UnknownTaskFunction, resolve_func
+
+    try:
+        func = resolve_func(job['func'])
+    except UnknownTaskFunction as exc:
+        raise TaskFailed(
+            f"{job['func']} is not a task function this worker may run; no retry "
+            "can change that"
+        ) from exc
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        return func
+    try:
+        signature.bind(*job['args'], **kwargs)
+    except TypeError as exc:
+        raise TaskFailed(
+            f"{job['func']} cannot be called with the stored arguments ({exc}); no "
+            "retry can change that"
+        ) from exc
+    return func
 
 
-def _terminal_details(status, error, result):
-    details = {'message': _final_message(status, error)}
-    if error:
-        details['error'] = error
-    if isinstance(result, dict):
-        details['final_summary_details'] = result
-    return details
+def _log_raised(task_id, exc):
+    if isinstance(exc, (TaskFailed, TaskCancelled)):
+        return
+    logger.exception("Task %s raised", task_id)
+
+
+def _log_retry_verdict(job, summary, status, delay):
+    attempt = job['attempts'] + 1
+    if status == config.TASK_STATUS_NEW:
+        logger.warning(
+            "Task %s failed on attempt %d (%s); restart %d of %d runs in %.0fs.",
+            job['task_id'], attempt, summary, attempt, job['max_attempts'], delay,
+        )
+        return
+    logger.error(
+        "Task %s failed on attempt %d (%s) with no restart left of %d; "
+        "the queue gave it %s.",
+        job['task_id'], attempt, summary, job['max_attempts'], status,
+    )
+
+
+def _report_foreign_terminal(task_id, status, row):
+    if row is None:
+        logger.info(
+            "Not finishing %s as %s: its row is gone, which is what a cancel does.",
+            task_id, status,
+        )
+        return
+    if row['status'] == config.TASK_STATUS_REVOKED:
+        logger.info(
+            "Not finishing %s as %s: it was revoked while it ran.", task_id, status,
+        )
+        return
+    if row['status'] == status:
+        logger.info(
+            "Not finishing %s again: its row is already %s, so the earlier write "
+            "landed even though its acknowledgement did not.", task_id, status,
+        )
+        return
+    if row['parent_task_id'] is not None and row['status'] == config.TASK_STATUS_FAIL:
+        logger.info(
+            "Not finishing %s as %s: its parent gave up on it and ended it as %s "
+            "before it returned.", task_id, status, row['status'],
+        )
+        return
+    logger.error(
+        "Not finishing %s as %s: its row is already %s. A task wrote its own "
+        "terminal row, so the queue could not record this attempt's verdict or "
+        "retry it; the task must return or raise instead.",
+        task_id, status, row['status'],
+    )
+
+
+def _error_record(job, exc):
+    from . import TASK_FUNC_ERROR_CODES
+
+    return failure_record(exc, TASK_FUNC_ERROR_CODES.get(job.get('func'), UNKNOWN_ERROR_CODE))
 
 
 _LOST_CONNECTION_SUMMARY = (
@@ -798,11 +998,6 @@ def _is_connectivity_error(exc):
         str(sqlstate).startswith(_LOST_CONNECTION_SQLSTATE_CLASS)
         or sqlstate in _LOST_CONNECTION_SQLSTATES
     )
-
-
-def _error_summary(exc):
-    text = str(exc).strip() or exc.__class__.__name__
-    return text[:500]
 
 
 def _close_inherited_sockets(worker):
@@ -884,18 +1079,189 @@ def _watch_parent_death(parent_pid):
     ).start()
 
 
-def _child_death_summary(status):
-    code = os.waitstatus_to_exitcode(status)
-    if code < 0:
-        return (
-            f"The job process died on signal {-code} before it could report back. "
-            "This usually means the system ran out of memory. "
-            "Check the container logs for details."
-        )
-    return (
-        f"The job process exited with code {code} without reporting back. "
+_OOM_KILL_COUNTER_FILES = (
+    '/sys/fs/cgroup/memory.events',
+    '/sys/fs/cgroup/memory/memory.oom_control',
+)
+
+_NATIVE_CRASH_SIGNALS = ('SIGSEGV', 'SIGBUS', 'SIGABRT', 'SIGFPE')
+
+_INITIAL_PID_NAMESPACE_INODE = 0xEFFFFFFC
+
+_KERNEL_OOM_VICTIM = re.compile(r'(?:Killed process |oom-kill:.*\bpid=)(\d+)')
+
+
+def _own_cgroup_counter_files():
+    files = []
+    try:
+        with open('/proc/self/cgroup', encoding='ascii') as membership:
+            for line in membership:
+                hierarchy, controllers, path = line.rstrip('\n').split(':', 2)
+                path = path.rstrip('/')
+                if hierarchy == '0' and not controllers:
+                    files.append(f'/sys/fs/cgroup{path}/memory.events')
+                elif 'memory' in controllers.split(','):
+                    files.append(f'/sys/fs/cgroup/memory{path}/memory.oom_control')
+    except (OSError, ValueError):
+        return _OOM_KILL_COUNTER_FILES
+    return tuple(dict.fromkeys(files + list(_OOM_KILL_COUNTER_FILES)))
+
+
+def _oom_kill_count():
+    for path in _own_cgroup_counter_files():
+        try:
+            with open(path, encoding='ascii') as counters:
+                for line in counters:
+                    name, _, value = line.partition(' ')
+                    if name == 'oom_kill':
+                        return int(value)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _monotonic_usec():
+    clock = getattr(time, 'CLOCK_MONOTONIC', None)
+    if clock is None:
+        return None
+    return time.clock_gettime_ns(clock) // 1000
+
+
+def _oom_baseline():
+    return {'kills': _oom_kill_count(), 'since_usec': _monotonic_usec(), 'pid': None}
+
+
+def _kernel_oom_victims(since_usec):
+    if since_usec is None:
+        return None
+    try:
+        if os.stat('/proc/self/ns/pid').st_ino != _INITIAL_PID_NAMESPACE_INODE:
+            return None
+        kmsg = os.open('/dev/kmsg', os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    victims = set()
+    try:
+        while True:
+            try:
+                record = os.read(kmsg, 8192)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno == errno.EPIPE:
+                    continue
+                break
+            if not record:
+                break
+            header, _, message = record.decode('utf-8', 'replace').partition(';')
+            fields = header.split(',')
+            try:
+                logged_usec = int(fields[2])
+            except (IndexError, ValueError):
+                continue
+            match = _KERNEL_OOM_VICTIM.search(message)
+            if match and logged_usec >= since_usec:
+                victims.add(int(match.group(1)))
+    finally:
+        os.close(kmsg)
+    return victims
+
+
+def _signal_name(signum):
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
+
+
+_SIGKILL_VERDICTS = {
+    'victim': (
+        ERR_OUT_OF_MEMORY,
+        "by the kernel out-of-memory killer: the system ran out of memory while the job ran.",
+    ),
+    'bystander': (
+        ERR_JOB_PROCESS_DIED,
+        "but the kernel out-of-memory killer ended a different process (pid {victims}) "
+        "while it ran, so something else stopped this job.",
+    ),
+    'counted': (
+        ERR_OUT_OF_MEMORY,
+        "while the kernel recorded an out-of-memory kill in this container: the container "
+        "ran out of memory while the job ran. The counter covers the whole container, so "
+        "the kill is attributed to this job without naming the victim process.",
+    ),
+    'not_counted': (
+        ERR_JOB_PROCESS_DIED,
+        "and the kernel recorded no out-of-memory kill while it ran. A "
+        "userspace memory killer (systemd-oomd, earlyoom, a Kubernetes eviction) or a "
+        "manual kill stopped it.",
+    ),
+    'unconfirmed': (
+        ERR_JOB_PROCESS_DIED,
+        "before it could report back. This is most often an out-of-memory kill, but the "
+        "kernel's out-of-memory records are not readable here to confirm it.",
+    ),
+}
+
+
+def _sigkill_verdict(baseline):
+    pid = baseline.get('pid')
+    victims = _kernel_oom_victims(baseline.get('since_usec')) if pid is not None else None
+    if victims and pid in victims:
+        return 'victim', victims
+    if victims:
+        return 'bystander', victims
+    kills_before = baseline.get('kills')
+    kills_after = _oom_kill_count()
+    if kills_before is not None and kills_after is not None:
+        return ('counted' if kills_after > kills_before else 'not_counted'), victims
+    return ('unconfirmed' if victims is None else 'not_counted'), victims
+
+
+def _killed_child_death(signum, baseline):
+    baseline = baseline or {}
+    verdict, victims = _sigkill_verdict(baseline)
+    code, clause = _SIGKILL_VERDICTS[verdict]
+    process = f"The job process (pid {baseline['pid']})" if verdict == 'victim' else "The job process"
+    summary = (
+        f"{process} was killed on signal {signum} (SIGKILL) "
+        f"{clause.format(victims=', '.join(str(victim) for victim in sorted(victims or ())))} "
         "Check the container logs for details."
     )
+    return summary, error_manager.build(code, summary)
+
+
+def _child_death(status, oom_baseline=None):
+    code = os.waitstatus_to_exitcode(status)
+    if code >= 0:
+        summary = (
+            f"The job process exited with code {code} without reporting back. "
+            "Check the container logs for details."
+        )
+        return summary, error_manager.build(ERR_JOB_PROCESS_DIED, summary)
+    signum = -code
+    name = _signal_name(signum)
+    if name == 'SIGKILL':
+        return _killed_child_death(signum, oom_baseline)
+    if name == 'SIGILL':
+        summary = (
+            f"The job process crashed on signal {signum} (SIGILL), an illegal CPU "
+            "instruction: a native library such as the model runtime uses an instruction "
+            "set this CPU does not have. This is not an out-of-memory condition."
+        )
+        return summary, error_manager.build(ERR_PROCESS_CRASHED, summary)
+    if name in _NATIVE_CRASH_SIGNALS:
+        summary = (
+            f"The job process crashed on signal {signum} ({name}) inside native code, "
+            "most often the model runtime during inference. This is a crash, not an "
+            "out-of-memory condition. Check the container logs for details."
+        )
+        return summary, error_manager.build(ERR_PROCESS_CRASHED, summary)
+    summary = (
+        f"The job process died on signal {signum} ({name}) before it could report back. "
+        "Check the container logs for details."
+    )
+    return summary, error_manager.build(ERR_JOB_PROCESS_DIED, summary)
 
 
 def main():

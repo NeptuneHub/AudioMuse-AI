@@ -15,6 +15,8 @@ Main Features:
 * Playlist-name sanitizing, unicode normalization, and think-tag stripping.
 * Streaming chunk assembly, rate-limit backoff, and parameter fallbacks.
 * URL-based OpenAI-vs-Ollama format detection and API-error handling.
+* An Ollama /api/chat URL is sent to /api/generate for plain text generation.
+* OpenAI tool-calling 400 retry ladder: request count, forced tool_choice, newer-GPT params.
 """
 
 import os
@@ -140,6 +142,7 @@ from unittest.mock import Mock, patch
 import pytest
 import requests
 import json
+import httpx
 import tasks.ai.providers.openai as ai_openai
 from tasks.ai.api import clean_playlist_name, get_ai_playlist_name
 from tasks.ai.providers.openai import generate_text as get_openai_compatible_playlist_name
@@ -777,6 +780,53 @@ class TestGetOpenAICompatiblePlaylistName:
         assert second_call_data.get('max_tokens') == 8000
 
 
+_TOOL_REPLY = {'choices': [{'message': {'tool_calls': [
+    {'type': 'function', 'function': {'name': 'search_database', 'arguments': '{}'}}]}}]}
+
+
+def _call_tools_against(status_for):
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        status = status_for(sent[-1])
+        return httpx.Response(status, json=_TOOL_REPLY if status == 200 else {'error': {}})
+
+    real_client = httpx.Client
+    transport = httpx.MockTransport(handler)
+    with patch.object(httpx, 'Client', lambda **kw: real_client(transport=transport, **kw)):
+        result = ai_openai.call_with_tools(
+            'http://x/v1/chat/completions', 'some-model', 'k', 'sys', 'user',
+            [{'name': 'search_database', 'description': 'd', 'inputSchema': {'type': 'object'}}], [],
+        )
+    return result, sent
+
+
+@pytest.mark.skipif(not hasattr(httpx, 'MockTransport'), reason='needs the real httpx')
+class TestOpenAICallWithToolsRetries:
+    @pytest.mark.parametrize('status_for, ok, requests_sent', [
+        (lambda b: 200, True, 1),
+        (lambda b: 400 if 'reasoning_effort' in b else 200, True, 2),
+        (lambda b: 400 if 'max_tokens' in b or 'temperature' in b else 200, True, 3),
+        (lambda b: 400 if 'max_tokens' in b or 'max_completion_tokens' in b else 200, True, 4),
+        (lambda b: 400, False, 4),
+        (lambda b: 500, False, 1),
+    ], ids=['accepted', 'no-reasoning-effort', 'newer-gpt', 'no-token-limit', 'always-400',
+            'server-error-not-retried'])
+    def test_retry_ladder(self, status_for, ok, requests_sent):
+        result, sent = _call_tools_against(status_for)
+        assert ('tool_calls' in result) is ok
+        assert len(sent) == requests_sent
+        assert all(body['tool_choice'] == 'required' for body in sent)
+
+    def test_newer_gpt_gets_max_completion_tokens_without_temperature(self):
+        _, sent = _call_tools_against(
+            lambda b: 400 if 'max_tokens' in b or 'temperature' in b else 200
+        )
+        assert sent[-1]['max_completion_tokens'] == 1024 and sent[-1]['reasoning_effort'] == 'none'
+        assert 'temperature' not in sent[-1] and 'max_tokens' not in sent[-1]
+
+
 class TestGetOllamaPlaylistName:
     @patch('tasks.ai.providers.openai.requests.post')
     def test_calls_with_ollama_format_url(self, mock_post):
@@ -793,6 +843,38 @@ class TestGetOllamaPlaylistName:
         )
 
         assert result == "Test Playlist"
+
+    @patch('tasks.ai.providers.openai.requests.post')
+    def test_chat_endpoint_url_is_sent_to_the_generate_endpoint(self, mock_post):
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.iter_lines.return_value = [b'{"response":"Test Playlist","done":true}']
+        mock_post.return_value = mock_response
+
+        result = get_openai_compatible_playlist_name(
+            server_url="http://localhost:11434/API/Chat",
+            model_name="model-a",
+            full_prompt="test prompt",
+            api_key="no-key-needed",
+        )
+
+        assert result == "Test Playlist"
+        assert mock_post.call_args[0][0] == "http://localhost:11434/api/generate"
+        assert json.loads(mock_post.call_args[1]['data'])['prompt'] == "test prompt"
+
+    def test_ollama_endpoints_derive_both_paths_from_any_form(self):
+        assert ai_openai._ollama_endpoints("http://h:11434/api/chat") == (
+            "http://h:11434/api/chat",
+            "http://h:11434/api/generate",
+        )
+        assert ai_openai._ollama_endpoints("http://h:11434/api/generate") == (
+            "http://h:11434/api/chat",
+            "http://h:11434/api/generate",
+        )
+        assert ai_openai._ollama_endpoints("http://h:11434/") == (
+            "http://h:11434/api/chat",
+            "http://h:11434/api/generate",
+        )
 
 
 class TestGetGeminiPlaylistName:

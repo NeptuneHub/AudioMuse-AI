@@ -10,81 +10,39 @@
 
 Projects raw MusiCNN embeddings into the Poincare ball on top of
 ``tasks.hyperbolic_geometry``, keeps the ``poincare_embedding`` and
-``hyperbolic_radius`` columns in sync (analysis time and backfill), and powers
-the similarity and directory-tree endpoints while staying in canonical item_id
-space (id translation to the selected server happens in the request layer).
+``hyperbolic_radius`` columns in sync, and powers the similarity and
+directory-tree endpoints in canonical item_id space.
 
 Main Features:
-* resolve_hyperbolic_scale derives and caches the projection scale s from the
-  catalogue norm distribution and persists it in app_config for cross-process
-  reuse by analysis workers, the web app, and the backfill job
-* save_hyperbolic_projection / backfill_hyperbolic_columns keep the hyperbolic
-  columns in sync with the raw embedding, skipping rows with NULL embeddings
-* fetch_poincare_rows, fetch_all_poincare_rows and
-  get_projected_genre_subgenres are the public reads other managers need
-  (tasks.hyperbolic_journey_manager builds the geodesic journey on top of
-  them), so nothing outside this module has to reach into a private helper
-  the unit suite monkeypatches by name
-* fetch_all_poincare_rows streams every row through a NAMED server-side
-  cursor on its own side connection (the same _open_side_connection /
-  itersize convention tasks.index_build_helpers uses for every other
-  full-catalogue read), never the shared request/worker connection from
-  database.get_db(). This matters because it is the one read that always
-  covers the whole catalogue - the union Poincare IVF index rebuild
-  (tasks.hyperbolic_index) calls it unconditionally with no server scope on
-  every rebuild, and an unstreamed SELECT ... ORDER BY item_id ... fetchall()
-  there forces Postgres to sort and buffer the entire embedding table inside
-  one backend, whose RSS then does not shrink back down afterward
-* hyperbolic_similar ranks candidates by exact Poincare distance through the
-  disk-paged Poincare index (exact top-k, no IVF index and no cosine
-  shortcut), and raises a "run analysis to build it" ValueError when that
-  index is not built rather than scanning the whole catalogue - the Flask
-  layer turns that into a 400 with the message, the same way the geodesic
-  journey does; roots / niche instead draw their candidate pool from the
-  embedding table by radius (at least radial_spread of the radial range away
-  from the seed, caller-supplied and defaulting to HYPERBOLIC_RADIAL_SPREAD) so the two
-  modes visibly leave the seed's radius band, then rank by exact distance. All
-  modes end with the same content-dedup + MAX_SONGS_PER_ARTIST pass as the
-  similar-song page
+* resolve_hyperbolic_scale derives the projection scale s from the catalogue
+  norm distribution and persists it in app_config
+* save_hyperbolic_projection / backfill_hyperbolic_columns keep those columns in
+  sync with the raw embedding, skipping NULL ones
+* fetch_poincare_rows, fetch_all_poincare_rows and get_projected_genre_subgenres
+  are the public reads other managers need. fetch_all_poincare_rows streams
+  through a NAMED server-side cursor on its own connection, so the unscoped
+  read of every index rebuild never buffers the whole embedding table
+* hyperbolic_similar ranks by exact Poincare distance through the disk-paged
+  index (a "run analysis to build it" ValueError becomes a 400); roots and
+  niche search the same index inside a radius window (below / above the bound
+  radial_spread of the radial range away from the seed radius). Every mode
+  ends with the content-dedup and MAX_SONGS_PER_ARTIST pass of the
+  similar-song page, then a near-duplicate pass at
+  DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC (arccosh units, not cosine)
 * build_hyperbolic_tree_cache does the expensive part - the genre/subgenre
-  partition, the mood fallback, and the named Poincare k-means clusters - PER SERVER,
-  and persists one tree per configured server as gzipped JSON blobs chunked
-  into 50 MB segmented BYTEA rows in ivf_dir (the same pattern the music map
-  and IVF directory use), worker-side only (analysis end).
-  load_hyperbolic_tree_cache is
-  the cheap counterpart: one row read per server, no reclustering, used at Flask
-  startup and by the index-reload NOTIFY handler, exactly like the music map keeps
-  its expensive UMAP fit in map_projection_data and only re-does cheap JSON
-  assembly in Flask. The request path (build_hyperbolic_tree) is then a pure
-  dict lookup against the selected server's cached tree, returning canonical
-  ids for the caller to translate. Clusters are sized to
-  HYPERBOLIC_TARGET_LEAF_SIZE (default 150, i.e. ~100-200 songs) with a floor of
-  HYPERBOLIC_MIN_CLUSTER_SIZE (default 20): clusters below that floor are
-  pruned and a subgenre left without a valid cluster is hidden; a genre whose
-  subgenres all vanished lists its tracks directly instead, so the genre root
-  is always shown when the genre data is usable (only genuinely unusable data
-  falls back to the legacy mood partition).
-  The returned node is a reference into the shared cache, not a copy - callers
-  must build a new structure rather than mutate it in place (id translation
-  does this already). The persisted blob carries a schema version and is
-  discarded on load when it does not match, so an upgraded Flask never serves a
-  stale pre-upgrade tree.
-* The directory tree is a three-level semantic taxonomy over the same
-  embedding space: GENRE -> SUBGENRE -> NAMED CLUSTER. The root splits by
-  MAIN GENRE taken from the data-driven genre_subgenre.json centroids
-  (nearest main genre at level 0), then by SUBGENRE (nearest of that genre's
-  subgenres at level 1), then into named clusters for any subgenre
-  still above HYPERBOLIC_TARGET_LEAF_SIZE - nothing deeper. That cluster level
-  is a Poincare k-means (_fit_clusters): k-means++ seeding, assignment and
-  centroid update all run in the exact hyperbolic metric, with the centroid
-  being the Frechet mean from tasks.hyperbolic_geometry.karcher_mean, so no
-  Euclidean or cosine step survives anywhere in the hyperbolic path. When the file is
-  absent or dimensionally incompatible the tree falls back to a legacy MOOD
-  partition (nearest of the precomputed mood centroids in
-  mood_centroids_real_080_clap.json) followed by a main-genre partition and
-  the same named-cluster level. Clusters are always the terminal level and
-  are named from the nearest mood-centroid tags (or the ancestor genre path
-  plus the dominant mood) instead of a bare "Cluster N" label
+  partition, the mood fallback and the named Poincare k-means clusters - PER
+  SERVER and worker-side only, persisting one gzipped JSON tree per server in
+  50 MB segmented ivf_dir rows. load_hyperbolic_tree_cache is one row read per
+  server, used at Flask startup and on the reload NOTIFY, so
+  build_hyperbolic_tree is a pure dict lookup returning a reference into the
+  shared cache, never a copy. The blob carries a schema version and is discarded
+  on a mismatch
+* The tree is a three-level taxonomy: GENRE -> SUBGENRE -> NAMED CLUSTER, from
+  genre_subgenre.json, splitting a subgenre only above
+  HYPERBOLIC_TARGET_LEAF_SIZE and pruning clusters under
+  HYPERBOLIC_MIN_CLUSTER_SIZE. The cluster level is a Poincare k-means whose
+  centroid is the Frechet mean, so no Euclidean step survives in the hyperbolic
+  path. An absent or incompatible file falls back to the legacy MOOD partition
 """
 
 import gzip
@@ -102,17 +60,12 @@ from .idle_unload import IdleUnloadTimer
 
 logger = logging.getLogger(__name__)
 
-# The tree cache is a gzipped JSON blob stored as segmented BYTEA rows
-# (IVF_MAX_PART_SIZE_MB-sized chunks: "hyperbolic_tree_cache_1_3", ...) in
-# the same ivf_dir table the other indexes use. That keeps it under
-# Postgres' row-size limit like every other index and makes it immune to the
-# web-startup app_config prune (which only ever touches the app_config
-# table), so analysis persists it and Flask loads it back at startup.
 _TREE_CACHE_TABLE = "ivf_dir"
 _TREE_CACHE_BLOB_NAME = "hyperbolic_tree_cache"
 _TREE_SKELETON_BLOB_NAME = "hyperbolic_tree_skeleton"
 
 _FALLBACK_SCALE = 1.0
+_INDEX_MISSING_MESSAGE = "Poincare index not built yet - run analysis to build it."
 _SCALE_CACHE = {"value": None}
 _GENRE_CENTROID_CACHE = {"value": None}
 
@@ -154,10 +107,6 @@ def _load_persisted_scale():
 
 
 def _persist_scale(value):
-    # Not swallowed, for the same reason as _persist_tree_cache_blob: a
-    # failure here must reach the worker step's error handling with a real
-    # traceback, not disappear behind a one-line warning with no exception
-    # info while resolve_hyperbolic_scale's caller believes it succeeded.
     from database import set_app_config_value
 
     set_app_config_value("hyperbolic_radius_scale", repr(float(value)))
@@ -398,58 +347,6 @@ def _fetch_all_poincare_rows(server_id=None, include_legacy_default=True):
         return {}
 
 
-def _fetch_poincare_rows_in_radius(
-    bound_radius, below=True, limit=100, server_id=None, include_legacy_default=True
-):
-    """Fetch up to ``limit`` projected tracks on one side of a radius bound.
-
-    Used by the roots/niche modes so their candidate pool spans the radius
-    range the mode promises instead of only the seed's own radius band:
-    ``below=True`` returns the tracks with ``hyperbolic_radius < bound``
-    ordered from the bound downward (closest to the seed first); ``below=False``
-    returns ``hyperbolic_radius > bound`` ordered from the bound upward.
-    Returns ``{item_id: (vec, radius)}``.
-    """
-    if bound_radius is None or not np.isfinite(bound_radius):
-        return {}
-    from database import get_db
-
-    operator = "<" if below else ">"
-    order = "DESC" if below else "ASC"
-    out = {}
-    db_conn = get_db()
-    try:
-        with db_conn.cursor() as cur:
-            if server_id is None:
-                sql = (
-                    "SELECT item_id, poincare_embedding, hyperbolic_radius FROM embedding "
-                    "WHERE poincare_embedding IS NOT NULL AND hyperbolic_radius IS NOT NULL "
-                    f"AND hyperbolic_radius {operator} %s ORDER BY hyperbolic_radius {order} LIMIT %s"
-                )
-                cur.execute(sql, (float(bound_radius), int(limit)))
-            else:
-                from tasks.mediaserver.registry import availability_sql
-
-                where = availability_sql("e")
-                sql = (
-                    "SELECT e.item_id, e.poincare_embedding, e.hyperbolic_radius FROM embedding e "
-                    "WHERE e.poincare_embedding IS NOT NULL AND e.hyperbolic_radius IS NOT NULL "
-                    f"AND e.hyperbolic_radius {operator} %s AND {where} "
-                    f"ORDER BY e.hyperbolic_radius {order} LIMIT %s"
-                )
-                cur.execute(
-                    sql,
-                    (float(bound_radius), server_id, bool(include_legacy_default), int(limit)),
-                )
-            for item_id, blob, radius in cur.fetchall():
-                vec = np.frombuffer(bytes(blob), dtype=np.float32)
-                if _is_finite_row(vec, radius):
-                    out[item_id] = (vec, float(radius))
-    except Exception:
-        logger.exception("Could not fetch hyperbolic rows in radius window")
-    return out
-
-
 def get_poincare_radius(item_id):
     """Return the hyperbolic radius of one track, or None when unavailable.
 
@@ -462,24 +359,36 @@ def get_poincare_radius(item_id):
     return row[1] if row is not None else None
 
 
-def _gather_mode_candidates(target_radius, mode, radial_spread, overfetch, server_id=None):
+def _mode_bound(target_radius, mode, radial_spread):
     spread = min(max(float(radial_spread), 0.0), 0.99)
     if mode == "roots":
-        bound = target_radius * (1.0 - spread)
-        return _fetch_poincare_rows_in_radius(
-            bound, below=True, limit=overfetch, server_id=server_id
-        )
-    bound = target_radius + (1.0 - target_radius) * spread
-    return _fetch_poincare_rows_in_radius(
-        bound, below=False, limit=overfetch, server_id=server_id
+        return target_radius * (1.0 - spread)
+    return target_radius + (1.0 - target_radius) * spread
+
+
+def _gather_mode_candidates(
+    target_item_id, target_vec, target_radius, mode, radial_spread, overfetch, server_id=None
+):
+    from tasks.hyperbolic_index import hyperbolic_nearest
+
+    bound = _mode_bound(target_radius, mode, radial_spread)
+    probe = target_vec
+    if target_radius > 1e-12:
+        probe = np.asarray(target_vec, dtype=np.float32) * np.float32(bound / target_radius)
+    nearest = hyperbolic_nearest(
+        probe, overfetch, server_id=server_id, exclude={target_item_id},
+        radius_window=(bound, mode == "roots"),
     )
+    if nearest is None:
+        raise ValueError(_INDEX_MISSING_MESSAGE)
+    return bound, _fetch_poincare_rows([item_id for item_id, _distance in nearest])
 
 
-def _rank_mode_results(ids, distances, cand_radii, mode, target_radius):
+def _rank_mode_results(ids, distances, cand_radii, mode, bound):
     if mode == "roots":
-        keep = cand_radii < target_radius
+        keep = cand_radii < bound
     elif mode == "niche":
-        keep = cand_radii > target_radius
+        keep = cand_radii > bound
     else:
         keep = np.ones(len(ids), dtype=bool)
     results = []
@@ -497,13 +406,15 @@ def _rank_mode_results(ids, distances, cand_radii, mode, target_radius):
     return results
 
 
-def hyperbolic_similar(target_item_id, mode="similar", limit=20, radial_spread=None, server_id=None):
+def hyperbolic_similar(target_item_id, mode="similar", limit=None, radial_spread=None, server_id=None):
     from tasks.hyperbolic_geometry import hyperbolic_distances_to
 
     mode = (mode or "similar").strip().lower()
     if mode not in ("similar", "roots", "niche"):
         raise ValueError('mode must be one of "similar", "roots", "niche"')
-    limit = max(1, min(int(limit), int(config.HYPERBOLIC_MAX_LIMIT)))
+    if limit is None:
+        limit = config.HYPERBOLIC_DEFAULT_LIMIT
+    limit = max(1, int(limit))
     if radial_spread is None:
         radial_spread = config.HYPERBOLIC_RADIAL_SPREAD
     target = _fetch_poincare_rows([target_item_id]).get(target_item_id)
@@ -523,9 +434,7 @@ def hyperbolic_similar(target_item_id, mode="similar", limit=20, radial_spread=N
             target_vec, overfetch, server_id=server_id, exclude={target_item_id}
         )
         if nearest is None:
-            raise ValueError(
-                "Poincare index not built yet - run analysis to build it."
-            )
+            raise ValueError(_INDEX_MISSING_MESSAGE)
         if not nearest:
             return []
         ids = [item_id for item_id, _distance in nearest]
@@ -542,30 +451,70 @@ def hyperbolic_similar(target_item_id, mode="similar", limit=20, radial_spread=N
                     "hyperbolic_radius": float(row[1]),
                 }
             )
-        return _deduplicate_and_cap_results(results)[:limit]
+        return _deduplicate_and_cap_results(results, rows)[:limit]
 
-    rows = _gather_mode_candidates(
-        target_radius, mode, radial_spread, overfetch, server_id=server_id
+    bound, rows = _gather_mode_candidates(
+        target_item_id, target_vec, target_radius, mode, radial_spread, overfetch,
+        server_id=server_id,
     )
     if not rows:
         return []
     ids = list(rows.keys())
     cand_vecs = np.stack([rows[i][0] for i in ids]).astype(np.float32)
-    cand_radii = np.array([rows[i][1] for i in ids], dtype=np.float32)
+    cand_radii = np.array([rows[i][1] for i in ids], dtype=np.float64)
     distances = hyperbolic_distances_to(target_vec, cand_vecs)
-    results = _rank_mode_results(ids, distances, cand_radii, mode, target_radius)
+    results = _rank_mode_results(ids, distances, cand_radii, mode, bound)
     results = results[:overfetch]
-    return _deduplicate_and_cap_results(results)[:limit]
+    return _deduplicate_and_cap_results(results, rows)[:limit]
 
 
-def _deduplicate_and_cap_results(results):
+def hyperbolic_duplicate_window():
+    from tasks.hyperbolic_geometry import hyperbolic_distance
+    from tasks.search_shaping import NearDuplicateWindow
+
+    return NearDuplicateWindow(
+        config.DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC,
+        config.DUPLICATE_DISTANCE_CHECK_LOOKBACK,
+        hyperbolic_distance,
+    )
+
+
+def _filter_hyperbolic_near_duplicates(results, vector_map):
+    window = hyperbolic_duplicate_window()
+    if not window.active or len(results) < 2 or not vector_map:
+        return results
+
+    kept = []
+    for song in results:
+        row = vector_map.get(song["item_id"])
+        if row is None:
+            kept.append(song)
+            continue
+        if window.is_duplicate(row[0]):
+            logger.info(
+                "Hyperbolic: dropping near-duplicate '%s' within %.4f.",
+                song["item_id"],
+                window.threshold,
+            )
+            continue
+        window.remember(row[0])
+        kept.append(song)
+    return kept
+
+
+def _deduplicate_and_cap_results(results, vector_map=None):
     """Mirror the similar-song page on the final result list.
 
-    Drops content duplicates (same title + author under different item ids) and
-    caps the number of tracks per artist at MAX_SONGS_PER_ARTIST, so a playlist
-    built from any hyperbolic mode follows the same dedup rules as the
-    similar-song page. Tracks without resolvable author metadata are skipped by
-    the artist cap, matching the shared ivf_manager behaviour.
+    Drops content duplicates (same title + author under different item ids),
+    caps the number of tracks per artist at MAX_SONGS_PER_ARTIST, then drops
+    near duplicates that survived both because their metadata differs, using
+    Poincare distance against a DUPLICATE_DISTANCE_CHECK_LOOKBACK window. The
+    threshold is in arccosh units, so it is an order of magnitude larger than
+    the cosine thresholds the audio and lyrics indexes use. Every caller has
+    already fetched the projections it ranked with, so vector_map is passed in
+    rather than read back from the database a second time. Tracks without
+    resolvable author metadata are skipped by the artist cap, matching the
+    shared ivf_manager behaviour.
     """
     if not results:
         return results
@@ -575,9 +524,10 @@ def _deduplicate_and_cap_results(results):
     ids = [r["item_id"] for r in results]
     details = {d["item_id"]: d for d in get_score_data_by_ids(ids)}
     deduped = dedup_by_content(results, details)
-    return apply_artist_cap(
+    capped = apply_artist_cap(
         deduped, lambda song: (details.get(song["item_id"]) or {}).get("author")
     )
+    return _filter_hyperbolic_near_duplicates(capped, vector_map)
 
 
 _TREE_CACHE = {
@@ -591,16 +541,9 @@ _TREE_STATE = {"full_loaded": False, "full_load_running": False}
 
 _FULL_LOAD_LOCK = threading.Lock()
 
-# Bump whenever the persisted tree schema changes (node id scheme, node kinds,
-# level structure). load_hyperbolic_tree_cache discards blobs whose version
-# does not match so an upgraded Flask never serves a stale pre-upgrade tree.
 _TREE_CACHE_VERSION = 3
 
 
-# The default server's tree is kept under the "__default__" key (requests with
-# no ?server= resolve to it) and mirrored into the legacy top-level fields so
-# single-server installs and tests keep working unchanged. Each configured
-# secondary server gets its own tree under its server_id.
 _DEFAULT_SERVER_KEY = "__default__"
 
 
@@ -742,17 +685,15 @@ def _scan_tree_cache_blob_names(base_name):
     warm every secondary server tree at startup without touching the registry.
     """
     from database import get_db
+    from tasks.index_build_helpers import like_escape
 
     prefix = base_name + "__"
-    # The trailing % must be an UNESCAPED wildcard: prefix's underscores are
-    # escaped with backslashes, but the suffix separator is a real LIKE
-    # wildcard so "<base>__<server_id>" blobs are discovered.
-    like = prefix.replace("_", r"\_") + "%"
+    like = like_escape(prefix) + "%"
     try:
         db_conn = get_db()
         with db_conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT name FROM ivf_dir WHERE name LIKE %s ESCAPE '\\'",
+                "SELECT DISTINCT name FROM ivf_dir WHERE name LIKE %s ESCAPE E'\\\\'",
                 (like,),
             )
             names = set()
@@ -773,9 +714,6 @@ def load_hyperbolic_tree_cache():
         return 0
 
     if payload.get("version") != _TREE_CACHE_VERSION:
-        # A blob written by an older schema (radial bands, second/third genre
-        # levels, ...) would serve a stale, incompatible tree after an upgrade.
-        # Discard it so the next analysis run rebuilds the current structure.
         logger.warning(
             "Hyperbolic tree cache has schema version %r (current %r); discarding "
             "it - run analysis to rebuild.", payload.get("version"), _TREE_CACHE_VERSION,
@@ -846,26 +784,21 @@ def _set_empty_tree_cache():
 
 def _delete_tree_cache_blob():
     from database import get_db
+    from tasks.index_build_helpers import like_escape
 
     db_conn = get_db()
-    like_pattern = _TREE_CACHE_BLOB_NAME.replace("_", r"\_") + r"\_%"
-    skeleton_like = _TREE_SKELETON_BLOB_NAME.replace("_", r"\_") + r"\_%"
+    like_pattern = like_escape(_TREE_CACHE_BLOB_NAME) + r"\_%"
+    skeleton_like = like_escape(_TREE_SKELETON_BLOB_NAME) + r"\_%"
     with db_conn.cursor() as cur:
         cur.execute(
-            "DELETE FROM ivf_dir WHERE name = %s OR name LIKE %s ESCAPE '\\' "
-            "OR name = %s OR name LIKE %s ESCAPE '\\'",
+            "DELETE FROM ivf_dir WHERE name = %s OR name LIKE %s ESCAPE E'\\\\' "
+            "OR name = %s OR name LIKE %s ESCAPE E'\\\\'",
             (_TREE_CACHE_BLOB_NAME, like_pattern, _TREE_SKELETON_BLOB_NAME, skeleton_like),
         )
     db_conn.commit()
 
 
 def _persist_tree_cache_blob(payload, name=None):
-    # Deliberately not wrapped in try/except: a persist failure here must
-    # propagate to the worker step (_run_all_index_builds catches it,
-    # records it through error_manager, and the run continues since this
-    # step is non-fatal) rather than being swallowed into a log line nobody
-    # reads while the caller still reports "built and persisted" as if it
-    # worked.
     from database import get_db
     from tasks.index_build_helpers import store_segmented_blob
 
@@ -877,8 +810,6 @@ def _persist_tree_cache_blob(payload, name=None):
     payload["version"] = _TREE_CACHE_VERSION
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     db_conn = get_db()
-    # store_segmented_blob clears any stale rows first, then stores the blob
-    # as one row or as IVF_MAX_PART_SIZE_MB (50 MB) "name_i_n" rows.
     store_segmented_blob(db_conn, _TREE_CACHE_TABLE, name, gzip.compress(raw))
     db_conn.commit()
 
@@ -909,12 +840,6 @@ def is_hyperbolic_tree_cache_loaded() -> bool:
     return _TREE_CACHE.get("nodes") is not None
 
 
-# The tree cache is a fully materialized Python object tree (one dict per
-# track/folder), not disk-paged like the IVF indexes, so its RSS cost scales
-# with catalogue size. It is lazy-loaded on the first /hyperbolic page open
-# (or tree API call after an idle unload) and dropped again after
-# HYPERBOLIC_TREE_WARMUP_DURATION seconds with no further activity - the same
-# warm-cache-timer shape as tasks.gte_warm_cache and the CLAP text model.
 _TREE_TIMER = IdleUnloadTimer()
 
 
@@ -990,10 +915,6 @@ def build_hyperbolic_tree(node_id=None, server_id=None):
         tree = tree_for_server(server_id)
         nodes = tree.get("nodes")
         if not nodes:
-            # A specific (non-default) server with no tree of its own is a
-            # different situation from "nothing analyzed at all yet" - tell
-            # the caller so the UI can say so, instead of silently rendering
-            # an indistinguishable empty folder.
             if server_id and server_id != _DEFAULT_SERVER_KEY and server_id not in _TREE_CACHE["servers"]:
                 raise ValueError(
                     "Hyperbolic Explorer tree is not available for this "
@@ -1091,8 +1012,6 @@ def _branch_folder(node_id, name, summary, summary_items, nodes, flat_ids, kind=
         "children_count": len(summary_items), "summary": summary, "items": summary_items,
     }
     nodes[node_id] = node
-    # Non-leaf folders never carry tracks directly - nothing here needs
-    # per-server id translation until the caller drills into an actual leaf.
     flat_ids[node_id] = []
     return node
 
@@ -1186,8 +1105,6 @@ def _partition_by_genre(members, vec_map, score_by_id, genre_subgenres, level, p
             members, vec_map, genre_subgenres, level, parent_genre
         )
     if level != 0:
-        # The genre-less fallback has no subgenre data: only the main-genre
-        # partition exists and anything below it is the named-cluster level.
         return None
     groups = {}
     for iid in members:
@@ -1296,15 +1213,8 @@ def _materialize_genre_folder(node_id, label, members, vec_map, radii_map, score
         )
         if sub_items:
             return _branch_folder(node_id, name, summary, sub_items, nodes, flat_ids, kind=kind)
-        # No subgenre could form a real cluster (small library): list all of
-        # the genre's tracks directly under it instead of the mood fallback.
         return _leaf_folder(node_id, name, members, summary, score_by_id, nodes, flat_ids, kind=kind)
 
-    # SUBGENRE, or a main genre in the legacy mood fallback (no usable genre
-    # file): split into named clusters of ~HYPERBOLIC_TARGET_LEAF_SIZE songs.
-    # Clusters below HYPERBOLIC_MIN_CLUSTER_SIZE are pruned; a subgenre left
-    # with no valid cluster is hidden, and a folder in the legacy mood fallback
-    # lists its tracks as a leaf so tiny single-server moods still browse.
     prefix = _genre_path_prefix(node_id)
     cluster_items = _materialize_children(
         node_id, members, vec_map, radii_map, score_by_id,
@@ -1393,12 +1303,8 @@ def _materialize_children(parent_id, members, vec_map, radii_map, score_by_id, m
     for label, iid in zip(labels, members):
         clusters.setdefault(int(label), []).append(iid)
     ordered = [clusters[j] for j in sorted(clusters)]
-    # A split was expected (k > 1) but k-means collapsed everything into one
-    # giant cluster: the set cannot be meaningfully separated, so bail.
     if k > 1 and max(len(c) for c in ordered) > 0.95 * n:
         return None
-    # Prune clusters smaller than the minimum; a folder with no surviving
-    # cluster is hidden entirely rather than shown as an empty/giant node.
     kept = [c for c in ordered if len(c) >= min_cluster]
     if not kept:
         return None
@@ -1423,9 +1329,6 @@ def _materialize_children(parent_id, members, vec_map, radii_map, score_by_id, m
 
 
 def _materialize_cluster(node_id, members, vec_map, radii_map, score_by_id, mood_centroids, nodes, flat_ids, name=None):
-    # Clusters are always the terminal level of the tree (GENRE -> SUBGENRE ->
-    # NAMED CLUSTER): every track below them is listed directly, so a cluster
-    # never recurses into further folders.
     radii = np.array([radii_map[i] for i in members], dtype=np.float32)
     summary = {
         "radius_min": float(radii.min()),
@@ -1537,12 +1440,6 @@ def _cluster_name(members, vec_map, mood_centroids):
     mean_vec = np.mean(np.stack([vec_map[i] for i in members]).astype(np.float32), axis=0)
     ranked = sorted(mood_centroids, key=lambda c: hyperbolic_distance(mean_vec, c["vec"]))
 
-    # One representative tag per nearest centroid, walking outward only to
-    # avoid an exact duplicate. Two centroids that agree collapse to a tight,
-    # confident pairing (e.g. "Pop / Electronic"); two that disagree surface
-    # the cluster's genuine specialization as a visibly mixed pairing
-    # (e.g. "Jazz / Metal") - the distance ordering IS the specialization
-    # signal, with no separate qualifier word needed.
     tags = []
     for c in ranked:
         top_tag = next((t for t in c["tags"] if t not in tags), None)

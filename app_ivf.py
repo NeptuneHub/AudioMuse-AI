@@ -25,22 +25,40 @@ import threading
 import numpy as np
 
 import app_server_context
+from tasks import instrumental_manager as instrumental
 
 # Import the new config option
 from config import (
     SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT,
+    SIMILARITY_DEFAULT_N_RESULTS,
     SIMILARITY_RADIUS_DEFAULT,
     MOOD_CENTROIDS_FILE,
 )
-from app_helper import serialize_neighbor_results, index_error_body
-from error.error_dictionary import ERR_INDEX_EMPTY, UNKNOWN_ERROR_CODE
+from app_helper import (
+    SEARCH_MIN_QUERY_LENGTH,
+    search_page_response,
+    search_page_window,
+    search_query_arg,
+    serialize_neighbor_results,
+)
+from error.error_dictionary import (
+    ERR_INDEX_EMPTY,
+    ERR_INVALID_REQUEST,
+    ERR_MEDIASERVER_PLAYLIST,
+    ERR_NOT_FOUND,
+    ERR_PLAYLIST_REJECTED,
+    ERR_SEARCH_FAILED,
+    UNKNOWN_ERROR_CODE,
+)
 from tasks.ivf_manager import (
     find_nearest_neighbors_by_id,
     find_nearest_neighbors_by_vector,
     get_max_distance_for_id,
     search_tracks_unified,
     get_item_id_by_title_and_artist,
+    is_item_indexed,
 )
+from error.responses import json_error, json_exception
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +70,11 @@ _UNEXPECTED_ERROR_MSG = "An unexpected error occurred."
 def _neighbor_search_error_response(ctx, exc, is_runtime):
     if is_runtime:
         logger.exception(f"Runtime error finding neighbors for {ctx}: {exc}")
-        body = index_error_body(
+        return json_error(
             ERR_INDEX_EMPTY, "The similarity search service is currently unavailable."
         )
-        return jsonify(body), 503
     logger.exception(f"Unexpected error finding neighbors for {ctx}: {exc}")
-    body = index_error_body(UNKNOWN_ERROR_CODE, _UNEXPECTED_ERROR_MSG)
-    return jsonify(body), 500
+    return json_exception(exc, ERR_SEARCH_FAILED, _UNEXPECTED_ERROR_MSG)
 
 
 # Wrap the shared vector-neighbor search + error mapping
@@ -71,9 +87,9 @@ def _vector_neighbors_or_error(vector, num_neighbors, eliminate_duplicates, ctx,
         return None, _neighbor_search_error_response(ctx, e, is_runtime=True)
     except Exception as e:
         return None, _neighbor_search_error_response(ctx, e, is_runtime=False)
-    if not results:
-        return None, (jsonify({"error": empty_msg}), 404)
-    return results, None
+    if not results and instrumental.current().mode == instrumental.MIXED:
+        return None, json_error(ERR_NOT_FOUND, empty_msg)
+    return results or [], None
 
 
 # Build similar-tracks JSON list from neighbor results (shared serializer)
@@ -154,8 +170,33 @@ def similarity_page():
               type: string
     """
     return render_template(
-        'similarity.html', title='AudioMuse-AI - Playlist from Similar Song', active='similarity'
+        'similarity.html',
+        title='AudioMuse-AI - Playlist from Similar Song',
+        active='similarity',
+        similarity_n_default=SIMILARITY_DEFAULT_N_RESULTS,
     )
+
+
+def _sem_grove_item_ids():
+    from tasks.sem_grove_manager import get_sem_grove_item_ids
+
+    return get_sem_grove_item_ids()
+
+
+def _neural_fingerprint_where():
+    from tasks.neural_fingerprint_index import picker_where
+
+    return picker_where()
+
+
+def _clap_where():
+    from tasks.clap_text_search import picker_where
+
+    return picker_where()
+
+
+_AUTOCOMPLETE_INDEX_IDS = {'sem_grove': _sem_grove_item_ids}
+_AUTOCOMPLETE_INDEX_WHERE = {'neural': _neural_fingerprint_where, 'clap': _clap_where}
 
 
 @ivf_bp.route('/api/search_tracks', methods=['GET'])
@@ -181,6 +222,23 @@ def search_tracks_endpoint():
         description: (Legacy) Partial or full name of the artist. Used as fallback when search_query is absent.
         schema:
           type: string
+      - name: index
+        in: query
+        description: Restrict the suggestions to the songs of one loaded index. 'musicnn' (default) offers every analysed song of the selected server; 'sem_grove' offers only the songs in the SemGrove index; 'neural' offers only the songs that carry a neural fingerprint and 'clap' only the songs that carry a DCLAP embedding (both filtered in the database, never by shipping the index's id list); each answers nothing while its index is not loaded.
+        schema:
+          type: string
+          enum: ['musicnn', 'sem_grove', 'neural', 'clap']
+      - name: start
+        in: query
+        description: 0-based pagination start.
+        schema:
+          type: integer
+          default: 0
+      - name: end
+        in: query
+        description: Exclusive pagination end (at most 500 rows per page). Default returns 20 items.
+        schema:
+          type: integer
     responses:
       200:
         description: A list of matching tracks.
@@ -201,7 +259,7 @@ def search_tracks_endpoint():
                     type: string
                     description: Album name or 'unknown' if missing
     """
-    search_query = request.args.get('search_query', '', type=str)
+    search_query = search_query_arg(request.args, 'search_query')
 
     # Backward compatibility: support legacy 'title' and 'artist' params
     # so external apps using the old API continue to work.
@@ -210,44 +268,43 @@ def search_tracks_endpoint():
         legacy_artist = request.args.get('artist', '', type=str).strip()
         search_query = f"{legacy_artist} {legacy_title}".strip()
 
-    if not search_query:
+    if len(search_query) < SEARCH_MIN_QUERY_LENGTH:
         return jsonify([])
 
-    if len(search_query) < 1:
-        return jsonify([])
-
-    # Optional index filter: 'musicnn' (default) or 'sem_grove'
+    # Optional index filter: 'musicnn' (default), 'sem_grove', 'neural' or 'clap'
     index_param = request.args.get('index', 'musicnn', type=str).strip().lower()
     item_id_filter = None
-    if index_param == 'sem_grove':
+    extra_where = None
+    if index_param in _AUTOCOMPLETE_INDEX_IDS:
         try:
-            from tasks.sem_grove_manager import get_sem_grove_item_ids
-
-            item_id_filter = get_sem_grove_item_ids()
+            item_id_filter = _AUTOCOMPLETE_INDEX_IDS[index_param]()
             if not item_id_filter:
                 # Index not loaded yet - don't fall back to showing all songs
                 return jsonify([])
         except Exception as e:
-            logger.warning(f"Could not load SemGrove item IDs for autocomplete filter: {e}")
+            logger.warning(f"Could not load {index_param} item IDs for autocomplete filter: {e}")
+            return jsonify([])
+    elif index_param in _AUTOCOMPLETE_INDEX_WHERE:
+        try:
+            extra_where = _AUTOCOMPLETE_INDEX_WHERE[index_param]()
+            if extra_where is None:
+                # Index not loaded yet - don't fall back to showing all songs
+                return jsonify([])
+        except Exception as e:
+            logger.warning(f"Could not build the {index_param} autocomplete filter: {e}")
             return jsonify([])
 
-    # Pagination: start / end (0-based). Defaults to first 20 results.
-    start = request.args.get('start', 0, type=int)
-    end = request.args.get('end', None, type=int)
-    if start < 0:
-        start = 0
-    if end is not None and end <= start:
+    window = search_page_window(request.args, 500)
+    if window is None:
         return jsonify([])
-    limit = (end - start) if end is not None else 20
-    limit = min(limit, 500)
-    offset = start
+    offset, limit = window
 
     try:
         try:
             selected_server_id, include_legacy = app_server_context.selected_server_scope()
         except ValueError:
             logger.warning("Invalid server selection.", exc_info=True)
-            return jsonify({'error': 'Invalid server selection.'}), 400
+            return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
         raw_results = search_tracks_unified(
             search_query,
             limit=limit,
@@ -255,6 +312,7 @@ def search_tracks_endpoint():
             item_id_filter=item_id_filter,
             server_id=selected_server_id,
             include_legacy_default=include_legacy,
+            extra_where=extra_where,
         )
         results = []
         for r in raw_results:
@@ -273,10 +331,10 @@ def search_tracks_endpoint():
             else:
                 results.append({'item_id': None, 'title': None, 'author': None, 'album': 'unknown'})
         results = app_server_context.scope_results(results, limit, id_key='item_id')
-        return jsonify(results)
-    except Exception:
+        return search_page_response(results, len(raw_results) >= limit)
+    except Exception as exc:
         logger.exception("Error during track search")
-        return jsonify(index_error_body(UNKNOWN_ERROR_CODE, "An error occurred during search.")), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, "An error occurred during search.")
 
 
 @ivf_bp.route('/api/mood_centroids', methods=['GET'])
@@ -301,11 +359,10 @@ def get_mood_centroids_endpoint():
     mood_filter = request.args.get('mood', '', type=str).strip().lower()
     if mood_filter:
         if mood_filter not in _MOOD_CENTROIDS_META:
-            return jsonify(
-                {
-                    "error": f"Unknown mood '{mood_filter}'. Available: {list(_MOOD_CENTROIDS_META.keys())}"
-                }
-            ), 400
+            return json_error(
+                ERR_INVALID_REQUEST,
+                f"Unknown mood '{mood_filter}'. Available: {list(_MOOD_CENTROIDS_META.keys())}",
+            )
         return jsonify({mood_filter: _MOOD_CENTROIDS_META[mood_filter]})
     return jsonify(_MOOD_CENTROIDS_META)
 
@@ -318,6 +375,13 @@ def get_similar_tracks_endpoint():
     tags:
       - Similarity
     parameters:
+      - name: vocal_mode
+        in: query
+        description: Restrict results while allowing any seed track.
+        schema:
+          type: string
+          enum: [mixed, instrumental_only, vocals_only]
+          default: mixed
       - name: item_id
         in: query
         description: The media server Item ID of the track. Use this OR title/artist.
@@ -338,7 +402,7 @@ def get_similar_tracks_endpoint():
         description: The number of similar tracks to return.
         schema:
           type: integer
-          default: 10
+          default: 50
       - name: eliminate_duplicates
         in: query
         description: If 'true', limits the number of songs per artist in the results. If 'false', this is disabled. If the parameter is omitted, the server's default behavior is used.
@@ -382,7 +446,7 @@ def get_similar_tracks_endpoint():
     item_id = request.args.get('item_id')
     title = request.args.get('title')
     artist = request.args.get('artist')
-    num_neighbors = request.args.get('n', 10, type=int)
+    num_neighbors = request.args.get('n', SIMILARITY_DEFAULT_N_RESULTS, type=int)
     num_neighbors = max(1, num_neighbors)
 
     # Optional mood centroid parameters
@@ -417,24 +481,23 @@ def get_similar_tracks_endpoint():
         app_server_context.resolve_request_server_id()
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
 
     # --- Mood centroid mode: use centroid vector instead of a song ---
     if mood_param and centroid_index_param is not None:
         _ensure_mood_centroids_loaded()
         if mood_param not in _MOOD_CENTROIDS_DATA:
-            return jsonify(
-                {
-                    "error": f"Unknown mood '{mood_param}'. Available: {list(_MOOD_CENTROIDS_DATA.keys())}"
-                }
-            ), 400
+            return json_error(
+                ERR_INVALID_REQUEST,
+                f"Unknown mood '{mood_param}'. Available: {list(_MOOD_CENTROIDS_DATA.keys())}",
+            )
         centroids = _MOOD_CENTROIDS_DATA[mood_param]
         if centroid_index_param < 0 or centroid_index_param >= len(centroids):
-            return jsonify(
-                {
-                    "error": f"Invalid centroid_index {centroid_index_param} for mood '{mood_param}' (0-{len(centroids) - 1})."
-                }
-            ), 400
+            return json_error(
+                ERR_INVALID_REQUEST,
+                f"Invalid centroid_index {centroid_index_param} for mood '{mood_param}' "
+                f"(0-{len(centroids) - 1}).",
+            )
 
         centroid_vector = np.array(centroids[centroid_index_param]['centroid'], dtype=np.float32)
         neighbor_results, err = _vector_neighbors_or_error(
@@ -454,9 +517,22 @@ def get_similar_tracks_endpoint():
 
         anchor = get_alchemy_anchor_by_id(anchor_id_param)
         if not anchor or not anchor.get('centroid'):
-            return jsonify(
-                {"error": f"Anchor with id {anchor_id_param} not found or has no centroid."}
-            ), 404
+            return json_error(
+                ERR_NOT_FOUND, f"Anchor with id {anchor_id_param} not found or has no centroid."
+            )
+        from tasks.song_alchemy import anchor_embedding_problem
+
+        problem = anchor_embedding_problem(anchor)
+        if problem:
+            logger.warning(
+                "Anchor id %s cannot seed a similarity search: %s. Run the alchemy again and re-save it.",
+                anchor_id_param, problem,
+            )
+            return json_error(
+                ERR_INVALID_REQUEST,
+                f"Anchor with id {anchor_id_param} does not match the current embedding. "
+                "Run the alchemy again and re-save the anchor.",
+            )
 
         anchor_vector = np.array(anchor['centroid'], dtype=np.float32)
         neighbor_results, err = _vector_neighbors_or_error(
@@ -477,20 +553,20 @@ def get_similar_tracks_endpoint():
         try:
             target_item_id = app_server_context.resolve_input_item_id(item_id)
         except ValueError as exc:
-            return jsonify({'error': str(exc)}), 400
+            return json_exception(exc, ERR_INVALID_REQUEST)
     elif title and artist:
         resolved_id = get_item_id_by_title_and_artist(title, artist)
         if not resolved_id:
-            return jsonify(
-                {"error": f"Track '{title}' by '{artist}' not found in the database."}
-            ), 404
+            return json_error(
+                ERR_NOT_FOUND, f"Track '{title}' by '{artist}' not found in the database."
+            )
         target_item_id = resolved_id
     else:
-        return jsonify(
-            {
-                "error": "Request must include either 'item_id' or both 'title' and 'artist', or 'mood' and 'centroid_index'."
-            }
-        ), 400
+        return json_error(
+            ERR_INVALID_REQUEST,
+            "Request must include either 'item_id' or both 'title' and 'artist', "
+            "or 'mood' and 'centroid_index'.",
+        )
 
     try:
         neighbor_results = find_nearest_neighbors_by_id(
@@ -501,9 +577,11 @@ def get_similar_tracks_endpoint():
             radius_similarity=radius_similarity,
         )
         if not neighbor_results:
-            return jsonify(
-                {"error": "Target track not found in index or no similar tracks found."}
-            ), 404
+            if instrumental.current().mode != instrumental.MIXED and is_item_indexed(target_item_id):
+                return jsonify([])
+            return json_error(
+                ERR_NOT_FOUND, "Target track not found in index or no similar tracks found."
+            )
 
         return jsonify(_serialize_neighbor_results(neighbor_results, num_neighbors))
     except RuntimeError as e:
@@ -548,20 +626,26 @@ def get_max_distance_endpoint():
     """
     item_id = request.args.get('item_id')
     if not item_id:
-        return jsonify({"error": "Missing 'item_id' parameter."}), 400
+        return json_error(ERR_INVALID_REQUEST, "Missing 'item_id' parameter.")
     # Echo the caller's own id in errors, never the resolved internal canonical id.
     raw_item_id = item_id
     try:
         item_id = app_server_context.resolve_input_item_id(item_id)
     except ValueError as exc:
-        return jsonify({'error': str(exc)}), 400
+        return json_exception(exc, ERR_INVALID_REQUEST)
 
     try:
         result = get_max_distance_for_id(item_id)
         if result is None:
-            return jsonify(
-                {"error": f"Item '{app_server_context.provider_echo_id(raw_item_id)}' not found in index or index unavailable."}
-            ), 404
+            # provider_echo_id answers None for an internal id that is not on
+            # the selected server, because echoing it would leak an fp_ id.
+            # Naming no id at all beats rendering that None as "Item 'None'".
+            echo = app_server_context.provider_echo_id(raw_item_id)
+            return json_error(
+                ERR_NOT_FOUND,
+                f"Item '{echo}' not found in index or index unavailable." if echo
+                else "That item is not on this server, or the index is unavailable.",
+            )
         # farthest_item_id comes from the internal index; expose the selected
         # server's provider id (None when that item is not on it), never the fp_ id.
         far_id = result.get('farthest_item_id')
@@ -572,17 +656,15 @@ def get_max_distance_endpoint():
         return jsonify(result)
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
     except RuntimeError:
         logger.exception(f"Runtime error computing max distance for {item_id}")
-        return jsonify(
-            index_error_body(
-                ERR_INDEX_EMPTY, "The similarity search service is currently unavailable."
-            )
-        ), 503
-    except Exception:
+        return json_error(
+            ERR_INDEX_EMPTY, "The similarity search service is currently unavailable."
+        )
+    except Exception as exc:
         logger.exception(f"Unexpected error computing max distance for {item_id}")
-        return jsonify(index_error_body(UNKNOWN_ERROR_CODE, _UNEXPECTED_ERROR_MSG)), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, _UNEXPECTED_ERROR_MSG)
 
 
 @ivf_bp.route('/api/track', methods=['GET'])
@@ -623,7 +705,7 @@ def get_track_endpoint():
     """
     item_id = request.args.get('item_id')
     if not item_id:
-        return jsonify({"error": "Missing 'item_id' parameter."}), 400
+        return json_error(ERR_INVALID_REQUEST, "Missing 'item_id' parameter.")
 
     try:
         from database import get_score_data_by_ids
@@ -634,7 +716,11 @@ def get_track_endpoint():
         canonical_id = app_server_context.resolve_input_item_id(item_id)
         details = get_score_data_by_ids([canonical_id])
         if not details:
-            return jsonify({"error": f"Item '{app_server_context.provider_echo_id(item_id)}' not found."}), 404
+            echo = app_server_context.provider_echo_id(item_id)
+            return json_error(
+                ERR_NOT_FOUND,
+                f"Item '{echo}' not found." if echo else "That item is not on this server.",
+            )
         d = details[0]
         row = {
             "item_id": d.get('item_id'),
@@ -645,11 +731,15 @@ def get_track_endpoint():
         }
         scoped = app_server_context.scope_results([row], None, id_key='item_id')
         if not scoped:
-            return jsonify({"error": f"Item '{app_server_context.provider_echo_id(item_id)}' not found."}), 404
+            echo = app_server_context.provider_echo_id(item_id)
+            return json_error(
+                ERR_NOT_FOUND,
+                f"Item '{echo}' not found." if echo else "That item is not on this server.",
+            )
         return jsonify(scoped[0]), 200
-    except Exception:
+    except Exception as exc:
         logger.exception(f"Unexpected error fetching track {item_id}")
-        return jsonify(index_error_body(UNKNOWN_ERROR_CODE, _UNEXPECTED_ERROR_MSG)), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, _UNEXPECTED_ERROR_MSG)
 
 
 @ivf_bp.route('/api/create_playlist', methods=['POST'])
@@ -684,19 +774,15 @@ def create_media_server_playlist():
     """
     data = request.get_json()
     if not data:
-        return jsonify({"error": "Invalid JSON payload"}), 400
+        return json_error(ERR_INVALID_REQUEST, "Invalid JSON payload")
 
-    # Debug log incoming payload to help trace client/server mismatch
-    try:
-        logger.info(f"/api/create_playlist called with payload: {data}")
-    except Exception:
-        logger.info('/api/create_playlist called (unable to serialize payload)')
+    logger.info("/api/create_playlist called with fields: %s", sorted(map(str, data)))
 
     playlist_name = data.get('playlist_name')
     track_ids_raw = data.get('track_ids', [])
 
     if not isinstance(playlist_name, str) or not playlist_name:
-        return jsonify({"error": "Invalid or missing 'playlist_name'"}), 400
+        return json_error(ERR_INVALID_REQUEST, "Invalid or missing 'playlist_name'")
 
     final_track_ids = []
     if isinstance(track_ids_raw, list):
@@ -711,10 +797,18 @@ def create_media_server_playlist():
                 final_track_ids.append(item_id)
 
     if not final_track_ids:
-        return jsonify({"error": "No valid track IDs were provided to create the playlist"}), 400
+        return json_error(
+            ERR_INVALID_REQUEST, "No valid track IDs were provided to create the playlist"
+        )
 
     # Optional user credentials may be provided by the client (e.g., from the Sonic Fingerprint UI)
-    user_creds = data.get('user_creds') if isinstance(data, dict) else None
+    user_creds = None
+    if isinstance(data, dict) and isinstance(data.get('user_creds'), dict):
+        user_creds = {
+            key: data['user_creds'][key]
+            for key in ('token', 'user_id', 'user_identifier', 'user', 'password', 'api_key')
+            if isinstance(data['user_creds'].get(key), str) and data['user_creds'][key]
+        } or None
 
     from app_server_context import (
         resolve_request_server_id,
@@ -724,7 +818,7 @@ def create_media_server_playlist():
         server_id = resolve_request_server_id(data)
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({"error": "Invalid server selection."}), 400
+        return json_error(ERR_INVALID_REQUEST, "Invalid server selection.")
 
     # The client posts back the ids it got from a list endpoint - the selected
     # server's provider ids (never the internal fp_ id). Canonicalize them so the
@@ -739,7 +833,7 @@ def create_media_server_playlist():
                 playlist_name, final_track_ids, server_id, user_creds=user_creds
             )
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
+            return json_exception(exc, ERR_PLAYLIST_REJECTED)
         result = info['result']
         new_playlist_id = result.get('Id') if isinstance(result, dict) else result
         if not new_playlist_id:
@@ -748,26 +842,37 @@ def create_media_server_playlist():
                 "returned no playlist (see worker/container logs)",
                 playlist_name, server_id,
             )
-            return jsonify(
-                {"error": "The media server did not create the playlist; check container logs."}
-            ), 502
+            return json_error(
+                ERR_MEDIASERVER_PLAYLIST,
+                "The media server did not create the playlist; check container logs.",
+            )
+        filtered = info.get('filtered', 0)
         logger.info(
             f"Created playlist '{playlist_name}' on server {server_id} "
-            f"({info['mapped']} mapped, {info['skipped']} unavailable)."
+            f"({info['mapped']} mapped, {info['skipped']} unavailable, {filtered} filtered)."
         )
-        return jsonify(
-            {
-                "message": f"Playlist '{playlist_name}' created on the selected server ({info['mapped']} tracks, {info['skipped']} unavailable).",
-                "playlist_id": new_playlist_id,
-                "mapped": info['mapped'],
-                "skipped": info['skipped'],
-            }
-        ), 201
+        # The name is deliberately NOT quoted here: every provider saves
+        # an instant playlist under its own suffixed name, so naming the
+        # requested one told the caller a playlist existed that did not,
+        # and a client looking it up by that name found nothing. The id
+        # below is what resolves. "filtered" appears only when the
+        # instrumental filter left tracks out, so Mixed answers are unchanged.
+        payload = {
+            "message": f"Playlist created on the selected server ({info['mapped']} tracks, {info['skipped']} unavailable).",
+            "playlist_id": new_playlist_id,
+            "mapped": info['mapped'],
+            "skipped": info['skipped'],
+        }
+        if filtered:
+            payload["message"] += f" {filtered} left out by the instrumental filter."
+            payload["filtered"] = filtered
+        return jsonify(payload), 201
 
-    except Exception:
+    except Exception as exc:
         logger.exception(
             f"Failed to create media server playlist '{playlist_name}'"
         )
-        return jsonify(
-            {"error": "An error occurred while creating the playlist on the media server."}
-        ), 500
+        return json_exception(
+            exc, UNKNOWN_ERROR_CODE,
+            "An error occurred while creating the playlist on the media server.",
+        )

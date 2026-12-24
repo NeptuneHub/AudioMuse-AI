@@ -35,15 +35,11 @@ Find answers to common questions about setting up, configuring, and deploying Au
 </details>
 
 <details>
-<summary>The analysis takes too long, can I speed it up?</summary>
+<summary>How can I make the analysis faster?</summary>
 
-> The time needed for the analysis really depends on your HW and how big your music collection is. For big collections (100k+ songs) or old HW, 1 week+ of analysis can be totally normal.
->
-> If you want faster analysis, you can disable the text search functionality by setting `CLAP_ENABLED` to false. This will run only the Musicnn model, skipping the CLAP model.
->
-> Alternatives include running multiple worker containers in parallel (see the [ARCHITECTURE](ARCHITECTURE.md) page and deployment examples in the `deployment/` folder). GPU analysis is also supported but still experimental (see [GPU DEPLOYMENT](GPU.md)).
->
-> Also remember that Automatic Speech Recognition (ASR) of song is the part that take longer, configure Lyrics API on AudioMuse-AI or on your Music server when supported, will speed up the analysis.
+> 1. **Configure a Lyrics API** in the Setup Wizard (or have lyrics on your music server). Whisper ASR is by far the slowest part of the analysis and only runs when no lyrics are found.
+> 2. **Add more workers in parallel.** Just deploy another worker container, for example on another PC, using [these worker examples](../deployment/test/). It only needs to reach the database and the music server, see [ARCHITECTURE](ARCHITECTURE.md). This works only with the container version, not with the native apps.
+> 3. **As a last resort, turn off some models** under Machine Learning Models in the Setup Wizard. You lose the features that use them, but everything runs faster. Musicnn alone is enough for the basic features, but we suggest keeping DCLAP too.
 
 </details>
 
@@ -98,6 +94,15 @@ Learn how to use AudioMuse-AI effectively, from basic features to advanced funct
 </details>
 
 <details>
+<summary>What do the small bars under the Machine Learning Models in the Setup Wizard mean?</summary>
+
+> Each bar shows how much of your library that model's search index can find right now: one lit segment means the index has just started filling, five means it is ready (more than 95 percent of the songs). The bars are read every time you open the Setup Wizard and fill up as the analysis runs, because every analysis run rebuilds the indexes at its end.
+>
+> They are deliberately bands, not percentages. A library of 200,000 songs with a hundred songs not yet indexed is complete for every practical purpose, so it shows as **Ready**. If a bar stays short after the analysis has finished, run the analysis again: the songs it skipped are re-tried. The GTE Lyrics bar counts the songs whose lyrics stage has run (a song with no words gets an instrumental marker and counts as done), so instrumental tracks never hold it back. Open **What it does** under a model to see the pages that use it and why.
+
+</details>
+
+<details>
 <summary>Clustering returns empty playlists, or playlists with only a few songs. How can I fix this?</summary>
 
 > First check that **Automatic Parameter Discovery** is enabled. It is the recommended setting: a few quick probe runs tune the cluster count and the sampling percentile for each of your servers before the real run, which is what usually fixes empty or tiny playlists on its own.
@@ -129,7 +134,16 @@ Learn how to use AudioMuse-AI effectively, from basic features to advanced funct
 <details>
 <summary>How to reset the Admin password?</summary>
 
-> From AudioMuse-AI v1.0.0, the Admin password is stored encrypted in the database. The only way to reset it is by accessing the PostgreSQL database and deleting it. See the [AUTHENTICATION](./AUTH.md) docs for more details.
+> If another admin can still sign in, they delete and recreate the account in **Administration > Users**.
+>
+> If no admin can sign in, delete the admin accounts in PostgreSQL (replace password, host, port, user and database with yours; `sudo apt install -y postgresql-client` provides `psql`):
+>
+> ```
+> PGPASSWORD=audiomusepassword psql -h 192.168.3.213 -p 5432 -U audiomuse -d audiomusedb \
+>   -c "DELETE FROM app_config WHERE key IN ('AUDIOMUSE_USER','AUDIOMUSE_PASSWORD'); DELETE FROM audiomuse_users WHERE role = 'admin';"
+> ```
+>
+> Then restart the Flask and worker containers: the Setup Wizard asks for a new admin username and password.
 
 </details>
 

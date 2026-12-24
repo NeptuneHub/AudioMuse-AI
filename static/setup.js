@@ -52,6 +52,138 @@ var currentNoRestrictionCheckbox = null;  // pseudo-entry: when checked, MUSIC_L
 // audiomuse_users and the setup wizard must not allow editing admin
 // credentials here. User management happens in /users instead.
 var hasAdminUser = false;
+var OIDC_INPUT_IDS = [
+    'OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_CLIENT_SECRET', 'OIDC_SCOPES',
+    'OIDC_USERNAME_CLAIM', 'OIDC_GROUPS_CLAIM', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP', 'OIDC_BUTTON_LABEL',
+    'OIDC_REDIRECT_URI', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS'
+];
+var OIDC_REQUIRED_IDS = new Set(['OIDC_ISSUER_URL', 'OIDC_CLIENT_ID', 'OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP', 'OIDC_REDIRECT_URI']);
+var oidcAutoCallbackUrl = '';
+var oidcTestRevision = 0;
+
+function fillSecretOrValue(input, name, basicData, secretHasValue) {
+    if (!input) {
+        return;
+    }
+    if (secretHasValue[name]) {
+        input.value = '********';
+    } else {
+        input.value = basicData[name] || '';
+    }
+    input.dataset.originalValue = input.value;
+}
+
+function updateOidcCallbackDisplay() {
+    var callback = document.getElementById('OIDC_REDIRECT_URI');
+    var logout = document.getElementById('oidc-logout-url');
+    if (!callback || !logout) {
+        return;
+    }
+    var callbackUrl = callback.value.trim();
+    var callbackPath = '/auth/oidc/callback';
+    var logoutUrl = '';
+    if (callbackUrl.endsWith(callbackPath)) {
+        logoutUrl = callbackUrl.slice(0, -callbackPath.length) + '/auth/oidc/backchannel-logout';
+    }
+    logout.value = logoutUrl;
+}
+
+async function copyOidcUrl(inputId, feedbackId, label) {
+    var input = document.getElementById(inputId);
+    var feedback = document.getElementById(feedbackId);
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(input.value);
+        } else {
+            input.select();
+            if (!document.execCommand('copy')) { // NOSONAR(S1874) - fallback for plain HTTP/IP hosts where the Clipboard API is unavailable
+                throw new Error('Clipboard unavailable');
+            }
+        }
+        feedback.textContent = label + ' copied.';
+    } catch {
+        input.focus();
+        input.select();
+        feedback.textContent = label + ' selected. Copy it using your browser or keyboard.';
+    }
+}
+
+function updateOidcVisibility(authEnabled) {
+    var section = document.getElementById('oidc-section');
+    var details = document.getElementById('oidc-details');
+    var enabledSelect = document.getElementById('OIDC_ENABLED');
+    if (!section || !details || !enabledSelect) {
+        return;
+    }
+    section.style.display = authEnabled ? 'block' : 'none';
+    enabledSelect.disabled = !authEnabled;
+    var oidcOn = authEnabled && enabledSelect.value === 'true';
+    details.style.display = oidcOn ? 'block' : 'none';
+    var disableNotice = document.getElementById('oidc-disable-notice');
+    if (disableNotice) {
+        disableNotice.hidden = !authEnabled || enabledSelect.value !== 'false' || enabledSelect.dataset.originalValue !== 'true';
+    }
+    OIDC_INPUT_IDS.forEach(function(id) {
+        var input = document.getElementById(id);
+        if (input) {
+            input.disabled = !oidcOn;
+            input.required = oidcOn && OIDC_REQUIRED_IDS.has(id);
+        }
+    });
+    var testButton = document.getElementById('oidc-test-button');
+    if (testButton) {
+        testButton.disabled = !oidcOn;
+    }
+}
+
+function testOidcProvider() {
+    var button = document.getElementById('oidc-test-button');
+    var feedback = document.getElementById('oidc-test-feedback');
+    var issuerInput = document.getElementById('OIDC_ISSUER_URL');
+    var issuer = issuerInput ? issuerInput.value.trim() : '';
+    var certificateInput = document.getElementById('OIDC_CA_CERT');
+    var verifySelect = document.getElementById('OIDC_VERIFY_TLS');
+    var revision = ++oidcTestRevision;
+    button.disabled = true;
+    feedback.className = 'status-pending inline-feedback';
+    feedback.style.display = 'block';
+    feedback.textContent = 'Checking provider discovery...';
+    fetch('/api/setup/oidc/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: {
+            OIDC_ISSUER_URL: issuer,
+            OIDC_CA_CERT: certificateInput ? certificateInput.value : '',
+            OIDC_VERIFY_TLS: verifySelect ? verifySelect.value : 'true'
+        } })
+    }).then(function(resp) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
+            if (!resp.ok) {
+                throw new Error(apiErrorText(data, 'Unable to test the provider (HTTP ' + resp.status + ').'));
+            }
+            return data;
+        });
+    }).then(function(data) {
+        if (revision !== oidcTestRevision) { return; }
+        issuerInput.value = data.issuer;
+        feedback.className = 'status-success inline-feedback';
+        feedback.textContent = 'Provider found: ' + data.issuer + '. Save and try an SSO login to verify the client credentials and permissions.';
+    }).catch(function(err) {
+        if (revision !== oidcTestRevision) { return; }
+        feedback.className = 'status-failure inline-feedback';
+        feedback.textContent = 'Provider test failed: ' + err.message;
+    }).finally(function() {
+        if (revision === oidcTestRevision) {
+            button.disabled = document.getElementById('AUTH_ENABLED').value !== 'true' || document.getElementById('OIDC_ENABLED').value !== 'true';
+        }
+    });
+}
+
+function invalidateOidcTest() {
+    oidcTestRevision++;
+    document.getElementById('oidc-test-feedback').style.display = 'none';
+    updateOidcVisibility(document.getElementById('AUTH_ENABLED').value === 'true');
+}
 
 function updateAuthVisibility() {
     var authEnabled = document.getElementById('AUTH_ENABLED').value === 'true';
@@ -93,7 +225,7 @@ function updateAuthVisibility() {
         apiTokenInput.required = false;
         var label = document.querySelector('label[for="API_TOKEN"]');
         if (label) {
-            // Update only the leading text node so the info-tooltip span is preserved.
+            // Update only the leading text node so the info-tooltip element is preserved.
             var newText = authEnabled ? 'API token (optional) ' : 'API token ';
             if (label.firstChild && label.firstChild.nodeType === Node.TEXT_NODE) {
                 label.firstChild.nodeValue = newText;
@@ -102,6 +234,7 @@ function updateAuthVisibility() {
             }
         }
     }
+    updateOidcVisibility(authEnabled);
 }
 
 function createInputField(field, value) {
@@ -156,12 +289,7 @@ function createInputField(field, value) {
         if (value !== undefined && value !== null && String(value) !== '') {
             var raw = String(value).trim();
             if (field.type === 'boolean') {
-                var rl = raw.toLowerCase();
-                if (rl === '1' || rl === 'true' || rl === 'yes' || rl === 'on') {
-                    normalized = 'true';
-                } else if (rl === '0' || rl === 'false' || rl === 'no' || rl === 'off') {
-                    normalized = 'false';
-                }
+                normalized = normalizeFlagValue(raw, '');
             } else {
                 for (var oi = 0; oi < selectOptions.length; oi++) {
                     if (selectOptions[oi].toLowerCase() === raw.toLowerCase()) {
@@ -197,7 +325,8 @@ function createInputField(field, value) {
             input.appendChild(optEl);
         });
         input.value = normalized;
-        input.dataset.originalValue = field.originalValue !== undefined ? field.originalValue : normalized;
+        var original = field.originalValue !== undefined ? field.originalValue : normalized;
+        input.dataset.originalValue = field.type === 'boolean' ? normalizeFlagValue(original, original) : original;
     } else {
         if (field.inputType) {
             input.type = field.inputType;
@@ -316,6 +445,9 @@ function renderNavidromeAuthModeSelector(initialMode) {
         optLabel.style.marginBottom = '0.35rem';
         var input = document.createElement('input');
         input.type = 'radio';
+        input.style.width = 'auto';
+        input.style.flex = '0 0 auto';
+        input.style.margin = '0';
         input.name = 'navidrome_auth_mode';
         input.value = value;
         input.checked = (initialMode === value);
@@ -425,7 +557,8 @@ var ADVANCED_SECTIONS = [
         title: 'Audio Analysis',
         items: [
             'NUM_RECENT_ALBUMS', 'TOP_N_MOODS', 'ANALYSIS_MONITOR_DB_INTERVAL',
-            'CLAP_ENABLED', 'CLAP_PYTHON_MULTITHREADS', 'PER_SONG_MODEL_RELOAD',
+            'ANALYSIS_STALL_TIMEOUT_MINUTES', 'ANALYSIS_MAX_STALL_GIVE_UPS',
+            'CLAP_PYTHON_MULTITHREADS', 'PER_SONG_MODEL_RELOAD',
             'MUSICNN_BATCH_SIZE'
         ]
     },
@@ -433,8 +566,7 @@ var ADVANCED_SECTIONS = [
         title: 'Catalogue Identity & Chromaprint',
         items: [
             'CATALOGUE_ID_SCHEME_VERSION', 'CHROMAPRINT_COLLECTION_ENABLED',
-            'CHROMAPRINT_GATE_ENABLED', 'CHROMAPRINT_MATCH_THRESHOLD',
-            'CHROMAPRINT_BACKFILL_ALBUMS_PER_RUN'
+            'CHROMAPRINT_GATE_ENABLED', 'CHROMAPRINT_MATCH_THRESHOLD'
         ]
     },
     {
@@ -444,7 +576,7 @@ var ADVANCED_SECTIONS = [
             'MAX_SONGS_PER_ARTIST', 'MAX_DISTANCE', 'CLUSTERING_RUNS', 'TOP_N_CLUSTERING_PLAYLIST',
             'MIN_PLAYLIST_SIZE_FOR_TOP_N', 'USE_GPU_CLUSTERING', 'CLUSTERING_CLEANING',
             'CLUSTERING_SUBSET_SONGS', 'CLUSTERING_EARLY_STOP_BATCHES',
-            'CLUSTERING_STALL_TIMEOUT_MINUTES'
+            'CLUSTERING_STALL_TIMEOUT_MINUTES', 'CLUSTERING_MAX_STALL_GIVE_UPS'
         ]
     },
     {
@@ -489,7 +621,7 @@ var ADVANCED_SECTIONS = [
     {
         title: 'Similarity & IVF Index',
         items: [
-            'SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT', 'SIMILARITY_RADIUS_DEFAULT', 'IVF_METRIC',
+            'SIMILARITY_ELIMINATE_DUPLICATES_DEFAULT', 'SIMILARITY_RADIUS_DEFAULT', 'INSTRUMENTAL_FILTER_DEFAULT', 'IVF_METRIC',
             'IVF_NPROBE', 'IVF_RERANK_OVERFETCH', 'IVF_NLIST_MAX', 'IVF_STORAGE_DTYPE',
             'IVF_TRAIN_POINTS_PER_CELL', 'IVF_MAX_CELL_MB',
             'IVF_MAX_PART_SIZE_MB', 'IVF_QUERY_CACHE_MB', 'IVF_READ_BATCH_CELLS', 'IVF_GLOBAL_CACHE_MB',
@@ -502,6 +634,12 @@ var ADVANCED_SECTIONS = [
         title: 'Duplicate & Mood Filtering',
         items: [
             'DUPLICATE_DISTANCE_THRESHOLD_COSINE', 'DUPLICATE_DISTANCE_THRESHOLD_EUCLIDEAN',
+            'DUPLICATE_DISTANCE_THRESHOLD_COSINE_LYRICS',
+            'DUPLICATE_DISTANCE_THRESHOLD_COSINE_LYRICS_TEXT',
+            'DUPLICATE_DISTANCE_THRESHOLD_COSINE_LYRICS_AXIS',
+            'DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC',
+            'DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP',
+            'DUPLICATE_DISTANCE_THRESHOLD_NEURAL_FINGERPRINT',
             'DUPLICATE_DISTANCE_CHECK_LOOKBACK',
             'MOOD_SIMILARITY_THRESHOLD', 'MOOD_SIMILARITY_ENABLE', 'MOOD_SCORE_MATCH_THRESHOLD'
         ]
@@ -521,7 +659,7 @@ var ADVANCED_SECTIONS = [
     {
         title: 'Hyperbolic Explorer',
         items: [
-            'HYPERBOLIC_DEFAULT_LIMIT', 'HYPERBOLIC_MAX_LIMIT', 'HYPERBOLIC_RADIAL_SPREAD',
+            'HYPERBOLIC_DEFAULT_LIMIT', 'HYPERBOLIC_RADIAL_SPREAD',
             'HYPERBOLIC_CANDIDATE_OVERFETCH', 'HYPERBOLIC_RADIUS_SCALE',
             'HYPERBOLIC_RADIUS_PERCENTILE', 'HYPERBOLIC_TARGET_LEAF_SIZE',
             'HYPERBOLIC_MIN_CLUSTER_SIZE', 'HYPERBOLIC_TREE_WARMUP_DURATION',
@@ -539,9 +677,22 @@ var ADVANCED_SECTIONS = [
         ]
     },
     {
+        title: 'Album Creation',
+        items: [
+            'ALBUM_CREATION_TRACKS', 'ALBUM_CREATION_MUSICNN_SHARE', 'ALBUM_CREATION_COHESION',
+            'ALBUM_CREATION_LYRIC_SHARE', 'ALBUM_OF_THE_WEEK_PLAYLIST_NAME'
+        ]
+    },
+    {
+        title: 'Song Player',
+        items: [
+            'SONG_DEMO_SECONDS'
+        ]
+    },
+    {
         title: 'Lyrics & SemGrove Search',
         items: [
-            'LYRICS_ENABLED', 'LYRICS_API_ENABLE', 'LYRICS_ASR_ENABLE', 'LYRICS_MUSICNN_SKIP',
+            'LYRICS_API_ENABLE', 'LYRICS_MUSICNN_SKIP',
             'MUSICSERVER_LYRICS_TIMEOUT', 'VAD_VOICE_RECOGNITION', 'LYRICS_ASR_BEAM_SIZE',
             'LYRICS_ASR_MIN_AVG_LOGPROB', 'LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB',
             'LYRICS_MIN_CHARS_FOR_EMBEDDING', 'LYRICS_TEXT_MAX_COMPRESSION_RATIO',
@@ -561,7 +712,8 @@ var ADVANCED_SECTIONS = [
     {
         title: 'Instant Playlist & AI Tool-Calling',
         items: [
-            'MAX_SONGS_PER_ARTIST_PLAYLIST', 'PLAYLIST_ENERGY_ARC', 'AI_MAX_TOOL_CALLS',
+            'INSTANT_PLAYLIST_DEFAULT_N_RESULTS', 'INSTANT_PLAYLIST_MAX_N_RESULTS',
+            'INSTANT_PLAYLIST_MAX_INPUT_CHARS', 'MAX_SONGS_PER_ARTIST_PLAYLIST', 'PLAYLIST_ENERGY_ARC', 'AI_MAX_TOOL_CALLS',
             'AI_TOOLCALL_TEMPERATURE', 'AI_TOOLCALL_TOP_P', 'AI_TOOLCALL_TOP_K',
             'AI_TOOLCALL_MIN_P', 'AI_TOOLCALL_NUM_PREDICT'
         ]
@@ -569,7 +721,7 @@ var ADVANCED_SECTIONS = [
     {
         title: 'Cleaning & Scheduled Tasks',
         items: [
-            'CLEANING_SAFETY_LIMIT', 'CLEANING_CATALOGUE', 'SWEEP_PRUNE_MIN_FETCH_RATIO',
+            'CLEANING_SAFETY_LIMIT', 'CLEANING_CATALOGUE',
             'CRON_RETRY_MAX_MINUTES', 'CRON_RETRY_INTERVAL_MINUTES'
         ]
     },
@@ -586,6 +738,210 @@ var ADVANCED_SECTIONS = [
     }
 ];
 var ADVANCED_OTHER_TITLE = 'Other parameters';
+
+var ML_MODEL_FLAGS = ['CLAP_ENABLED', 'LYRICS_ENABLED', 'LYRICS_ASR_ENABLE', 'NEURAL_FINGERPRINT_ENABLED', 'SMART_FADE_ADVANCED'];
+var SMART_FADE_FLAGS = [
+    'SMART_FADE_BEAT_MIX_ENABLED', 'SMART_FADE_BEAT_RISE_ENABLED', 'SMART_FADE_PERCUSSION_MIX_ENABLED',
+    'SMART_FADE_EQ_BLEND_ENABLED', 'SMART_FADE_FILTER_RISE_ENABLED', 'SMART_FADE_VOCAL_HANDOFF_ENABLED'
+];
+var SMART_FADE_TUNING = [
+    'SMART_FADE_END_MARGIN_SECONDS', 'SMART_FADE_SEARCH_SECONDS', 'SMART_FADE_ENERGY_DROP_DB',
+    'SMART_FADE_RECOVER_SECONDS', 'SMART_FADE_END_RECOVER_SECONDS', 'SMART_FADE_ENTRY_LIMIT_SECONDS',
+    'SMART_FADE_VOCAL_MIX_SECONDS', 'SMART_FADE_VOCAL_DUCK_DB', 'SMART_FADE_VOCAL_TAIL_DB',
+    'SMART_FADE_LEVEL_CACHE_SIZE', 'SMART_FADE_IDLE_SECONDS', 'SMART_FADE_DJUSTIFY'
+];
+
+function normalizeFlagValue(raw, fallback) {
+    var text = String(raw === undefined || raw === null ? '' : raw).trim().toLowerCase();
+    if (text === '1' || text === 'true' || text === 'yes' || text === 'on') {
+        return 'true';
+    }
+    if (text === '0' || text === 'false' || text === 'no' || text === 'off') {
+        return 'false';
+    }
+    return fallback;
+}
+
+function modelSwitchFor(flag) {
+    return document.querySelector('#ml-models-section input[type="checkbox"][data-flag="' + flag + '"]');
+}
+
+function smartFadeSwitchFor(flag) {
+    return document.querySelector('#smart-fade-config input[type="checkbox"][data-flag="' + flag + '"]');
+}
+
+function updateSmartFadeAvailability() {
+    var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
+    var neuralOn = !!(neural && neural.checked);
+    document.querySelectorAll('#smart-fade-config .ml-model-row').forEach(function(row) {
+        var checkbox = row.querySelector('input[type="checkbox"][data-flag]');
+        if (checkbox) {
+            checkbox.disabled = !neuralOn;
+        }
+        row.classList.toggle('is-locked', !neuralOn || !checkbox);
+    });
+    document.querySelectorAll('#smart-fade-fields input, #smart-fade-fields select').forEach(function(input) {
+        input.disabled = !neuralOn;
+    });
+    var note = document.getElementById('smart-fade-needs-neural');
+    if (note) {
+        note.hidden = neuralOn;
+    }
+}
+
+function updateInstrumentalDefaultAvailability() {
+    var select = document.getElementById('INSTRUMENTAL_FILTER_DEFAULT');
+    if (!select) {
+        return;
+    }
+    var clap = modelSwitchFor('CLAP_ENABLED');
+    var lyrics = modelSwitchFor('LYRICS_ENABLED');
+    select.disabled = !(clap && clap.checked && lyrics && lyrics.checked);
+}
+
+function updateModelSwitchDependencies() {
+    updateSmartFadeAvailability();
+    updateInstrumentalDefaultAvailability();
+    var neural = modelSwitchFor('NEURAL_FINGERPRINT_ENABLED');
+    var advanced = modelSwitchFor('SMART_FADE_ADVANCED');
+    if (neural && advanced) {
+        var neuralOn = neural.checked;
+        advanced.disabled = !neuralOn;
+        advanced.closest('.ml-model-row')?.classList.toggle('is-locked', !neuralOn);
+    }
+    var lyrics = modelSwitchFor('LYRICS_ENABLED');
+    var whisper = modelSwitchFor('LYRICS_ASR_ENABLE');
+    if (!lyrics || !whisper) {
+        return;
+    }
+    var lyricsOn = lyrics.checked;
+    whisper.disabled = !lyricsOn;
+    whisper.closest('.ml-model-row')?.classList.toggle('is-locked', !lyricsOn);
+}
+
+function renderModelSwitches(fields) {
+    loadFlagSwitches(ML_MODEL_FLAGS, modelSwitchFor, fields);
+    updateModelSwitchDependencies();
+}
+
+function renderSmartFadeSwitches(fields) {
+    loadFlagSwitches(SMART_FADE_FLAGS, smartFadeSwitchFor, fields);
+    var tuning = document.getElementById('smart-fade-fields');
+    if (tuning) {
+        tuning.innerHTML = '';
+        renderAdvancedSection(tuning, 'Fine tuning', SMART_FADE_TUNING, fieldsByName(fields), {});
+    }
+    updateSmartFadeAvailability();
+}
+
+function fieldsByName(fields) {
+    var byName = {};
+    (fields || []).forEach(function(field) {
+        if (field && field.name) {
+            byName[field.name] = field;
+        }
+    });
+    return byName;
+}
+
+function loadFlagSwitches(flags, switchFor, fields) {
+    var byName = fieldsByName(fields);
+    flags.forEach(function(flag) {
+        var hidden = document.getElementById(flag);
+        var checkbox = switchFor(flag);
+        if (!hidden || !checkbox) {
+            return;
+        }
+        var field = byName[flag];
+        var shipped = normalizeFlagValue(hidden.defaultValue, 'true');
+        var fallback = field ? normalizeFlagValue(field.default, shipped) : shipped;
+        var current = field ? normalizeFlagValue(field.value, fallback) : fallback;
+        hidden.value = current;
+        hidden.dataset.originalValue = current;
+        checkbox.checked = current === 'true';
+    });
+}
+
+var MODEL_COVERAGE_LABELS = ['No index yet', 'Just started', 'Partial', 'More than half', 'Most songs', 'Ready'];
+var MODEL_COVERAGE_FLAGS = {
+    'musicnn': null,
+    'clap': 'CLAP_ENABLED',
+    'lyrics': 'LYRICS_ENABLED',
+    'neural-fingerprint': 'NEURAL_FINGERPRINT_ENABLED'
+};
+var modelCoverageLevels = {};
+
+function renderModelCoverage(levels) {
+    modelCoverageLevels = levels && typeof levels === 'object' ? levels : {};
+    document.querySelectorAll('#ml-models-section .ml-model-coverage').forEach(function(bar) {
+        var model = bar.dataset.coverage;
+        var level = modelCoverageLevels[model];
+        var flag = MODEL_COVERAGE_FLAGS[model];
+        var checkbox = flag ? modelSwitchFor(flag) : null;
+        var switchOn = flag ? !!(checkbox && checkbox.checked) : true;
+        var known = Number.isInteger(level) && level >= 0 && level < MODEL_COVERAGE_LABELS.length;
+        bar.hidden = !(known && switchOn);
+        if (!known) {
+            return;
+        }
+        bar.dataset.level = String(level);
+        var label = bar.querySelector('.ml-model-coverage-label');
+        if (label) {
+            label.textContent = MODEL_COVERAGE_LABELS[level];
+        }
+    });
+}
+
+ML_MODEL_FLAGS.forEach(function(flag) {
+    var checkbox = modelSwitchFor(flag);
+    if (!checkbox) {
+        return;
+    }
+    checkbox.addEventListener('change', function() {
+        var hidden = document.getElementById(flag);
+        if (hidden) {
+            hidden.value = checkbox.checked ? 'true' : 'false';
+        }
+        updateModelSwitchDependencies();
+        renderModelCoverage(modelCoverageLevels);
+    });
+});
+
+SMART_FADE_FLAGS.forEach(function(flag) {
+    var checkbox = smartFadeSwitchFor(flag);
+    if (!checkbox) {
+        return;
+    }
+    checkbox.addEventListener('change', function() {
+        var hidden = document.getElementById(flag);
+        if (hidden) {
+            hidden.value = checkbox.checked ? 'true' : 'false';
+        }
+    });
+});
+
+var modelDetailsToggles = Array.prototype.slice.call(
+    document.querySelectorAll('#ml-models-section .ml-model-details-toggle')
+);
+
+function setModelDetailsOpen(button, open) {
+    var panel = document.getElementById(button.getAttribute('aria-controls') || '');
+    if (!panel) {
+        return;
+    }
+    button.setAttribute('aria-expanded', open ? 'true' : 'false');
+    panel.hidden = !open;
+}
+
+modelDetailsToggles.forEach(function(button) {
+    button.addEventListener('click', function() {
+        var open = button.getAttribute('aria-expanded') === 'true';
+        modelDetailsToggles.forEach(function(other) {
+            setModelDetailsOpen(other, false);
+        });
+        setModelDetailsOpen(button, !open);
+    });
+});
 
 function buildAdvancedFieldRow(field) {
     var secret = false;
@@ -609,7 +965,7 @@ function buildAdvancedFieldRow(field) {
     return createInputField(fieldConfig, field.value);
 }
 
-function renderAdvancedSection(title, items, byName, consumed) {
+function renderAdvancedSection(container, title, items, byName, consumed) {
     var body = document.createDocumentFragment();
     var count = 0;
     items.forEach(function(name) {
@@ -630,7 +986,7 @@ function renderAdvancedSection(title, items, byName, consumed) {
     summary.textContent = title + ' (' + count + ')';
     details.appendChild(summary);
     details.appendChild(body);
-    advancedFields.appendChild(details);
+    container.appendChild(details);
 }
 
 function setAllAdvancedSections(open) {
@@ -645,15 +1001,10 @@ function renderAdvancedFields(fields) {
     if (!fields) {
         return;
     }
-    var byName = {};
-    fields.forEach(function(field) {
-        if (field && field.name) {
-            byName[field.name] = field;
-        }
-    });
+    var byName = fieldsByName(fields);
     var consumed = {};
     ADVANCED_SECTIONS.forEach(function(section) {
-        renderAdvancedSection(section.title, section.items, byName, consumed);
+        renderAdvancedSection(advancedFields, section.title, section.items, byName, consumed);
     });
     // Catch-all for any advanced field not claimed by a named section, in the
     // order the server returned them (alphabetical).
@@ -663,14 +1014,17 @@ function renderAdvancedFields(fields) {
         return field.name;
     });
     if (leftovers.length) {
-        renderAdvancedSection(ADVANCED_OTHER_TITLE, leftovers, byName, consumed);
+        renderAdvancedSection(advancedFields, ADVANCED_OTHER_TITLE, leftovers, byName, consumed);
     }
 }
 
 function loadSetupData() {
     fetch('/api/setup').then(function(response) {
         if (!response.ok) {
-            throw new Error('Failed to load setup data');
+            return response.json().catch(function() { return null; }).then(function(body) {
+                var fallback = 'HTTP ' + response.status;
+                throw new Error(typeof apiErrorText === 'function' ? apiErrorText(body, fallback) : fallback);
+            });
         }
         return response.json();
     }).then(function(data) {
@@ -722,31 +1076,36 @@ function loadSetupData() {
             confirmInput.value = '';
             confirmInput.dataset.originalValue = '';
         }
-        if (tokenInput) {
-            if (secretHasValue.API_TOKEN) {
-                tokenInput.value = '********';
-                tokenInput.dataset.originalValue = '********';
-            } else {
-                tokenInput.value = basicData.API_TOKEN || '';
-                tokenInput.dataset.originalValue = tokenInput.value;
-            }
+        fillSecretOrValue(tokenInput, 'API_TOKEN', basicData, secretHasValue);
+        fillSecretOrValue(document.getElementById('JWT_SECRET'), 'JWT_SECRET', basicData, secretHasValue);
+        var oidcEnabledSelect = document.getElementById('OIDC_ENABLED');
+        if (oidcEnabledSelect) {
+            oidcEnabledSelect.value = String(basicData.OIDC_ENABLED).toLowerCase() === 'true' ? 'true' : 'false';
+            oidcEnabledSelect.dataset.originalValue = oidcEnabledSelect.value;
         }
-        var jwtInput = document.getElementById('JWT_SECRET');
-        if (jwtInput) {
-            if (secretHasValue.JWT_SECRET) {
-                jwtInput.value = '********';
-                jwtInput.dataset.originalValue = '********';
-            } else {
-                if (basicData.JWT_SECRET) {
-                    jwtInput.value = basicData.JWT_SECRET;
-                } else {
-                    jwtInput.value = '';
-                }
-                jwtInput.dataset.originalValue = jwtInput.value;
-            }
+        OIDC_INPUT_IDS.forEach(function(id) {
+            fillSecretOrValue(document.getElementById(id), id, basicData, secretHasValue);
+        });
+        ['OIDC_USER_GROUP', 'OIDC_ADMIN_GROUP'].forEach(function(id) {
+            var input = document.getElementById(id);
+            if (!input.value.trim()) { input.value = input.placeholder; }
+        });
+        var oidcVerifySelect = document.getElementById('OIDC_VERIFY_TLS');
+        if (oidcVerifySelect) {
+            oidcVerifySelect.value = String(basicData.OIDC_VERIFY_TLS).toLowerCase() === 'false' ? 'false' : 'true';
+            oidcVerifySelect.dataset.originalValue = oidcVerifySelect.value;
         }
+        oidcAutoCallbackUrl = data.oidc_callback_url || '';
+        var oidcRedirectInput = document.getElementById('OIDC_REDIRECT_URI');
+        if (oidcRedirectInput && !oidcRedirectInput.value.trim()) {
+            oidcRedirectInput.value = oidcAutoCallbackUrl;
+        }
+        updateOidcCallbackDisplay();
         var visibleAdvancedData = Array.isArray(advancedData)
-            ? advancedData.filter(function(f) { return f && f.name !== 'MUSIC_LIBRARIES'; })
+            ? advancedData.filter(function(f) {
+                return f && f.name !== 'MUSIC_LIBRARIES' && !ML_MODEL_FLAGS.includes(f.name) && !SMART_FADE_FLAGS.includes(f.name)
+                    && !SMART_FADE_TUNING.includes(f.name);
+            })
             : advancedData;
         currentSelectedLibraries = splitLibraryList(data.music_libraries);
         originalValues = {};
@@ -765,7 +1124,11 @@ function loadSetupData() {
         serverValues = basicData; // keep the full current server-related values
         renderServerFields(mediaServerSelect.value, basicData, secretHasValue);
         renderAdvancedFields(visibleAdvancedData);
+        renderModelSwitches(advancedData);
+        renderSmartFadeSwitches(advancedData);
+        renderModelCoverage(data.model_coverage);
         populateLyricsApiFields(data.lyrics_api_fields);
+        populateAiPromptFields(data.ai_prompt_fields);
         updateAuthVisibility();
         // If the provider is already configured (server returned `has_value`
         // for the credential fields), auto-fetch the library list so the
@@ -776,7 +1139,7 @@ function loadSetupData() {
     }).catch(function(err) {
         saveFeedback.className = 'status-failure inline-feedback';
         saveFeedback.style.display = 'block';
-        saveFeedback.textContent = 'Unable to load setup data. Refresh the page or check the server logs.';
+        saveFeedback.textContent = 'Unable to load setup data (' + ((err && err.message) || 'request failed') + '). Refresh the page or check the server logs.';
     });
 }
 
@@ -884,9 +1247,9 @@ function fetchProviderLibraries(serverType, configOverride) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(librariesPayload)
     }).then(function(resp) {
-        return resp.json().then(function(data) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
             if (!resp.ok) {
-                throw new Error(data.error || 'Unable to list libraries.');
+                throw new Error(apiErrorText(data, 'Unable to list libraries (HTTP ' + resp.status + ').'));
             }
             return data;
         });
@@ -934,10 +1297,19 @@ function fetchProviderLibraries(serverType, configOverride) {
             applyNoRestrictionState();
             updateMusicLibrariesHint();
         }
-    }).catch(function() {
+    }).catch(function(err) {
         // Don't block the user on list failures - the free-text value still
         // works on save (empty string = scan everything).
         hideMusicLibrariesSection();
+        if (!testFeedback) return;
+        var listError = 'Could not list the music libraries: ' + ((err && err.message) || 'request failed');
+        if (testFeedback.style.display !== 'none' && testFeedback.textContent) {
+            testFeedback.textContent = testFeedback.textContent + ' ' + listError;
+        } else {
+            testFeedback.className = 'status-warning inline-feedback';
+            testFeedback.style.display = 'block';
+            testFeedback.textContent = listError;
+        }
     });
 }
 
@@ -967,7 +1339,8 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
         var anyMatch = false;
         for (var j = 0; j < libraries.length; j++) {
             var libName = libraries[j] && libraries[j].name ? String(libraries[j].name).toLowerCase() : '';
-            if (libName && selectedLower[libName]) { anyMatch = true; break; }
+            var libValue = libraries[j]?.value ? String(libraries[j].value).toLowerCase() : '';
+            if ((libName && selectedLower[libName]) || (libValue && selectedLower[libValue])) { anyMatch = true; break; }
         }
         if (!anyMatch) noRestriction = true;
     }
@@ -979,6 +1352,7 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     noRow.style.gap = '0.5rem';
     noRow.style.fontWeight = '500';
     var noCb = document.createElement('input');
+    noCb.id = 'music-libraries-all';
     noCb.type = 'checkbox';
     noCb.checked = noRestriction;
     noCb.style.width = 'auto';
@@ -993,21 +1367,23 @@ function renderLibraryCheckboxes(libraries, selectedNames) {
     musicLibrariesList.appendChild(noRow);
     currentNoRestrictionCheckbox = noCb;
 
-    libraries.forEach(function(lib) {
+    libraries.forEach(function(lib, index) {
         var name = lib && lib.name ? String(lib.name) : '';
         if (!name) return;
+        var value = lib.value && !selectedLower[name.toLowerCase()] ? String(lib.value) : name;
         var row = document.createElement('label');
         row.style.display = 'flex';
         row.style.alignItems = 'center';
         row.style.gap = '0.5rem';
         row.style.fontWeight = '400';
         var cb = document.createElement('input');
+        cb.id = 'music-library-' + index;
         cb.type = 'checkbox';
-        cb.dataset.libraryName = name;
+        cb.dataset.libraryName = value;
         // When "No restriction" is on, individual rows are visually checked
         // but disabled (the user shouldn't be picking from a list that is
         // already overridden). When off, honor the saved selection.
-        cb.checked = noRestriction ? false : !!selectedLower[name.toLowerCase()];
+        cb.checked = noRestriction ? false : !!selectedLower[value.toLowerCase()];
         // Override `.field-row input { width: 100% }` from setup.html - that
         // global rule would stretch each checkbox across the row and push
         // the label text to the far right.
@@ -1087,6 +1463,9 @@ function collectConfigFromForm(testMode) {
         if (!input) {
             return;
         }
+        if (!aiPromptState.loaded && AI_PROMPT_FORM_FIELDS.has(key)) {
+            return;
+        }
         var original = input.dataset.originalValue;
         if (!testMode) {
             if (original !== undefined && value === original) {
@@ -1146,10 +1525,9 @@ function testConnection() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
     }).then(function(resp) {
-        return resp.json().then(function(data) {
+        return resp.json().catch(function() { return {}; }).then(function(data) {
             if (!resp.ok) {
-                var structured = (typeof formatErrorText === 'function' && data.error_code) ? formatErrorText(data) : null;
-                throw new Error(structured || data.error || 'Unable to test connection.');
+                throw new Error(apiErrorText(data, 'Unable to test connection (HTTP ' + resp.status + ').'));
             }
             return data;
         });
@@ -1237,6 +1615,10 @@ setupForm.addEventListener('submit', function(event) {
         config.MUSIC_LIBRARIES = mlValue;
     }
     var payload = { config: config };
+    var oidcSecret = document.getElementById('OIDC_CLIENT_SECRET');
+    if (!oidcSecret.disabled && oidcSecret.dataset.originalValue === '********' && oidcSecret.value === '') {
+        payload.clear_oidc_client_secret = true;
+    }
     if (document.getElementById('MEDIASERVER_TYPE').value === 'navidrome') {
         payload.navidrome_auth_mode = getNavidromeAuthMode();
     }
@@ -1245,9 +1627,11 @@ setupForm.addEventListener('submit', function(event) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
     }).then(function(resp) {
-        return resp.json().then(function(data) {
-            if (!resp.ok) {
-                throw new Error(data.error || 'Unable to save configuration.');
+        return resp.json().catch(function() { return null; }).then(function(data) {
+            if (!resp.ok || !data) {
+                var saveError = new Error(apiErrorText(data, 'Unable to save configuration (HTTP ' + resp.status + ').'));
+                saveError.detail = data && data.error;
+                throw saveError;
             }
             return data;
         });
@@ -1276,7 +1660,8 @@ setupForm.addEventListener('submit', function(event) {
         saveFeedback.className = 'status-failure inline-feedback';
         saveFeedback.style.display = 'block';
         var message = err.message || 'Unable to save configuration.';
-        if (message === 'Forbidden' || message === 'Setup required' || message === 'Auth not configured') {
+        var detail = err.detail || message;
+        if (detail === 'Forbidden' || detail === 'Setup required' || detail === 'Auth not configured') {
             message = 'Error saving configuration. Please refresh the page and try again.';
         } else if (!message.toLowerCase().includes('refresh')) {
             message = message + ' Please refresh the page or check the server logs.';
@@ -1291,6 +1676,18 @@ document.getElementById('test-button').addEventListener('click', testConnection)
 serverConfigFields.addEventListener('input', updateTestButtonState);
 document.getElementById('MEDIASERVER_TYPE').addEventListener('change', updateServerFields);
 document.getElementById('AUTH_ENABLED').addEventListener('change', updateAuthVisibility);
+document.getElementById('OIDC_ENABLED').addEventListener('change', updateAuthVisibility);
+document.getElementById('OIDC_REDIRECT_URI').addEventListener('input', updateOidcCallbackDisplay);
+document.getElementById('oidc-copy-callback').addEventListener('click', function() {
+    void copyOidcUrl('OIDC_REDIRECT_URI', 'oidc-copy-feedback', 'Redirect URL');
+});
+document.getElementById('oidc-copy-logout').addEventListener('click', function() {
+    void copyOidcUrl('oidc-logout-url', 'oidc-logout-copy-feedback', 'Logout URL');
+});
+document.getElementById('oidc-test-button').addEventListener('click', testOidcProvider);
+['OIDC_ISSUER_URL', 'OIDC_CA_CERT', 'OIDC_VERIFY_TLS', 'OIDC_ENABLED', 'AUTH_ENABLED'].forEach(function(id) {
+    document.getElementById(id).addEventListener('input', invalidateOidcTest);
+});
 
 // Advisory-only admin password length recommendation (never blocks saving).
 const RECOMMENDED_ADMIN_PASSWORD_LENGTH = 15;
@@ -1318,6 +1715,227 @@ if (advancedExpandAll) {
 var advancedCollapseAll = document.getElementById('advanced-collapse-all');
 if (advancedCollapseAll) {
     advancedCollapseAll.addEventListener('click', function() { setAllAdvancedSections(false); });
+}
+
+// ---------------------------------------------------------------------------
+// AI Prompt section - clustering naming style and full-title prompt
+// ---------------------------------------------------------------------------
+var AI_PROMPT_FORM_FIELDS = new Set(['AI_NAMING_PROMPT_MODE', 'AI_NAMING_TITLE_PROMPT']);
+var AI_PROMPT_POLL_MS = 1500;
+var AI_PROMPT_MAX_POLL_FAILURES = 10;
+var AI_PROMPT_POLL_GAVE_UP_MESSAGE = 'Lost track of the preview status. Click Preview titles to check it again.';
+var aiPromptState = {loaded: false, defaultTitlePrompt: '', pollTimer: null, taskId: null, pollFailures: 0};
+
+function aiPromptMode() {
+    var select = document.getElementById('AI_NAMING_PROMPT_MODE');
+    return select?.value === 'title' ? 'title' : 'concept';
+}
+
+function updateAiPromptMode() {
+    var isTitle = aiPromptMode() === 'title';
+    var conceptHelp = document.getElementById('ai-prompt-concept-help');
+    var titleHelp = document.getElementById('ai-prompt-title-help');
+    var titlePanel = document.getElementById('ai-prompt-title-panel');
+    if (conceptHelp) { conceptHelp.style.display = isTitle ? 'none' : ''; }
+    if (titleHelp) { titleHelp.style.display = isTitle ? '' : 'none'; }
+    if (titlePanel) { titlePanel.style.display = isTitle ? '' : 'none'; }
+}
+
+function resetAiPromptToDefault() {
+    var area = document.getElementById('AI_NAMING_TITLE_PROMPT');
+    if (!area || !aiPromptState.defaultTitlePrompt) { return; }
+    area.value = aiPromptState.defaultTitlePrompt;
+    try { delete area.dataset.originalValue; } catch (_) { area.dataset.originalValue = undefined; }
+}
+
+function renderAiPromptPreview(state) {
+    var status = document.getElementById('ai-prompt-preview-status');
+    var list = document.getElementById('ai-prompt-preview-titles');
+    var button = document.getElementById('ai-prompt-preview-start');
+    var stop = document.getElementById('ai-prompt-preview-stop');
+    if (!status || !list || !state || state.status === 'idle') {
+        if (stop) { stop.style.display = 'none'; }
+        if (button) { button.disabled = false; }
+        aiPromptState.taskId = null;
+        if (status && state && state.status === 'idle') { status.style.display = 'none'; }
+        return;
+    }
+    var running = state.status === 'running';
+    aiPromptState.taskId = state.task_id || null;
+    if (button) { button.disabled = running; }
+    if (stop) {
+        stop.style.display = running && aiPromptState.taskId ? '' : 'none';
+        stop.disabled = false;
+    }
+    status.style.display = 'block';
+    var statusClass = state.status === 'done' ? 'status-success' : 'status-failure';
+    status.className = (running ? 'status-pending' : statusClass)
+        + ' inline-feedback';
+    var progress = running && state.total ? ' (' + state.done + ' of ' + state.total + ')' : '';
+    status.textContent = (state.message || '') + progress;
+    var titles = state.titles || [];
+    list.innerHTML = '';
+    titles.forEach(function(entry) {
+        var item = document.createElement('li');
+        var name = document.createElement('strong');
+        name.textContent = entry.title;
+        var meta = document.createElement('span');
+        meta.className = 'ai-prompt-title-meta';
+        meta.textContent = entry.song_count + ' songs'
+            + (entry.tag_name_kept ? ', no AI title so the tag name is kept' : '');
+        item.title = (entry.sample || []).join('\n');
+        item.appendChild(name);
+        item.appendChild(meta);
+        list.appendChild(item);
+    });
+    list.style.display = titles.length ? '' : 'none';
+}
+
+function showAiPromptPreviewError(message) {
+    var status = document.getElementById('ai-prompt-preview-status');
+    if (!status) { return; }
+    status.style.display = 'block';
+    status.className = 'status-failure inline-feedback';
+    status.textContent = message;
+}
+
+function readAiPromptResponse(response) {
+    return response.json().catch(function() { return {}; }).then(function(body) {
+        return {ok: response.ok, code: response.status, body: body || {}};
+    });
+}
+
+function releaseAiPromptPreview(message) {
+    var button = document.getElementById('ai-prompt-preview-start');
+    var stop = document.getElementById('ai-prompt-preview-stop');
+    if (button) { button.disabled = false; }
+    if (stop) { stop.style.display = 'none'; }
+    showAiPromptPreviewError(message);
+}
+
+function pollAiPromptPreview() {
+    if (aiPromptState.pollTimer) {
+        clearTimeout(aiPromptState.pollTimer);
+        aiPromptState.pollTimer = null;
+    }
+    fetch('/api/setup/ai-prompt/preview').then(readAiPromptResponse).then(function(result) {
+        if (!result.ok || !result.body.status) {
+            aiPromptState.pollFailures += 1;
+            showAiPromptPreviewError(apiErrorText(result.body, 'Could not read the preview status.'));
+            if (aiPromptState.pollFailures < AI_PROMPT_MAX_POLL_FAILURES) {
+                aiPromptState.pollTimer = setTimeout(pollAiPromptPreview, AI_PROMPT_POLL_MS * 2);
+            } else {
+                releaseAiPromptPreview(AI_PROMPT_POLL_GAVE_UP_MESSAGE);
+            }
+            return;
+        }
+        aiPromptState.pollFailures = 0;
+        renderAiPromptPreview(result.body);
+        if (result.body.status === 'running') {
+            aiPromptState.pollTimer = setTimeout(pollAiPromptPreview, AI_PROMPT_POLL_MS);
+        }
+    }).catch(function() {
+        aiPromptState.pollFailures += 1;
+        if (aiPromptState.pollFailures < AI_PROMPT_MAX_POLL_FAILURES) {
+            aiPromptState.pollTimer = setTimeout(pollAiPromptPreview, AI_PROMPT_POLL_MS * 2);
+        } else {
+            releaseAiPromptPreview(AI_PROMPT_POLL_GAVE_UP_MESSAGE);
+        }
+    });
+}
+
+function startAiPromptPreview() {
+    var area = document.getElementById('AI_NAMING_TITLE_PROMPT');
+    var status = document.getElementById('ai-prompt-preview-status');
+    var button = document.getElementById('ai-prompt-preview-start');
+    if (!status || button?.disabled) { return; }
+    if (button) { button.disabled = true; }
+    status.style.display = 'block';
+    status.className = 'status-pending inline-feedback';
+    status.textContent = 'Starting the preview...';
+    fetch('/api/setup/ai-prompt/preview', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({mode: aiPromptMode(), instructions: area ? area.value : ''})
+    }).then(readAiPromptResponse).then(function(result) {
+        if (!result.ok) {
+            if (button) { button.disabled = false; }
+            showAiPromptPreviewError(apiErrorText(result.body, 'The preview could not start.'));
+            if (result.body.preview_running) {
+                aiPromptState.pollFailures = 0;
+                pollAiPromptPreview();
+            }
+            return;
+        }
+        aiPromptState.pollFailures = 0;
+        renderAiPromptPreview(result.body);
+        pollAiPromptPreview();
+    }).catch(function() {
+        if (button) { button.disabled = false; }
+        showAiPromptPreviewError('The preview request failed. Check that the app is still running.');
+    });
+}
+
+function stopAiPromptPreview() {
+    var stop = document.getElementById('ai-prompt-preview-stop');
+    if (!aiPromptState.taskId || stop?.disabled) { return; }
+    if (stop) { stop.disabled = true; }
+    fetch('/api/cancel/' + encodeURIComponent(aiPromptState.taskId), {method: 'POST'})
+        .then(readAiPromptResponse)
+        .then(function(result) {
+            if (!result.ok) {
+                if (stop) { stop.disabled = false; }
+                showAiPromptPreviewError(apiErrorText(result.body, 'Could not stop the preview.'));
+                return;
+            }
+            aiPromptState.pollFailures = 0;
+            pollAiPromptPreview();
+        })
+        .catch(function() {
+            if (stop) { stop.disabled = false; }
+            showAiPromptPreviewError('Could not stop the preview. Check that the app is still running.');
+        });
+}
+
+function populateAiPromptFields(promptData) {
+    if (!promptData) { return; }
+    var select = document.getElementById('AI_NAMING_PROMPT_MODE');
+    if (select) {
+        select.value = promptData.mode === 'title' ? 'title' : 'concept';
+        select.dataset.originalValue = select.value;
+    }
+    var area = document.getElementById('AI_NAMING_TITLE_PROMPT');
+    if (area) {
+        area.value = promptData.title_prompt || '';
+        area.dataset.originalValue = area.value;
+    }
+    aiPromptState.defaultTitlePrompt = promptData.title_prompt_default || '';
+    var maxSongs = document.getElementById('ai-prompt-max-songs');
+    if (maxSongs) { maxSongs.textContent = String(promptData.max_songs); }
+    var previewMax = document.getElementById('ai-prompt-preview-max');
+    if (previewMax) { previewMax.textContent = String(promptData.preview_max_songs); }
+    var songBlock = document.getElementById('ai-prompt-song-block');
+    if (songBlock) { songBlock.textContent = promptData.example_song_block || ''; }
+    aiPromptState.loaded = true;
+    updateAiPromptMode();
+    pollAiPromptPreview();
+}
+
+var _aiPromptModeSelect = document.getElementById('AI_NAMING_PROMPT_MODE');
+if (_aiPromptModeSelect) {
+    _aiPromptModeSelect.addEventListener('change', updateAiPromptMode);
+}
+var _aiPromptReset = document.getElementById('ai-prompt-reset');
+if (_aiPromptReset) {
+    _aiPromptReset.addEventListener('click', resetAiPromptToDefault);
+}
+var _aiPromptPreviewStart = document.getElementById('ai-prompt-preview-start');
+if (_aiPromptPreviewStart) {
+    _aiPromptPreviewStart.addEventListener('click', startAiPromptPreview);
+}
+var _aiPromptPreviewStop = document.getElementById('ai-prompt-preview-stop');
+if (_aiPromptPreviewStop) {
+    _aiPromptPreviewStop.addEventListener('click', stopAiPromptPreview);
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,10 +2003,12 @@ function analyzeLyricsApiSlot(slot) {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({example_url: url})
-    }).then(function(r) { return r.json(); }).then(function(data) {
+    }).then(function(r) {
+        return r.json().catch(function() { return { error: 'HTTP ' + r.status }; });
+    }).then(function(data) {
         if (btn) btn.disabled = false;
         if (data.error && !data.json_obj && !data.params) {
-            showLyricsApiStatus(slot, 'failure', '\u2715 ' + data.error);
+            showLyricsApiStatus(slot, 'failure', '\u2715 ' + apiErrorText(data, data.error));
             return;
         }
         showLyricsApiStatus(slot, data.error ? 'pending' : 'success',
@@ -1455,6 +2075,7 @@ function renderLyricsApiAnalysis(slot) {
             valEl.textContent = val.length > 45 ? val.substring(0, 45) + '\u2026' : val;
             valEl.style.cssText = 'color:var(--text-muted,#666); font-size:0.9rem; min-width:0; overflow:hidden;';
             var sel = document.createElement('select');
+            sel.name = 'lyrics_param_role';
             sel.style.cssText = 'width:auto; margin-bottom:0; padding:0.35rem 0.55rem; font-size:0.88rem;';
             [['none','\u2014 ignore \u2014'],['artist','Artist'],['title','Title'],['apikey','API key']].forEach(function(r) {
                 var opt = document.createElement('option');
@@ -1490,6 +2111,7 @@ function renderLyricsApiAnalysis(slot) {
             nameEl.style.cssText = 'background:var(--bg-card,#f0f0f0); padding:0.15rem 0.45rem; border-radius:4px; white-space:nowrap;';
             var emptyEl = document.createElement('span');
             var sel = document.createElement('select');
+            sel.name = 'lyrics_path_role';
             sel.style.cssText = 'width:auto; margin-bottom:0; padding:0.35rem 0.55rem; font-size:0.88rem;';
             [['none','\u2014 ignore \u2014'],['artist','Artist'],['title','Title']].forEach(function(r) {
                 var opt = document.createElement('option');

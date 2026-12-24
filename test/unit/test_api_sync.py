@@ -127,10 +127,10 @@ def make_dict_row(mapping):
 def _minimal_track_row(**overrides):
     base = {
         'item_id': 'track-1',
-        'title': 'Echoes',
-        'author': 'Pink Floyd',
-        'album': 'Meddle',
-        'album_artist': 'Pink Floyd',
+        'title': 'Song 1',
+        'author': 'Artist A',
+        'album': 'Album X',
+        'album_artist': 'Artist A',
         'year': 1971,
         'tempo': 117.5,
         'key': 'C# Minor',
@@ -247,9 +247,9 @@ class TestClamping:
 class TestTrackShape:
     def test_artist_renamed_from_author(self, bp_mod, client, fake_db):
         _, cur = fake_db
-        _setup_payload(cur, total=1, tracks=[_minimal_track_row(author='Pink Floyd')])
+        _setup_payload(cur, total=1, tracks=[_minimal_track_row(author='Artist B')])
         track = client.get('/api/sync?limit=1').get_json()['tracks'][0]
-        assert track['artist'] == 'Pink Floyd'
+        assert track['artist'] == 'Artist B'
         assert 'author' not in track
 
     def test_id_field_from_item_id(self, bp_mod, client, fake_db):
@@ -477,10 +477,39 @@ class TestErrorHandling:
         _setup_payload(cur, total=0, tracks=[])
         cur._raise_on_execute = RuntimeError("simulated DB failure")
         resp = client.get('/api/sync?limit=1')
-        # A DB failure on this data endpoint now surfaces the coded database error
-        # (503 Service Unavailable) instead of a generic, uncoded 500.
         assert resp.status_code == 503
         body = resp.get_json()
         assert body['error_code'] == 4002
         assert 'error' in body
         assert 'simulated DB failure' not in body['error']
+
+
+class TestRegistryFailureFallback:
+    def _fail_registry(self, monkeypatch):
+        from tasks.mediaserver import registry
+
+        monkeypatch.setattr(
+            registry, 'get_default_server', MagicMock(side_effect=RuntimeError('registry query failed'))
+        )
+
+    def test_the_failed_transaction_is_rolled_back_before_the_canonical_probe(
+        self, bp_mod, client, fake_db, monkeypatch
+    ):
+        conn, _cur = fake_db
+        self._fail_registry(monkeypatch)
+        order = []
+        conn.rollback.side_effect = lambda: order.append('rollback')
+        bp_mod.probe_catalogue_canonical_ids = lambda: order.append('probe') or True
+        resp = client.get('/api/sync?limit=1')
+        assert resp.status_code == 503
+        assert order[:2] == ['rollback', 'probe']
+
+    def test_a_catalogue_without_canonical_ids_is_not_refused(
+        self, bp_mod, client, fake_db, monkeypatch
+    ):
+        _conn, cur = fake_db
+        self._fail_registry(monkeypatch)
+        bp_mod.probe_catalogue_canonical_ids = lambda: False
+        _setup_payload(cur, total=1, tracks=[_minimal_track_row()])
+        resp = client.get('/api/sync?limit=1')
+        assert resp.status_code == 200, resp.get_data(as_text=True)[:200]

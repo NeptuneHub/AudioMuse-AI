@@ -16,7 +16,11 @@ in the queue needs them any more. The Linux/macOS launchers are the
 platform-specific siblings.
 
 Main Features:
+* Console close, logoff and shutdown stop the stack in order; the supervisor's own
+  fatal errors go to logs/supervisor-crash.log instead of a hidden console
 * Runs Flask via waitress or launches a named queue role in-process.
+* Tray quit and a console run wait until the supervisor has really stopped
+  before releasing the instance lock, so no orphan child is left behind.
 * Patches multiprocessing so loky's spawn payloads work in the frozen bundle.
 * Hands multiprocessing/loky spawn payloads to ``native_common.frozen_children``
   instead of re-entering the launcher as a stray copy of the app.
@@ -47,9 +51,10 @@ import time
 import webbrowser
 
 import service_roles
-from native_common import frozen_children
+from native_common import crash_log, frozen_children
 
 WEB_URL = "http://127.0.0.1:8000"
+_STOP_WAIT_SECONDS = 180
 
 
 def _run_role(role):
@@ -132,6 +137,10 @@ def main():
         sys.exit(1)
 
 
+def _capture_fatal_errors(paths):
+    return crash_log.capture_fatal_errors(paths.logs_dir())
+
+
 def _start_supervisor():
     from windows import paths
     from windows.supervisor import ProcessSupervisor
@@ -141,9 +150,11 @@ def _start_supervisor():
         _open_browser(WEB_URL)
         return
 
+    _capture_fatal_errors(paths)
     supervisor = ProcessSupervisor()
+    supervisor.install_console_handler()
 
-    def _on_ctrl(sig):
+    def _on_ctrl(sig, _frame):
         print("\nShutting down...")
         supervisor.stop_all()
 
@@ -163,6 +174,7 @@ def _start_supervisor():
         print(f"Startup failed: {exc}", file=sys.stderr)
     finally:
         supervisor.stop_all()
+        supervisor.wait_until_stopped(_STOP_WAIT_SECONDS)
         _release_single_instance_lock()
 
 
@@ -199,7 +211,9 @@ def _run_tray():
         _open_browser(WEB_URL)
         return
 
+    _capture_fatal_errors(paths)
     supervisor = ProcessSupervisor()
+    supervisor.install_console_handler()
     _labels = {
         "running": "Running",
         "starting": "Starting...",
@@ -256,6 +270,7 @@ def _run_tray():
         icon.run()
     finally:
         supervisor.stop_all()
+        supervisor.wait_until_stopped(_STOP_WAIT_SECONDS)
         _release_single_instance_lock()
 
 

@@ -81,6 +81,12 @@
         #results-table-wrapper {
             overflow-x: auto;
         }
+        @media (max-width: 768px) {
+            #path-graph-box {
+                position: relative;
+                height: clamp(220px, 60vw, 360px);
+            }
+        }
 </style>
 {% endblock %}
 
@@ -187,11 +193,12 @@
                     Songs in path:
                     <span class="info-tooltip" tabindex="0">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">How many songs in your path from start to finish. 10-15 = quick journey. 25-50 = gradual transition. Higher numbers create smoother, more subtle sonic changes between songs.</span>
+                        <span class="tooltip-text">How many songs to include from start to finish. Choose a longer path for more gradual changes in sound between songs.</span>
                     </span>
                 </label>
-                <input type="number" id="max_steps" name="max_steps" value="25" min="10" max="200">
+                <input type="number" id="max_steps" name="max_steps" value="{{ path_length_default }}" min="{{ path_length_default|min_bound(1) }}" max="{{ path_length_default|max_bound(200) }}">
             </div>
+            {{ vocal_filter() }}
             <div>
                 <label for="path_fix_size_checkbox" class="label-with-tooltip" style="display:flex;align-items:center;gap:8px;">
                     <input type="checkbox" id="path_fix_size_checkbox" name="path_fix_size" {% if path_fix_size %}checked{% endif %} style="margin-right:6px"> Keep path size exact
@@ -202,6 +209,7 @@
                 </label>
             </div>
         </div>
+        <div class="song-player-options"></div>
         <button type="submit" class="btn btn-primary btn-block">Find Path</button>
     </form>
 </section>
@@ -241,7 +249,6 @@
     <script>
         (async () => {
             let currentTrackIds = [];
-            let searchTimeout;
             let pathChart = null;
             let currentPathData = [];
             let pathDistanceMetric = 'euclidean'; // Default value
@@ -302,99 +309,24 @@
             const viewRangeBtn = document.getElementById('view-range-btn');
             const viewDiffBtn = document.getElementById('view-diff-btn');
 
-            const PAGE_SIZE = 20;
-
-            const setupAutocomplete = (searchInputEl, resultsEl, idEl, displayTitleEl, displayArtistEl, displayAlbumEl) => {
-                let acOffset = 0;
-                let acQuery = '';
-                let acLoading = false;
-                let debounceTimer;
-
-                const loadMore = async () => {
-                    if (acLoading) return;
-                    acLoading = true;
-                    try {
-                        const params = new URLSearchParams({ search_query: acQuery, start: acOffset, end: acOffset + PAGE_SIZE });
-                        const response = await fetch(`{{ url_for('ivf_bp.search_tracks_endpoint') }}?${params}`);
-                        const tracks = await response.json();
-                        if (tracks.length > 0) {
-                            acOffset += tracks.length;
-                            appendResults(tracks);
-                        }
-                    } catch (error) {
-                        console.error('Load more error:', error);
-                    } finally {
-                        acLoading = false;
-                    }
-                };
-
-                const appendResults = (tracks) => {
-                    const existingSentinel = resultsEl.querySelector('.autocomplete-load-more');
-                    if (existingSentinel) existingSentinel.remove();
-                    tracks.forEach(track => {
-                        const itemDiv = document.createElement('div');
-                        itemDiv.className = 'autocomplete-item';
-                        itemDiv.innerHTML = `<div class="title">${track.title}</div><div class="artist">${track.author}</div><div class="album">${track.album ? track.album : ''}</div>`;
-                        itemDiv.addEventListener('click', () => {
-                            displayTitleEl.textContent = 'Title: ' + track.title;
-                            displayArtistEl.textContent = 'Artist: ' + track.author;
-                            displayAlbumEl.textContent = 'Album: ' + (track.album || '');
-                            idEl.value = track.item_id;
-                            resultsEl.classList.add('hidden');
-                        });
-                        resultsEl.appendChild(itemDiv);
-                    });
-                    if (tracks.length >= PAGE_SIZE) {
-                        const sentinel = document.createElement('div');
-                        sentinel.className = 'autocomplete-load-more autocomplete-item';
-                        sentinel.innerHTML = '<em>Loading more...</em>';
-                        resultsEl.appendChild(sentinel);
-                        const observer = new IntersectionObserver((entries) => {
-                            if (entries[0].isIntersecting) { observer.disconnect(); loadMore(); }
-                        }, { root: resultsEl });
-                        observer.observe(sentinel);
-                    }
-                };
-
-                const handleSearch = async () => {
-                    clearTimeout(debounceTimer);
-                    debounceTimer = setTimeout(async () => {
-                        const searchQuery = searchInputEl.value.trim();
-                        if (searchQuery.length < 1) {
-                            resultsEl.classList.add('hidden');
-                            return;
-                        }
-                        acQuery = searchQuery;
-                        acOffset = 0;
-                        try {
-                            const params = new URLSearchParams({ search_query: searchQuery, start: 0, end: PAGE_SIZE });
-                            const response = await fetch(`{{ url_for('ivf_bp.search_tracks_endpoint') }}?${params}`);
-                            const tracks = await response.json();
-                            resultsEl.innerHTML = '';
-                            acOffset = tracks.length;
-                            if (tracks.length === 0) {
-                                resultsEl.innerHTML = '<div class="autocomplete-item"><em>No results found</em></div>';
-                            } else {
-                                appendResults(tracks);
-                            }
-                            resultsEl.classList.remove('hidden');
-                        } catch (error) {
-                            console.error('Autocomplete search error:', error);
-                            resultsEl.classList.add('hidden');
-                        }
-                    }, 300);
-                };
-                searchInputEl.addEventListener('input', handleSearch);
+            const showPickedSong = (idEl, titleEl, artistEl, albumEl) => (track) => {
+                titleEl.textContent = 'Title: ' + track.title;
+                artistEl.textContent = 'Artist: ' + track.author;
+                albumEl.textContent = 'Album: ' + (track.album || '');
+                idEl.value = track.item_id;
             };
 
-            setupAutocomplete(startSearchInput, startAutocompleteResults, startSongIdInput, startTitleDiv, startArtistDiv, startAlbumDiv);
-            setupAutocomplete(endSearchInput, endAutocompleteResults, endSongIdInput, endTitleDiv, endArtistDiv, endAlbumDiv);
-
-            document.addEventListener('click', (e) => {
-                if (!e.target.closest('.autocomplete-container')) {
-                    startAutocompleteResults.classList.add('hidden');
-                    endAutocompleteResults.classList.add('hidden');
-                }
+            AudioMuseAutocomplete.attach({
+                input: startSearchInput,
+                box: startAutocompleteResults,
+                url: "{{ url_for('ivf_bp.search_tracks_endpoint') }}",
+                onSelect: showPickedSong(startSongIdInput, startTitleDiv, startArtistDiv, startAlbumDiv)
+            });
+            AudioMuseAutocomplete.attach({
+                input: endSearchInput,
+                box: endAutocompleteResults,
+                url: "{{ url_for('ivf_bp.search_tracks_endpoint') }}",
+                onSelect: showPickedSong(endSongIdInput, endTitleDiv, endArtistDiv, endAlbumDiv)
             });
 
             // --- Mood / Song toggle logic ---
@@ -920,6 +852,22 @@
                 };
             };
 
+            const narrowPathGraph = window.matchMedia('(max-width: 768px)');
+            const fitPathGraphToScreen = (chartConfig) => {
+                const phone = narrowPathGraph.matches;
+                const parent = pathGraphCanvas.parentElement;
+                if (phone && parent.id !== 'path-graph-box') {
+                    const box = document.createElement('div');
+                    box.id = 'path-graph-box';
+                    parent.insertBefore(box, pathGraphCanvas);
+                    box.appendChild(pathGraphCanvas);
+                } else if (!phone && parent.id === 'path-graph-box') {
+                    parent.parentElement.insertBefore(pathGraphCanvas, parent);
+                    parent.remove();
+                }
+                chartConfig.options.maintainAspectRatio = !phone;
+            };
+
             const updateChartView = (view = 'progression') => {
                 if (pathChart) pathChart.destroy();
                 if (currentPathData.length === 0) return;
@@ -942,6 +890,7 @@
                 }
 
                 if (chartConfig) {
+                    fitPathGraphToScreen(chartConfig);
                     pathChart = new Chart(pathGraphCanvas.getContext('2d'), chartConfig);
                 } else {
                     console.warn(`Chart view '${view}' could not be rendered.`);
@@ -957,8 +906,10 @@
             viewDiffBtn.addEventListener('click', () => updateChartView('difference'));
             document.getElementById('view-2d-btn').addEventListener('click', () => updateChartView('2d'));
 
+            let pathRun = 0;
             pathForm.addEventListener('submit', async function (event) {
                 event.preventDefault();
+                const run = ++pathRun;
                 currentPathData = [];
 
                 const startSongId = startSongIdInput.value;
@@ -975,6 +926,7 @@
                 statusDiv.textContent = 'Searching for a path...';
                 statusDiv.className = '';
                 resultsTableWrapper.innerHTML = '';
+                AudioMusePlayer.hide(resultsTableWrapper);
 
                 // Validate: each endpoint must have a song ID, mood, or anchor selected.
                 // Lyrics mode uses the same song picker as Song mode.
@@ -1026,13 +978,15 @@
                         .catch(() => null);
 
                     const response = await fetch(`{{ url_for('path_bp.find_path_endpoint') }}?${params}`);
+                    if (run !== pathRun) return;
                     if (!response.ok) {
                         let errorData;
                         try { errorData = await response.json(); }
                         catch (e) { throw new Error(`Server returned an error (HTTP ${response.status})`); }
-                        throw new Error(errorData.error || `An unknown server error occurred.`);
+                        throw new Error(apiErrorText(errorData, `An unknown server error occurred.`));
                     }
                     const data = await response.json();
+                    if (run !== pathRun) return;
                     if (!data.path || data.path.length <= 1) {
                         throw new Error("Could not find a valid path between the two songs.");
                     }
@@ -1043,6 +997,7 @@
                     // Await the parallel map fetch (it may have started earlier). If it failed, we continue without map coords.
                     try {
                         const mapData = await mapPromise;
+                        if (run !== pathRun) return;
                         if (mapData && Array.isArray(mapData.items)) {
                             mapIdToCoord = {};
                             mapData.items.forEach(it => {
@@ -1081,7 +1036,10 @@
                     const summaryText = `Found a path with ${currentPathData.length} songs. Normalized Path Variance Score: ${totalVariance.toFixed(4)}`;
                     statusDiv.textContent = summaryText;
 
+                    await AudioMusePlayer.arrange(resultsTableWrapper, currentPathData, { keepOrder: true });
+                    if (run !== pathRun) return;
                     resultsTableWrapper.innerHTML = renderSongList(currentPathData, {});
+                    AudioMusePlayer.show(resultsTableWrapper);
 
                     playlistCreator.classList.remove('hidden');
                     playlistStatusDiv.textContent = '';
@@ -1097,6 +1055,7 @@
                         : (endAnchorSelect.options[endAnchorSelect.selectedIndex]?.text || 'Anchor');
                     document.getElementById('playlist_name').value = `Path: ${startLabel} to ${endLabel}`;
                 } catch (error) {
+                    if (run !== pathRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     console.error('Fetch error:', error);
@@ -1127,8 +1086,8 @@
                             track_ids: currentTrackIds
                         }),
                     });
-                    const result = await response.json();
-                    if (!response.ok) throw new Error(result.error || `HTTP error! status: ${response.status}`);
+                    const result = await readJsonBody(response);
+                    if (!response.ok || result === null) throw new Error(apiErrorText(result, `Server returned an error (HTTP ${response.status})`));
                     playlistStatusDiv.textContent = result.message;
                     playlistStatusDiv.className = 'status-success';
                 } catch (error) {

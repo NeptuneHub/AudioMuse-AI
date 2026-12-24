@@ -16,11 +16,25 @@ Main Features:
   every worker; ``revoke_inline_task_row`` handles the tasks that run in the web
   process, which have no worker to signal and only need their own row revoked.
 * ``build_and_store_map_projection`` / ``build_and_store_artist_projection``
-  compute a 2D projection and persist it; ``attach_song_features`` /
+  compute a 2D projection and persist it (the artist one reads the stored GMM
+  metadata blob, never loading the artist index); ``attach_song_features`` /
   ``top_stratified_genre`` enrich API result rows.
-* Shared blueprint helpers: ``index_error_body`` builds the structured API
-  error body and ``probe_catalogue_canonical_ids`` probes score for canonical
-  fp_ ids (None on probe failure so callers pick their own fail-closed policy).
+* Shared search-box contract: ``search_query_arg`` / ``search_page_window`` /
+  ``search_page_response`` give every autocomplete endpoint the same rules
+  (search from the first character, start/end pages of ``SEARCH_PAGE_SIZE``, a
+  per-endpoint cap, a bare array plus an ``X-Search-Has-More`` header decided
+  on the SQL page so rows scoped away afterwards never end paging early). The
+  two constants are rendered into ``static/autocomplete.js`` by the layout, so
+  the page side has no copy of them.
+* Shared blueprint helpers: ``queue_busy_response`` / ``queue_race_response``
+  answer a refused start with the structured task-in-progress error, and
+  ``probe_catalogue_canonical_ids`` probes score for canonical
+  fp_ ids (None on probe failure so callers pick their own fail-closed policy),
+  and ``catalogue_has_canonical_ids`` memoizes that probe (a failure fails
+  closed for the TTL); the map cache build seeds the memo from the ids it just
+  loaded via ``remember_catalogue_canonical_ids``.
+* ``CLEAR_EXCLUSIONS_PHRASE`` and ``CLEAR_NO_VOICE_PHRASE``: the one copy of
+  each phrase the browse page asks for and its clear endpoint checks.
 """
 
 import json
@@ -32,8 +46,10 @@ from psycopg2.extras import DictCursor
 import numpy as np
 
 import database
+import task_types
 import taskqueue
 from taskqueue.sql import CONTROL_TASK_TYPE
+from tasks.provider_migration_tasks import MIGRATION_PLANNER_TASK_TYPE
 from database import (
     get_db,
     coerce_db_details,
@@ -55,9 +71,49 @@ from config import (
 )
 
 from error import error_manager
-from error.error_dictionary import ERR_TASK_IN_PROGRESS, UNKNOWN_ERROR_CODE
+from error.error_dictionary import ERR_TASK_ENQUEUE_FAILED, ERR_TASK_IN_PROGRESS
+from error.responses import json_error, json_exception
 
 logger = logging.getLogger(__name__)
+
+
+def min_bound(value, floor):
+    try:
+        return floor if float(value) >= float(floor) else value
+    except (TypeError, ValueError):
+        return floor
+
+
+def max_bound(value, ceiling):
+    try:
+        return ceiling if float(value) <= float(ceiling) else value
+    except (TypeError, ValueError):
+        return ceiling
+
+
+SEARCH_PAGE_SIZE = 20
+SEARCH_MIN_QUERY_LENGTH = 1
+CLEAR_EXCLUSIONS_PHRASE = "I want to clean the unanalyzable list. This action is not reversible"
+CLEAR_NO_VOICE_PHRASE = "I want to clean the no voice list. This action is not reversible"
+
+
+def search_query_arg(args, name):
+    query = (args.get(name, '', type=str) or '').strip()
+    return query if len(query) >= SEARCH_MIN_QUERY_LENGTH else ''
+
+
+def search_page_window(args, cap, default=SEARCH_PAGE_SIZE):
+    start = max(args.get('start', 0, type=int), 0)
+    end = args.get('end', None, type=int)
+    if end is not None and end <= start:
+        return None
+    return start, min(default if end is None else end - start, cap)
+
+
+def search_page_response(rows, has_more):
+    response = jsonify(rows)
+    response.headers['X-Search-Has-More'] = '1' if has_more else '0'
+    return response
 
 
 # The Flask `app` object is intentionally NOT imported here (circular import);
@@ -66,30 +122,24 @@ logger = logging.getLogger(__name__)
 # the build_and_store_* helpers below and read by database.load_*_projection.
 
 
-def index_error_body(code, message):
-    payload = error_manager.build(code)
-    payload["error"] = message
-    return payload
-
-
-def queue_busy_error_body(active_task, action):
-    payload = error_manager.build(
+def queue_busy_response(active_task, action):
+    return json_error(
         ERR_TASK_IN_PROGRESS,
         f"Another queue job ({active_task['task_type']}) is still running. "
         f"Wait for it to finish before starting {action}.",
+        task_id=active_task["task_id"],
+        status=active_task["status"],
     )
-    payload["error"] = payload["error_message"]
-    payload["task_id"] = active_task["task_id"]
-    payload["status"] = active_task["status"]
-    return payload
 
 
-def queue_race_error_body(exc_message, active_task):
-    payload = error_manager.build(ERR_TASK_IN_PROGRESS, exc_message)
-    payload["error"] = payload["error_message"]
-    payload["task_id"] = active_task["task_id"] if active_task else None
-    payload["status"] = active_task["status"] if active_task else None
-    return payload
+def queue_race_response(exc, active_task):
+    return json_error(
+        ERR_TASK_IN_PROGRESS,
+        exc.user_message,
+        http_status=exc.status_code,
+        task_id=active_task["task_id"] if active_task else None,
+        status=active_task["status"] if active_task else None,
+    )
 
 
 def admit_and_enqueue_main_task(
@@ -113,17 +163,17 @@ def admit_and_enqueue_main_task(
             blocking_gate() if blocking_gate else database.get_queue_blocking_task()
         )
         if active_task:
-            return jsonify(queue_busy_error_body(active_task, busy_label)), 409
+            return queue_busy_response(active_task, busy_label)
 
         database.clean_up_previous_main_tasks()
         try:
             enqueue()
         except taskqueue.TaskAlreadyRunning as exc:
             active = race_read() if race_read else database.get_active_main_task()
-            return jsonify(queue_race_error_body(exc.user_message, active)), exc.status_code
-        except Exception:
+            return queue_race_response(exc, active)
+        except Exception as exc:
             logger.exception("Could not queue the %s task", task_type)
-            return jsonify({"error": error_message}), 500
+            return json_exception(exc, ERR_TASK_ENQUEUE_FAILED, error_message)
     return jsonify(
         {"task_id": job_id, "task_type": task_type, "status": TASK_STATUS_NEW}
     ), 202
@@ -135,7 +185,7 @@ def probe_catalogue_canonical_ids():
         conn = get_db()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT EXISTS (SELECT 1 FROM score WHERE item_id LIKE 'fp\\_%%')"
+                "SELECT EXISTS (SELECT 1 FROM score WHERE item_id LIKE E'fp\\\\_%%')"
             )
             return bool(cur.fetchone()[0])
     except Exception:
@@ -146,6 +196,30 @@ def probe_catalogue_canonical_ids():
             except Exception:
                 logger.exception("Rollback after failed canonical-id probe also failed")
         return None
+
+
+_HAS_CANONICAL_IDS = None
+_HAS_CANONICAL_CHECKED_AT = 0.0
+_HAS_CANONICAL_TTL = 60.0
+
+
+def remember_catalogue_canonical_ids(has_canonical):
+    global _HAS_CANONICAL_IDS, _HAS_CANONICAL_CHECKED_AT
+    _HAS_CANONICAL_IDS = bool(has_canonical)
+    _HAS_CANONICAL_CHECKED_AT = time.monotonic()
+
+
+def catalogue_has_canonical_ids():
+    global _HAS_CANONICAL_IDS, _HAS_CANONICAL_CHECKED_AT
+    if _HAS_CANONICAL_IDS:
+        return True
+    now = time.monotonic()
+    if _HAS_CANONICAL_CHECKED_AT and (now - _HAS_CANONICAL_CHECKED_AT) < _HAS_CANONICAL_TTL:
+        return _HAS_CANONICAL_IDS is not False
+    result = probe_catalogue_canonical_ids()
+    _HAS_CANONICAL_IDS = result
+    _HAS_CANONICAL_CHECKED_AT = now
+    return result is not False
 
 
 def sanitize_task_details(details, state, task_type=None):
@@ -205,17 +279,7 @@ def sanitize_task_details(details, state, task_type=None):
         ]
 
     if str(state or '').upper() in (TASK_STATUS_FAIL, 'FAILED', 'FAILURE'):
-        existing_error = details.get('error')
-        has_full_error = (
-            isinstance(existing_error, dict)
-            and 'error_code' in existing_error
-            and 'error_message' in existing_error
-        )
-        if not has_full_error:
-            if isinstance(existing_error, dict) and 'error_code' in existing_error:
-                details['error'] = error_manager.build(existing_error['error_code'])
-            else:
-                details['error'] = error_manager.build(UNKNOWN_ERROR_CODE)
+        details['error'] = error_manager.task_error_record(details)
         details.setdefault('error_message', details['error']['error_message'])
 
     return details
@@ -377,13 +441,11 @@ def build_and_store_map_projection(index_name='main_map'):
 
 
 def build_and_store_artist_projection(index_name='artist_map'):
-    from tasks.artist_gmm_manager import load_artist_index_for_querying
+    from tasks.index_build_helpers import load_segmented_blob, unpack_artist_metadata
 
-    # Always reload artist GMM params from database (force reload to ensure fresh data)
-    load_artist_index_for_querying(force_reload=True)
-
-    # Re-import after loading to get the updated global variable
-    from tasks.artist_gmm_manager import artist_gmm_params as loaded_params
+    metadata_blob = load_segmented_blob(get_db(), "artist_metadata_data", "artist_metadata")
+    loaded_params = unpack_artist_metadata(metadata_blob)[1] if metadata_blob else None
+    metadata_blob = None
 
     if not loaded_params:
         logger.warning("No artist GMM params available to build artist projection.")
@@ -399,8 +461,8 @@ def build_and_store_artist_projection(index_name='artist_map'):
     total_components = 0
     component_dim = None
     for gmm in loaded_params.values():
-        means = gmm.get('means') or []
-        if not len(means):
+        means = gmm.get('means')
+        if means is None or not len(means):
             continue
         if component_dim is None:
             component_dim = int(np.asarray(means[0], dtype=np.float32).size)
@@ -414,9 +476,11 @@ def build_and_store_artist_projection(index_name='artist_map'):
     component_map = []
     row_i = 0
     for artist_name, gmm in loaded_params.items():
-        means = gmm.get('means') or []
-        weights = gmm.get('weights') or []
-        if not len(means):
+        means = gmm.get('means')
+        weights = gmm.get('weights')
+        if weights is None:
+            weights = ()
+        if means is None or not len(means):
             continue
         artist_id = artist_ids.get(artist_name) or artist_name
         for comp_idx in range(len(means)):
@@ -652,8 +716,50 @@ def _record_cancel_history(snapshots, protected_task_ids, now_ts, reason):
         for row in snapshots:
             if row['task_id'] in protected_task_ids:
                 continue
-            if row['task_type'] in (CONTROL_TASK_TYPE, 'provider_migration_planner'):
+            if row['task_type'] in (
+                (CONTROL_TASK_TYPE, MIGRATION_PLANNER_TASK_TYPE) + task_types.SIDE_JOB_TASK_TYPES
+            ):
                 continue
             _record_one_cancellation(row, now_ts, reason)
     except Exception:
         logger.exception("Could not record cancellation history; the cancel itself stands")
+
+
+def stop_plugin_tasks(prefixes, reason):
+    db = get_db()
+    now_ts = time.time()
+    details = json.dumps({"message": reason, "status_message": reason})
+    try:
+        taskqueue.take_start_lock(conn=db)
+        with db.cursor(cursor_factory=DictCursor) as cur:
+            cur.execute(
+                "SELECT task_id, task_type, status, details, start_time, end_time "
+                "FROM task_status WHERE parent_task_id IS NULL AND status IN %s "
+                "AND task_type LIKE %s",
+                ((TASK_STATUS_NEW, TASK_STATUS_RUNNING), 'plugin.%'),
+            )
+            stopped = [
+                row for row in cur.fetchall() if row['task_type'].startswith(tuple(prefixes))
+            ]
+            for row in stopped:
+                cur.execute(
+                    "UPDATE task_status SET status = %s, progress = 100, details = %s, "
+                    "timestamp = NOW(), end_time = %s, func = NULL, payload = NULL "
+                    "WHERE task_id = %s",
+                    (TASK_STATUS_REVOKED, details, now_ts, row['task_id']),
+                )
+                taskqueue.request_cancel(row['task_id'], conn=db)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    _record_cancel_history(stopped, set(), now_ts, reason)
+    return len(stopped)
+
+
+def stop_plugin_tasks_before_restart():
+    try:
+        return stop_plugin_tasks(('plugin.',), "Stopped so AudioMuse-AI could restart.")
+    except Exception:
+        logger.exception("Could not stop the running plugin tasks before the restart; restarting anyway")
+        return 0

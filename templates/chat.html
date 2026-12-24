@@ -12,9 +12,11 @@
         transition: all 0.15s ease !important;
         color: var(--text-muted) !important;
         font-weight: 400 !important;
-        white-space: nowrap !important;
+        white-space: normal !important;
+        overflow-wrap: break-word !important;
+        min-width: 0 !important;
         box-shadow: var(--shadow-input) !important;
-        line-height: 1 !important;
+        line-height: 1.25 !important;
         display: inline-block !important;
         margin: 0 !important;
     }
@@ -36,19 +38,18 @@
         border-radius: 0.375rem !important;
         border: 1px dashed var(--border-color-darker) !important;
         display: grid !important;
-        grid-template-columns: repeat(5, 1fr) !important;
+        grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr)) !important;
         gap: 0.2rem !important;
     }
 
     @media (max-width: 768px) {
-        .suggestions-container {
-            grid-template-columns: repeat(3, 1fr) !important;
+        .suggestion-btn {
+            padding: 0.45rem 0.5rem !important;
+            min-height: 36px;
         }
-    }
 
-    @media (max-width: 480px) {
         .suggestions-container {
-            grid-template-columns: repeat(2, 1fr) !important;
+            gap: 0.35rem !important;
         }
     }
 
@@ -153,6 +154,12 @@
     .tool-chain-arrow {
         color: var(--text-muted);
     }
+
+    .ai-config-value {
+        margin: 0.35rem 0 0 0;
+        color: var(--text-main);
+        overflow-wrap: anywhere;
+    }
 </style>
 
 <section>
@@ -166,13 +173,15 @@
         <!-- AI Configuration Section -->
         <fieldset>
             <legend>AI Configuration</legend>
+            {% set admin_note = " If you are a normal user, this value is set by your admin and cannot be changed here." %}
+            {% if is_admin %}
             <div class="param-group">
                 <div>
                     <label for="aiProvider" class="label-with-tooltip">
                         AI Provider
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Choose an AI service to help create your playlist. Gemini and Mistral are cloud services (require API key). Ollama runs locally on your computer. "None" lets you describe moods manually.</span>
+                            <span class="tooltip-text">Choose an AI service to help create your playlist. Gemini and Mistral are cloud services (require API key). Ollama runs locally on your computer. "None" lets you describe moods manually.{{ admin_note }}</span>
                         </span>
                     </label>
                     <select id="aiProvider">
@@ -188,7 +197,7 @@
                         Ollama Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">The specific AI model running on your Ollama server. Popular choices: mistral:7b, llama2, phi. Larger models give better results but need more RAM.</span>
+                            <span class="tooltip-text">Enter the name and tag of a model installed on your Ollama server. Larger models generally require more memory.{{ admin_note }}</span>
                         </span>
                     </label>
                     <input type="text" id="ollamaModel" placeholder="e.g., mistral:7b">
@@ -197,7 +206,7 @@
                             Ollama Server URL
                             <span class="info-tooltip" tabindex="0">
                                 <span class="info-icon"></span>
-                                <span class="tooltip-text">The web address where your Ollama server is running. Usually http://localhost:11434/api/generate if running on the same machine.</span>
+                                <span class="tooltip-text">Enter the address of the Ollama generate endpoint, including the protocol, port, and /api/generate. Use an address the AudioMuse-AI server can reach.{{ admin_note }}</span>
                             </span>
                         </label>
                         <input type="text" id="ollamaServerUrl" placeholder="e.g., http://localhost:11434/api/generate">
@@ -217,7 +226,7 @@
                         Gemini Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Google's AI model to use. gemini-2.0-flash-exp is fast and free. gemini-2.5-pro gives better quality but may have usage limits.</span>
+                            <span class="tooltip-text">Enter a Gemini model ID available to your API key. Choose a model based on how quickly it responds and how well it follows your playlist prompts.{{ admin_note }}</span>
                         </span>
                     </label>
                     <input type="text" id="geminiModel" placeholder="e.g., gemini-2.5-pro">
@@ -227,12 +236,46 @@
                         Mistral Model
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">Mistral AI's model to use. ministral-3b-latest is lightweight and fast. mistral-large-latest gives the best understanding of complex requests.</span>
+                            <span class="tooltip-text">Enter a Mistral model ID available to your API key. Smaller models typically respond faster, while larger models can handle more complex prompts.{{ admin_note }}</span>
                         </span>
                     </label>
                     <input type="text" id="mistralModel" placeholder="e.g., ministral-3b-latest">
                 </div>
             </div>
+            {% else %}
+            <div class="param-group">
+                <div>
+                    <span class="label-with-tooltip">
+                        AI Provider
+                        <span class="info-tooltip" tabindex="0">
+                            <span class="info-icon"></span>
+                            <span class="tooltip-text">The AI service that helps create your playlist.{{ admin_note }}</span>
+                        </span>
+                    </span>
+                    <p id="aiProviderLabel" class="ai-config-value"></p>
+                </div>
+                <div id="aiModelLabelRow" class="hidden">
+                    <span class="label-with-tooltip">
+                        AI Model
+                        <span class="info-tooltip" tabindex="0">
+                            <span class="info-icon"></span>
+                            <span class="tooltip-text">The model the AI service uses for your playlist.{{ admin_note }}</span>
+                        </span>
+                    </span>
+                    <p id="aiModelLabel" class="ai-config-value"></p>
+                </div>
+                <div id="aiServerUrlLabelRow" class="hidden">
+                    <span class="label-with-tooltip">
+                        AI Server URL
+                        <span class="info-tooltip" tabindex="0">
+                            <span class="info-icon"></span>
+                            <span class="tooltip-text">The address of the AI server.{{ admin_note }}</span>
+                        </span>
+                    </span>
+                    <p id="aiServerUrlLabel" class="ai-config-value"></p>
+                </div>
+            </div>
+            {% endif %}
         </fieldset>
 
         <!-- User Input Section -->
@@ -245,9 +288,9 @@
                         <span class="tooltip-text">Describe the vibe you want! Examples: "Upbeat songs for a workout", "Calm acoustic music for studying", "Dark and moody electronic". The AI will find songs that match your description.</span>
                     </span>
                 </label>
-                <textarea id="userInput" placeholder="e.g., Upbeat indie rock for a summer road trip" rows="4" required></textarea>
+                <textarea id="userInput" placeholder="e.g., Upbeat indie rock for a summer road trip" rows="4" maxlength="{{ instant_playlist_max_input_chars }}" required></textarea>
                 <p class="italic" style="margin-top: 0.5rem; font-size: 0.85em; color: var(--text-muted);">
-                    Tip: name 1-3 specific songs or artists, then add filters (genre, year, voice, mood). Shorter is better.
+                    Tip: name 1-3 specific songs or artists, then add filters (genre, year, voice, mood). Shorter is better (max {{ instant_playlist_max_input_chars }} characters).
                 </p>
 
                 <div class="suggestions-container">
@@ -261,10 +304,25 @@
                     {% endif %}
                     <button type="button" class="suggestion-btn" data-text="Top pop radio songs of 2025">🧠 AI Brainstorming</button>
                     <button type="button" class="suggestion-btn" data-text="Sad jazz from the 90s in minor key">💃 Genre / Mood / Year</button>
+                    <button type="button" class="suggestion-btn" data-text="A journey from By The Way by Red Hot Chili Peppers to Run to the Hills by Iron Maiden">🧭 Song Journey</button>
+                    <button type="button" class="suggestion-btn" data-text="Running playlist around 170 BPM, no rap">🏃 Tempo + Exclusion</button>
+                    <button type="button" class="suggestion-btn" data-text="One hour of chill acoustic music, one song per artist">⏱️ Time Budget</button>
+                    <button type="button" class="suggestion-btn" data-text="Songs added recently, under 4 minutes, no live versions">🆕 Recently Added</button>
                 </div>
+            </div>
+            <div>
+                <label for="numResults" class="label-with-tooltip">
+                    Number of songs:
+                    <span class="info-tooltip">
+                        <span class="info-icon"></span>
+                        <span class="tooltip-text" id="numResultsHelp">How many songs the generated playlist should contain. Ask for fewer to focus on your request, or more for a longer playlist with looser matches.</span>
+                    </span>
+                </label>
+                <input id="numResults" name="numResults" type="number" aria-describedby="numResultsHelp" value="{{ instant_playlist_n_results_default }}" min="{{ instant_playlist_n_results_default|min_bound(1) }}" max="{{ instant_playlist_n_results_default|max_bound(instant_playlist_max_n_results) }}" />
             </div>
         </div>
 
+        {{ vocal_filter() }}
         <!-- Submit Button -->
         <button type="submit" id="submitChat" class="btn btn-primary btn-block">
             <span>Get Playlist Idea</span>
@@ -301,6 +359,10 @@
         // --- Self-Executing Anonymous Function to Encapsulate Code ---
         (() => {
             let globalConfig = {};
+            let defaultN = {{ instant_playlist_n_results_default }};
+            let maxN = {{ instant_playlist_max_n_results }};
+            const maxInputChars = {{ instant_playlist_max_input_chars }};
+            const IS_ADMIN = {{ 'true' if is_admin else 'false' }};
             let loadingTimer = null;
             let liveState = null;
             const CHAT_URL = "{{ url_for('chat_bp.chat_playlist_api') }}";
@@ -320,6 +382,7 @@
             const mistralModelSelect = document.getElementById('mistralModel');
             const playlistForm = document.getElementById('playlistForm');
             const userInput = document.getElementById('userInput');
+            const numResultsInput = document.getElementById('numResults');
             const submitButton = document.getElementById('submitChat');
             const responseArea = document.getElementById('responseArea');
             const submitButtonText = submitButton.querySelector('span');
@@ -336,14 +399,19 @@
                 try {
                     const response = await fetch("{{ url_for('chat_bp.chat_config_defaults_api') }}"); // Changed to new chat-specific config endpoint
                     if (!response.ok) {
-                        throw new Error(`HTTP error! status: ${response.status}`);
+                        const errorData = await response.json().catch(() => null);
+                        throw new Error(apiErrorText(errorData, `HTTP ${response.status}`));
                     }
                     globalConfig = await response.json();
                     populateAIConfigSelectors();
-                    updateAIProviderVisibility(); // Call this after populating
+                    if (IS_ADMIN) {
+                        updateAIProviderVisibility(); // Call this after populating
+                    } else {
+                        fillAIConfigLabels();
+                    }
                 } catch (error) {
                     console.error("Failed to fetch config:", error);
-                    showError('Error: Could not load AI configuration.');
+                    showError('Could not load AI configuration: ' + (error.message || 'request failed'));
                 }
             }
 
@@ -351,19 +419,44 @@
              * Populates the model dropdowns based on the fetched configuration.
              */
             function populateAIConfigSelectors() {
-                if (globalConfig.default_ai_provider) {
-                    aiProviderSelect.value = globalConfig.default_ai_provider.toUpperCase();
+                if (IS_ADMIN) {
+                    if (globalConfig.default_ai_provider) {
+                        aiProviderSelect.value = globalConfig.default_ai_provider.toUpperCase();
+                    }
+
+                    // ollamaModelSelect.innerHTML = ''; // Not needed for input field
+                    ollamaModelSelect.value = globalConfig.default_ollama_model_name || ""; // Set default value for input
+                    ollamaServerUrlInput.value = globalConfig.ollama_server_url || "http://localhost:11434/api/generate"; // Pre-fill Ollama Server URL
+
+                    openaiModelSelect.value = globalConfig.default_openai_model_name || ""; // Set default value for OpenAI
+                    openaiServerUrlInput.value = globalConfig.openai_server_url || "https://openrouter.ai/api/v1/chat/completions"; // Pre-fill OpenAI Server URL
+
+                    geminiModelSelect.value = globalConfig.default_gemini_model_name || "gemini-2.5-pro";
+                    mistralModelSelect.value = globalConfig.default_mistral_model_name || "ministral-3b-latest";
                 }
 
-                // ollamaModelSelect.innerHTML = ''; // Not needed for input field
-                ollamaModelSelect.value = globalConfig.default_ollama_model_name || ""; // Set default value for input
-                ollamaServerUrlInput.value = globalConfig.ollama_server_url || "http://localhost:11434/api/generate"; // Pre-fill Ollama Server URL
+                if (globalConfig.instant_playlist_default_n_results) defaultN = globalConfig.instant_playlist_default_n_results;
+                if (globalConfig.instant_playlist_max_n_results) maxN = globalConfig.instant_playlist_max_n_results;
+                numResultsInput.max = Math.max(defaultN, maxN);
+                numResultsInput.min = Math.min(defaultN, 1);
+                numResultsInput.value = defaultN;
+            }
 
-                openaiModelSelect.value = globalConfig.default_openai_model_name || ""; // Set default value for OpenAI
-                openaiServerUrlInput.value = globalConfig.openai_server_url || "https://openrouter.ai/api/v1/chat/completions"; // Pre-fill OpenAI Server URL
-
-                geminiModelSelect.value = globalConfig.default_gemini_model_name || "gemini-2.5-pro";
-                mistralModelSelect.value = globalConfig.default_mistral_model_name || "ministral-3b-latest";
+            function fillAIConfigLabels() {
+                const provider = (globalConfig.default_ai_provider || 'NONE').toUpperCase();
+                const names = { NONE: 'None', OLLAMA: 'Ollama', OPENAI: 'OpenAI / OpenRouter', GEMINI: 'Gemini', MISTRAL: 'Mistral' };
+                const models = {
+                    OLLAMA: globalConfig.default_ollama_model_name,
+                    OPENAI: globalConfig.default_openai_model_name,
+                    GEMINI: globalConfig.default_gemini_model_name,
+                    MISTRAL: globalConfig.default_mistral_model_name
+                };
+                const urls = { OLLAMA: globalConfig.ollama_server_url, OPENAI: globalConfig.openai_server_url };
+                document.getElementById('aiProviderLabel').textContent = names[provider] || provider;
+                document.getElementById('aiModelLabel').textContent = models[provider] || '';
+                document.getElementById('aiServerUrlLabel').textContent = urls[provider] || '';
+                document.getElementById('aiModelLabelRow').classList.toggle('hidden', !models[provider]);
+                document.getElementById('aiServerUrlLabelRow').classList.toggle('hidden', !urls[provider]);
             }
 
             /**
@@ -411,32 +504,39 @@
                     showError('Please enter your music preference.');
                     return;
                 }
+                if (userInput.value.length > maxInputChars) {
+                    showError(`Your request is too long (max ${maxInputChars} characters). Shorter is better.`);
+                    return;
+                }
 
                 setLoadingState(true);
 
+                const nInput = parseInt(numResultsInput.value, 10);
                 const payload = {
                     userInput: userInput.value,
-                    ai_provider: aiProviderSelect.value,
-                    ai_model: null
+                    n: Math.min(Math.max(Number.isNaN(nInput) ? defaultN : nInput, 1), maxN)
                 };
-
-                if (payload.ai_provider === 'OLLAMA') {
-                    payload.ai_model = ollamaModelSelect.value;
-                    payload.ollama_server_url = ollamaServerUrlInput.value; // Include Ollama Server URL
-                } else if (payload.ai_provider === 'OPENAI') {
-                    payload.ai_model = openaiModelSelect.value;
-                    payload.openai_server_url = openaiServerUrlInput.value; // Include OpenAI Server URL
-                } else if (payload.ai_provider === 'GEMINI') {
-                    payload.ai_model = geminiModelSelect.value;
-                    // REMOVED: The API key is no longer sent from the frontend
-                } else if (payload.ai_provider === 'MISTRAL') {
-                    payload.ai_model = mistralModelSelect.value;
+                if (IS_ADMIN) {
+                    payload.ai_provider = aiProviderSelect.value;
+                    payload.ai_model = null;
+                    if (payload.ai_provider === 'OLLAMA') {
+                        payload.ai_model = ollamaModelSelect.value;
+                        payload.ollama_server_url = ollamaServerUrlInput.value; // Include Ollama Server URL
+                    } else if (payload.ai_provider === 'OPENAI') {
+                        payload.ai_model = openaiModelSelect.value;
+                        payload.openai_server_url = openaiServerUrlInput.value; // Include OpenAI Server URL
+                    } else if (payload.ai_provider === 'GEMINI') {
+                        payload.ai_model = geminiModelSelect.value;
+                        // REMOVED: The API key is no longer sent from the frontend
+                    } else if (payload.ai_provider === 'MISTRAL') {
+                        payload.ai_model = mistralModelSelect.value;
+                    }
                 }
                 try {
                     await streamChat(payload);
                 } catch (error) {
                     console.error('Error submitting chat:', error);
-                    showError(`Error: ${error.message}`);
+                    showError(error.message || 'The request failed.');
                 } finally {
                     setLoadingState(false);
                 }
@@ -516,8 +616,7 @@
                             } else if (evt.type === 'error') {
                                 gotError = true;
                                 finalizeLiveStepper(parsePipelineLog(rawLines.join('\n')));
-                                const structured = (typeof formatErrorText === 'function' && evt.error && typeof evt.error === 'object') ? formatErrorText(evt.error) : evt.error;
-                                showErrorBelowStepper('Error: ' + structured);
+                                showErrorBelowStepper(apiErrorText(evt, 'The request failed.'));
                                 return;
                             }
                         }
@@ -550,9 +649,7 @@
                 });
                 if (!response.ok) {
                     const errorData = await response.json().catch(() => ({}));
-                    const structured = (typeof formatErrorText === 'function' && errorData && errorData.error_code) ? formatErrorText(errorData) : '';
-                    const detail = structured || errorData.error || errorData.message || errorData.detail || "Failed to get details";
-                    throw new Error(`API Error: ${response.status} - ${detail}`);
+                    throw new Error(apiErrorText(errorData, errorData.message || errorData.detail || `Request failed (HTTP ${response.status})`));
                 }
                 const data = await response.json();
                 renderResponse(data.response);
@@ -786,11 +883,11 @@
             const DIM_LABEL = {
                 genres: 'genre', voices: 'voice', moods: 'mood', other_features: 'mood',
                 energy: 'energy', tempo: 'tempo', year: 'era', min_rating: 'rating',
-                scale: 'scale', key: 'key', artist: 'artist', album: 'album'
+                scale: 'scale', key: 'key', artist: 'artist', album: 'album', duration: 'length', bpm: 'tempo', added: 'recently added', instrument: 'instrument'
             };
             // Mirrors CATEGORICAL_DIMS in planner.py - presence/identity dims that
             // get priority-tier ranking over continuous gradient dims.
-            const CATEGORICAL_DIM_SET = ['genres', 'voices', 'scale', 'artist', 'album'];
+            const CATEGORICAL_DIM_SET = ['genres', 'voices', 'scale', 'artist', 'album', 'instrumental', 'year', 'duration', 'bpm', 'added', 'instrument'];
             function splitDims(dims) {
                 const cat = [], cont = [];
                 (dims || []).forEach(d => { (CATEGORICAL_DIM_SET.indexOf(d) >= 0 ? cat : cont).push(d); });
@@ -842,7 +939,7 @@
                     else if ((m = t.match(/re-rank:\s*(\d+)\/(\d+)\s*matched but scores tied/i))) {
                         model.matched = Number.parseInt(m[1], 10); model.total = Number.parseInt(m[2], 10); model.moved = 0;
                     }
-                    else if ((m = t.match(/^(genres|voices|moods|other_features|energy|tempo|year|min_rating|scale|key|artist|album)\s+.*->/))) {
+                    else if ((m = t.match(/^(genres|voices|moods|other_features|energy|tempo|year|duration|bpm|added|instrument|min_rating|scale|key|artist|album)\s+.*->/))) {
                         if (model.filterDims.indexOf(m[1]) === -1) model.filterDims.push(m[1]);
                     }
                     else if ((m = t.match(/retrieved\s+(\d+)\s+songs,\s*added\s+(\d+)/i))) { model.seqRetrieved += Number.parseInt(m[1], 10); model.seqAdded += Number.parseInt(m[2], 10); }
@@ -1097,10 +1194,12 @@
                     title.textContent = `Generated Playlist (${responseData.query_results.length} songs)`;
                     resultsDiv.appendChild(title);
 
+                    const songScroll = document.createElement('div');
+                    songScroll.style.maxHeight = '400px';
+                    songScroll.style.overflowY = 'auto';
+
                     const songList = document.createElement('ol');
                     songList.className = 'song-list';
-                    songList.style.maxHeight = '400px';
-                    songList.style.overflowY = 'auto';
                     
                     document.getElementById('playlistItemIds').value = ''; // Clear previous item IDs
 
@@ -1111,7 +1210,8 @@
                         const currentItemIds = document.getElementById('playlistItemIds').value;
                         document.getElementById('playlistItemIds').value = currentItemIds ? `${currentItemIds},${song.item_id}` : song.item_id;
                     });
-                    resultsDiv.appendChild(songList);
+                    songScroll.appendChild(songList);
+                    resultsDiv.appendChild(songScroll);
                     responseArea.appendChild(resultsDiv);
                     createPlaylistSection.classList.remove('hidden'); // Show the create playlist form
                 } else if (responseData.executed_query) {
@@ -1131,8 +1231,11 @@
             function showError(message) {
                 if (loadingTimer) { clearInterval(loadingTimer); loadingTimer = null; }
                 responseArea.innerHTML = '';
-                responseArea.classList.add('text-red-600');
-                responseArea.textContent = message;
+                const p = document.createElement('p');
+                p.className = 'text-red-600';
+                p.style.margin = '0';
+                p.textContent = message;
+                responseArea.appendChild(p);
             }
 
             /**
@@ -1170,11 +1273,12 @@
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload)
                     });
-                    const data = await response.json();
-                    mediaServerResponseArea.textContent = data.message;
+                    const data = await response.json().catch(() => ({}));
                     if(response.ok) {
+                        mediaServerResponseArea.textContent = data.message || 'Playlist created.';
                         mediaServerResponseArea.className = 'status-success';
                     } else {
+                        mediaServerResponseArea.textContent = apiErrorText(data, data.message || `Request failed (HTTP ${response.status})`);
                         mediaServerResponseArea.className = 'status-error';
                     }
                 } catch (error) {
@@ -1185,7 +1289,7 @@
 
             // --- Event Listeners ---
             document.addEventListener('DOMContentLoaded', fetchConfig);
-            aiProviderSelect.addEventListener('change', updateAIProviderVisibility);
+            if (IS_ADMIN) aiProviderSelect.addEventListener('change', updateAIProviderVisibility);
             playlistForm.addEventListener('submit', handleChatSubmit);
             createPlaylistForm.addEventListener('submit', handleCreateMediaServerPlaylist);
             

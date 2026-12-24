@@ -36,7 +36,13 @@ from contextlib import contextmanager
 
 from flask import request
 
+from tasks import instrumental_manager as instrumental
+
 logger = logging.getLogger(__name__)
+
+
+class UnknownServerError(ValueError):
+    pass
 
 _SECRET_CRED_KEYS = ('token', 'password', 'api_key')
 CRED_MASK = '__unchanged__'
@@ -74,7 +80,7 @@ def resolve_request_server_id(data=None):
         requested = str(requested)
     server = registry.get_server(requested) or registry.get_server_by_name(requested)
     if server is None:
-        raise ValueError(f"Unknown server '{requested}'")
+        raise UnknownServerError(f"Unknown server '{requested}'")
     return server['server_id']
 
 
@@ -192,21 +198,27 @@ def create_instant_playlist_for_server(playlist_name, item_ids, server_id, user_
     (translating here too would translate twice and send wrong ids). The mapping
     is still consulted first to report how many tracks the server has and to
     fail clearly when it has none. Returns ``{'result', 'requested', 'mapped',
-    'skipped'}``.
+    'skipped', 'filtered'}``: ``skipped`` counts tracks the server lacks,
+    ``filtered`` the ones the instrumental filter left out.
     """
     from tasks import mediaserver
     from tasks.mediaserver import registry
 
     requested = len(item_ids)
+    item_ids = instrumental.playlist_ids(item_ids)
+    filtered = requested - len(item_ids)
+    if requested and not item_ids:
+        raise ValueError("No tracks match the selected vocal mode.")
     available = registry.translate_ids(item_ids, server_id)
     mapped = sum(1 for i in item_ids if str(i) in available)
-    skipped = requested - mapped
+    skipped = len(item_ids) - mapped
     if not mapped:
         raise ValueError("None of the selected tracks are available on the target server.")
     result = mediaserver.for_server(server_id).create_instant_playlist(
         playlist_name, item_ids, user_creds
     )
-    return {'result': result, 'requested': requested, 'mapped': mapped, 'skipped': skipped}
+    return {'result': result, 'requested': requested, 'mapped': mapped, 'skipped': skipped,
+            'filtered': filtered}
 
 
 def scope_results(rows, requested_n=None, id_key='item_id', translate=True):
@@ -260,6 +272,10 @@ def filter_rows_for_request_server(rows, id_key='item_id', translate=True):
             return row.get(id_key)
         return None
 
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        allowed = selection.eligible([_get(r) for r in rows if _get(r)])
+        rows = [r for r in rows if _get(r) in allowed]
     ids = [i for i in (_get(r) for r in rows) if i]
     if (
         server_id is None

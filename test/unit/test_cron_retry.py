@@ -18,7 +18,10 @@ Main Features:
 * A blocked cron run records a retry entry with a bounded deadline
 * retry_due_cron_jobs enqueues when the guard clears and drops the entry
 * A still-blocked retry bumps its attempt count instead of re-enqueueing
-* An expired retry is cleared and recorded as a visible skip
+* An expired retry is cleared and recorded as a visible skip WITHOUT being
+  dispatched again, a missing deadline falls back to the first refusal plus the
+  window, and no bump ever moves the deadline: nothing waits forever
+* An inline run that executed ('ran') is done for the retry, never re-run
 * A retry whose task already completed since it was recorded is dropped
 * A retry that succeeds moves the cron row's last_run forward
 * Plugin cron rows get retry coverage too; alchemy_radio does not
@@ -27,12 +30,24 @@ Main Features:
 * record_cron_retry stores first_blocked_at as a UTC epoch, so no wall-clock conversion is ever involved
 * _touch_cron_last_run never aborts the retry tick on a DB failure
 * An expired retry's visible-skip row uses the queue type, not the cron name
-* queue_busy_error_body carries the centralized error code and message
+* queue_busy_response carries the centralized error code and message
+* A cron tick runs the retry pass BEFORE the minute pass, so a plugin row due
+  every minute cannot refill the queue ahead of a blocked schedule's retry; a
+  failed retry pass never skips the minute pass and is attempted again next
+  minute
+* AudioMuse-AI first: while a scheduled analysis or clustering waits in
+  cron_retry no plugin row is queued; a core row never checks the list, and an
+  expired or plugin entry holds nothing back
 """
 
+import inspect
+import pathlib
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 import config
+import task_types
 import database
 
 
@@ -100,8 +115,11 @@ def test_retry_keeps_a_still_blocked_entry_and_bumps_its_attempts(mock_get_db):
     )
 
 
+@pytest.mark.parametrize(
+    'would_be', ['blocked', 'failed', 'unknown', None, 'enqueued', 'ran', 'no_handler'],
+)
 @patch('app_cron.get_db')
-def test_an_expired_retry_is_cleared_and_recorded_as_a_visible_skip(mock_get_db):
+def test_an_expired_retry_is_a_visible_skip_and_is_never_dispatched(mock_get_db, would_be):
     from app_cron import retry_due_cron_jobs
 
     db = MagicMock()
@@ -109,15 +127,88 @@ def test_an_expired_retry_is_cleared_and_recorded_as_a_visible_skip(mock_get_db)
     entry = _pending_entry(retry_until=1000)
     with (
         patch('app_cron.list_pending_cron_retries', return_value=[entry]),
+        patch('app_cron._cron_row_for_retry', return_value={'id': 7, 'task_type': 'clustering'}),
+        patch('app_cron.cron_retry_task_already_done', return_value=False),
         patch('app_cron.clear_cron_retry') as clear,
+        patch('app_cron.bump_cron_retry') as bump,
         patch('app_cron._record_retry_expired') as expired,
-        patch('app_cron._dispatch_cron_row') as dispatch,
+        patch('app_cron._touch_cron_last_run') as touch,
+        patch('app_cron._dispatch_cron_row', return_value=would_be) as dispatch,
     ):
         assert retry_due_cron_jobs() == 1
 
+    assert not dispatch.called, (
+        'past CRON_RETRY_MAX_MINUTES a schedule EXPIRES: it must not be started '
+        'even once more, whatever the queue would have answered'
+    )
     clear.assert_called_once_with('clustering', conn=db)
     expired.assert_called_once_with('clustering', entry)
-    dispatch.assert_not_called()
+    assert not bump.called and not touch.called
+
+
+@pytest.mark.parametrize('entry_fields, expires', [
+    ({'retry_until': None, 'first_blocked_at': 1000.0}, True),
+    ({'retry_until': None, 'first_blocked_at': None}, True),
+    ({'retry_until': None, 'first_blocked_at': 10**12}, False),
+], ids=['no-deadline-old-block', 'no-deadline-no-block', 'no-deadline-recent-block'])
+@patch('app_cron.get_db')
+def test_a_retry_without_a_deadline_still_expires(mock_get_db, entry_fields, expires):
+    from app_cron import retry_due_cron_jobs
+
+    mock_get_db.return_value = MagicMock()
+    entry = {**_pending_entry(), **entry_fields}
+    with (
+        patch('app_cron.list_pending_cron_retries', return_value=[entry]),
+        patch('app_cron._cron_row_for_retry', return_value={'id': 7, 'task_type': 'clustering'}),
+        patch('app_cron.cron_retry_task_already_done', return_value=False),
+        patch('app_cron.clear_cron_retry'),
+        patch('app_cron.bump_cron_retry'),
+        patch('app_cron._touch_cron_last_run'),
+        patch('app_cron._record_retry_expired') as expired,
+        patch('app_cron._dispatch_cron_row', return_value='blocked') as dispatch,
+    ):
+        retry_due_cron_jobs()
+
+    assert expired.called is expires, (
+        'a NULL retry_until falls back to the first refusal plus the window; it '
+        'must never mean "wait forever"'
+    )
+    assert dispatch.called is not expires
+
+
+def test_a_retry_bump_never_moves_its_deadline():
+    assert 'retry_until' not in inspect.getsource(database.bump_cron_retry), (
+        'a bump must never extend the CRON_RETRY_MAX_MINUTES window: a blocked '
+        'schedule expires as a visible skip, it never waits forever'
+    )
+
+
+@patch('app_cron.get_db')
+def test_an_inline_run_that_executed_is_done_for_the_retry(mock_get_db):
+    from app_cron import retry_due_cron_jobs
+
+    db = MagicMock()
+    mock_get_db.return_value = db
+    with (
+        patch(
+            'app_cron.list_pending_cron_retries',
+            return_value=[_pending_entry(task_type='sonic_fingerprint')],
+        ),
+        patch(
+            'app_cron._cron_row_for_retry',
+            return_value={'id': 4, 'task_type': 'sonic_fingerprint'},
+        ),
+        patch('app_cron.cron_retry_task_already_done', return_value=False),
+        patch('app_cron._dispatch_cron_row', return_value='ran'),
+        patch('app_cron.clear_cron_retry') as clear,
+        patch('app_cron.bump_cron_retry') as bump,
+        patch('app_cron._touch_cron_last_run') as touch,
+    ):
+        retry_due_cron_jobs()
+
+    clear.assert_called_once_with('sonic_fingerprint', conn=db)
+    assert not bump.called, 'an executed inline run, even a failed one, is never re-run'
+    touch.assert_called_once_with(db, 4)
 
 
 @patch('app_cron.get_db')
@@ -193,12 +284,26 @@ def test_record_cron_retry_skips_types_outside_the_retry_set(mock_get_db):
         patch('app_cron.record_cron_retry') as record,
         patch('app_cron.get_queue_blocking_task', return_value=None),
     ):
-        # alchemy_radio runs inline and never goes through the blocking=True
-        # gate, so it can never legitimately produce a 'blocked' dispatch -
-        # it stays outside the retry set.
         _record_cron_retry(db, 'alchemy_radio')
 
     record.assert_not_called()
+
+
+def test_a_late_refused_fire_counts_its_window_from_the_minute_it_was_due():
+    from app_cron import _record_cron_retry
+
+    with (
+        patch('app_cron.record_cron_retry') as record,
+        patch('app_cron.get_queue_blocking_task', return_value=None),
+        patch('app_cron.time.time', return_value=10_000.0),
+    ):
+        _record_cron_retry(MagicMock(), 'clustering', 4_000.0)
+
+    assert record.call_args.kwargs['first_blocked_at'] == 4_000.0
+    assert record.call_args.args[1] == 4_000.0 + config.CRON_RETRY_MAX_MINUTES * 60, (
+        'a fire that was already late behind a busy cron thread must not stretch '
+        'the total wait past CRON_RETRY_MAX_MINUTES'
+    )
 
 
 @patch('app_cron.get_db')
@@ -223,6 +328,7 @@ def test_queue_type_for_cron_task_type_passes_plugin_types_through():
     assert _queue_type_for_cron_task_type('analysis') == 'main_analysis'
     assert _queue_type_for_cron_task_type('clustering') == 'main_clustering'
     assert _queue_type_for_cron_task_type('sonic_fingerprint') == 'sonic_fingerprint'
+    assert _queue_type_for_cron_task_type('album_of_the_week') == 'album_of_the_week'
     assert _queue_type_for_cron_task_type('plugin.demo.sync') == 'plugin.demo.sync'
 
 
@@ -234,6 +340,7 @@ def test_record_retry_expired_saves_under_the_queue_type_not_the_cron_name():
         _record_retry_expired('analysis', entry)
 
     assert save.call_args[0][1] == 'main_analysis'
+    assert 'never became free' in save.call_args[1]['details']['message']
 
 
 def test_get_queue_blocking_task_queries_only_the_guard_task_types():
@@ -247,9 +354,13 @@ def test_get_queue_blocking_task_queries_only_the_guard_task_types():
 
     sql, params = cur.execute.call_args[0]
     assert 'task_type = ANY(%s)' in sql
-    assert set(params[1]) == set(config.QUEUE_BLOCKING_TASK_TYPES)
-    assert 'task_type LIKE %s' in sql
-    assert params[2] == 'plugin.%'
+    assert params[1] == list(task_types.BATCH_GATE_TASK_TYPES)
+    assert set(params[1]) == set(config.QUEUE_BLOCKING_TASK_TYPES) | set(task_types.SIDE_JOB_TASK_TYPES)
+    assert 'server_sweep' not in params[1], 'a sweep blocks starts through the active-task check only'
+    assert 'task_type LIKE ANY(%s)' in sql
+    assert params[2] == [
+        prefix + '%' for prefix in task_types.BLOCKING_TASK_TYPE_PREFIXES
+    ], 'the plugin namespace is spelled once, in the registry, not here'
 
 
 def test_get_queue_blocking_task_admits_a_live_plugin_task():
@@ -364,15 +475,20 @@ def test_record_cron_retry_stores_first_blocked_at_as_a_plain_epoch():
     )
 
 
-def test_queue_busy_error_body_uses_the_centralized_error_code():
-    from app_helper import queue_busy_error_body
+def test_queue_busy_response_uses_the_centralized_error_code():
+    from flask import Flask
+
+    from app_helper import queue_busy_response
     from error.error_dictionary import ERR_TASK_IN_PROGRESS
 
-    body = queue_busy_error_body(
-        {'task_id': 'live-1', 'task_type': 'main_analysis', 'status': 'RUNNING'},
-        'clustering',
-    )
+    with Flask(__name__).app_context():
+        response, status = queue_busy_response(
+            {'task_id': 'live-1', 'task_type': 'main_analysis', 'status': 'RUNNING'},
+            'clustering',
+        )
+    body = response.get_json()
 
+    assert status == 409
     assert body['error_code'] == ERR_TASK_IN_PROGRESS
     assert body['task_id'] == 'live-1'
     assert body['status'] == 'RUNNING'
@@ -380,19 +496,27 @@ def test_queue_busy_error_body_uses_the_centralized_error_code():
     assert 'clustering' in body['error']
 
 
-def test_queue_race_error_body_also_carries_the_centralized_error_code():
-    from app_helper import queue_race_error_body
+def test_queue_race_response_also_carries_the_centralized_error_code():
+    from flask import Flask
+
+    from app_helper import queue_race_response
     from error.error_dictionary import ERR_TASK_IN_PROGRESS
 
-    body = queue_race_error_body('another task won the race', None)
-    assert body['error_code'] == ERR_TASK_IN_PROGRESS
-    assert body['task_id'] is None
-    assert body['status'] is None
-    assert 'won the race' in body['error']
+    class _Race(Exception):
+        user_message = 'another task won the race'
+        status_code = 409
 
-    body = queue_race_error_body(
-        'another task won the race', {'task_id': 'w-1', 'status': 'RUNNING'}
-    )
+    with Flask(__name__).app_context():
+        response, status = queue_race_response(_Race(), None)
+        body = response.get_json()
+        assert status == 409
+        assert body['error_code'] == ERR_TASK_IN_PROGRESS
+        assert body['task_id'] is None
+        assert body['status'] is None
+        assert 'won the race' in body['error']
+
+        response, _status = queue_race_response(_Race(), {'task_id': 'w-1', 'status': 'RUNNING'})
+        body = response.get_json()
     assert body['task_id'] == 'w-1'
     assert body['status'] == 'RUNNING'
 
@@ -415,3 +539,243 @@ def test_cron_retry_interval_is_clamped_when_not_below_the_window():
         patch('app_cron.CRON_RETRY_INTERVAL_MINUTES', 60),
     ):
         assert cron_retry_interval_seconds() == 4 * 60
+
+
+class _FreeQueue:
+    """A queue that starts empty: every enqueue leaves a live NEW row, and the
+    admission guard answers with the first live row, as get_queue_blocking_task
+    does for a main task or a plugin.% task."""
+
+    def __init__(self):
+        self.live = []
+
+    def blocking_task(self, conn=None):
+        return self.live[0] if self.live else None
+
+    def enqueue(self, *args, task_id=None, task_type=None, **kwargs):
+        self.live.append({'task_id': task_id, 'task_type': task_type, 'status': 'NEW'})
+
+
+def _tick_with_a_minute_plugin_row_and_a_pending_analysis_retry(now, last_retry_ts):
+    """One cron_tick with an 'analysis' schedule waiting in cron_retry and a
+    plugin cron row due every minute, against a queue that is free at the start
+    of the tick. Returns the queue and the retry-table mocks."""
+    import app_cron
+
+    plugin_row = {
+        'id': 2, 'name': 'Plugin watchdog', 'task_type': 'plugin.demo.sync',
+        'cron_expr': '* * * * *', 'enabled': True, 'last_run': 0, 'options': None,
+    }
+    analysis_row = {
+        'id': 1, 'name': 'Analysis', 'task_type': 'analysis',
+        'cron_expr': '0 2 * * *', 'enabled': True, 'last_run': 0, 'options': None,
+    }
+    cur = MagicMock()
+    cur.fetchall.return_value = [plugin_row]
+    cur.rowcount = 1
+    db = MagicMock()
+    db.closed = 0
+    db.cursor.return_value = cur
+
+    plugin_manager = MagicMock()
+    plugin_manager.get_cron_task.return_value = {
+        'dotted': 'audiomuse_plugins.demo.tasks.sync', 'queue': 'default',
+    }
+    fake_plugin_module = MagicMock()
+    fake_plugin_module.plugin_manager = plugin_manager
+
+    queue = _FreeQueue()
+    with (
+        patch.dict('sys.modules', {'plugin.manager': fake_plugin_module}),
+        patch('app_cron.get_db', return_value=db),
+        patch.object(app_cron.time, 'time', return_value=now),
+        patch('app_cron.get_queue_blocking_task', side_effect=queue.blocking_task),
+        patch('app_cron.taskqueue.enqueue', side_effect=queue.enqueue),
+        patch('app_cron.clean_up_previous_main_tasks'),
+        patch('app_cron.save_task_status'),
+        patch(
+            'app_cron.list_pending_cron_retries',
+            return_value=[_pending_entry(task_type='analysis')],
+        ),
+        patch('app_cron._cron_row_for_retry', return_value=analysis_row),
+        patch('app_cron.cron_retry_task_already_done', return_value=False),
+        patch('app_cron._touch_cron_last_run'),
+        patch('app_cron.clear_cron_retry') as clear,
+        patch('app_cron.bump_cron_retry') as bump,
+        patch('app_cron.record_cron_retry') as record,
+    ):
+        returned_ts = app_cron.cron_tick(last_retry_ts)
+
+    return queue, clear, bump, record, returned_ts
+
+
+class TestTheRetryPassRunsBeforeTheMinutePass:
+    NOW = 1_900_000_020.0
+
+    def test_a_blocked_schedule_starts_ahead_of_a_plugin_row_due_every_minute(self):
+        interval = config.CRON_RETRY_INTERVAL_MINUTES * 60
+        queue, clear, bump, record, _ts = (
+            _tick_with_a_minute_plugin_row_and_a_pending_analysis_retry(
+                self.NOW, self.NOW - interval,
+            )
+        )
+
+        assert [row['task_type'] for row in queue.live] == ['main_analysis'], (
+            'the retry pass must see the queue before the minute pass refills it: '
+            'run after it, the plugin row due every minute is queued first and its '
+            'NEW row refuses the retry, so the schedule can never start (#944)'
+        )
+        assert [call.args[0] for call in clear.call_args_list] == ['analysis']
+        bump.assert_not_called()
+        record.assert_called_once()
+        assert record.call_args.args[0] == 'plugin.demo.sync'
+        assert record.call_args.kwargs['blocker_task_type'] == 'main_analysis', (
+            'the plugin row refused in the same minute goes into cron_retry like '
+            'any other row'
+        )
+
+    def test_a_tick_before_the_retry_interval_runs_only_the_minute_pass(self):
+        import app_cron
+
+        with (
+            patch.object(app_cron.time, 'time', return_value=self.NOW),
+            patch('app_cron.retry_due_cron_jobs') as retry,
+            patch('app_cron.run_due_cron_jobs') as minute,
+        ):
+            app_cron.cron_tick(self.NOW - 30)
+
+        retry.assert_not_called()
+        minute.assert_called_once_with()
+
+    def test_the_retry_timestamp_advances_only_when_the_retry_pass_ran(self):
+        import app_cron
+
+        interval = app_cron.cron_retry_interval_seconds()
+        with (
+            patch.object(app_cron.time, 'time', return_value=self.NOW),
+            patch('app_cron.retry_due_cron_jobs') as retry,
+            patch('app_cron.run_due_cron_jobs'),
+        ):
+            assert app_cron.cron_tick(self.NOW - 30) == self.NOW - 30
+            assert retry.call_count == 0
+            assert app_cron.cron_tick(self.NOW - interval) == self.NOW
+            assert retry.call_count == 1
+
+    def test_a_slower_retry_pass_does_not_skip_the_next_due_minute(self):
+        import app_cron
+
+        def finish_retry():
+            clock.return_value += 0.3
+
+        with (
+            patch.object(app_cron.time, 'time', return_value=self.NOW + 0.5) as clock,
+            patch('app_cron.cron_retry_interval_seconds', return_value=60),
+            patch('app_cron.retry_due_cron_jobs', side_effect=finish_retry) as retry,
+            patch('app_cron.run_due_cron_jobs'),
+        ):
+            last_retry_ts = app_cron.cron_tick(self.NOW - 60)
+            clock.return_value = self.NOW + 60.2
+            last_retry_ts = app_cron.cron_tick(last_retry_ts)
+            app_cron.cron_tick(last_retry_ts)
+
+        assert retry.call_count == 2
+
+    def test_a_failed_retry_pass_still_runs_the_minute_pass(self, caplog):
+        import app_cron
+
+        interval = app_cron.cron_retry_interval_seconds()
+        last_retry_ts = self.NOW - interval
+        with (
+            patch.object(app_cron.time, 'time', return_value=self.NOW),
+            patch(
+                'app_cron.retry_due_cron_jobs',
+                side_effect=RuntimeError('cron_retry is unreadable'),
+            ),
+            patch('app_cron.run_due_cron_jobs') as minute,
+        ):
+            assert app_cron.cron_tick(last_retry_ts) == last_retry_ts, (
+                'a retry pass that raised did not run: the next minute tries it '
+                'again, as before'
+            )
+
+        minute.assert_called_once_with()
+        assert 'cron_retry is unreadable' in caplog.text
+
+    def test_the_cron_thread_runs_the_tick_and_not_the_two_passes_itself(self):
+        source = (
+            pathlib.Path(__file__).resolve().parents[2] / 'app.py'
+        ).read_text(encoding='utf-8')
+        loop = source.split('def _cron_manager_loop', 1)[1].split('cron_thread =', 1)[0]
+
+        assert 'cron_tick(last_retry_ts)' in loop
+        assert 'run_due_cron_jobs()' not in loop
+        assert 'retry_due_cron_jobs()' not in loop, (
+            'the order of the two passes lives in app_cron.cron_tick only'
+        )
+
+
+class TestAudioMuseFirst:
+    NOW = 1_900_000_020.0
+    WAITING = {'task_type': 'analysis', 'retry_until': 10**12}
+
+    def test_a_plugin_row_waits_while_an_analysis_waits_to_retry(self):
+        with patch('app_cron.get_waiting_core_cron_retry', return_value=self.WAITING):
+            queue, _clear, _bump, record, _ts = (
+                _tick_with_a_minute_plugin_row_and_a_pending_analysis_retry(
+                    self.NOW, self.NOW - 30,
+                )
+            )
+
+        assert queue.live == [], (
+            'the queue is free between two retry passes, but a scheduled analysis '
+            'waits in cron_retry: no plugin task may start before it'
+        )
+        record.assert_called_once()
+        assert record.call_args.args[0] == 'plugin.demo.sync'
+
+    def test_a_plugin_row_runs_when_no_audiomuse_task_waits(self):
+        with patch('app_cron.get_waiting_core_cron_retry', return_value=None):
+            queue, _clear, _bump, record, _ts = (
+                _tick_with_a_minute_plugin_row_and_a_pending_analysis_retry(
+                    self.NOW, self.NOW - 30,
+                )
+            )
+
+        assert [row['task_type'] for row in queue.live] == ['plugin.demo.sync']
+        record.assert_not_called()
+
+    def test_a_core_row_never_waits_for_the_retry_list(self):
+        import app_cron
+
+        enqueue = MagicMock()
+        with (
+            patch('app_cron.get_queue_blocking_task', return_value=None),
+            patch('app_cron.clean_up_previous_main_tasks'),
+            patch(
+                'app_cron.get_waiting_core_cron_retry',
+                side_effect=AssertionError('only a plugin start checks the retry list'),
+            ),
+        ):
+            result = app_cron._admit_and_enqueue_cron_job(
+                'job-1', 'main_clustering', enqueue, conn=MagicMock(),
+            )
+
+        assert result == 'enqueued'
+        enqueue.assert_called_once_with()
+
+    def test_the_waiting_query_skips_plugin_entries_and_expired_ones(self):
+        cur = MagicMock()
+        cur.fetchone.return_value = None
+        db = MagicMock()
+        db.cursor.return_value = cur
+
+        with patch.object(database.time, 'time', return_value=self.NOW):
+            assert database.get_waiting_core_cron_retry(conn=db) is None
+
+        sql, params = cur.execute.call_args[0]
+        assert 'NOT (task_type LIKE ANY(%s))' in sql
+        assert params[0] == [prefix + '%' for prefix in task_types.PREFIXES], (
+            'a plugin row waiting in cron_retry holds nothing back'
+        )
+        assert 'retry_until > %s' in sql
+        assert params[1] == self.NOW, 'an expired entry no longer holds plugins back'

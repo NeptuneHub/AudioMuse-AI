@@ -117,20 +117,17 @@ class TestArtistMappingMigration:
             )
             cur.executemany(
                 "INSERT INTO artist_mapping (artist_name, artist_id) VALUES (%s, %s)",
-                [('Daft Punk', 'a1'), ('Air', 'a2'), ('NoId', None)],
+                [('Band B', 'a1'), ('Artist A', 'a2'), ('NoId', None)],
             )
         db.commit()
 
         _run(db)
 
-        # a1/a2 folded under the default server; the NULL-id row is skipped.
         assert _server_map(db) == [
-            ('Air', 'srv', 'a2'),
-            ('Daft Punk', 'srv', 'a1'),
+            ('Artist A', 'srv', 'a2'),
+            ('Band B', 'srv', 'a1'),
         ]
-        # The legacy table is gone.
         assert not _table_exists(db, 'artist_mapping')
-        # Second run is a crash-free no-op (table already dropped).
         _run(db)
         assert not _table_exists(db, 'artist_mapping')
 
@@ -142,32 +139,30 @@ class TestArtistMappingMigration:
             )
             cur.execute(
                 "INSERT INTO artist_server_map (artist_name, server_id, provider_artist_id) "
-                "VALUES ('Daft Punk', 'srv', 'current')"
+                "VALUES ('Band B', 'srv', 'current')"
             )
             cur.execute(
-                "INSERT INTO artist_mapping (artist_name, artist_id) VALUES ('Daft Punk', 'stale')"
+                "INSERT INTO artist_mapping (artist_name, artist_id) VALUES ('Band B', 'stale')"
             )
         db.commit()
 
         _run(db)
 
-        assert _server_map(db) == [('Daft Punk', 'srv', 'current')]
+        assert _server_map(db) == [('Band B', 'srv', 'current')]
         assert not _table_exists(db, 'artist_mapping')
 
     def test_no_default_server_drops_empty_but_keeps_non_empty(self, db):
-        # No default server: an empty legacy table is safe to drop.
         _run(db)
         assert not _table_exists(db, 'artist_mapping')
 
     def test_no_default_server_keeps_non_empty_for_next_boot(self, db):
         with db.cursor() as cur:
             cur.execute(
-                "INSERT INTO artist_mapping (artist_name, artist_id) VALUES ('Air', 'a2')"
+                "INSERT INTO artist_mapping (artist_name, artist_id) VALUES ('Artist A', 'a2')"
             )
         db.commit()
 
         _run(db)
 
-        # Nothing to attribute the rows to yet: keep the table for a later boot.
         assert _table_exists(db, 'artist_mapping')
         assert _server_map(db) == []

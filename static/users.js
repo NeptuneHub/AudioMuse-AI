@@ -14,8 +14,9 @@
     const table = document.getElementById('additional-users-table');
     if (!tbody || !table) return;
 
-    const currentUser = table.getAttribute('data-current-user') || '';
-    const isAdmin = (table.getAttribute('data-is-admin') || 'false') === 'true';
+    const currentUser = table.dataset.currentUser || '';
+    const isAdmin = (table.dataset.isAdmin || 'false') === 'true';
+    const isSso = (table.dataset.isSso || 'false') === 'true';
 
     const pwPanel = document.getElementById('change-password-panel');
     const pwTarget = document.getElementById('change-password-target');
@@ -39,6 +40,17 @@
     let delTargetId = null;
     let delTargetName = '';
 
+    const disablePanel = document.getElementById('disable-user-panel');
+    const disableTitle = document.getElementById('disable-user-title');
+    const disableTarget = document.getElementById('disable-user-target');
+    const disableMessage = document.getElementById('disable-user-message');
+    const disableConfirmBtn = document.getElementById('disable-user-confirm');
+    const disableCancelBtn = document.getElementById('disable-user-cancel');
+    const disableFeedback = document.getElementById('disable-user-feedback');
+    let disableTargetId = null;
+    let disableTargetName = '';
+    let disableTargetValue = false;
+
     function feedbackRenderer(el) {
         return function (msg, kind) {
             if (!el) return;
@@ -53,6 +65,7 @@
     const showPageFeedback = feedbackRenderer(pageFeedback);
     const showPwFeedback = feedbackRenderer(pwFeedback);
     const showDelFeedback = feedbackRenderer(delFeedback);
+    const showDisableFeedback = feedbackRenderer(disableFeedback);
 
     function formatDate(iso) {
         return iso ? iso.replace('T', ' ').substring(0, 19) : '';
@@ -65,6 +78,7 @@
     function openPasswordPanel(id, username) {
         closeAddPanel();
         closeDeletePanel();
+        closeDisablePanel();
         pwTargetId = id;
         pwTargetName = username;
         if (pwTarget) pwTarget.textContent = 'Target user: ' + username;
@@ -102,6 +116,7 @@
     function openDeletePanel(id, username) {
         closeAddPanel();
         closePasswordPanel();
+        closeDisablePanel();
         delTargetId = id;
         delTargetName = username;
         if (delTarget) delTarget.textContent = 'Target user: ' + username;
@@ -125,6 +140,7 @@
     function openAddPanel() {
         closePasswordPanel();
         closeDeletePanel();
+        closeDisablePanel();
         if (nameInput) nameInput.value = '';
         if (passInput) passInput.value = '';
         if (passConfirmInput) passConfirmInput.value = '';
@@ -148,6 +164,41 @@
         showFeedback('', null);
     }
 
+    function openDisablePanel(id, username, currentlyDisabled) {
+        closeAddPanel();
+        closePasswordPanel();
+        closeDeletePanel();
+        disableTargetId = id;
+        disableTargetName = username;
+        disableTargetValue = !currentlyDisabled;
+        const action = disableTargetValue ? 'Disable' : 'Enable';
+        if (disableTitle) disableTitle.textContent = action + ' user';
+        if (disableTarget) disableTarget.textContent = 'Target user: ' + username;
+        if (disableMessage) {
+            disableMessage.textContent = disableTargetValue
+                ? 'A disabled account cannot sign in, and its active sessions end immediately. The account is kept and can be enabled again.'
+                : 'This account will be able to sign in with its password again.';
+        }
+        if (disableConfirmBtn) {
+            disableConfirmBtn.textContent = action + ' user';
+            disableConfirmBtn.className = disableTargetValue ? 'btn btn-danger' : 'btn btn-primary';
+        }
+        showDisableFeedback('', null);
+        if (disablePanel) {
+            disablePanel.style.display = '';
+            disablePanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+        if (disableConfirmBtn) disableConfirmBtn.focus();
+    }
+
+    function closeDisablePanel() {
+        disableTargetId = null;
+        disableTargetName = '';
+        disableTargetValue = false;
+        if (disablePanel) disablePanel.style.display = 'none';
+        showDisableFeedback('', null);
+    }
+
     function renderUsers(users) {
         tbody.innerHTML = '';
         if (!users || users.length === 0) {
@@ -164,21 +215,31 @@
         users.forEach(function (u) {
             const tr = document.createElement('tr');
             const tdName = document.createElement('td');
+            tdName.className = 'users-cell-name';
+            tdName.setAttribute('data-label', 'Username');
             tdName.style.padding = '0.5rem';
             tdName.textContent = u.username;
             const tdRole = document.createElement('td');
+            tdRole.className = 'users-cell-role';
+            tdRole.setAttribute('data-label', 'Role');
             tdRole.style.padding = '0.5rem';
-            tdRole.textContent = roleLabel(u.role);
+            tdRole.textContent = u.sso
+                ? roleLabel(u.role) + ' (SSO)'
+                : roleLabel(u.role) + (u.disabled ? ' (disabled)' : '');
             const tdCreated = document.createElement('td');
+            tdCreated.className = 'users-cell-created';
+            tdCreated.setAttribute('data-label', 'Created');
             tdCreated.style.padding = '0.5rem';
             tdCreated.textContent = formatDate(u.created_at);
             const tdAct = document.createElement('td');
+            tdAct.className = 'users-cell-actions';
+            tdAct.setAttribute('data-label', 'Actions');
             tdAct.style.padding = '0.5rem';
             tdAct.style.textAlign = 'right';
 
             const isSelf = currentUser && u.username === currentUser;
 
-            if (isAdmin || isSelf) {
+            if ((isAdmin || isSelf) && !u.sso && !isSso) {
                 const pw = document.createElement('button');
                 pw.type = 'button';
                 pw.className = 'btn btn-primary';
@@ -188,7 +249,19 @@
                 tdAct.appendChild(pw);
             }
 
-            if (isAdmin) {
+            if (isAdmin && !u.sso && !isSelf) {
+                const toggle = document.createElement('button');
+                toggle.type = 'button';
+                toggle.className = u.disabled ? 'btn btn-primary' : 'btn btn-danger';
+                toggle.textContent = u.disabled ? 'Enable' : 'Disable';
+                toggle.style.marginRight = '0.5rem';
+                toggle.addEventListener('click', function () {
+                    openDisablePanel(u.id, u.username, u.disabled);
+                });
+                tdAct.appendChild(toggle);
+            }
+
+            if (isAdmin && !isSso) {
                 if (isSelf) {
                     const span = document.createElement('span');
                     span.style.opacity = '0.7';
@@ -220,11 +293,40 @@
     function loadUsers() {
         fetch('/api/users', { credentials: 'same-origin' })
             .then(function (r) {
-                if (!r.ok) throw new Error('Failed to load users (' + r.status + ').');
-                return r.json();
+                if (r.ok) return r.json();
+                return r.json().catch(function () { return null; }).then(function (data) {
+                    throw new Error(apiErrorText(data, 'Failed to load users (' + r.status + ').'));
+                });
             })
             .then(function (data) { renderUsers((data && data.users) || []); })
             .catch(function (err) { showPageFeedback(err.message || 'Failed to load users.', 'error'); });
+    }
+
+    function setUserDisabled() {
+        if (disableTargetId === null || !disableConfirmBtn) return;
+        const disabled = disableTargetValue;
+        const targetName = disableTargetName;
+        disableConfirmBtn.disabled = true;
+        showDisableFeedback(disabled ? 'Disabling user...' : 'Enabling user...', 'info');
+        fetch('/api/users/' + encodeURIComponent(disableTargetId) + '/disabled', {
+            method: 'PUT',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ disabled: disabled })
+        })
+            .then(function (r) {
+                return r.json().catch(function () { return null; }).then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+            })
+            .then(function (res) {
+                if (!res.ok) throw new Error(apiErrorText(res.data, 'Failed to update user status (' + res.status + ').'));
+                closeDisablePanel();
+                showPageFeedback('User "' + targetName + '" ' + (disabled ? 'disabled' : 'enabled') + '.', 'success');
+                loadUsers();
+            })
+            .catch(function (err) {
+                showDisableFeedback(err.message || 'Failed to update user status.', 'error');
+            })
+            .finally(function () { disableConfirmBtn.disabled = false; });
     }
 
     function addUser() {
@@ -259,10 +361,10 @@
             })
         })
             .then(function (r) {
-                return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+                return r.json().catch(function () { return null; }).then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
             })
             .then(function (res) {
-                if (!res.ok) throw new Error((res.data && res.data.error) || ('Failed to create user (' + res.status + ').'));
+                if (!res.ok) throw new Error(apiErrorText(res.data, 'Failed to create user (' + res.status + ').'));
                 closeAddPanel();
                 showPageFeedback('User "' + username + '" created.', 'success');
                 loadUsers();
@@ -291,10 +393,10 @@
             body: JSON.stringify({ current_password: currentPw })
         })
             .then(function (r) {
-                return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+                return r.json().catch(function () { return null; }).then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
             })
             .then(function (res) {
-                if (!res.ok) throw new Error((res.data && res.data.error) || ('Failed to delete user (' + res.status + ').'));
+                if (!res.ok) throw new Error(apiErrorText(res.data, 'Failed to delete user (' + res.status + ').'));
                 closeDeletePanel();
                 showPageFeedback('User "' + targetName + '" deleted.', 'success');
                 loadUsers();
@@ -333,10 +435,10 @@
             body: JSON.stringify({ password: newPw, current_password: currentPw })
         })
             .then(function (r) {
-                return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
+                return r.json().catch(function () { return null; }).then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
             })
             .then(function (res) {
-                if (!res.ok) throw new Error((res.data && res.data.error) || ('Failed to update password (' + res.status + ').'));
+                if (!res.ok) throw new Error(apiErrorText(res.data, 'Failed to update password (' + res.status + ').'));
                 showPwFeedback('Password for "' + targetName + '" updated.', 'success');
                 if (pwNew) pwNew.value = '';
                 if (pwConfirm) pwConfirm.value = '';
@@ -367,6 +469,8 @@
     if (pwCancel) pwCancel.addEventListener('click', closePasswordPanel);
     if (delConfirmBtn) delConfirmBtn.addEventListener('click', deleteUser);
     if (delCancelBtn) delCancelBtn.addEventListener('click', closeDeletePanel);
+    if (disableConfirmBtn) disableConfirmBtn.addEventListener('click', setUserDisabled);
+    if (disableCancelBtn) disableCancelBtn.addEventListener('click', closeDisablePanel);
     [nameInput, passInput, passConfirmInput, currentInput].forEach(function (el) {
         submitOnEnter(el, addUser);
     });
@@ -374,5 +478,9 @@
         submitOnEnter(el, savePassword);
     });
     submitOnEnter(delCurrent, deleteUser);
-    loadUsers();
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', loadUsers);
+    } else {
+        loadUsers();
+    }
 })();

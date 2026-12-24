@@ -45,13 +45,9 @@ SIGNATURE_BITS = 200
 SIGNATURE_MATCH_MAX_HAMMING = 10
 
 _ID_PREFIX = "fp_"
-# The current scheme digit comes from config so a future bump is a one-line change.
-# Every fp_<n> with n in 1..9 encodes the same 200-bit signature the same way, so an
-# older-version id still decodes; only the digit (and thus the id STRING) differs, and
-# the startup migration relabels older versions up to the current one.
 _ID_SCHEME = str(CATALOGUE_ID_SCHEME_VERSION)
 _ID_HEAD = _ID_PREFIX + _ID_SCHEME
-CURRENT_ID_HEAD = _ID_HEAD  # public: the current-scheme head, e.g. "fp_3"
+CURRENT_ID_HEAD = _ID_HEAD
 _HEX_LEN = ((SIGNATURE_BITS + 7) // 8) * 2
 CANONICAL_ID_LEN = len(_ID_HEAD) + _HEX_LEN
 _SIGNATURE_MASK = (1 << SIGNATURE_BITS) - 1
@@ -87,19 +83,12 @@ def _band_bit_ranges():
 
 _BAND_BITS = _band_bit_ranges()
 
-# Popcount table: "how many bits differ" becomes one vectorized lookup and sum
-# over packed signatures, instead of a Python XOR + bin().count('1').
 _POPCOUNT = (
     np.unpackbits(np.arange(256, dtype=np.uint8)[:, None], axis=1)
     .sum(axis=1)
     .astype(np.uint8)
 )
 
-# Candidate pairs are GENERATED and filtered in slices of this size, so peak
-# memory stays flat no matter how crowded a band gets. A real library clusters
-# hard enough that one band can hold hundreds of millions of candidate pairs;
-# materializing them all at once is worth gigabytes and gets the container
-# OOM-killed, while a slice is worth tens of megabytes - per scanning thread.
 _PAIR_CHUNK = 150_000
 
 
@@ -407,7 +396,7 @@ def is_fingerprint_id(item_id):
 def signature_id_sql(alias=''):
     col = f"{alias}.item_id" if alias else "item_id"
     sql = (
-        f"{col} LIKE 'fp\\_%%' AND length({col}) = %s "
+        f"{col} LIKE E'fp\\\\_%%' AND length({col}) = %s "
         f"AND substring({col} from 4 for 1) BETWEEN '1' AND '9' "
         f"AND left({col}, %s) <> %s"
     )
@@ -611,7 +600,7 @@ class CatalogResolver:
         if duration is not None:
             self._durations[item_id] = duration
         if fingerprint:
-            self._fingerprints[item_id] = fingerprint
+            self._fingerprints[item_id] = [fingerprint]
         self._record_path(item_id, path)
         if signature is None:
             signature = signature_from_canonical_id(item_id)
@@ -655,20 +644,24 @@ class CatalogResolver:
         self._durations[item_id] = fetched
         return fetched
 
-    def _fingerprint_for(self, item_id):
+    def _fingerprints_for(self, item_id):
         cached = self._fingerprints.get(item_id)
         if cached is not None:
             return cached
         if self._fingerprint_fetcher is None:
-            return None
+            return []
         try:
-            fetched = self._fingerprint_fetcher(item_id)
+            fetched = [fp for fp in (self._fingerprint_fetcher(item_id) or []) if fp]
         except Exception:
             logger.exception("Fingerprint fetch failed for %s", item_id)
-            return None
+            return []
         if fetched:
             self._fingerprints[item_id] = fetched
-        return fetched or None
+        return fetched
+
+    def _record_fingerprint(self, item_id, fingerprint):
+        if fingerprint:
+            self._fingerprints[item_id] = self._fingerprints_for(item_id) + [fingerprint]
 
     def _paths_for(self, item_id):
         cached = self._paths.get(item_id)
@@ -723,8 +716,9 @@ class CatalogResolver:
         if cosine_distance(embedding, candidate_embedding) > DUPLICATE_DISTANCE_THRESHOLD_COSINE:
             return False
         if CHROMAPRINT_GATE_ENABLED and fingerprint:
-            if chromaprints_agree(fingerprint, self._fingerprint_for(candidate_id)) is False:
-                return False
+            for other in self._fingerprints_for(candidate_id):
+                if chromaprints_agree(fingerprint, other) is False:
+                    return False
         return True
 
     _confirms = confirms
@@ -746,6 +740,7 @@ class CatalogResolver:
             if self._confirms(embedding, candidate_id, duration=duration, path=path,
                               fingerprint=fingerprint):
                 self._record_path(candidate_id, path)
+                self._record_fingerprint(candidate_id, fingerprint)
                 return ('existing', candidate_id)
         new_id = mint_canonical_id(signature, self._taken)
         self.register(

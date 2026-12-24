@@ -15,7 +15,10 @@ warmup before the first analysis job to avoid the macOS newlocale crash. The
 Linux/Windows launchers are the platform-specific siblings.
 
 Main Features:
+* The supervisor's own fatal errors go to logs/supervisor-crash.log, the only
+  place a menu-bar app without a console can be read back from
 * Runs Flask via waitress or launches a named queue role in-process.
+* Quit waits until the supervisor has really stopped, so no child outlives it.
 * Pins the numeric locale early and warms up scipy longdouble for every role
   except maintenance and restart-listener (macOS newlocale crash fix).
 * Hands multiprocessing/loky spawn payloads to ``native_common.frozen_children``
@@ -28,7 +31,7 @@ import sys
 import threading
 
 import service_roles
-from native_common import frozen_children
+from native_common import crash_log, frozen_children
 
 
 _NO_LONGDOUBLE_WARMUP_ROLES = {
@@ -49,6 +52,7 @@ def _run_role(role):
 
 
 _INSTANCE_LOCK = None
+_STOP_WAIT_SECONDS = 180
 
 
 def _acquire_single_instance_lock(paths):
@@ -87,6 +91,7 @@ def _run_menubar():
         subprocess.Popen(["open", "http://127.0.0.1:8000"])
         return
 
+    crash_log.capture_fatal_errors(os.path.dirname(paths.log_file()))
     supervisor = ProcessSupervisor()
 
     class AudioMuseApp(rumps.App):
@@ -127,6 +132,7 @@ def _run_menubar():
 
         def on_quit(self, _):
             supervisor.stop_all()
+            supervisor.wait_until_stopped(_STOP_WAIT_SECONDS)
             rumps.quit_application()
 
         def _refresh(self, _):

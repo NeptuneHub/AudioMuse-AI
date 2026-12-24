@@ -21,14 +21,26 @@ Main Features:
   to a target server's provider track ids.
 * canonical_input_ids is the single input-side resolver (fail-open pass-through).
 * servers_for_scope / has_secondary_servers resolve which servers a
-  multi-server operation should touch, and for_each_server runs one callable
-  once per server in that scope with each server's context bound: a per-server
-  failure is logged and the loop continues, but a scope where every server
-  failed raises. It returns the single result for a one-server scope, else the
-  per-server results in scope order.
+  multi-server operation should touch; tasks.task_run.for_each_server_in_scope
+  is the ONE loop that runs a step against each of them with its context bound.
 * Self-heals the default server: context_for compares the config projection
   against the default row and binds the row when they disagree, so a stale boot
   never talks to the wrong machine.
+* upsert_track_maps hands each mapping the Chromaprint already stored for its
+  canonical track, in the SAME transaction that writes the mapping, since
+  matching a track and knowing its fingerprint are one step. The inherit rides a
+  SAVEPOINT and can only ever be skipped: the mapping write is the job and
+  always stands. It COPIES stored prints and computes none, so gating it on
+  CHROMAPRINT_COLLECTION_ENABLED alone would be wrong - an install with fpcalc
+  missing but CHROMAPRINT_GATE_ENABLED on still uses stored prints, and with the
+  backfill gone this is the only path that fills them. The analysis calls this
+  once per TRACK with a single row, so nothing here may cost more than that row
+  is worth: the keyset index on the staging table is built only when the staged
+  set is big enough for the chunking to loop, and the whole hand-over is skipped
+  outright on a ONE-server catalogue. That skip is exact, not a heuristic: a
+  mapping can only borrow from one of the same item_id on a DIFFERENT server,
+  since one server holding two files for an item_id is the ambiguity both sides
+  already refuse.
 """
 
 import logging
@@ -40,13 +52,21 @@ import psycopg2
 from psycopg2.extras import DictCursor, Json, execute_values
 
 import config
-from database import get_db, missing_required_creds
+from database import (
+    get_db,
+    inherit_chromaprints_from_staged_maps,
+    missing_required_creds,
+)
 from sanitization import sanitize_string_for_db, sanitize_string_for_db_loud
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CACHE_TTL = 10.0
-_default_cache = {'expires': 0.0, 'row': None, 'secondary_expires': 0.0, 'secondary': None}
+_default_cache = {
+    'expires': 0.0, 'row': None,
+    'secondary_expires': 0.0, 'secondary': None,
+    'multi_expires': 0.0, 'multi': None,
+}
 _default_cache_lock = threading.Lock()
 _warned_once = {'projection': False, 'row': False}
 
@@ -57,6 +77,8 @@ def invalidate_server_cache():
         _default_cache['row'] = None
         _default_cache['secondary_expires'] = 0.0
         _default_cache['secondary'] = None
+        _default_cache['multi_expires'] = 0.0
+        _default_cache['multi'] = None
         _warned_once['projection'] = False
         _warned_once['row'] = False
 
@@ -198,6 +220,8 @@ def servers_for_scope(scope, conn=None):
     return servers
 
 
+
+
 def has_secondary_servers(conn=None):
     """True when any non-default server exists (cached like the default row)."""
     if conn is None:
@@ -221,7 +245,25 @@ def has_secondary_servers(conn=None):
     return result
 
 
+def _catalogue_has_two_servers(cur):
+    now = time.monotonic()
+    with _default_cache_lock:
+        if _default_cache['multi_expires'] > now:
+            return bool(_default_cache['multi'])
+    cur.execute("SELECT EXISTS (SELECT 1 FROM music_servers OFFSET 1)")
+    row = cur.fetchone()
+    result = bool(row and row[0])
+    with _default_cache_lock:
+        _default_cache['multi'] = result
+        _default_cache['multi_expires'] = time.monotonic() + _DEFAULT_CACHE_TTL
+    return result
+
+
 def _config_projection_lost(default):
+    return _config_projection_stale(default) or _row_holds_unprojected_creds(default)
+
+
+def _config_projection_stale(default):
     server_type = (default.get('server_type') or '').strip().lower()
     if (config.MEDIASERVER_TYPE or '').strip().lower() != server_type:
         return True
@@ -229,9 +271,12 @@ def _config_projection_lost(default):
         return True
     row_creds = default.get('creds') or {}
     projected = creds_from_config(server_type)
-    return any(
-        value != (row_creds.get(key) or '') for key, value in projected.items()
-    )
+    return any(value != (row_creds.get(key) or '') for key, value in projected.items())
+
+
+def _row_holds_unprojected_creds(default):
+    projected = creds_from_config((default.get('server_type') or '').strip().lower())
+    return any(value and key not in projected for key, value in (default.get('creds') or {}).items())
 
 
 def _default_context(default):
@@ -248,7 +293,7 @@ def _default_context(default):
         return None
     if not _config_projection_lost(default):
         return None
-    if _warn_once('projection'):
+    if _config_projection_stale(default) and _warn_once('projection'):
         logger.warning(
             "This process's config does not match default server '%s' (it started "
             "before the database had those settings, or they changed since); binding "
@@ -278,10 +323,6 @@ def context_for(server_id, conn=None):
         return _default_context(default)
     server = get_server(server_id, db)
     if server is not None:
-        # Providers read a missing credential from the config globals, which are
-        # the DEFAULT server's projection - so an incomplete secondary would
-        # quietly talk to the wrong machine. The API refuses to store one, but
-        # say so loudly if a legacy row ever gets here.
         missing = missing_required_creds(server['server_type'], server['creds'])
         if missing:
             logger.error(
@@ -315,28 +356,6 @@ def bind(server, conn=None):
             raise ValueError(f"Unknown music server '{server_id}'")
         ctx = {'server_id': server_id}
     return ms_context.use_server(ctx)
-
-
-def for_each_server(scope, func, *args, **kwargs):
-    servers = servers_for_scope(scope)
-    results = []
-    failures = []
-    for server in servers:
-        name = server['name'] if server else 'default server'
-        try:
-            with bind(server):
-                results.append(func(*args, **kwargs))
-        except Exception as exc:
-            logger.exception('Operation failed on %s; continuing', name)
-            failures.append(f'{name}: {exc}')
-    if failures and not results:
-        raise RuntimeError('Operation failed on every server: ' + '; '.join(failures))
-    if failures:
-        logger.warning(
-            'Operation completed on %d/%d servers (%s)',
-            len(results), len(servers), '; '.join(failures),
-        )
-    return results[0] if len(results) == 1 else results
 
 
 def _clear_default(db):
@@ -415,9 +434,6 @@ def set_default(server_id, conn=None):
             (server_id,),
         )
         if not cur.rowcount:
-            # The row vanished between the caller's check and this write (a
-            # concurrent delete). Committing now would clear the old default and
-            # promote nothing, leaving the install with NO default server.
             raise ValueError(f"Server '{server_id}' no longer exists; the default was not changed.")
         db.commit()
         invalidate_server_cache()
@@ -441,11 +457,9 @@ def delete_server(server_id, conn=None):
         cur.execute("DELETE FROM music_servers WHERE server_id = %s", (server_id,))
         db.commit()
         invalidate_server_cache()
-        try:
-            from tasks.paged_ivf import invalidate_availability_cache
-            invalidate_availability_cache(server_id)
-        except Exception:
-            logger.debug("Availability-cache invalidation failed", exc_info=True)
+        from tasks.index_availability import invalidate_availability_caches
+
+        invalidate_availability_caches(server_id)
         return True
     except Exception:
         _rollback(db)
@@ -508,6 +522,16 @@ def availability_sql(alias='s'):
 _TRANSLATE_IDS_CHUNK = 5000
 
 
+def match_tier_rank_sql(column='match_tier'):
+    return (
+        f"CASE {column} "
+        "WHEN 'fingerprint' THEN 0 WHEN 'path' THEN 1 WHEN 'tail' THEN 2 "
+        "WHEN 'exact_meta' THEN 3 WHEN 'default' THEN 4 WHEN 'norm_meta' THEN 5 "
+        "WHEN 'title_duration' THEN 6 WHEN 'title_artist' THEN 7 WHEN 'analysis' THEN 8 "
+        "ELSE 9 END"
+    )
+
+
 def translate_ids(item_ids, server_id=None, conn=None):
     """Map canonical library item_ids to their ids on ``server_id``.
 
@@ -529,21 +553,12 @@ def translate_ids(item_ids, server_id=None, conn=None):
     cur = db.cursor()
     mapped = {}
     try:
-        # N provider tracks may map to one item_id on a server (duplicate files);
-        # pick ONE deterministically - strongest match tier, then the smallest
-        # provider id as a stable tiebreak - so a playlist target never changes
-        # between runs.
         for start in range(0, len(ids), _TRANSLATE_IDS_CHUNK):
             chunk = ids[start:start + _TRANSLATE_IDS_CHUNK]
             cur.execute(
                 "SELECT DISTINCT ON (item_id) item_id, provider_track_id "
                 "FROM track_server_map WHERE server_id = %s AND item_id = ANY(%s) "
-                "ORDER BY item_id, "
-                "  CASE match_tier "
-                "    WHEN 'fingerprint' THEN 0 WHEN 'path' THEN 1 WHEN 'tail' THEN 2 "
-                "    WHEN 'exact_meta' THEN 3 WHEN 'default' THEN 4 WHEN 'norm_meta' THEN 5 "
-                "    WHEN 'title_artist' THEN 6 WHEN 'analysis' THEN 7 ELSE 8 END, "
-                "  provider_track_id",
+                "ORDER BY item_id, " + match_tier_rank_sql('match_tier') + ", provider_track_id",
                 (target, chunk),
             )
             mapped.update({r[0]: r[1] for r in cur.fetchall()})
@@ -810,6 +825,19 @@ def upsert_track_maps(server_id, mapping, conn=None):
             "UPDATE music_servers SET updated_at = now() WHERE server_id = %s",
             (server_id,),
         )
+        if not (
+            config.CHROMAPRINT_COLLECTION_ENABLED or config.CHROMAPRINT_GATE_ENABLED
+        ):
+            return
+        if not _catalogue_has_two_servers(cur):
+            return
+        inherited = inherit_chromaprints_from_staged_maps(cur, len(rows))
+        if inherited:
+            logger.info(
+                "%d of the %d mapping(s) written for server %s inherited the "
+                "Chromaprint already stored for their canonical track",
+                inherited, len(rows), server_id,
+            )
 
     def _run():
         return _staged_map_upsert(
@@ -844,14 +872,6 @@ def upsert_track_maps(server_id, mapping, conn=None):
     try:
         written = _run()
     except (psycopg2.errors.InvalidColumnReference, psycopg2.errors.UniqueViolation) as exc:
-        # Two distinct broken schemas reach here, and only one of them raises 42P10.
-        #  - The (server_id, provider_track_id) key is missing entirely: the ON
-        #    CONFLICT arbiter is unknown, so Postgres raises InvalidColumnReference.
-        #  - The PK swap failed halfway, leaving the NEW unique index AND the OLD
-        #    (item_id, server_id) primary key both enforced. The arbiter then
-        #    resolves fine, so 42P10 never fires - but an N:1 insert (the whole
-        #    point of the relaxed key) dies with a UniqueViolation on the surviving
-        #    old PK, which nothing used to catch.
         logger.warning(
             "track_server_map does not have the (server_id, provider_track_id) "
             "primary key; ensuring the schema and retrying the upsert."
@@ -860,18 +880,14 @@ def upsert_track_maps(server_id, mapping, conn=None):
         ensure_track_server_map_schema(db)
         columns = track_server_map_pk_columns(db)
         if columns != ['server_id', 'provider_track_id']:
-            # ensure_ returns True even when the swap silently rolled back, so trust
-            # the catalog, not the boolean. Retrying here would hit the same 23505.
             raise RuntimeError(
                 "track_server_map primary key is still %s; the relaxation migration "
                 "did not complete. Check the container logs from startup." % (columns,)
             ) from exc
         written = _run()
-    try:
-        from tasks.paged_ivf import invalidate_availability_cache
-        invalidate_availability_cache(server_id)
-    except Exception:
-        logger.debug("Availability-cache invalidation failed", exc_info=True)
+    from tasks.index_availability import invalidate_availability_caches
+
+    invalidate_availability_caches(server_id)
     return written
 
 

@@ -11,37 +11,39 @@
 Orphan detection needs no heartbeat or registry: a task is orphaned when its row
 says RUNNING and nobody holds its advisory lock, which died with the worker's
 connection. A task restarts ONLY because its worker died, at most
-QUEUE_MAX_ATTEMPTS times, then fails for good.
-
-Reclaim stands down while a control stop/restart is in flight:
-taskqueue.control requeues those tasks itself without charging an attempt.
-The stand-down is bounded by QUEUE_CONTROL_ACTION_WINDOW_SECONDS (how long the
-action may take), and only actions that STOP workers suspend it. One listener's
-FAIL does not end it, because SUCCESS is the only answer that means every
-listener finished.
-
-Runs in every worker container; a single pg_try_advisory_lock elects one
-winner per cycle. Reclaim runs every few seconds; the slow half (stale inline
-rows, migration handshakes, terminal shared payloads) only when due. After a
-Postgres restart the first cycle is skipped so live workers can retake their
-locks.
+QUEUE_MAX_ATTEMPTS times, then fails for good. Reclaim stands down while a
+control stop/restart is in flight (taskqueue.control requeues those itself
+without charging an attempt), bounded by QUEUE_CONTROL_ACTION_WINDOW_SECONDS and
+only for actions that STOP workers. Runs in every worker container, with one
+pg_try_advisory_lock electing a winner per cycle; after a Postgres restart the
+first cycle is skipped so live workers can retake their locks.
 
 Main Features:
-* reclaim_orphans requeues or fails RUNNING tasks whose advisory lock died
-  with their worker, deferring to an in-flight control-plane action instead
-* fail_stale_inline_rows finishes task rows left RUNNING by a web process
-  that stopped, skipping any protected migration handshake task
-* run_cycle elects one maintenance winner per pass and runs reclaim plus the
-  slower retention sweeps only when they are due
-* reclaim_blob_space VACUUMs what autovacuum cannot reach, because its threshold
-  counts ROWS and a table of a few huge blobs never gets near it. Plain VACUUM
-  only, so readers and writers are never blocked; it stands down while a task is
-  live or another session holds an old transaction (a backup's pg_dump), and a
-  lock_timeout means it never queues behind anyone. run_cycle does NOT call it
-* start_blob_reclaim_thread runs that hourly sweep in the web process as a
-  daemon thread on its own connection; a restore stops Flask before psql
-  replaces the database, so the thread is already dead before the restore takes
-  its ACCESS EXCLUSIVE locks, and a failed pass reconnects for the next one
+* reclaim_orphans requeues or fails RUNNING tasks whose advisory lock died with
+  their worker, deferring to an in-flight control action
+* fail_stale_inline_rows finishes task rows left RUNNING by a web process that
+  stopped, skipping protected migration handshakes
+* nudge_wedged_main_tasks covers the one case reclaim cannot: a main task whose
+  worker is ALIVE but stopped progressing, holding its advisory lock against
+  every other main task. Cancelling ends that worker's tree, reclaim requeues
+  the task and it resumes from its persisted progress. The cancel is a NOTIFY
+  and reaching stop_hard needs the listener thread to run Python, which native
+  code holding the GIL never lets happen, so a row still silent at
+  QUEUE_WEDGED_ESCALATE_FACTOR x the limit has its worker's BACKENDS terminated
+  instead, dropping the connection that holds the lock. The escalation is
+  decided from the ROW's silence, not from per-process memory, because any
+  container may win the election
+* Every retention step runs inside its own guard: they share one connection, so
+  without them a single failure skipped the rest of the cycle. A lost connection
+  still propagates - that one IS the drop
+* run_cycle elects one winner per pass and runs the slower retention sweeps
+  only when due
+* reclaim_blob_space VACUUMs what autovacuum cannot reach, since its threshold
+  counts ROWS and a table of a few huge blobs never nears it. Plain VACUUM only,
+  so nothing is blocked; it stands down while a task is live or another session
+  holds an old transaction (a backup's pg_dump), under a lock_timeout. run_cycle
+  does NOT call it: start_blob_reclaim_thread runs it hourly in the web process,
+  which a restore stops before psql takes its locks
 """
 
 import json
@@ -50,6 +52,8 @@ import os
 import threading
 import time
 
+import psycopg2
+
 import service_roles
 
 service_roles.declare_worker_role()
@@ -57,6 +61,8 @@ service_roles.declare_worker_role()
 import config  # noqa: E402
 from . import control  # noqa: E402
 from . import sql  # noqa: E402
+from error import error_manager  # noqa: E402
+from error.error_dictionary import ERR_TASK_INTERRUPTED, ERR_WORKER_LOST  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +74,32 @@ _FAIL = config.TASK_STATUS_FAIL
 
 _LIVE_IN_LIST = ','.join(f"'{status}'" for status in config.TASK_STATUS_LIVE)
 _TERMINAL_IN_LIST = ','.join(f"'{status}'" for status in config.TASK_STATUS_TERMINAL)
+
+_RUNTIME_LIMIT_MESSAGE = "Stopped because the scheduled runtime limit was reached."
+
+_REVOKE_EXPIRED_SCHEDULES = f"""
+    WITH RECURSIVE expired AS (
+        SELECT task_id FROM task_status
+        WHERE parent_task_id IS NULL AND status IN ({_LIVE_IN_LIST})
+          AND start_time IS NOT NULL
+          AND CASE WHEN payload LIKE %s
+                   THEN start_time + 60.0 * (payload::jsonb->>'max_runtime_minutes')::integer <= %s
+                   ELSE false END
+        FOR UPDATE SKIP LOCKED
+    ), task_tree AS (
+        SELECT task_id FROM expired
+        UNION ALL
+        SELECT child.task_id FROM task_status AS child
+        JOIN task_tree ON child.parent_task_id = task_tree.task_id
+    )
+    UPDATE task_status AS task
+    SET status = %s, progress = 100, end_time = %s, timestamp = NOW(),
+        details = %s, func = NULL, payload = NULL,
+        shared_token = NULL, shared_payload = NULL
+    FROM task_tree
+    WHERE task.task_id = task_tree.task_id AND task.status IN ({_LIVE_IN_LIST})
+    RETURNING task.task_id, task.parent_task_id, task.task_type, task.start_time
+"""
 
 _FAIL_STALE_INLINE_ROWS = f"""
     UPDATE task_status
@@ -140,7 +172,7 @@ def _reclaim_one(conn, task_id):
                         "The worker running this task stopped unexpectedly. "
                         "It was restarted the allowed number of times."
                     ),
-                    'error': 'worker lost',
+                    'error': error_manager.build(ERR_WORKER_LOST),
                 },
             )
         conn.commit()
@@ -203,6 +235,31 @@ def reclaim_orphans(conn, grace_seconds=None):
     return reclaimed
 
 
+def stop_expired_scheduled_runs(conn):
+    from database import record_task_history
+
+    now = time.time()
+    status = config.TASK_STATUS_REVOKED
+    message = _RUNTIME_LIMIT_MESSAGE
+    details = json.dumps({'message': message, 'status_message': message})
+    with conn.cursor() as cur:
+        cur.execute(
+            _REVOKE_EXPIRED_SCHEDULES,
+            ('{"max_runtime_minutes": %', now, status, now, details),
+        )
+        revoked = cur.fetchall()
+        for task_id, _, _, _ in revoked:
+            sql.notify_cancel(cur, task_id)
+    conn.commit()
+    for task_id, parent_id, task_type, start_time in revoked:
+        if parent_id is None:
+            record_task_history(
+                task_id, task_type, status, duration_seconds=now - start_time,
+                note=message, conn=conn,
+            )
+            logger.info("Stopped scheduled task %s (%s) at its runtime limit", task_id, task_type)
+
+
 def _protected_migration_task_ids(conn):
     try:
         with conn.cursor() as cur:
@@ -233,7 +290,7 @@ def fail_stale_inline_rows(conn):
             "This task ran inside the web process and that process stopped "
             "before it finished."
         ),
-        'error': 'inline task interrupted',
+        'error': error_manager.build(ERR_TASK_INTERRUPTED),
     })
     protected = _protected_migration_task_ids(conn)
     if protected is None:
@@ -248,6 +305,53 @@ def fail_stale_inline_rows(conn):
     if failed:
         logger.warning("Failed %d stale in-process task row(s): %s", len(failed), failed)
     return failed
+
+
+
+def nudge_wedged_main_tasks(conn):
+    minutes = config.QUEUE_WEDGED_MAIN_TASK_MINUTES
+    if minutes <= 0:
+        return []
+    with conn.cursor() as cur:
+        if _control_action_in_flight(cur):
+            conn.commit()
+            logger.info(
+                "A control-plane action is in flight; leaving a main task that has "
+                "gone quiet to its uncharged requeue instead of ending its worker."
+            )
+            return []
+        wedged = sql.wedged_main_tasks(cur, minutes * 60)
+        escalate_after = minutes * 60 * config.QUEUE_WEDGED_ESCALATE_FACTOR
+        terminated = {}
+        for task in wedged:
+            task_id = task['task_id']
+            sql.notify_cancel(cur, task_id)
+            if task['silent_seconds'] >= escalate_after:
+                terminated[task_id] = sql.terminate_wedged_worker_backends(cur, task_id)
+    conn.commit()
+    for task_id, pids in terminated.items():
+        logger.warning(
+            "Main task %s has ignored the cancel for %.0f minutes, so its Postgres "
+            "backend(s) %s were terminated: a worker that can hear the cancel dies "
+            "within seconds, and terminating the backend releases the advisory lock "
+            "reclaim needs whether the worker can hear anything or not.",
+            task_id, minutes * config.QUEUE_WEDGED_ESCALATE_FACTOR, pids or 'none found',
+        )
+    for task in wedged:
+        resumes = (task['attempts'] or 0) + 1 <= (task['max_attempts'] or 0)
+        logger.warning(
+            "Main task %s (%s) has held its worker for %d minutes without changing "
+            "its row. Its worker is still alive, so reclaim cannot take it and it "
+            "would block every other main task forever; ending that worker. %s",
+            task['task_id'], task['task_type'], minutes,
+            "It will be requeued and resume from its persisted progress."
+            if resumes else
+            "It has used attempt %d of %d, so the reclaim that follows will fail it "
+            "for good; that at least frees the queue for the next run." % (
+                task['attempts'] or 0, task['max_attempts'] or 0,
+            ),
+        )
+    return [task['task_id'] for task in wedged]
 
 
 def recover_migration_handshakes():
@@ -275,8 +379,6 @@ def clear_terminal_shared_payloads(conn):
 
 
 def reclaim_blob_space(conn):
-    import psycopg2
-
     previous = conn.autocommit
     try:
         conn.autocommit = True
@@ -386,6 +488,22 @@ def start_blob_reclaim_thread(application):
     return thread
 
 
+def _retention_step(conn, name, step, *args):
+    try:
+        return step(*args)
+    except (psycopg2.OperationalError, psycopg2.InterfaceError):
+        raise
+    except Exception:
+        logger.exception(
+            "Maintenance step '%s' failed; the rest of this cycle still runs", name
+        )
+        try:
+            conn.rollback()
+        except Exception:
+            logger.debug("Rollback after a failed step failed", exc_info=True)
+        return None
+
+
 def run_cycle(conn, with_retention=True):
     with conn.cursor() as cur:
         elected = sql.try_maintenance_lock(cur)
@@ -393,11 +511,15 @@ def run_cycle(conn, with_retention=True):
     if not elected:
         return False
     try:
+        _retention_step(conn, 'scheduled runtime limits', stop_expired_scheduled_runs, conn)
         reclaim_orphans(conn)
         if with_retention:
-            fail_stale_inline_rows(conn)
-            recover_migration_handshakes()
-            clear_terminal_shared_payloads(conn)
+            _retention_step(conn, 'stale inline rows', fail_stale_inline_rows, conn)
+            _retention_step(conn, 'wedged main tasks', nudge_wedged_main_tasks, conn)
+            _retention_step(conn, 'migration handshakes', recover_migration_handshakes)
+            _retention_step(
+                conn, 'terminal shared payloads', clear_terminal_shared_payloads, conn
+            )
     finally:
         try:
             conn.rollback()

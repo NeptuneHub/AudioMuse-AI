@@ -8,34 +8,31 @@
 
 """Geodesic Journey engine: walk the Poincare geodesic between two songs.
 
-Given a start and an end song this builds the exact hyperbolic geodesic
-between their Poincare projections, samples it at constant hyperbolic speed,
-and snaps every waypoint to a real song. Because a geodesic in negatively
-curved space bows toward the origin, the resulting playlist does not blend the
-two songs the way a straight line in raw space does (that is what the Sonic
-Path page already offers): it descends through the region general enough to
-contain both, then climbs back out to the destination. The deepest point of
-that bow is the continuous analogue of the lowest common ancestor of the two
-songs, which is what the page reports as the shared root.
-
-Scale: the snapping reads the top HYPERBOLIC_JOURNEY_CANDIDATES_PER_STEP
-nearest tracks per waypoint from the disk-paged Poincare index, then ranks the
-pooled candidates by exact Poincare distance. With no index built the request
-is rejected with a "run analysis to build it" error, matching the other
-indexes.
+Given two songs this builds the exact hyperbolic geodesic between their
+Poincare projections, samples it at constant hyperbolic speed and snaps every
+waypoint to a real song. Because a geodesic in negatively curved space bows
+toward the origin, the walk does not blend the two songs the way a straight
+line in raw space does (the Sonic Path page already offers that): it descends
+through the region general enough to contain both, then climbs back out. The
+deepest point of that bow is the continuous analogue of their lowest common
+ancestor, which the page reports as the shared root. Snapping reads the top
+HYPERBOLIC_JOURNEY_CANDIDATES_PER_STEP tracks per waypoint from the disk-paged
+Poincare index; with no index the request is rejected like every other.
 
 Main Features:
 * build_hyperbolic_journey resolves both endpoints, samples the geodesic,
   optionally deepens its inward bow by ancestry_dive (default 0.20), snaps
   each interior waypoint to the nearest unused real song by exact Poincare
-  distance, and returns the ordered walk with the endpoints pinned at both
-  ends
-* Candidate generation pulls the exact top-k nearest tracks per waypoint from
-  tasks.hyperbolic_index and re-ranks the pooled candidates by exact Poincare
-  distance
-* Content de-duplication and the MAX_SONGS_PER_ARTIST cap are enforced while
-  picking rather than afterwards, so enforcing them shortens the walk instead
-  of tearing holes in the middle of it
+  distance, and pins each endpoint that passes the vocal filter
+* Content de-duplication, the MAX_SONGS_PER_ARTIST cap and a Poincare-distance
+  near-duplicate check at DUPLICATE_DISTANCE_THRESHOLD_HYPERBOLIC (in arccosh
+  units, an order of magnitude above the cosine thresholds elsewhere) are
+  enforced while picking rather than afterwards, so they shorten the walk
+  instead of tearing holes in it. The lookback window follows WALK order -
+  seeded with the start song, extended by each pick, the destination compared
+  against the final pick - so a step is measured against the song that really
+  precedes it, and a candidate rejected at one step stays available later. A
+  track with no author is exempt from the cap, as in apply_artist_cap
 * The apex (lowest common ancestor) and every picked track are labelled with
   the nearest genre/subgenre centroid, so the journey narrates the regions it
   crosses instead of returning bare ids
@@ -49,6 +46,8 @@ import logging
 import numpy as np
 
 import config
+from tasks import instrumental_manager
+from tasks.search_shaping import name_key_for
 
 logger = logging.getLogger(__name__)
 
@@ -158,43 +157,78 @@ def _gather_journey_candidates(interior_points, excluded, server_id=None):
     return kept, vectors, radii
 
 
-def _pick_steps(interior_points, candidate_ids, candidate_vecs, details, seed_details):
+def _pick_steps(interior_points, candidate_ids, candidate_vecs, details, seed_details, seed_vecs=None):
     from tasks.hyperbolic_geometry import hyperbolic_distance_matrix
-    from tasks.search_shaping import is_same_song
+    from tasks.hyperbolic_manager import hyperbolic_duplicate_window
 
     distances = hyperbolic_distance_matrix(interior_points, candidate_vecs)
     ranked = np.argsort(distances, axis=1)
     cap = config.MAX_SONGS_PER_ARTIST
     used = set()
     artist_counts = {}
-    taken = [info for info in seed_details if info]
-    for info in taken:
+    taken_keys = set()
+    for info in seed_details:
+        if not info:
+            continue
         author = info.get("author")
         if author:
             artist_counts[author] = artist_counts.get(author, 0) + 1
+        key = name_key_for(info.get("title"), author)
+        if key is not None:
+            taken_keys.add(key)
+
+    start_vec, end_vec = _walk_endpoint_vectors(seed_vecs)
+    window = hyperbolic_duplicate_window()
+    window.remember(start_vec)
+
     picks = []
     for step, ranking in enumerate(ranked):
         chosen = _choose_candidate(
-            ranking, candidate_ids, details, used, taken, artist_counts, cap, is_same_song
+            ranking, candidate_ids, details, used, taken_keys, artist_counts, cap,
+            lambda column: window.is_duplicate(candidate_vecs[column]),
         )
         if chosen is None:
             continue
         item_id, column, info = chosen
         used.add(item_id)
-        taken.append(info)
+        window.remember(np.asarray(candidate_vecs[column], dtype=np.float32))
         author = info.get("author")
         if author:
             artist_counts[author] = artist_counts.get(author, 0) + 1
+        key = name_key_for(info.get("title"), author)
+        if key is not None:
+            taken_keys.add(key)
         picks.append({
             "item_id": item_id,
             "step": step + 1,
             "distance": float(distances[step, column]),
             "column": column,
         })
+    return _drop_last_pick_if_it_shadows_the_destination(picks, candidate_vecs, end_vec, window)
+
+
+def _walk_endpoint_vectors(seed_vecs):
+    vectors = [np.asarray(v, dtype=np.float32) if v is not None else None for v in (seed_vecs or [])]
+    start_vec = vectors[0] if vectors else None
+    end_vec = vectors[1] if len(vectors) > 1 else None
+    return start_vec, end_vec
+
+
+def _drop_last_pick_if_it_shadows_the_destination(picks, candidate_vecs, end_vec, window):
+    if not picks or end_vec is None or not window.active:
+        return picks
+    last_vec = np.asarray(candidate_vecs[picks[-1]["column"]], dtype=np.float32)
+    if window.distance_fn(last_vec, end_vec) < window.threshold:
+        logger.info(
+            "Journey: dropping final pick '%s', a near-duplicate of the destination within %.4f.",
+            picks[-1]["item_id"],
+            window.threshold,
+        )
+        return picks[:-1]
     return picks
 
 
-def _choose_candidate(ranking, candidate_ids, details, used, taken, artist_counts, cap, is_same_song):
+def _choose_candidate(ranking, candidate_ids, details, used, taken_keys, artist_counts, cap, is_near_duplicate):
     for column in ranking:
         item_id = candidate_ids[int(column)]
         if item_id in used:
@@ -203,12 +237,11 @@ def _choose_candidate(ranking, candidate_ids, details, used, taken, artist_count
         if not info:
             continue
         author = info.get("author")
-        if cap and cap > 0 and (not author or artist_counts.get(author, 0) >= cap):
+        if cap and cap > 0 and author and artist_counts.get(author, 0) >= cap:
             continue
-        if any(
-            is_same_song(info.get("title"), author, prev.get("title"), prev.get("author"))
-            for prev in taken
-        ):
+        if name_key_for(info.get("title"), author) in taken_keys:
+            continue
+        if is_near_duplicate(int(column)):
             continue
         return item_id, int(column), info
     return None
@@ -262,7 +295,7 @@ def _apex_payload(start_vec, end_vec, dive, e1, e2):
     }
 
 
-def _snap_interior(interior, start_item_id, end_item_id, seed_details, server_id=None):
+def _snap_interior(interior, start_item_id, end_item_id, seed_details, server_id=None, seed_vecs=None):
     from database import get_score_data_by_ids
 
     if not interior.shape[0]:
@@ -273,7 +306,9 @@ def _snap_interior(interior, start_item_id, end_item_id, seed_details, server_id
     if not candidate_ids:
         return [], None, None
     details = {d["item_id"]: d for d in get_score_data_by_ids(candidate_ids)}
-    picks = _pick_steps(interior, candidate_ids, candidate_vecs, details, seed_details)
+    picks = _pick_steps(
+        interior, candidate_ids, candidate_vecs, details, seed_details, seed_vecs
+    )
     return picks, candidate_vecs, candidate_radii
 
 
@@ -294,7 +329,10 @@ def build_hyperbolic_journey(start_item_id, end_item_id, length=None, ancestry_d
 
     start_vec = np.asarray(start_vec, dtype=np.float32)
     end_vec = np.asarray(end_vec, dtype=np.float32)
-    ts = np.linspace(0.0, 1.0, length)
+    playable = instrumental_manager.current().eligible([start_item_id, end_item_id])
+    keep_start = start_item_id in playable
+    keep_end = end_item_id in playable
+    ts = np.linspace(0.0, 1.0, length + 2 - len(playable))
     waypoints = apply_radial_dive(poincare_geodesic(start_vec, end_vec, ts), ts, dive)
     interior = waypoints[1:-1]
     e1, e2 = geodesic_plane_basis(start_vec, end_vec)
@@ -303,34 +341,37 @@ def build_hyperbolic_journey(start_item_id, end_item_id, length=None, ancestry_d
     seed_details = {d["item_id"]: d for d in seed_rows}
     picks, candidate_vecs, candidate_radii = _snap_interior(
         interior, start_item_id, end_item_id,
-        [seed_details.get(start_item_id) or {}, seed_details.get(end_item_id) or {}],
+        [seed_details.get(i) for i in (start_item_id, end_item_id) if i in playable],
         server_id,
+        [start_vec if keep_start else None, end_vec if keep_end else None],
     )
 
     rows = [_journey_row(
         start_item_id, 0, 0.0, 0.0, start_radius,
         float(np.linalg.norm(waypoints[0])), True,
-    )]
-    picked_vectors = [start_vec]
+    )] if keep_start else []
+    picked_vectors = [start_vec] if keep_start else []
     for pick in picks:
         step = pick["step"]
         rows.append(_journey_row(
-            pick["item_id"], step, ts[step], pick["distance"],
+            pick["item_id"], step if keep_start else step - 1, ts[step], pick["distance"],
             candidate_radii[pick["column"]],
             float(np.linalg.norm(interior[step - 1])), False,
         ))
         picked_vectors.append(candidate_vecs[pick["column"]])
-    rows.append(_journey_row(
-        end_item_id, length - 1, 1.0, 0.0, end_radius,
-        float(np.linalg.norm(waypoints[-1])), True,
-    ))
-    picked_vectors.append(end_vec)
+    if keep_end:
+        rows.append(_journey_row(
+            end_item_id, length - 1, 1.0, 0.0, end_radius,
+            float(np.linalg.norm(waypoints[-1])), True,
+        ))
+        picked_vectors.append(end_vec)
 
-    stacked = np.stack(picked_vectors)
-    _, angles = geodesic_plane_coordinates(stacked, e1, e2)
-    for row, angle, region in zip(rows, angles, _region_for_points(stacked)):
-        row["plane_angle"] = float(angle)
-        row["region"] = region
+    if picked_vectors:
+        stacked = np.stack(picked_vectors)
+        _, angles = geodesic_plane_coordinates(stacked, e1, e2)
+        for row, angle, region in zip(rows, angles, _region_for_points(stacked)):
+            row["plane_angle"] = float(angle)
+            row["region"] = region
 
     if len(rows) < length:
         logger.info(

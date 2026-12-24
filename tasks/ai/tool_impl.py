@@ -14,10 +14,12 @@ alchemy, CLAP audio and lyrics text search, metadata filtering, and the
 brainstorm recipe runner. This is where every AI tool actually touches data.
 
 Main Features:
-* Multi-tier seed resolution (exact -> normalized ILIKE -> rapidfuzz token-set) so misspelled or punctuation-differing titles/artists still match a real row; the search_database artist relaxation matches whole words only (author ~* '\\mName\\M', so 'Nas' never matches 'Jonas Brothers'); alchemy song seeds ('Title by Artist') resolve to real item_ids before blending; key filters normalize flat note names (Eb) to the sharp spellings (D#) the DB stores.
-* search_database scores mood_vector/other_features tags via SUBSTRING regex and orders by relevance; exclude_artists/exclude_genres append hard NOT conditions (genre tag score >= 0.3 = excluded); brainstorm fuses audio/artist/lyrics/filter channels round-robin, gates each, and relaxes (year pad, then genre audio) when the pool is under floor. Failures log server-side only, never into tool messages.
-* The brainstorm accepts a planner-supplied grounding_filter merged into the recipe (grounding wins over the model's guess for ranges, unions for lists) and a gate_filter applied per channel, so a metadata constraint next to knowledge_lookup shapes the search from inside the tool rather than filtering its output. The gate is asymmetric on purpose: exclusions are hard and never fall back, while a positive gate that empties a channel keeps that channel ungated so the request still returns songs.
-* Artist-seed similarity scales its similar-artist fanout to the indexed library size (total//10, min 5) and returns songs round-robin across the seed artist and its neighbors (one song each per round, seed first within a round), so the seed still leads the list but a prolific seed artist can never consume the whole LIMIT and shut every similar artist out.
+* Multi-tier seed resolution (exact, or without 'The' -> normalized ILIKE -> rapidfuzz token-set ignoring 'the') so misspelled or punctuation-differing titles/artists still match a real row; artist substring hits need that score too, so a missing seed is skipped; the search_database artist relaxation matches whole words only (author ~* '\\mName\\M'); alchemy song seeds ('Title by Artist') resolve to real item_ids before blending; key filters normalize flat note names (Eb) to the sharp spellings (D#) the DB stores.
+* search_database scores mood_vector/other_features tags via SUBSTRING regex and keeps the relevance order (no DISTINCT re-sort); exclude_artists/exclude_genres append hard NOT conditions (genre tag score >= 0.3 = excluded), and a male-only voices filter becomes an exclusion of the female vocal tags; brainstorm fuses audio/artist/lyrics/filter channels round-robin, gates each, and relaxes (year pad, then genre audio) when the pool is under floor. Failures log server-side only, never into tool messages.
+* The brainstorm accepts a planner-supplied grounding_filter merged into the recipe (grounding wins over the model's guess for ranges, unions for lists) and a gate_filter applied per channel, so a metadata constraint shapes the search inside the tool instead of filtering its output. The gate is asymmetric on purpose: exclusions are hard and never fall back, while a positive gate that empties a channel keeps that channel ungated so the request still returns songs.
+* Artist-seed similarity scales its similar-artist fanout to the library size (total//10, min 5) and returns songs round-robin across the seed artist and its neighbors (seed first), so a prolific seed artist can never fill the whole LIMIT.
+* With a server selected, search_database and the artist-seed songs keep only that server's songs in SQL before the LIMIT (registry.availability_sql), so a small secondary server still fills the playlist.
+* search_database bounds track length and created_at; an album keeps file order. _album_named_in_request skips the artist's own name; _journey_sync returns the path_manager song path.
 """
 
 import json
@@ -27,11 +29,39 @@ import re
 from typing import Dict, List, Optional
 
 from psycopg2.extras import DictCursor
+from rapidfuzz import fuzz
 
-from tasks.ai.vocab import parse_tag_score_pairs
+from database import like_contains_pattern
+from tasks import instrumental_manager as vocal_filter
+from tasks.ai.calibration import energy_to_raw
+from tasks.ai.vocab import TAG_EXCLUDE_SCORE, female_voice_exclusions, parse_tag_score_pairs
+from tasks.index_availability import active_availability_scope
 from tasks.mcp_helper import get_db_connection
+from tasks.mediaserver import registry
 
 logger = logging.getLogger(__name__)
+
+
+def _server_availability_filter(alias='score'):
+    server_id = active_availability_scope()
+    if not server_id:
+        return '', []
+    default_id = str(registry.get_default_server_id() or '')
+    if server_id == default_id and not registry.has_secondary_servers():
+        return '', []
+    return registry.availability_sql(alias), [server_id, server_id == default_id]
+
+
+def _available_on_server(db_conn, item_ids):
+    availability, availability_params = _server_availability_filter('s')
+    if not availability or not item_ids:
+        return None
+    with db_conn.cursor() as cur:
+        cur.execute(
+            f"SELECT s.item_id FROM public.score s WHERE s.item_id = ANY(%s) AND {availability}",
+            [list(item_ids)] + availability_params,
+        )
+        return {str(row[0]) for row in cur.fetchall()}
 
 
 def _reroute_other_feature_labels(genres, moods, other_features):
@@ -90,7 +120,7 @@ COALESCE(
     0
 )"""
 _INSTRUMENTAL_REGEX = r"(?i)(?:^|,)\s*instrumental:(\d+\.?\d*)"
-_EXCLUDE_GENRE_SCORE = 0.3
+_EXCLUDE_GENRE_SCORE = TAG_EXCLUDE_SCORE
 _SIMILAR_ARTISTS_LIBRARY_DIVISOR = 10
 _SIMILAR_ARTISTS_MIN = 5
 
@@ -121,7 +151,7 @@ def _fetch_pool_features(item_ids: List[str]) -> Dict[str, Dict]:
             cur.execute(
                 """
                 SELECT item_id, mood_vector, other_features, tempo, energy,
-                       year, scale, key, rating, author, album
+                       year, scale, key, rating, author, album, duration, created_at
                 FROM public.score
                 WHERE item_id = ANY(%s)
                 """,
@@ -141,6 +171,8 @@ def _fetch_pool_features(item_ids: List[str]) -> Dict[str, Dict]:
                 'rating': r.get('rating'),
                 'author': r.get('author'),
                 'album': r.get('album'),
+                'duration': r.get('duration'),
+                'created_at': r.get('created_at'),
             }
         return out
     finally:
@@ -164,13 +196,87 @@ def _normalize_for_match(s: Optional[str]) -> str:
     )
 
 
+_THE_WORD_RE = re.compile(r'\bthe\b')
+
+
+def _name_match_score(requested: str, candidate: str) -> float:
+    requested, candidate = requested.strip().lower(), candidate.strip().lower()
+    return fuzz.token_set_ratio(
+        _THE_WORD_RE.sub(' ', requested).strip() or requested,
+        _THE_WORD_RE.sub(' ', candidate).strip() or candidate,
+    )
+
+
+def _close_artist_name(requested: str, candidate: str) -> bool:
+    if _normalize_for_match(requested) == _normalize_for_match(candidate):
+        return True
+    return _name_match_score(requested, candidate) >= _FUZZY_MATCH_CUTOFF
+
+
+def _album_text(value: str) -> str:
+    return ' ' + re.sub(r'[^\w]+', ' ', (value or '').lower()).strip() + ' '
+
+
+def _mask_artist(text: str, artist: Optional[str]) -> str:
+    name = _album_text(artist).strip()
+    if not name:
+        return text
+    by_phrase = f' by {name} '
+    if by_phrase in text:
+        return text.replace(by_phrase, ' ', 1)
+    return text.replace(f' {name} ', ' ', 1)
+
+
+def _album_named_in_request(request: str, artist: Optional[str] = None) -> Optional[Dict]:
+    text = _album_text(request)
+    if not text.strip():
+        return None
+    db_conn = get_db_connection()
+    try:
+        with db_conn.cursor() as cur:
+            rows = []
+            if artist:
+                cur.execute(
+                    "SELECT album, author, count(*) FROM public.score "
+                    "WHERE album IS NOT NULL AND album <> '' AND LOWER(author) = LOWER(%s) "
+                    "GROUP BY album, author",
+                    (artist,),
+                )
+                rows = cur.fetchall()
+            if not rows:
+                cur.execute(
+                    "SELECT album, author, count(*) FROM public.score "
+                    "WHERE album IS NOT NULL AND length(album) >= 3 "
+                    "AND position(lower(album) in %s) > 0 "
+                    "GROUP BY album, author ORDER BY length(album) DESC LIMIT 50",
+                    ((request or '').lower(),),
+                )
+                rows = cur.fetchall()
+    finally:
+        db_conn.close()
+    best = None
+    for album, author, count in rows:
+        norm = _album_text(album)
+        core = re.sub(r'\b(?:the|an?|albums?|lp|by|of)\b', ' ', norm).strip()
+        if len(core) < 3 or norm not in _mask_artist(text, artist or author):
+            continue
+        if best is None or (len(norm), count) > (len(best[0]), best[3]):
+            best = (norm, album, author, count)
+    if best is None:
+        return None
+    author = best[2] or ''
+    return {
+        'album': best[1],
+        'author': author,
+        'artist_named': bool(author) and _album_text(author) in text,
+    }
+
+
 def _fuzzy_match_author_title(
     db_conn,
     requested_author: str,
     requested_title: Optional[str] = None,
 ) -> Optional[Dict]:
-    from rapidfuzz import fuzz
-
     if not requested_author and not requested_title:
         return None
 
@@ -223,7 +329,7 @@ def _fuzzy_match_author_title(
             if requested_title
             else (c['author'] or "").strip().lower()
         )
-        score = fuzz.token_set_ratio(target, cand_label)
+        score = _name_match_score(target, cand_label)
         if score > best_score:
             best_score = score
             best = c
@@ -279,7 +385,8 @@ def _resolve_song_row(
                 ORDER BY LENGTH(title) + LENGTH(author)
                 LIMIT 1
             """,
-                (f"%{title_normalized}%", f"%{artist_normalized}%"),
+                (like_contains_pattern(title_normalized),
+                 like_contains_pattern(artist_normalized)),
             )
             seed = cur.fetchone()
 
@@ -310,12 +417,13 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
         with db_conn.cursor(cursor_factory=DictCursor) as cur:
             cur.execute(
                 """
-                SELECT DISTINCT author
+                SELECT author
                 FROM public.score
-                WHERE LOWER(author) = LOWER(%s)
+                WHERE LOWER(author) IN (LOWER(%s), LOWER(%s))
+                ORDER BY LOWER(author) = LOWER(%s) DESC
                 LIMIT 1
             """,
-                (artist,),
+                (artist, re.sub(r'^the\s+', '', artist, flags=re.IGNORECASE), artist),
             )
             result = cur.fetchone()
 
@@ -342,15 +450,16 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
                     ORDER BY len
                     LIMIT 1
                 """,
-                    (f"%{artist_normalized}%",),
+                    (like_contains_pattern(artist_normalized),),
                 )
                 result = cur.fetchone()
-                if result:
+                if result and _close_artist_name(artist, result['author']):
                     log_messages.append(f"Fuzzy search found: '{result['author']}'")
                 else:
                     log_messages.append(
-                        f"Fuzzy search returned no results for: '{artist_normalized}'"
+                        f"Fuzzy search returned no close match for: '{artist_normalized}'"
                     )
+                    result = None
 
             if not result:
                 log_messages.append("ILIKE fallback miss, trying rapidfuzz fallback...")
@@ -379,7 +488,7 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
                 matches = [
                     gmm_artist
                     for gmm_artist in reverse_artist_map.keys()
-                    if artist_lower in gmm_artist.lower()
+                    if artist_lower in gmm_artist.lower() and _close_artist_name(artist, gmm_artist)
                 ]
                 if matches:
                     best_match = min(matches, key=len)
@@ -418,9 +527,19 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
             f"Searching songs from {len(all_artist_names)} artists (original + similar)"
         )
 
+        tracks_by_artist = [
+            (name, vocal_filter.filter_rows(get_artist_tracks(name) or []))
+            for name in all_artist_names
+        ]
+        available = _available_on_server(
+            db_conn, [t.get('item_id') for _name, tracks in tracks_by_artist for t in tracks if t.get('item_id')]
+        )
         per_artist = []
-        for name in all_artist_names:
-            tracks = get_artist_tracks(name)
+        for name, tracks in tracks_by_artist:
+            tracks = [
+                t for t in tracks
+                if t.get('item_id') and (available is None or str(t.get('item_id')) in available)
+            ]
             if tracks:
                 random.shuffle(tracks)
                 per_artist.append(
@@ -432,7 +551,6 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
                             "album": t.get('album', ''),
                         }
                         for t in tracks
-                        if t.get('item_id')
                     ]
                 )
 
@@ -481,7 +599,11 @@ def _artist_similarity_api_sync(artist: str, count: int, get_songs: int) -> Dict
 
 
 def _text_search_sync(
-    description: str, tempo_filter: Optional[str], energy_filter: Optional[str], get_songs: int
+    description: str,
+    tempo_filter: Optional[str],
+    energy_filter: Optional[str],
+    get_songs: int,
+    steering: Optional[List[Dict]] = None,
 ) -> Dict:
     from tasks.clap_text_search import search_by_text
     from config import CLAP_ENABLED
@@ -499,9 +621,13 @@ def _text_search_sync(
             return {"songs": [], "message": "No description provided for text search"}
 
         limit = int(get_songs) if get_songs else 200
-        log_messages.append(f"CLAP text search: '{description}' (pool up to {limit})")
+        steered = ', '.join(f"{t['term']} x{t['weight']:g}" for t in steering or [])
+        log_messages.append(
+            f"CLAP text search: '{description}' (pool up to {limit})"
+            + (f", steered toward {steered} with the DCLAP concept model" if steered else "")
+        )
 
-        clap_results = search_by_text(description, limit=limit)
+        clap_results = search_by_text(description, limit=limit, steering=steering or None)
         if not clap_results:
             log_messages.append("No results from CLAP text search")
             return {"songs": [], "message": "\n".join(log_messages)}
@@ -524,6 +650,97 @@ def _text_search_sync(
         logger.exception("Error in CLAP text search")
         log_messages.append("Error in text search: check container logs")
         return {"songs": [], "message": "\n".join(log_messages)}
+
+
+def _seed_profile(seeds: List[Dict]) -> Optional[Dict]:
+    artists = [
+        (s.get('name') or s.get('artist') or '').strip()
+        for s in seeds if (s.get('type') or '').lower() == 'artist'
+    ]
+    songs = [
+        ((s.get('title') or '').strip(), (s.get('artist') or '').strip())
+        for s in seeds if (s.get('type') or '').lower() == 'song'
+    ]
+    conditions, params = [], []
+    for name in artists:
+        if name:
+            conditions.append("LOWER(author) = LOWER(%s)")
+            params.append(name)
+    for title, artist in songs:
+        if title and artist:
+            conditions.append("(LOWER(title) = LOWER(%s) AND LOWER(author) = LOWER(%s))")
+            params.extend([title, artist])
+    if not conditions:
+        return None
+    db_conn = get_db_connection()
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                "SELECT avg(energy), avg(tempo), count(*) FROM public.score WHERE "
+                + " OR ".join(conditions),
+                params,
+            )
+            energy, tempo, count = cur.fetchone()
+    finally:
+        db_conn.close()
+    if not count or energy is None:
+        return None
+    return {'energy': float(energy), 'tempo': float(tempo) if tempo is not None else None}
+
+
+def _journey_end_row(db_conn, seed: Dict, log_messages: List[str]):
+    if (seed.get('type') or '').lower() == 'song':
+        return _resolve_song_row(
+            db_conn, (seed.get('title') or '').strip(), (seed.get('artist') or '').strip(), log_messages
+        )
+    name = (seed.get('name') or seed.get('artist') or '').strip()
+    if not name:
+        return None
+    availability, availability_params = _server_availability_filter()
+    where = f" AND {availability}" if availability else ''
+    with db_conn.cursor(cursor_factory=DictCursor) as cur:
+        cur.execute(
+            "SELECT item_id, title, author, album FROM public.score "
+            "WHERE LOWER(author) = LOWER(%s) AND COALESCE(duration, 200) >= 90 "
+            r"AND title !~* '\m(intro|outro|skit|interlude)\M'" + where
+            + " ORDER BY md5(item_id) LIMIT 1",
+            [name] + availability_params,
+        )
+        return cur.fetchone()
+
+
+def _journey_sync(start_seed: Dict, end_seed: Dict, length: int) -> Dict:
+    from tasks.path_manager import find_path_between_songs
+
+    log_messages: List[str] = []
+    db_conn = get_db_connection()
+    try:
+        ends = []
+        for seed in (start_seed, end_seed):
+            row = _journey_end_row(db_conn, seed, log_messages)
+            if not row:
+                label = seed.get('title') or seed.get('name') or '?'
+                log_messages.append(f"journey: '{label}' was not found in the library")
+                return {"songs": [], "message": "\n".join(log_messages)}
+            ends.append(row)
+    finally:
+        db_conn.close()
+
+    path, _distance = find_path_between_songs(ends[0]['item_id'], ends[1]['item_id'], max(2, int(length)))
+    songs = [
+        {
+            "item_id": s['item_id'],
+            "title": s.get('title', ''),
+            "artist": s.get('author', ''),
+            "album": s.get('album', ''),
+        }
+        for s in path or []
+    ]
+    log_messages.append(
+        f"journey: {len(songs)} songs from '{ends[0]['title']}' to '{ends[1]['title']}' "
+        "(song path, order kept)"
+    )
+    return {"songs": songs, "message": "\n".join(log_messages)}
 
 
 def _song_similarity_api_sync(song_title: str, song_artist: str, get_songs: int) -> Dict:
@@ -793,9 +1010,9 @@ def _song_alchemy_sync(
 
         return {"songs": songs, "message": "\n".join(log_messages)}
 
-    except Exception as e:
+    except Exception:
         logger.exception("Error in song alchemy")
-        log_messages.append(f"Error: {str(e)}")
+        log_messages.append("Error: song alchemy failed. Check the container logs.")
         return {"songs": [], "message": "\n".join(log_messages)}
 
 
@@ -822,6 +1039,9 @@ def _database_genre_query_sync(
     fuzzy_match: bool = False,
     exclude_artists: Optional[List[str]] = None,
     exclude_genres: Optional[List[str]] = None,
+    duration_min: Optional[float] = None,
+    duration_max: Optional[float] = None,
+    added_within_days: Optional[int] = None,
 ) -> Dict:
     get_songs = int(get_songs) if get_songs is not None else 100
 
@@ -854,6 +1074,16 @@ def _database_genre_query_sync(
             conditions = []
             params = []
 
+            matching = vocal_filter.current().matching_ids
+            if matching is not None:
+                conditions.append("item_id = ANY(%s)")
+                params.append(list(matching))
+            availability, availability_params = _server_availability_filter()
+            if availability:
+                conditions.append(availability)
+                params.extend(availability_params)
+                log_messages.append("Searching only the songs on the selected server")
+
             if candidate_item_ids:
                 conditions.append("item_id = ANY(%s)")
                 params.append(list(candidate_item_ids))
@@ -873,7 +1103,17 @@ def _database_genre_query_sync(
                 has_genre_filter = True
 
             has_voice_filter = False
-            if voices:
+            female_exclusions = female_voice_exclusions(voices)
+            if female_exclusions:
+                for female in female_exclusions:
+                    conditions.append(_MOOD_VECTOR_LT_SQL)
+                    params.append(f"(?i)(?:^|,)\\s*{re.escape(female)}:(\\d+\\.?\\d*)")
+                    params.append(_EXCLUDE_GENRE_SCORE)
+                log_messages.append(
+                    f"voices {voices} applied as exclude {female_exclusions} "
+                    f"(tag score < {_EXCLUDE_GENRE_SCORE})"
+                )
+            elif voices:
                 voice_conditions = []
                 for voice in voices:
                     voice_conditions.append(_MOOD_VECTOR_GE_SQL)
@@ -948,9 +1188,20 @@ def _database_genre_query_sync(
                 conditions.append("rating >= %s")
                 params.append(int(min_rating))
 
+            if duration_min is not None:
+                conditions.append("duration >= %s")
+                params.append(float(duration_min))
+            if duration_max is not None:
+                conditions.append("duration <= %s")
+                params.append(float(duration_max))
+
+            if added_within_days:
+                conditions.append("created_at >= NOW() - (%s * INTERVAL '1 day')")
+                params.append(int(added_within_days))
+
             if album:
                 conditions.append("LOWER(album) LIKE LOWER(%s)")
-                params.append(f"%{album}%")
+                params.append(like_contains_pattern(album))
 
             if artist:
                 if fuzzy_match:
@@ -984,7 +1235,12 @@ def _database_genre_query_sync(
             where_clause = " AND ".join(conditions) if conditions else "1=1"
             params.append(get_songs)
 
-            order_clause = "ORDER BY RANDOM()" if pool_order_index is None else ""
+            if pool_order_index is not None:
+                order_clause = ""
+            elif album:
+                order_clause = "ORDER BY album, file_path, title"
+            else:
+                order_clause = "ORDER BY RANDOM()"
 
             if has_genre_filter or has_voice_filter or has_other_filter or has_instrumental_filter:
                 score_parts = []
@@ -1024,26 +1280,20 @@ def _database_genre_query_sync(
                     else "ORDER BY relevance_score DESC"
                 )
                 query = f"""
-                    SELECT DISTINCT item_id, title, author, album
-                    FROM (
-                        SELECT item_id, title, author, album,
-                               ({relevance_expr}) AS relevance_score
-                        FROM public.score
-                        WHERE {where_clause}
-                        {inner_order}
-                    ) AS ranked
+                    SELECT item_id, title, author, album,
+                           ({relevance_expr}) AS relevance_score
+                    FROM public.score
+                    WHERE {where_clause}
+                    {inner_order}
                     LIMIT %s
                 """
                 cur.execute(query, all_params)
             else:
                 query = f"""
-                    SELECT DISTINCT item_id, title, author, album
-                    FROM (
-                        SELECT item_id, title, author, album
-                        FROM public.score
-                        WHERE {where_clause}
-                        {order_clause}
-                    ) AS randomized
+                    SELECT item_id, title, author, album
+                    FROM public.score
+                    WHERE {where_clause}
+                    {order_clause}
                     LIMIT %s
                 """
                 cur.execute(query, params)
@@ -1084,6 +1334,13 @@ def _database_genre_query_sync(
             filters.append(f"year: {year_min or 'any'}-{year_max or 'any'}")
         if min_rating:
             filters.append(f"min_rating: {min_rating}")
+        if duration_min is not None or duration_max is not None:
+            filters.append(
+                f"duration: {duration_min if duration_min is not None else 'any'}-"
+                f"{duration_max if duration_max is not None else 'any'}s"
+            )
+        if added_within_days:
+            filters.append(f"added in the last {added_within_days} days")
         if album:
             filters.append(f"album: {album}")
         if artist:
@@ -1139,9 +1396,9 @@ def _lyrics_search_sync(query: str, get_songs: int) -> Dict:
         ]
         log_messages.append(f"Lyrics search returned {len(songs)} songs")
         return {"songs": songs, "message": "\n".join(log_messages)}
-    except Exception as e:
+    except Exception:
         logger.exception("lyrics_search failed")
-        return {"songs": [], "message": f"lyrics_search error: {str(e)[:200]}"}
+        return {"songs": [], "message": "lyrics_search error. Check the container logs."}
 
 
 def _extract_json_object(raw: str) -> Optional[Dict]:
@@ -1361,9 +1618,12 @@ def _ai_brainstorm_sync(
         return added
 
     def _energy_to_raw(value):
-        return config.ENERGY_MIN + float(value) * (config.ENERGY_MAX - config.ENERGY_MIN)
+        return energy_to_raw(value)
 
-    _POSITIVE_GATE_KEYS = ('key', 'scale', 'min_rating', 'instrumental', 'album')
+    _POSITIVE_GATE_KEYS = (
+        'key', 'scale', 'min_rating', 'instrumental', 'album', 'duration_min', 'duration_max',
+        'added_within_days',
+    )
     _EXCLUDE_GATE_KEYS = ('exclude_artists', 'exclude_genres')
 
     def _gate_subset(keys):
@@ -1459,6 +1719,8 @@ def _ai_brainstorm_sync(
                 art, config.AI_BRAINSTORM_SIMILAR_ARTISTS_PER_SEED, get_songs
             )
             label = f"artist:{art}"
+            if not raw.get("songs"):
+                log_messages.append(f"   seed artist '{art}' not in library, skipped")
             songs = _channel_gate(raw.get("songs"), ymin, ymax, label)
             if songs:
                 channels.append((label, songs))

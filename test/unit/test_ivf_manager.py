@@ -23,7 +23,7 @@ Main Features:
 
 import pytest
 import numpy as np
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 class TestDirectEuclideanDistance:
@@ -422,6 +422,68 @@ class TestEnsureIvfIndexLoaded:
 
 
 class TestFindNearestNeighborsById:
+    @pytest.mark.parametrize('radius', [False, True])
+    def test_empty_deduplicated_pool_retries_once_with_same_filters(self, monkeypatch, radius):
+        import database
+        import tasks.ivf_manager as im
+
+        vector = np.array([0.6, 0.8], dtype=np.float32)
+        monkeypatch.setattr(im, 'ivf_index', MagicMock(__len__=lambda self: 200))
+        monkeypatch.setattr(im, 'id_map', {0: 'seed'})
+        monkeypatch.setattr(im, 'reverse_id_map', {'seed': 0})
+        monkeypatch.setattr(im, '_neighbor_result_cache', im._ResultCache(0, 1))
+        monkeypatch.setattr(database, 'get_db', Mock())
+        monkeypatch.setattr(im, '_load_target_for_neighbor_search', Mock(return_value=({}, 0)))
+        monkeypatch.setattr(im, '_resolve_neighbor_query_vector', Mock(return_value=(vector, vector)))
+        first, second = [{'item_id': 'duplicate'}], [{'item_id': 'neighbor'}]
+        query = Mock(side_effect=[first, second])
+        monkeypatch.setattr(im, '_query_and_rerank_neighbors', query)
+        filter_pool = Mock(side_effect=[[], second])
+        if radius:
+            monkeypatch.setattr(im, '_radius_walk_get_candidates', filter_pool)
+            monkeypatch.setattr(im, '_execute_radius_walk', lambda **kwargs: kwargs['candidate_data'])
+        else:
+            monkeypatch.setattr(im, '_finalize_nonradius_neighbors', filter_pool)
+
+        assert im.find_nearest_neighbors_by_id('seed', 5, True, False, radius) == second
+        pools = [call.args[2] for call in query.call_args_list]
+        assert len(pools) == 2 and pools[0] < pools[1] <= 200
+        if radius:
+            assert [call.kwargs['initial_results'] for call in filter_pool.call_args_list] == [first, second]
+            assert all(call.kwargs['eliminate_duplicates'] and not call.kwargs['mood_similarity']
+                       for call in filter_pool.call_args_list)
+        else:
+            assert [call.args[0] for call in filter_pool.call_args_list] == [first, second]
+            assert all(call.args[4:6] == (False, True) for call in filter_pool.call_args_list)
+
+    @pytest.mark.parametrize('mode,exhausted,retries', [
+        ('mixed', False, False),
+        ('instrumental_only', False, True),
+        ('vocals_only', False, True),
+        ('vocals_only', True, False),
+    ])
+    def test_a_short_filtered_list_from_a_full_pool_retries_once(self, monkeypatch, mode, exhausted, retries):
+        import database
+        import tasks.ivf_manager as im
+        from tasks import instrumental_manager as instrumental
+
+        vector = np.array([0.6, 0.8], dtype=np.float32)
+        monkeypatch.setattr(im, 'ivf_index', MagicMock(__len__=lambda self: 200))
+        monkeypatch.setattr(im, 'id_map', {0: 'seed'})
+        monkeypatch.setattr(im, 'reverse_id_map', {'seed': 0})
+        monkeypatch.setattr(im, '_neighbor_result_cache', im._ResultCache(0, 1))
+        monkeypatch.setattr(database, 'get_db', Mock())
+        monkeypatch.setattr(im, '_load_target_for_neighbor_search', Mock(return_value=({}, 0)))
+        monkeypatch.setattr(im, '_resolve_neighbor_query_vector', Mock(return_value=(vector, vector)))
+        query = Mock(side_effect=lambda *args: [{'item_id': f'c{i}'} for i in range(args[2] - exhausted)])
+        monkeypatch.setattr(im, '_query_and_rerank_neighbors', query)
+        short, full = [{'item_id': 'one'}], [{'item_id': f'n{i}'} for i in range(5)]
+        monkeypatch.setattr(im, '_finalize_nonradius_neighbors', Mock(side_effect=[short, full]))
+        with instrumental.use_mode(mode):
+            found = im.find_nearest_neighbors_by_id('seed', 5, True, False, False)
+        assert found == (full if retries else short)
+        assert query.call_count == (2 if retries else 1)
+
     @patch('tasks.ivf_manager.ivf_index', None)
     def test_raises_when_index_not_loaded(self):
         from tasks.ivf_manager import find_nearest_neighbors_by_id
@@ -739,7 +801,6 @@ class TestNeighborResultDeduplication:
             )
 
         assert [r['item_id'] for r in results] == ['fp_2a', 'fp_2b', 'fp_2c']
-        # Neighbours arrive nearest-first, so the slot kept is the closest one.
         assert results[0]['distance'] == pytest.approx(0.01)
 
     def test_target_and_unknown_slots_are_dropped(self):
@@ -751,3 +812,59 @@ class TestNeighborResultDeduplication:
             )
 
         assert [r['item_id'] for r in results] == ['fp_2b']
+
+
+class TestSearchEscapesTheUsersOwnWildcards:
+    """A song search is a LIKE over title, author and album. The token used to be
+    interpolated as f"%{token}%", so a '%' or '_' the user typed became a SQL
+    wildcard: searching for "100%" silently dropped the percent and searching for
+    "%" alone matched the whole catalogue. database.like_contains_pattern is the
+    escaper the rest of the app already uses for exactly this, and this file
+    already imports it for the fuzzy match a few hundred lines above."""
+
+    def _patterns(self, search_query):
+        from tasks import ivf_manager
+
+        cur = Mock()
+        cur.fetchall.return_value = []
+        conn = Mock()
+        conn.cursor.return_value = cur
+        with patch('database.get_db', return_value=conn):
+            ivf_manager.search_tracks_unified(search_query, limit=5)
+        return [p for p in cur.execute.call_args[0][1] if isinstance(p, str)]
+
+    def test_a_percent_the_user_typed_is_a_literal_not_a_wildcard(self):
+        assert all(r'\%' in p for p in self._patterns('100%')), (
+            'an unescaped % matched every row, so searching for a title like '
+            '"100%" returned arbitrary songs instead of that song'
+        )
+
+    def test_an_underscore_the_user_typed_is_a_literal_too(self):
+        assert all(r'\_' in p for p in self._patterns('a_b'))
+
+    def test_a_backslash_the_user_typed_is_escaped(self):
+        assert all(r'\\' in p for p in self._patterns('a\\b'))
+
+    def test_an_ordinary_query_is_still_a_contains_match(self):
+        patterns = self._patterns('love')
+        assert patterns and all(p == '%love%' for p in patterns)
+
+    def test_no_search_path_anywhere_builds_a_contains_pattern_by_hand(self):
+        import pathlib
+        import re
+
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        offenders = []
+        for path in repo.rglob('*.py'):
+            parts = set(path.parts)
+            if parts & {'.venv', 'SAE', 'dist', 'build', 'test', 'node_modules'}:
+                continue
+            for number, line in enumerate(path.read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+                if re.search(r"""f["']%\{[A-Za-z_][A-Za-z0-9_]*\}%["']""", line):
+                    offenders.append(f'{path.relative_to(repo)}:{number}: {line.strip()[:70]}')
+        assert not offenders, (
+            'a LIKE contains-pattern built with an f-string leaves the user\'s own '
+            '% and _ acting as wildcards, so a search for "100%" silently drops the '
+            'percent and "_" matches everything. database.like_contains_pattern is '
+            f'the one escaper. Offenders: {offenders}'
+        )

@@ -15,6 +15,8 @@ Renders the ``/map`` page and streams the projected library as JSON at
 Main Features:
 * Serves the map at four density levels (100/75/50/25 percent), each cached
   in memory as pre-serialized JSON plus a gzip-compressed copy for fast reads.
+* Every payload lists its genres, biggest first, with the spot where each one is
+  densest, so a frontend can write the names on the map without computing them.
 * Endpoints to report cache status and to rebuild the cache on demand; songs
   are labelled by their top mood parsed from the stored mood_vector string.
 * Multi-server: responses are filtered per request to the selected server's
@@ -22,6 +24,8 @@ Main Features:
 * build_map_cache reads the catalogue through a plain client-side cursor, so
   Postgres streams the rows and holds nothing server-side; the transient peak
   lands in the web process, which is the one this app can release.
+* Embeddings are fetched, in chunks, only for rows the stored projection does
+  not cover, so a projected library loads none of them into the web process.
 * The build is the web process's largest short-lived allocation, so it ends by
   handing the freed heap back to the kernel: gc alone only returns it to the
   allocator's free lists and the pod would keep the peak RSS for good.
@@ -30,15 +34,20 @@ Main Features:
 import gc
 import json
 import math
-import time
 import logging
 from flask import Blueprint, jsonify, render_template, request, Response
 import numpy as np
 import gzip
 
 from database import get_db, load_map_projection
-from app_helper import probe_catalogue_canonical_ids
+from app_helper import catalogue_has_canonical_ids, remember_catalogue_canonical_ids
 import app_server_context
+from error.error_dictionary import (
+    ERR_CACHE_REFRESH_FAILED,
+    ERR_INVALID_REQUEST,
+    UNKNOWN_ERROR_CODE,
+)
+from error.responses import json_error, json_exception
 
 # Try to reuse the shared projection helpers
 try:
@@ -61,6 +70,8 @@ map_bp = Blueprint('map_bp', __name__)
 # Keys: '100','75','50','25' each maps to dict with 'json_bytes' and 'json_gzip_bytes' and 'projection'
 MAP_JSON_CACHE = {}
 
+MAP_FIRST_BUILD_PENDING = True
+
 # Per-server precomputed map buckets, keyed by (server_key, percent). The union
 # MAP_JSON_CACHE above stays in canonical (fp_) ids; this holds each server's OWN
 # provider ids, already serialized and gzipped, so a canonicalized/multi-server
@@ -68,29 +79,8 @@ MAP_JSON_CACHE = {}
 # every call. Built for the default server at cache-build time, lazily for others.
 MAP_SERVER_JSON_CACHE = {}
 
-# Memoized canonical-id probe. Canonicalization is one-way, so a True is sticky
-# forever; a False is re-probed at most once per TTL. This keeps the map fast path
-# from seq-scanning score on every request of a not-yet-canonicalized library.
-_HAS_CANONICAL_IDS = None
-_HAS_CANONICAL_CHECKED_AT = 0.0
-_HAS_CANONICAL_TTL = 60.0
-
-
-def _catalogue_has_canonical_ids():
-    """True when score holds canonical fp_ ids (memoized; fails closed on error,
-    remembering the failure for the TTL so a DB outage does not re-probe on
-    every request)."""
-    global _HAS_CANONICAL_IDS, _HAS_CANONICAL_CHECKED_AT
-    if _HAS_CANONICAL_IDS:
-        return True
-    now = time.monotonic()
-    if _HAS_CANONICAL_CHECKED_AT and (now - _HAS_CANONICAL_CHECKED_AT) < _HAS_CANONICAL_TTL:
-        return _HAS_CANONICAL_IDS is not False
-    result = probe_catalogue_canonical_ids()
-    _HAS_CANONICAL_IDS = result
-    _HAS_CANONICAL_CHECKED_AT = now
-    return result is not False
-
+_MISSING_EMBEDDING_CHUNK = 5000
+_GENRE_GRID_CELLS = 24
 
 def _pick_top_mood(mood_vector_str):
     """Return top mood label from 'label:score,label2:score' string.
@@ -143,6 +133,53 @@ def _sample_items(items, fraction):
     return out
 
 
+def _genre_places(items):
+    coords_by_genre = {}
+    for item in items:
+        coord = item.get('embedding_2d')
+        if coord:
+            coords_by_genre.setdefault(item.get('mood_vector') or 'unknown', []).append(coord)
+    if not coords_by_genre:
+        return []
+    placed = {name: np.asarray(coords, dtype=float) for name, coords in coords_by_genre.items()}
+    low = np.min([coords.min(axis=0) for coords in placed.values()], axis=0)
+    span = np.max([coords.max(axis=0) for coords in placed.values()], axis=0) - low
+    span[span == 0] = 1.0
+    genres = []
+    for name, coords in placed.items():
+        cells = ((coords - low) / span * _GENRE_GRID_CELLS).astype(int).clip(0, _GENRE_GRID_CELLS - 1)
+        flat = cells[:, 0] * _GENRE_GRID_CELLS + cells[:, 1]
+        x, y = _round_coord(coords[flat == np.bincount(flat).argmax()].mean(axis=0))
+        genres.append({'name': name, 'count': len(coords), 'x': x, 'y': y})
+    return sorted(genres, key=lambda genre: (-genre['count'], genre['name']))
+
+
+def _parse_embedding(emb_blob):
+    try:
+        return np.frombuffer(emb_blob, dtype=np.float32)
+    except Exception:
+        try:
+            return np.array(emb_blob, dtype=np.float32)
+        except Exception:
+            return None
+
+
+def _fetch_missing_embeddings(conn, item_ids):
+    found = {}
+    with conn.cursor() as cur:
+        for start in range(0, len(item_ids), _MISSING_EMBEDDING_CHUNK):
+            cur.execute(
+                "SELECT item_id, embedding FROM embedding "
+                "WHERE item_id = ANY(%s) AND embedding IS NOT NULL",
+                (item_ids[start:start + _MISSING_EMBEDDING_CHUNK],),
+            )
+            for item_id, emb_blob in cur.fetchall():
+                emb = _parse_embedding(emb_blob)
+                if emb is not None:
+                    found[str(item_id)] = emb
+    return found
+
+
 def _release_map_build_memory():
     gc.collect()
     try:
@@ -158,14 +195,9 @@ def build_map_cache():
     and build cached JSON blobs for 100/75/50/25 percent samples. This should be called
     once at startup inside app.app_context()."""
     global MAP_JSON_CACHE
-    global _HAS_CANONICAL_IDS, _HAS_CANONICAL_CHECKED_AT
     logger = logging.getLogger(__name__)
     logger.info('Building map JSON cache (this reads the DB once).')
 
-    # The precomputed projection is loaded BEFORE the catalogue scan: a row whose
-    # coordinates are already known can then drop its embedding the moment it is
-    # read, instead of every embedding staying resident until the projection step.
-    # On a projected library that keeps ZERO embeddings in RAM for the whole build.
     id_map, proj = None, None
     try:
         id_map, proj = load_map_projection('main_map', force_reload=True)
@@ -188,7 +220,7 @@ def build_map_cache():
     from tasks.simhash import is_fingerprint_id
 
     full_light = []
-    missing_slots = []
+    missing_items = {}
     has_canonical = False
 
     conn = get_db()
@@ -199,47 +231,47 @@ def build_map_cache():
     # the heap release at the end returns real memory, not just free lists.
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT s.item_id, s.title, s.author, s.mood_vector, e.embedding
+            SELECT s.item_id, s.title, s.author, s.mood_vector
             FROM score s
             JOIN embedding e ON s.item_id = e.item_id
+            WHERE e.embedding IS NOT NULL
         """)
         rows = cur.fetchall()
-    for item_id, title, author, mood_vector, emb_blob in rows:
-        if emb_blob is None:
-            continue
+    for item_id, title, author, mood_vector in rows:
         iid = str(item_id)
         if not has_canonical and is_fingerprint_id(iid):
             has_canonical = True
         coord = coords_by_id.get(iid)
+        item = {
+            'artist': author or '',
+            'embedding_2d': _round_coord(coord if coord is not None else (0.0, 0.0)),
+            'item_id': iid,
+            'mood_vector': _pick_top_mood(mood_vector),
+            'title': title or '',
+        }
         if coord is None:
-            try:
-                emb = np.frombuffer(emb_blob, dtype=np.float32)
-            except Exception:
-                # fallback if already stored as list
-                try:
-                    emb = np.array(emb_blob, dtype=np.float32)
-                except Exception:
-                    continue
-            missing_slots.append((len(full_light), emb))
-            coord = (0.0, 0.0)
-        full_light.append(
-            {
-                'artist': author or '',
-                'embedding_2d': _round_coord(coord),
-                'item_id': iid,
-                'mood_vector': _pick_top_mood(mood_vector),
-                'title': title or '',
-            }
-        )
+            missing_items[iid] = item
+        full_light.append(item)
     rows = None
+
+    missing_slots = []
+    if missing_items:
+        embeddings = _fetch_missing_embeddings(conn, list(missing_items))
+        missing_slots = [
+            (item, embeddings[iid]) for iid, item in missing_items.items() if iid in embeddings
+        ]
+        if len(missing_slots) < len(missing_items):
+            dropped = set(missing_items) - set(embeddings)
+            full_light = [it for it in full_light if it['item_id'] not in dropped]
+        embeddings = None
+    missing_items = {}
 
     # Set the canonical-id memo from the ids just loaded - NO extra DB probe. The
     # fast path may stream these cached bytes verbatim only when NONE is a canonical
     # fp_ id; a rebuild (e.g. after canonicalization) reflects the legacy->fp_ flip
     # exactly here, instead of a reset that re-triggered a score seq-scan on every
     # routine rebuild. Canonicalization is one-way, so this only ever flips to True.
-    _HAS_CANONICAL_IDS = has_canonical
-    _HAS_CANONICAL_CHECKED_AT = time.monotonic()
+    remember_catalogue_canonical_ids(has_canonical)
 
     if not full_light:
         # empty cache
@@ -281,8 +313,8 @@ def build_map_cache():
 
             del mat
 
-            for (slot, _emb), coord in zip(missing_slots, projections):
-                full_light[slot]['embedding_2d'] = _round_coord(
+            for (item, _emb), coord in zip(missing_slots, projections):
+                item['embedding_2d'] = _round_coord(
                     (float(coord[0]), float(coord[1]))
                 )
             if used_projection == 'none':
@@ -295,20 +327,8 @@ def build_map_cache():
     gc.collect()
 
     n = len(full_light)
-    frac_map = {'100': 1.0, '75': 0.75, '50': 0.5, '25': 0.25}
-    new_cache = {}
-    for k, frac in frac_map.items():
-        sampled = _sample_items(full_light, frac)
-        payload = {'items': sampled, 'projection': used_projection, 'count': len(sampled)}
-        js = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-        try:
-            gz = gzip.compress(js)
-            entry = {'json_gzip_bytes': gz, 'projection': used_projection, 'count': len(sampled)}
-        except Exception:
-            entry = {'json_bytes': js, 'projection': used_projection, 'count': len(sampled)}
-        else:
-            del js
-        new_cache[k] = entry
+    new_cache = _serialize_buckets(full_light, used_projection)
+    full_light = None
 
     MAP_JSON_CACHE = new_cache
     MAP_SERVER_JSON_CACHE.clear()
@@ -318,12 +338,34 @@ def build_map_cache():
         n,
         {k: v['count'] for k, v in MAP_JSON_CACHE.items()},
     )
-    del full_light
     del new_cache
     _release_map_build_memory()
 
 
-def _translated_bucket(entry, server_id):
+def _serialize_buckets(full_light, used_projection):
+    frac_map = {'100': 1.0, '75': 0.75, '50': 0.5, '25': 0.25}
+    new_cache = {}
+    for k, frac in frac_map.items():
+        sampled = _sample_items(full_light, frac)
+        payload = {
+            'items': sampled,
+            'projection': used_projection,
+            'count': len(sampled),
+            'genres': _genre_places(sampled),
+        }
+        js = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        try:
+            gz = gzip.compress(js)
+            entry = {'json_gzip_bytes': gz, 'projection': used_projection, 'count': len(sampled)}
+        except Exception:
+            entry = {'json_bytes': js, 'projection': used_projection, 'count': len(sampled)}
+        else:
+            del js
+        new_cache[k] = entry
+    return new_cache
+
+
+def _translated_bucket(entry, server_id, selection=None):
     """A cached union bucket rewritten to ``server_id``'s provider ids, dropping
     fp_/unmapped rows, and re-serialized + gzipped. None when the bucket is empty.
 
@@ -339,6 +381,9 @@ def _translated_bucket(entry, server_id):
 
     payload = json.loads(raw)
     items = payload.get('items') or []
+    if selection is not None:
+        allowed = selection.eligible([it['item_id'] for it in items if it.get('item_id')])
+        items = [it for it in items if it.get('item_id') in allowed]
     ids = [it.get('item_id') for it in items if it.get('item_id')]
     try:
         mapping = registry.translate_ids(ids, server_id)
@@ -354,6 +399,7 @@ def _translated_bucket(entry, server_id):
         kept.append(it)
     payload['items'] = kept
     payload['count'] = len(kept)
+    payload['genres'] = _genre_places(kept)
     js = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     try:
         gz = gzip.compress(js)
@@ -373,7 +419,7 @@ def _warm_server_buckets():
     from tasks.mediaserver import registry
 
     try:
-        needs = _catalogue_has_canonical_ids() or registry.has_secondary_servers()
+        needs = catalogue_has_canonical_ids() or registry.has_secondary_servers()
     except Exception:
         logger.exception('Map pre-warm scope probe failed; warming defensively')
         needs = True
@@ -418,10 +464,13 @@ def _warm_server_buckets():
 
 def init_map_cache():
     """Public initializer that can be called from app startup to build the cache."""
+    global MAP_FIRST_BUILD_PENDING
     try:
         build_map_cache()
     except Exception:
         logging.getLogger(__name__).exception('init_map_cache failed')
+    finally:
+        MAP_FIRST_BUILD_PENDING = False
 
 
 @map_bp.route('/map')
@@ -503,13 +552,13 @@ def map_api():
         description: Legacy parameter - mapped to the nearest available bucket.
     responses:
       200:
-        description: JSON payload with `items` (each having `embedding_2d`, `title`, `author`, `mood_vector`, `other_features`) and `projection` name.
+        description: JSON payload with `items` (each having `embedding_2d`, `title`, `author`, `mood_vector`, `other_features`), `projection` name and `genres` (`name`, `count` and the `x`, `y` of its densest spot, biggest first). While the map is still being prepared after a restart, `items` is empty and `building` is true, so ask again shortly.
     """
     # Serve exclusively from the in-memory MAP_JSON_CACHE built at startup.
     # Accept either explicit percent param (?percent=25|50|75|100) or legacy ?n=<count>.
     if not MAP_JSON_CACHE:
         # Cache not built or empty
-        return jsonify({'items': [], 'projection': 'none'})
+        return jsonify({'items': [], 'projection': 'none', 'building': MAP_FIRST_BUILD_PENDING})
 
     pct = None
     pct_param = request.args.get('percent') or request.args.get('p')
@@ -556,8 +605,16 @@ def map_api():
         server_id = app_server_context.resolve_request_server_id()
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
     from tasks.mediaserver import registry
+
+    from tasks import instrumental_manager as instrumental
+
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        # Keep the shared union and translated buckets pristine.
+        scoped = _translated_bucket(entry, server_id, selection)
+        return _bucket_response(scoped) if scoped else jsonify({'items': [], 'projection': 'none'})
 
     # The legacy fast path streams score.item_id verbatim; that is safe only while
     # ids are still legacy provider ids. Once the catalogue is canonicalized (fp_
@@ -566,7 +623,7 @@ def map_api():
     # ids (fp_ dropped) and pre-gzipped, so every request streams bytes rather than
     # re-translating the whole catalogue. ALL configured servers are warmed at build
     # time; a lookup miss (a server added since the last build) builds+caches lazily.
-    if server_id is not None or registry.has_secondary_servers() or _catalogue_has_canonical_ids():
+    if server_id is not None or registry.has_secondary_servers() or catalogue_has_canonical_ids():
         server_key = server_id or '__default__'
         cached = MAP_SERVER_JSON_CACHE.get((server_key, pct))
         if cached is None:
@@ -626,11 +683,13 @@ def map_cache_status():
                 'projection': v.get('projection'),
             }
         return jsonify({'ok': True, 'buckets': info}), 200
-    except Exception:
+    except Exception as exc:
         # Log the full exception (including stack) for diagnostics, but do not expose
         # internal exception details to API clients.
         logger.exception('map_cache_status failed')
-        return jsonify({'ok': False, 'reason': 'exception', 'error': 'Internal server error'}), 500
+        return json_exception(
+            exc, UNKNOWN_ERROR_CODE, 'Internal server error', ok=False, reason='exception'
+        )
 
 
 @map_bp.route('/api/rebuild_map_cache', methods=['POST'])
@@ -660,7 +719,7 @@ def rebuild_map_cache():
     try:
         build_map_cache()
         return jsonify({'ok': True, 'message': 'map cache rebuilt'}), 200
-    except Exception:
+    except Exception as exc:
         # Log the full exception for debugging, but return a generic error to the caller.
         logger.exception('rebuild_map_cache failed')
-        return jsonify({'ok': False, 'error': 'Internal server error'}), 500
+        return json_exception(exc, ERR_CACHE_REFRESH_FAILED, 'Internal server error', ok=False)

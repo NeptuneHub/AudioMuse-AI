@@ -20,6 +20,9 @@ Main Features:
 * Zip-or-sql detection by magic bytes with in-zip .sql extraction for restore.
 * pg_dump/psql connection args come from config.DATABASE_URL, with the password
   moved into PGPASSWORD so it never appears in argv.
+* Every backup and restore timeout is one hour, the old stored Flask wait default
+  is raised once, a running restore keeps its lock fresh, and a second backup
+  create is refused while one is still dumping.
 """
 
 import io
@@ -27,6 +30,7 @@ import os
 import sys
 import types
 import zipfile
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -152,14 +156,22 @@ class TestExtractSqlIfZip:
         assert source == str(dump)
         assert extracted is None
 
-    def test_zip_upload_extracts_inner_sql_to_temp_file(self, tmp_path):
+    def test_zip_extracts_to_backup_dir_when_system_temp_is_unavailable(
+        self, tmp_path, monkeypatch
+    ):
+        backup_dir = tmp_path / 'backup'
+        backup_dir.mkdir()
+        monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(backup_dir))
+        monkeypatch.setattr(app_backup.tempfile, 'tempdir', str(tmp_path / 'missing-system-temp'))
         inner = b'SELECT 42;\n'
         zpath = tmp_path / 'dump.zip'
         with zipfile.ZipFile(zpath, 'w') as zf:
             zf.writestr('audiomuse_backup_20260717_120000.sql', inner)
         source, extracted = app_backup._extract_sql_if_zip(str(zpath), io.StringIO())
+        assert source is not None
         assert source == extracted
         assert source != str(zpath)
+        assert Path(source).parent == backup_dir
         with open(source, 'rb') as fh:
             assert fh.read() == inner
         os.unlink(source)
@@ -367,6 +379,7 @@ class TestPgConnectionArgs:
             app_backup.restart_manager, 'publish_start_request', lambda **_kwargs: False
         )
         monkeypatch.setattr(app_backup.restart_manager, 'start_local_flask_service', lambda: True)
+        monkeypatch.setattr(app_backup, '_wait_for_flask', lambda log=None: False)
         monkeypatch.setattr(app_backup.subprocess, 'Popen', lambda *_a, **_k: _PsqlProcess())
         monkeypatch.setattr(
             app_backup.subprocess, 'run', lambda *_a, **_k: MagicMock(returncode=0)
@@ -374,13 +387,10 @@ class TestPgConnectionArgs:
         monkeypatch.setattr(app_backup, '_release_restore_lock', lambda: None)
         monkeypatch.setitem(
             sys.modules,
-            'tasks.mcp_helper',
-            types.SimpleNamespace(_ensure_ai_chat_db_user=lambda: None),
-        )
-        monkeypatch.setitem(
-            sys.modules,
             'database',
-            types.SimpleNamespace(USERS_PASSWORD_CHANGED_AT_DDL='ALTER TABLE users ADD x int'),
+            types.SimpleNamespace(USERS_PASSWORD_CHANGED_AT_DDL='ALTER TABLE users ADD x int',
+                                  OIDC_ROLE_IAT_DDL='ALTER TABLE users ADD y int',
+                                  USERS_DISABLED_DDL='ALTER TABLE users ADD z int'),
         )
 
         assert app_backup._run_restore_runner(str(dump_file), str(log_file)) == 2
@@ -439,6 +449,40 @@ class TestRestoreWorkerStopSafety:
         assert seen['env']['PGPASSWORD'] == 'pw'
 
 
+class TestRestoreStorage:
+    @pytest.mark.parametrize('chunked', [False, True], ids=['single-file', 'chunked'])
+    def test_upload_uses_backup_dir_when_system_temp_is_unavailable(
+        self, client, monkeypatch, tmp_path, chunked
+    ):
+        backup_dir = tmp_path / 'backup'
+        monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(backup_dir))
+        monkeypatch.setattr(app_backup, 'RESTORE_LOG_DIR', str(backup_dir))
+        monkeypatch.setattr(app_backup.tempfile, 'tempdir', str(tmp_path / 'missing-system-temp'))
+        monkeypatch.setattr(
+            app_backup.restart_manager, 'publish_stop_request', lambda **_kwargs: True
+        )
+        runner = MagicMock(return_value=MagicMock(pid=123))
+        monkeypatch.setattr(app_backup.subprocess, 'Popen', runner)
+
+        if chunked:
+            first = _post(client, chunk_num=1, total_chunks=2)
+            assert first.status_code == 200
+            assert first.get_json()['all_chunks_received'] is False
+            resp = _post(client, chunk_num=2, total_chunks=2)
+            expected = b'SELECT 1;\n' * 2
+        else:
+            resp = _post(client)
+            expected = b'SELECT 1;\n'
+
+        assert resp.status_code == 200
+        assert resp.get_json()['all_chunks_received'] is True
+        runner.assert_called_once()
+        restore_file = Path(runner.call_args.args[0][-2])
+        assert restore_file.parent == backup_dir
+        assert restore_file.read_bytes() == expected
+        assert not list((backup_dir / 'chunks').glob('backup_*.sql'))
+
+
 class TestRestoreChunkProgress:
     def test_intermediate_chunk_is_acknowledged(self, client, monkeypatch, tmp_path):
         monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(tmp_path))
@@ -482,3 +526,139 @@ class TestRestoreChunkProgress:
         assert body['missing_chunks'] == [3]
         assert (chunks_dir / 'backup_1_of_3.sql').exists()
         assert (chunks_dir / 'backup_2_of_3.sql').exists()
+
+
+def test_every_backup_and_restore_timeout_is_one_hour():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    assert app_backup.BACKUP_RESTORE_TIMEOUT_SECONDS == 3600
+    source = (root / 'app_backup.py').read_text(encoding='utf-8')
+    for stale in ('timeout=600', 'timeout=120', 'timeout=3600', 'after 600 seconds', 'after 3600 seconds'):
+        assert stale not in source, stale
+    assert source.count('timeout=BACKUP_RESTORE_TIMEOUT_SECONDS') == 3
+    config_source = (root / 'config.py').read_text(encoding='utf-8')
+    assert 'os.environ.get("FLASK_READY_TIMEOUT_SECONDS", "3600")' in config_source
+    assert 'const RESTORE_MAX_WAIT_SECONDS = 60 * 60;' in (root / 'templates' / 'backup.html').read_text(encoding='utf-8')
+
+
+def test_the_restore_waits_for_flask_as_long_as_the_parameter_says(monkeypatch):
+    monkeypatch.setattr(app_backup.config, 'FLASK_READY_TIMEOUT_SECONDS', 120.0)
+    assert app_backup._flask_ready_timeout() == 120.0, 'an admin can still lower the wait'
+
+
+def test_the_old_stored_flask_wait_default_is_raised_once():
+    import database
+
+    cur = MagicMock()
+    cur.fetchone.return_value = (True,)
+    cur.rowcount = 1
+    assert database.upgrade_stored_config_defaults(cur) == 1
+    sql, params = cur.execute.call_args[0]
+    assert sql.startswith('UPDATE app_config SET value = %s WHERE key = %s AND value = ANY(%s)')
+    assert params == ('3600.0', 'FLASK_READY_TIMEOUT_SECONDS', ['180', '180.0']), (
+        'only the untouched old default moves; a value the admin chose is kept'
+    )
+
+
+def test_a_running_restore_keeps_its_lock_fresh(monkeypatch, tmp_path):
+    monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(tmp_path))
+    lock = tmp_path / '.restore.lock'
+    lock.write_text('1000.0')
+    assert app_backup._refresh_restore_lock() is True
+    assert float(lock.read_text()) > 1000.0
+    assert app_backup._restore_lock_held()
+    lock.unlink()
+    assert app_backup._refresh_restore_lock() is False
+    assert not lock.exists(), 'a released lock is never recreated by the refresh'
+
+
+def test_the_runner_refreshes_the_lock_while_its_steps_run(monkeypatch):
+    import threading
+
+    beats = []
+    started = threading.Event()
+
+    def fake_keep(stop_event):
+        started.set()
+        stop_event.wait(5)
+        beats.append(stop_event.is_set())
+
+    def fake_steps(dump_file, log_file):
+        assert started.wait(5), 'the lock refresh starts before the restore steps'
+        return 0
+
+    monkeypatch.setattr(app_backup, '_keep_restore_lock_fresh', fake_keep)
+    monkeypatch.setattr(app_backup, '_run_restore_steps', fake_steps)
+    assert app_backup._run_restore_runner('dump.sql', 'restore.log') == 0
+
+
+def test_a_second_backup_create_is_refused_while_one_is_dumping(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(tmp_path))
+    assert app_backup._acquire_backup_create_lock() is True
+    runs = []
+    monkeypatch.setattr(app_backup.subprocess, 'run', lambda *a, **k: runs.append(a))
+    resp = client.post('/api/backup/create')
+    assert resp.status_code == 409
+    assert 'already being created' in resp.get_json()['error']
+    assert runs == []
+    app_backup._release_backup_create_lock()
+    assert app_backup._acquire_backup_create_lock() is True
+    app_backup._release_backup_create_lock()
+
+
+def test_an_unwritable_backup_dir_is_reported_as_such_not_as_a_running_backup(client, monkeypatch, tmp_path):
+    import os
+
+    from error.error_dictionary import ERR_BACKUP_FAILED
+
+    monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(tmp_path))
+    real_open = os.open
+
+    def denied(path, *args, **kwargs):
+        if str(path).endswith('.backup_create.lock'):
+            raise PermissionError(13, 'Permission denied', path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(app_backup.os, 'open', denied)
+    assert app_backup._acquire_backup_create_lock() is None
+    runs = []
+    monkeypatch.setattr(app_backup.subprocess, 'run', lambda *a, **k: runs.append(a))
+    resp = client.post('/api/backup/create')
+    assert resp.status_code == 500
+    body = resp.get_json()
+    assert body['error_code'] == ERR_BACKUP_FAILED
+    assert 'not writable' in body['error']
+    assert runs == []
+
+
+def test_a_backup_dir_that_cannot_be_created_is_reported_as_not_writable(client, monkeypatch, tmp_path):
+    from error.error_dictionary import ERR_BACKUP_FAILED
+
+    monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(tmp_path / 'ro' / 'backup'))
+
+    def denied(path, *args, **kwargs):
+        raise PermissionError(13, 'Permission denied', path)
+
+    monkeypatch.setattr(app_backup.os, 'makedirs', denied)
+    runs = []
+    monkeypatch.setattr(app_backup.subprocess, 'run', lambda *a, **k: runs.append(a))
+    resp = client.post('/api/backup/create')
+    assert resp.status_code == 500
+    body = resp.get_json()
+    assert body['error_code'] == ERR_BACKUP_FAILED
+    assert 'not writable' in body['error']
+    assert runs == []
+
+
+def test_a_backup_lock_left_by_a_dead_process_expires(monkeypatch, tmp_path):
+    import os
+
+    monkeypatch.setattr(app_backup, 'BACKUP_DIR', str(tmp_path))
+    lock = tmp_path / '.backup_create.lock'
+    lock.write_text('0')
+    old = 1000.0
+    os.utime(lock, (old, old))
+    assert app_backup._acquire_backup_create_lock() is True
+    app_backup._release_backup_create_lock()
+

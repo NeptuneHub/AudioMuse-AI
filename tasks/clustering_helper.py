@@ -47,6 +47,7 @@ except ImportError:
     logger.debug("GPU clustering module not available, using CPU only")
 
 
+import config
 from config import (
     STRATIFIED_GENRES,
     OTHER_FEATURE_LABELS,
@@ -69,7 +70,8 @@ from config import (
 )
 from .commons import score_vector
 
-from tasks.ai.api import clean_playlist_name, get_ai_playlist_name
+from tasks.ai.api import clean_playlist_name, get_ai_playlist_name, get_ai_playlist_title
+from tasks.ai.prompts import normalize_naming_mode
 from tasks.ai.playlist_namer import build_naming_context, evidence_from_cluster_name
 
 from database import (
@@ -77,6 +79,18 @@ from database import (
     get_score_data_by_ids,
     get_lyrics_axis_vectors,
 )
+
+PRIMARY_GENRE_KEY = '_primary_genre'
+_GENRE_SET_CACHE = (None, frozenset())
+
+
+def _stratified_genre_set():
+    global _GENRE_SET_CACHE
+    cached_source, cached_set = _GENRE_SET_CACHE
+    if cached_source is not STRATIFIED_GENRES:
+        cached_set = frozenset(STRATIFIED_GENRES)
+        _GENRE_SET_CACHE = (STRATIFIED_GENRES, cached_set)
+    return cached_set
 
 
 def _shuffle_playlist_songs(songs, playlist_name):
@@ -126,6 +140,20 @@ def _compose_name_from_ideas(context, avoid_names):
     return ''
 
 
+def _end_read_transaction():
+    from flask import g, has_app_context
+
+    if not has_app_context():
+        return
+    conn = g.get('db')
+    if conn is None or conn.closed:
+        return
+    try:
+        conn.commit()
+    except Exception:
+        logger.exception("Could not end the naming read transaction before the AI call")
+
+
 def _try_ai_name_playlist(
     original_name,
     songs,
@@ -142,9 +170,9 @@ def _try_ai_name_playlist(
     mistral_model,
     avoid_names=None,
     primary_genre=None,
+    naming_mode=None,
+    title_prompt=None,
 ):
-    if (ai_provider or 'NONE').upper() == 'NONE':
-        return original_name
     ai_config = {
         'provider': ai_provider,
         'ollama_url': ollama_url,
@@ -157,18 +185,69 @@ def _try_ai_name_playlist(
         'mistral_key': mistral_key,
         'mistral_model': mistral_model,
     }
+    return _name_playlist_with_ai_config(
+        original_name,
+        songs,
+        centroids,
+        ai_config,
+        avoid_names=avoid_names,
+        primary_genre=primary_genre,
+        naming_mode=naming_mode,
+        title_prompt=title_prompt,
+    )
+
+
+def _naming_lyric_axes(item_ids):
+    if not LYRICS_ENABLED:
+        return [], {}
+    try:
+        from lyrics.lyrics_transcriber import axis_columns
+
+        return list(axis_columns()), get_lyrics_axis_vectors(item_ids)
+    except Exception:
+        logger.exception("Could not load lyric axes for playlist naming")
+        return [], {}
+
+
+def _name_playlist_with_ai_config(
+    original_name,
+    songs,
+    centroids,
+    ai_config,
+    avoid_names=None,
+    primary_genre=None,
+    naming_mode=None,
+    title_prompt=None,
+):
+    if (ai_config.get('provider') or 'NONE').upper() == 'NONE':
+        return original_name
+    mode = normalize_naming_mode(
+        config.AI_NAMING_PROMPT_MODE if naming_mode is None else naming_mode
+    )
+    ai_avoid_names = [
+        name
+        for name in (avoid_names or [])
+        if '_' not in name.partition('_automatic')[0]
+    ]
+    if mode == 'title':
+        _end_read_transaction()
+        ai_title = get_ai_playlist_title(
+            config.AI_NAMING_TITLE_PROMPT if title_prompt is None else title_prompt,
+            songs,
+            ai_config,
+            used_titles=ai_avoid_names,
+        )
+        if ai_title:
+            return ai_title.strip().replace("\n", " ")
+        logger.warning(
+            "AI title naming failed for '%s'. Keeping the tag-based cluster name.",
+            original_name,
+        )
+        return original_name
     item_ids = [item_id for item_id, _title, _author in songs]
     score_rows = get_score_data_by_ids(item_ids)
-    axis_blobs = {}
-    columns = []
-    if LYRICS_ENABLED:
-        try:
-            from lyrics.lyrics_transcriber import axis_columns
-
-            columns = list(axis_columns())
-            axis_blobs = get_lyrics_axis_vectors(item_ids)
-        except Exception:
-            logger.exception("Could not load lyric axes for playlist naming")
+    columns, axis_blobs = _naming_lyric_axes(item_ids)
+    _end_read_transaction()
 
     context = build_naming_context(
         score_rows,
@@ -189,11 +268,6 @@ def _try_ai_name_playlist(
         context['ideas'],
         context['axis_labels'],
     )
-    ai_avoid_names = [
-        name
-        for name in (avoid_names or [])
-        if '_' not in name.partition('_automatic')[0]
-    ]
     naming_dimension = context['naming_dimension']
     naming_evidence = context['naming_evidence']
     if naming_evidence == 'general-purpose listening':
@@ -344,12 +418,9 @@ def _cached_track_rows(item_ids, use_embeddings, tracks_cache):
     missing = [iid for iid in item_ids if iid not in tracks_cache]
     for row_data in _fetch_track_rows(missing, use_embeddings) if missing else []:
         if row_data and row_data.get('item_id') is not None:
+            row_data[PRIMARY_GENRE_KEY] = _get_track_primary_genre(row_data)
             tracks_cache[row_data['item_id']] = row_data
     rows = [tracks_cache[iid] for iid in item_ids if iid in tracks_cache]
-    # Evict what this iteration did not ask for: consecutive iterations overlap
-    # heavily, so keeping only the live subset preserves nearly every cache hit
-    # while pinning the cache (embeddings included) at one subset instead of
-    # letting it grow towards the whole batch's union.
     wanted = set(item_ids)
     for stale_id in [iid for iid in tracks_cache if iid not in wanted]:
         del tracks_cache[stale_id]
@@ -725,15 +796,16 @@ def _format_and_score_iteration_result(
         for i in range(len(valid_tracks))
     ]
 
+    tracks_by_label = defaultdict(list)
+    for t_info in track_info_list:
+        if t_info["distance"] <= MAX_DISTANCE:
+            tracks_by_label[t_info["label"]].append(t_info)
+
     filtered_clusters = defaultdict(list)
     for cid in set(labels):
         if cid == -1:
             continue
-        cluster_tracks_info = [
-            t_info
-            for t_info in track_info_list
-            if t_info["label"] == cid and t_info["distance"] <= MAX_DISTANCE
-        ]
+        cluster_tracks_info = tracks_by_label.get(cid)
         if not cluster_tracks_info:
             continue
 
@@ -909,21 +981,27 @@ def _format_and_score_iteration_result(
             if not top_moods:
                 continue
 
+            mood_columns = []
+            for mood in top_moods:
+                try:
+                    column = 2 + active_moods.index(mood)
+                except ValueError:
+                    continue
+                if column < x_feat_orig.shape[1]:
+                    mood_columns.append(column)
+            if not mood_columns:
+                continue
+
             song_purity_scores = []
             for item_id, _, _ in songs:
                 song_idx = item_id_to_song_index_map.get(item_id)
                 if song_idx is not None and song_idx < x_feat_orig.shape[0]:
                     song_feat_vec = x_feat_orig[song_idx]
                     max_score_for_song = 0.0
-                    for mood in top_moods:
-                        try:
-                            mood_idx = active_moods.index(mood)
-                            if 2 + mood_idx < song_feat_vec.shape[0]:
-                                song_score = song_feat_vec[2 + mood_idx]
-                                if song_score > max_score_for_song:
-                                    max_score_for_song = song_score
-                        except ValueError:
-                            continue
+                    for column in mood_columns:
+                        song_score = song_feat_vec[column]
+                        if song_score > max_score_for_song:
+                            max_score_for_song = song_score
                     if max_score_for_song > 0:
                         song_purity_scores.append(max_score_for_song)
             if song_purity_scores:
@@ -1129,17 +1207,7 @@ def _calculate_stratified_quotas(genre_tracks, sample_size, target_per_genre):
 
 
 def _regroup_tracks_by_primary_genre(genre_map):
-    tracks_by_id = {}
-    for tracks in genre_map.values():
-        for track in tracks:
-            track_id = track.get('item_id')
-            if track_id is not None and track_id not in tracks_by_id:
-                tracks_by_id[track_id] = track
-
-    genre_tracks = defaultdict(list)
-    for track in tracks_by_id.values():
-        genre_tracks[_get_track_primary_genre(track)].append(track)
-    return tracks_by_id, genre_tracks
+    return sum(len(tracks) for tracks in genre_map.values()), genre_map
 
 
 def _select_tracks_for_genre(
@@ -1194,9 +1262,9 @@ def _get_stratified_song_subset(
     prev_ids=None,
     percent_change=0.0,
 ):
-    tracks_by_id, genre_tracks = _regroup_tracks_by_primary_genre(genre_map)
+    unique_track_count, genre_tracks = _regroup_tracks_by_primary_genre(genre_map)
 
-    desired_size = min(max(0, int(CLUSTERING_SUBSET_SONGS)), len(tracks_by_id))
+    desired_size = min(max(0, int(CLUSTERING_SUBSET_SONGS)), unique_track_count)
     if desired_size == 0:
         return []
 
@@ -1238,15 +1306,24 @@ def _get_stratified_song_subset(
 
 
 def _get_track_primary_genre(track_data):
-    if 'mood_vector' in track_data and track_data['mood_vector']:
-        mood_scores = {
-            p.split(':')[0]: float(p.split(':')[1])
-            for p in track_data['mood_vector'].split(',')
-            if ':' in p
-        }
-        return max(
-            (g for g in STRATIFIED_GENRES if g in mood_scores),
-            key=mood_scores.get,
-            default='__other__',
-        )
-    return '__other__'
+    memoized = track_data.get(PRIMARY_GENRE_KEY)
+    if memoized is not None:
+        return memoized
+    mood_vector = track_data.get('mood_vector')
+    if not mood_vector:
+        return '__other__'
+    stratified = _stratified_genre_set()
+    mood_scores = {}
+    for pair in mood_vector.split(','):
+        parts = pair.split(':', 2)
+        if len(parts) < 2 or parts[0] not in stratified:
+            continue
+        try:
+            mood_scores[parts[0]] = float(parts[1])
+        except ValueError:
+            continue
+    return max(
+        (g for g in STRATIFIED_GENRES if g in mood_scores),
+        key=mood_scores.get,
+        default='__other__',
+    )

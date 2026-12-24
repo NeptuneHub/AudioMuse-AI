@@ -138,6 +138,7 @@ class TestRenamingAStatusInConfigMovesEveryStatement:
             renamed._REQUEUE_OR_FAIL,
             renamed._PUT_SHARED,
             renamed._LIVE_CHILDREN,
+            renamed._END_CHILD,
             renamed.TERMINAL_AND_NOT_A_LIVE_PARENTS_CHILD,
         ):
             assert "IN ('QUEUED','BUSY')" in statement
@@ -194,8 +195,6 @@ class TestTheShippedPredicatesKeepTheirExactText:
 
     def test_the_main_retire_keeps_only_the_newest_live_main_root(self):
         cur = _RecordingCursor()
-        # ORDER BY id DESC means the first row is the newest; the retire keeps
-        # it and revokes every older live main root.
         cur.rows = [('fingerprint-live',), ('analysis-live',)]
 
         with (
@@ -238,6 +237,17 @@ class TestTheShippedPredicatesKeepTheirExactText:
     def test_the_terminal_write_still_requires_a_running_row(self):
         assert "AND status = 'RUNNING'" in sql._FINISH_TASK
 
+    def test_the_parent_verdict_ends_a_queued_or_running_child_of_its_own(self):
+        assert "status IN ('NEW','RUNNING')" in sql._END_CHILD, (
+            'a give-up victim may never have been claimed, so the parent must be '
+            'able to end a NEW child as well as a RUNNING one'
+        )
+        assert 'parent_task_id = %s' in sql._END_CHILD, (
+            'a parent may end only its own child; without the guard any caller '
+            'could write a terminal row on any live row'
+        )
+        assert 'func = NULL, payload = NULL' in sql._END_CHILD
+
     def test_the_uncharged_requeue_still_moves_running_back_to_new(self):
         assert "SET status='NEW'" in sql._REQUEUE_UNCHARGED
         assert "AND status='RUNNING'" in sql._REQUEUE_UNCHARGED
@@ -254,6 +264,24 @@ class TestTheShippedPredicatesKeepTheirExactText:
 
     def test_the_worker_snapshot_still_joins_on_running_rows(self):
         assert "ON t.status = 'RUNNING'" in sql._WORKER_SNAPSHOT
+
+    def test_the_worker_snapshot_also_lists_a_busy_worker_whose_claim_connection_dropped(self):
+        assert 'UNION ALL' in sql._WORKER_SNAPSHOT
+        assert 'NOT EXISTS (SELECT 1 FROM pg_stat_activity' in sql._WORKER_SNAPSHOT, (
+            'a worker only touches its claim connection again when its job ends, so '
+            'a connection Postgres dropped mid-job left a busy worker off the dashboard '
+            'for the rest of the run while its row kept beating; the RUNNING row is what '
+            'the queue believes and it is listed too'
+        )
+
+    def test_the_worker_snapshot_knows_a_worker_by_either_of_its_two_connections(self):
+        assert 'left(a.application_name, -length(%s))' in sql._WORKER_SNAPSHOT
+        assert 'a.application_name IN (t.worker_id, t.worker_id || %s)' in sql._WORKER_SNAPSHOT, (
+            'reclaim and the nudge already count the listen connection as the worker '
+            'being alive; the dashboard knew only the claim connection, so a worker '
+            'whose claim backend was gone vanished from the table while the queue '
+            'card still counted its running row'
+        )
 
 
 class TestOneParameterisedStatementDropsEveryIndexFamily:

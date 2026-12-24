@@ -4,9 +4,25 @@ This folder contains the whole test suite:
 
 - `unit/` - fast, mock-based unit tests (run in CI by `.github/workflows/tests.yml` with `pytest test/unit/`)
 - `integration/` - integration tests and developer scripts that exercise the real models, database or a running AudioMuse-AI instance (run in CI by `.github/workflows/test.yml`)
+- `e2e/` - end-to-end functional tests that boot the real stack (Postgres, a real Navidrome serving the committed `e2e/library/`, gunicorn, the queue workers) and drive it over HTTP, one module per functionality, plus a Playwright page smoke (run in CI by `.github/workflows/e2e.yml`, locally with `bash test/e2e/run_local.sh`; see `e2e/README.md`)
 - support assets shared by the integration tests: `songs/`, `models/` (downloaded by CI), `lyrics_expected*.json`, `requirements.txt`, `docker-compose.yaml`, `nginx-confd/`, `provider_testing_stack/`
 
 The API endpoint tests below are for developer purposes to verify the functionality of the AudioMuse-AI API endpoints. They are not included in the production Docker container and should be run from a local development machine.
+
+## API compatibility
+
+On pull requests to `main`, CI generates the Flasgger OpenAPI document from
+both the target commit and the proposed merge. It runs [oasdiff](https://www.oasdiff.com/)
+against them. New optional inputs are allowed. Removing parameters, adding
+required inputs or narrowing accepted values fails the check. The rules in
+`oasdiff-levels.txt` also flag wider enums, types, numeric ranges and lengths.
+
+To run the same check from the repository root, activate the test virtual
+environment, put oasdiff v1.46.0 on PATH and run
+`bash test/check_api_compatibility.sh origin/main`. The argument can be any
+local Git ref. The comparison includes uncommitted changes in the working tree.
+Keep Flask request tests for legacy inputs because the comparison only sees
+constraints declared in the OpenAPI document.
 
 ## Prerequisites
 

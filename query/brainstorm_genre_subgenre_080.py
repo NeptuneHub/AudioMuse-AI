@@ -40,10 +40,6 @@ import urllib.parse
 import numpy as np
 import psycopg2
 
-# Connection is taken from the environment so no credentials live in the
-# repo (SonarCloud S2068/S1313). Example:
-#   AUDIOMUSE_DB_HOST=<db-host> AUDIOMUSE_DB_PASSWORD=<password> python \
-#       query/brainstorm_genre_subgenre_080.py
 DB_CONFIG = {
     'host': os.environ.get('AUDIOMUSE_DB_HOST', '127.0.0.1'),
     'port': int(os.environ.get('AUDIOMUSE_DB_PORT', '5432')),
@@ -83,15 +79,15 @@ NON_GENRE_TAGS = {
     'peak', 'motomano', 'hot hits', 'top 40', 'hit', 'hits', 'mainstream',
     'beautiful voice', 'nice voice', 'great voice', 'danceable', 'sing along',
     'epic', 'marco', 'amazing', 'awesome', 'greatest hits', 'london',
-    'spanish', 'religious', 'british', 'american classic', 'thank u', 'feat',
+    'spanish', 'religious', 'british', 'american classic', 'song x', 'feat',
     'featuring', 'remix', 'trumpet', 'saxophone', 'piano', 'canadian',
     'canada', 'usa', 'england', 'atlanta', 'new york', 'chicago', 'detroit',
-    'memphis', 'los angeles', 'young money', 'swag', 'crew', 'label',
+    'memphis', 'los angeles', 'label x', 'swag', 'crew', 'label',
     'under 2000 listeners', 'my top songs', 'legend', 'french', 'japanese',
     'irish', 'united states', 'queen of pop', 'king of pop', 'favourite',
     'favorite', 'scandinavian', 'german', 'italian', 'spanish language',
     '60s soul', '70s soul', 'greatest', 'top', 'best', 'disney', 'diva',
-    'one direction', 'british invasion', 'east coast', 'california',
+    'band x', 'british invasion', 'east coast', 'california',
     'brazil', 'slow jams', 'divas', 'boy band', 'soundtrack', 'movie',
     'hollywood', 'pop music', 'rock music', 'dance music', 'hip hop music',
 }

@@ -14,7 +14,11 @@ pipeline.
 Main Features:
 * Seed-search song-seed validation and search_database filter detection.
 * Artist-diversity capping and progressive cap relaxation from the overflow.
+* Playlist-length resolution from the request `n`, with no API upper bound.
+* Multi-seed search interleaves the seeds rank by rank and drops shared songs.
 """
+
+import json
 
 import pytest
 
@@ -35,13 +39,16 @@ TRUTHY_SEARCH_FILTERS = {
     'year_min': 1990,
     'year_max': 1999,
     'min_rating': 4,
-    'album': 'Dark Side of the Moon',
+    'album': 'Album X',
     'other_features': ['party'],
     'candidate_item_ids': ['abc123'],
     'voices': ['female vocalists'],
     'instrumental': True,
-    'exclude_artists': ['Nickelback'],
+    'exclude_artists': ['Artist B'],
     'exclude_genres': ['Hip-Hop'],
+    'duration_min': 360,
+    'duration_max': 180,
+    'added_within_days': 30,
 }
 
 
@@ -49,7 +56,7 @@ def _song(item_id, artist):
     return {'item_id': item_id, 'artist': artist, 'title': f'{artist} {item_id}'}
 
 
-def _run_pipeline_with_pool(monkeypatch, songs):
+def _run_pipeline_with_pool(monkeypatch, songs, payload_extra=None):
     import tasks.ai.planner as planner
     import tasks.mcp_helper as mcp_helper
 
@@ -72,12 +79,12 @@ def _run_pipeline_with_pool(monkeypatch, songs):
         lambda rows, _server, **kwargs: list(rows),
     )
 
+    payload = {'userInput': 'build me a playlist', 'ai_provider': 'OLLAMA'}
+    payload.update(payload_extra or {})
+
     log_messages = []
     response, status = app_chat._drain_pipeline(
-        app_chat._run_chat_pipeline(
-            {'userInput': 'build me a playlist', 'ai_provider': 'OLLAMA'},
-            log_messages,
-        )
+        app_chat._run_chat_pipeline(payload, log_messages)
     )
     assert status == 200
     return response
@@ -135,6 +142,57 @@ class TestSeedSearchSongSeedValidation:
         assert result['songs'] == [{'item_id': 's1'}]
 
 
+class TestSeedSearchMultiSeedInterleave:
+    def test_two_seeds_alternate_rank_by_rank_and_drop_shared_songs(self, monkeypatch):
+        per_seed = {
+            'Song 1': ['a1', 'a2', 'shared', 'a4'],
+            'Song 2': ['b1', 'shared', 'b3'],
+        }
+
+        def _fake_similarity(seed_title, seed_artist, limit):
+            return {'songs': [{'item_id': i} for i in per_seed[seed_title]], 'message': ''}
+
+        monkeypatch.setattr(tools, '_song_similarity_api_sync', _fake_similarity)
+
+        result = tools._dispatch_seed_search(
+            {
+                'seeds': [
+                    {'type': 'song', 'title': 'Song 1', 'artist': 'Artist A'},
+                    {'type': 'song', 'title': 'Song 2', 'artist': 'Artist B'},
+                ],
+                'get_songs': 60,
+            },
+            {},
+        )
+
+        assert [s['item_id'] for s in result['songs']] == [
+            'a1', 'b1', 'a2', 'shared', 'b3', 'a4'
+        ]
+
+    def test_the_second_seed_reaches_the_head_of_a_long_first_list(self, monkeypatch):
+        def _fake_similarity(seed_title, seed_artist, limit):
+            return {
+                'songs': [{'item_id': f'{seed_title}-{i}'} for i in range(limit)],
+                'message': '',
+            }
+
+        monkeypatch.setattr(tools, '_song_similarity_api_sync', _fake_similarity)
+
+        result = tools._dispatch_seed_search(
+            {
+                'seeds': [
+                    {'type': 'song', 'title': 'Song 1', 'artist': 'Artist A'},
+                    {'type': 'song', 'title': 'Song 2', 'artist': 'Artist B'},
+                ],
+                'get_songs': 50,
+            },
+            {},
+        )
+
+        head = [s['item_id'] for s in result['songs'][:10]]
+        assert sum(1 for i in head if i.startswith('Song 2-')) == 5
+
+
 class TestSearchDatabaseFilterDetection:
     def test_other_filter_key_set_is_exactly_the_one_this_module_pins(self):
         assert set(TRUTHY_SEARCH_FILTERS) == set(tools._SEARCH_OTHER_FILTER_KEYS)
@@ -147,7 +205,7 @@ class TestSearchDatabaseFilterDetection:
         'tool_args',
         [
             {},
-            {'artist': 'Nas'},
+            {'artist': 'Artist A'},
             {'get_songs': 200},
             {'genres': [], 'moods': None, 'album': ''},
         ],
@@ -172,7 +230,7 @@ class TestSearchDatabaseFilterDetection:
     @pytest.mark.parametrize(
         'extra_filter,expected_fuzzy_calls',
         [
-            ({}, ['Nas']),
+            ({}, ['Artist A']),
             ({'genres': ['rock']}, []),
             ({'voices': ['female vocalists']}, []),
             ({'exclude_genres': ['Hip-Hop']}, []),
@@ -201,7 +259,7 @@ class TestSearchDatabaseFilterDetection:
             lambda conn, name: fuzzy_calls.append(name) or None,
         )
 
-        tool_args = {'artist': 'Nas'}
+        tool_args = {'artist': 'Artist A'}
         tool_args.update(extra_filter)
         tools._dispatch_search_database(tool_args)
 
@@ -215,14 +273,14 @@ class TestArtistDiversityEnforcement:
         self, monkeypatch, cap
     ):
         monkeypatch.setattr(config, 'MAX_SONGS_PER_ARTIST_PLAYLIST', cap)
-        songs = [_song(f'b{i}', 'Beatles') for i in range(20)]
+        songs = [_song(f'b{i}', 'Band C') for i in range(20)]
         songs += [_song(f'u{i}', f'Solo{i}') for i in range(180)]
 
-        response = _run_pipeline_with_pool(monkeypatch, songs)
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 100})
 
         results = response['query_results']
         assert len(results) == 100
-        assert [s['item_id'] for s in results if s['artist'] == 'Beatles'] == [
+        assert [s['item_id'] for s in results if s['artist'] == 'Band C'] == [
             f'b{i}' for i in range(cap)
         ]
         assert f'removed {20 - cap} excess songs from pool (max {cap}/artist)' in response['message']
@@ -233,7 +291,7 @@ class TestArtistDiversityEnforcement:
         monkeypatch.setattr(config, 'MAX_SONGS_PER_ARTIST_PLAYLIST', 5)
         songs = [_song(f'a{a}s{i}', f'Artist{a}') for a in range(20) for i in range(10)]
 
-        response = _run_pipeline_with_pool(monkeypatch, songs)
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 100})
 
         results = response['query_results']
         assert [s['item_id'] for s in results] == [
@@ -248,7 +306,7 @@ class TestArtistDiversityEnforcement:
         songs = [_song(f'a{i}', 'ArtistA') for i in range(30)]
         songs += [_song(f'b{i}', 'ArtistB') for i in range(30)]
 
-        response = _run_pipeline_with_pool(monkeypatch, songs)
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 100})
 
         results = response['query_results']
         assert len(results) == 60
@@ -266,7 +324,7 @@ class TestArtistDiversityEnforcement:
         songs += [_song(f'b{i}', 'ArtistB') for i in range(6)]
         songs += [_song(f'u{i}', f'Solo{i}') for i in range(80)]
 
-        response = _run_pipeline_with_pool(monkeypatch, songs)
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 100})
 
         results = response['query_results']
         assert len(results) == 100
@@ -279,3 +337,106 @@ class TestArtistDiversityEnforcement:
         assert (
             'Progressive cap relaxation: 5 -> 14/artist to reach 100 songs' in response['message']
         )
+
+
+class TestPlaylistLength:
+    def test_request_without_n_falls_back_to_the_configured_default(self, monkeypatch):
+        monkeypatch.setattr(config, 'INSTANT_PLAYLIST_DEFAULT_N_RESULTS', 50)
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs)
+
+        assert len(response['query_results']) == 50
+        assert 'Target: 50 songs' in response['message']
+
+    def test_requested_n_sets_the_playlist_length(self, monkeypatch):
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 25})
+
+        assert len(response['query_results']) == 25
+        assert 'Target: 25 songs' in response['message']
+
+    def test_api_honours_an_n_above_the_frontend_only_maximum(self, monkeypatch):
+        monkeypatch.setattr(config, 'INSTANT_PLAYLIST_MAX_N_RESULTS', 200)
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(600)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 500})
+
+        assert len(response['query_results']) == 500
+
+    def test_collected_pool_grows_with_the_target_so_a_long_playlist_can_fill(self, monkeypatch):
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(4000)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 300})
+
+        assert len(response['query_results']) == 300
+
+    @pytest.mark.parametrize('bad_value', ['many', None, '', {'n': 10}])
+    def test_unparsable_n_falls_back_to_the_configured_default(self, monkeypatch, bad_value):
+        monkeypatch.setattr(config, 'INSTANT_PLAYLIST_DEFAULT_N_RESULTS', 50)
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': bad_value})
+
+        assert len(response['query_results']) == 50
+
+    def test_a_fractional_n_is_truncated_to_a_whole_number_of_songs(self, monkeypatch):
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 12.7})
+
+        assert len(response['query_results']) == 12
+
+    @pytest.mark.parametrize('bad_value', [0, -5])
+    def test_n_below_one_is_floored_to_a_single_song(self, monkeypatch, bad_value):
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': bad_value})
+
+        assert len(response['query_results']) == 1
+
+
+class TestStreamingErrorEvent:
+    @staticmethod
+    def _error_event(monkeypatch, failure):
+        from flask import Flask
+
+        def _pipeline(data, log_messages):
+            raise failure
+            yield
+
+        monkeypatch.setattr(app_chat, '_run_chat_pipeline', _pipeline)
+        monkeypatch.setattr(
+            app_chat.app_server_context, 'resolve_request_server_id', lambda data: None
+        )
+        app = Flask(__name__)
+        app.register_blueprint(app_chat.chat_bp, url_prefix='/chat')
+        response = app.test_client().post(
+            '/chat/api/chatPlaylistStream', json={'userInput': 'calm piano'}
+        )
+        events = [
+            json.loads(line[len('data: '):])
+            for line in response.get_data(as_text=True).splitlines()
+            if line.startswith('data: ')
+        ]
+        return next(event for event in events if event['type'] == 'error')
+
+    def test_a_classified_failure_shows_its_own_message_not_the_generic_one(self, monkeypatch):
+        operational_error = type('OperationalError', (Exception,), {'__module__': 'psycopg2'})
+
+        event = self._error_event(monkeypatch, operational_error('server closed'))
+
+        assert event['error_code'] == 4001
+        assert event['error'] == event['error_message'], (
+            'chat.html renders the error alias through apiErrorText; a fixed generic alias '
+            'hid the database outage the event had already classified'
+        )
+        assert 'server closed' not in json.dumps(event)
+
+    def test_an_unclassified_failure_keeps_the_generic_text(self, monkeypatch):
+        event = self._error_event(monkeypatch, KeyError('secret detail'))
+
+        assert event['error_code'] == 9999
+        assert event['error'] == 'An internal error has occurred.'
+        assert 'secret detail' not in json.dumps(event)

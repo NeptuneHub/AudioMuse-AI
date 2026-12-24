@@ -17,11 +17,15 @@ UPDATE whose subquery takes FOR UPDATE SKIP LOCKED - so N workers race with no
 coordination and exactly one wins. Second, liveness is a session advisory lock
 rather than a heartbeat: a dead process releases the lock when its connection
 drops. Every function takes a cursor the caller owns and commits, keeping this
-a near-leaf module (imports only config) under the MAX_CHAIN cap.
+a near-leaf module (imports only leaves) under the MAX_CHAIN cap.
 
 Main Features:
 * ensure_schema adds the queue columns, indexes and the one-time migration
-* insert_job / claim / finish_child / requeue_or_fail move a row through its life
+* insert_job / claim / finish_task / requeue_or_fail move a row through its life
+* end_child is the one statement a parent ends its own child with when it gives
+  up on it: guarded by parent_task_id, and accepting a NEW child as well as a
+  RUNNING one, because a give-up victim may never have been claimed. It clears
+  the job columns like finish_task does, so a terminal child is never runnable
 * hold / try_hold / release are the advisory-lock liveness primitives
 * reap_children deletes finished children; notify_* publish to workers/Flask
 * blob_tables_autovacuum_cannot_reach / vacuum_table sweep the tables whose dead
@@ -38,6 +42,7 @@ import zlib
 
 import config
 import queue_names
+import task_types
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +91,8 @@ _ADD_COLUMNS = """
       ADD COLUMN IF NOT EXISTS max_attempts INTEGER DEFAULT 3,
       ADD COLUMN IF NOT EXISTS worker_id    TEXT,
       ADD COLUMN IF NOT EXISTS shared_token   TEXT,
-      ADD COLUMN IF NOT EXISTS shared_payload TEXT
+      ADD COLUMN IF NOT EXISTS shared_payload TEXT,
+      ADD COLUMN IF NOT EXISTS next_run_at    TIMESTAMP
 """
 
 _SET_FILLFACTOR = "ALTER TABLE task_status SET (fillfactor = 70)"
@@ -118,10 +124,7 @@ _LIVE_INDEX = """
       ON task_status (status) WHERE status IN ({live})
 """.format(name=LIVE_INDEX_NAME, live=_LIVE_STATUS_SQL)
 
-MAIN_TASK_TYPES = (
-    'main_analysis', 'main_clustering', 'cleaning', 'provider_migration',
-    'sonic_fingerprint',
-)
+MAIN_TASK_TYPES = task_types.MAIN_TASK_TYPES
 
 MAIN_INDEX_PREFIX = 'idx_task_status_one_live_main'
 
@@ -206,10 +209,6 @@ _ONE_LIVE_SWEEP_INDEX = """
         AND task_type = '{sweep}'
 """.format(name=SWEEP_INDEX_NAME, statuses=_LIVE_STATUS_SQL, sweep=SWEEP_TASK_TYPE)
 
-# PENDING, STARTED, PROGRESS and FAILURE are the spellings this table held before
-# the queue existed. They are history, not vocabulary, so they stay literal here:
-# config's aliases of those names point at the CURRENT spellings and would make
-# every one of these statements a no-op.
 _MIGRATE_STATUSES = (
     f"UPDATE task_status SET status='{_NEW}' WHERE status='PENDING'",
     f"UPDATE task_status SET status='{_RUNNING}' WHERE status IN ('STARTED','PROGRESS')",
@@ -225,6 +224,8 @@ _MIGRATE_STATUSES = (
     """,
 )
 
+_NON_WORKER_SQL = ','.join(f"'{name}'" for name in task_types.NON_WORKER_TASK_TYPES)
+
 _DROP_LEGACY_CHILDREN = "DELETE FROM task_status WHERE parent_task_id IS NOT NULL"
 
 _RETIRE_SURPLUS_LIVE_ROOTS = """
@@ -236,11 +237,12 @@ _RETIRE_SURPLUS_LIVE_ROOTS = """
             FROM task_status
             WHERE parent_task_id IS NULL
               AND status IN ({live})
-              AND task_type NOT IN ('alchemy_radio','{control}')
+              AND task_type NOT IN ({non_worker})
         ) ranked WHERE ranked.rank > 1
     )
 """.format(
-    revoked=_REVOKED, live=_LIVE_IN_LIST, sweep=SWEEP_TASK_TYPE, control=CONTROL_TASK_TYPE,
+    revoked=_REVOKED, live=_LIVE_IN_LIST, sweep=SWEEP_TASK_TYPE,
+    non_worker=_NON_WORKER_SQL,
 )
 
 _CREATE_BASE_TABLE = """
@@ -259,9 +261,11 @@ _CREATE_BASE_TABLE = """
     )
 """
 
+NEWEST_COLUMN = 'next_run_at'
+
 _PROBE_NEWEST_COLUMN = (
     "SELECT 1 FROM information_schema.columns "
-    "WHERE table_name = 'task_status' AND column_name = 'shared_payload'"
+    f"WHERE table_name = 'task_status' AND column_name = '{NEWEST_COLUMN}'"
 )
 
 _PROBE_FILLFACTOR = (
@@ -298,13 +302,6 @@ def ensure_schema(cur):
     if _index_missing(cur, PARENT_INDEX_NAME):
         cur.execute(PARENT_INDEX_SQL)
     if _index_missing(cur, MAIN_INDEX_NAME):
-        # The one-live-main index now also covers sonic_fingerprint. An upgrade
-        # can leave a live batch root and a live fingerprint side by side (the
-        # old index never admitted the fingerprint), so retire every live main
-        # root but the newest before the unique index is (re)created. A row a
-        # live worker is still executing (its per-task advisory lock is held) is
-        # never revoked; if two are executing the build is deferred to a later
-        # boot rather than force-revoking a running task.
         if _retire_surplus_main_live_roots(cur):
             cur.execute(_ONE_LIVE_MAIN_INDEX)
             cur.execute(_DROP_STALE_INDEXES, (MAIN_INDEX_PREFIX + '%', MAIN_INDEX_NAME))
@@ -341,6 +338,7 @@ _INSERT_JOB = f"""
                                        task_status.sub_type_identifier),
         details = COALESCE(EXCLUDED.details, task_status.details),
         status = '{_NEW}',
+        next_run_at = NULL,
         timestamp = NOW()
     WHERE task_status.func IS NULL
       AND task_status.status IN ({_LIVE_IN_LIST})
@@ -371,9 +369,10 @@ def restore_secret_kwargs(kwargs, stripped):
 
 def insert_job(cur, task_id, task_type, func, args=None, kwargs=None, queue=QUEUE_DEFAULT,
                priority=0, parent_task_id=None, sub_type_identifier=None,
-               max_attempts=None, details=None):
+               max_attempts=None, details=None, max_runtime_minutes=None):
     clean_kwargs, stripped = strip_secret_kwargs(kwargs)
-    payload = json.dumps({
+    payload = {'max_runtime_minutes': max_runtime_minutes} if max_runtime_minutes else {}
+    payload.update({
         'args': list(args or ()),
         'kwargs': clean_kwargs,
         'stripped': stripped,
@@ -386,7 +385,7 @@ def insert_job(cur, task_id, task_type, func, args=None, kwargs=None, queue=QUEU
             task_type,
             sub_type_identifier,
             func,
-            payload,
+            json.dumps(payload),
             queue,
             priority,
             config.QUEUE_MAX_ATTEMPTS if max_attempts is None else int(max_attempts),
@@ -420,6 +419,7 @@ _CLAIM = f"""
     WHERE task_id = (
         SELECT task_id FROM task_status
         WHERE status='{_NEW}' AND queue_name = %s
+          AND (next_run_at IS NULL OR next_run_at <= NOW())
         ORDER BY priority DESC, id
         FOR UPDATE SKIP LOCKED
         LIMIT 1)
@@ -596,6 +596,8 @@ _REQUEUE_OR_FAIL = f"""
                             THEN t.progress ELSE 100 END,
             end_time = CASE WHEN NOT prev.parent_gone AND t.attempts + 1 <= t.max_attempts
                             THEN NULL ELSE %s END,
+            next_run_at = CASE WHEN NOT prev.parent_gone AND t.attempts + 1 <= t.max_attempts
+                               THEN NOW() + (%s * interval '1 second') ELSE NULL END,
             timestamp = NOW()
         FROM prev
         WHERE t.task_id = prev.task_id AND t.status='{_RUNNING}'
@@ -607,14 +609,11 @@ _REQUEUE_OR_FAIL = f"""
     FROM reclaimed, prev
 """
 
-# The ASCII unit separator, written as an escape so it stays visible: a raw
-# U+001F byte in the source is invisible in every editor and diff, and an
-# editor that normalises it silently breaks decode_reclaim's three-way split.
 RECLAIM_SEPARATOR = '\x1f'
 
 
 _REQUEUE_UNCHARGED = f"""
-    UPDATE task_status SET status='{_NEW}', worker_id=NULL, timestamp=NOW()
+    UPDATE task_status SET status='{_NEW}', worker_id=NULL, next_run_at=NULL, timestamp=NOW()
     WHERE task_id = %s AND status='{_RUNNING}'
       AND (%s IS NULL OR worker_id IS NULL OR worker_id = %s)
     RETURNING task_id
@@ -626,11 +625,12 @@ def requeue_uncharged(cur, task_id, worker_id=None):
     return cur.fetchone() is not None
 
 
-def requeue_or_fail(cur, task_id, now, failure_details):
+def requeue_or_fail(cur, task_id, now, failure_details, delay_seconds=None):
+    delay = None if delay_seconds is None else float(delay_seconds)
     cur.execute(
         _REQUEUE_OR_FAIL,
         (
-            task_id, json.dumps(failure_details), now,
+            task_id, json.dumps(failure_details), now, delay,
             CHANNEL_RECLAIM, RECLAIM_SEPARATOR, RECLAIM_SEPARATOR,
         ),
     )
@@ -724,6 +724,35 @@ def current_row(cur, task_id):
     }
 
 
+_TASK_STATUSES = "SELECT task_id, status FROM task_status WHERE task_id = ANY(%s)"
+
+
+def task_statuses(cur, task_ids):
+    cur.execute(_TASK_STATUSES, (list(task_ids),))
+    rows = cur.fetchall()
+    if not isinstance(rows, list):
+        raise TypeError(f"task_status read returned {type(rows).__name__}, not a result set")
+    return {row[0]: row[1] for row in rows}
+
+
+_CURRENT_DETAILS = "SELECT details FROM task_status WHERE task_id = %s"
+
+
+def current_details(cur, task_id):
+    cur.execute(_CURRENT_DETAILS, (task_id,))
+    row = cur.fetchone()
+    if not row:
+        return {}
+    raw = row[0]
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else None
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 _FINISH_TASK = f"""
     UPDATE task_status
     SET status = %s, progress = 100, details = %s,
@@ -738,10 +767,30 @@ _FINISH_TASK = f"""
 
 def finish_task(cur, task_id, status, details, now, worker_id=None):
     cur.execute(
-        _FINISH_TASK, (status, json.dumps(details), now, task_id, worker_id, worker_id)
+        _FINISH_TASK,
+        (status, json.dumps(details, default=str), now, task_id, worker_id, worker_id),
     )
     row = cur.fetchone()
     return row[0] if row else None
+
+
+_END_CHILD = f"""
+    UPDATE task_status
+    SET status = %s, progress = 100, details = %s,
+        end_time = COALESCE(end_time, %s), timestamp = NOW(),
+        func = NULL, payload = NULL,
+        shared_token = NULL, shared_payload = NULL
+    WHERE task_id = %s AND parent_task_id = %s AND status IN ({_LIVE_IN_LIST})
+    RETURNING task_id
+"""
+
+
+def end_child(cur, task_id, parent_task_id, status, details, now):
+    cur.execute(
+        _END_CHILD,
+        (status, json.dumps(details, default=str), now, task_id, parent_task_id),
+    )
+    return cur.fetchone() is not None
 
 
 _REAP_CHILDREN = f"""
@@ -768,8 +817,62 @@ def reap_children(cur, parent_task_id):
     return reaped
 
 
+NUDGE_TASK_TYPES = task_types.NUDGE_TASK_TYPES
+
+NUDGE_TASK_TYPE_PATTERNS = [
+    prefix + '%' for prefix in task_types.NUDGE_TASK_TYPE_PREFIXES
+]
+
+
+_WEDGED_MAIN_TASKS = """
+    SELECT task_id, task_type, attempts, max_attempts,
+           EXTRACT(EPOCH FROM (NOW() - t.timestamp)) AS silent_seconds
+    FROM task_status AS t
+    WHERE t.status='{running}' AND t.parent_task_id IS NULL AND t.func IS NOT NULL
+      AND (t.task_type IN ({types}) OR t.task_type LIKE ANY(%s))
+      AND t.timestamp < NOW() - make_interval(secs => %s)
+      AND EXISTS (SELECT 1 FROM pg_stat_activity AS a
+                  WHERE a.datname = current_database()
+                    AND a.application_name IN (t.worker_id, t.worker_id || %s))
+""".format(
+    running=_RUNNING,
+    types=', '.join(f"'{name}'" for name in NUDGE_TASK_TYPES),
+)
+
+
+_TERMINATE_WEDGED_WORKER = """
+    SELECT a.pid, pg_terminate_backend(a.pid)
+    FROM pg_stat_activity AS a, task_status AS t
+    WHERE t.task_id = %s
+      AND a.datname = current_database()
+      AND a.pid <> pg_backend_pid()
+      AND a.application_name IN (t.worker_id, t.worker_id || %s)
+"""
+
+
+def terminate_wedged_worker_backends(cur, task_id):
+    cur.execute(_TERMINATE_WEDGED_WORKER, (task_id, WORKER_LISTEN_SUFFIX))
+    return [row[0] for row in (cur.fetchall() or ()) if row[1]]
+
+
+def wedged_main_tasks(cur, silent_seconds):
+    cur.execute(
+        _WEDGED_MAIN_TASKS,
+        (NUDGE_TASK_TYPE_PATTERNS, silent_seconds, WORKER_LISTEN_SUFFIX),
+    )
+    return [
+        {
+            'task_id': row[0], 'task_type': row[1],
+            'attempts': row[2], 'max_attempts': row[3],
+            'silent_seconds': float(row[4] or 0.0),
+        }
+        for row in (cur.fetchall() or ())
+    ]
+
+
 _LIVE_CHILDREN = f"""
-    SELECT task_id, sub_type_identifier FROM task_status
+    SELECT task_id, sub_type_identifier, progress, status, timestamp, task_type
+    FROM task_status
     WHERE parent_task_id = %s AND status IN ({_LIVE_IN_LIST})
 """
 
@@ -777,17 +880,15 @@ _LIVE_CHILDREN = f"""
 def live_children(cur, parent_task_id):
     cur.execute(_LIVE_CHILDREN, (parent_task_id,))
     return [
-        {'task_id': row[0], 'sub_type_identifier': row[1]}
+        {
+            'task_id': row[0], 'sub_type_identifier': row[1],
+            'progress': row[2], 'status': row[3], 'beat_at': row[4],
+            'task_type': row[5],
+        }
         for row in (cur.fetchall() or ())
     ]
 
 
-# Finished, and NOT a child some parent is still draining. A fan-out leaves its
-# album or batch children terminal until the parent's next reap, so a wipe that
-# only looked at the status deleted them out from under it - and the parent then
-# waited for children that no longer existed. Both wipes share this one predicate
-# because getting it right in one of them and not the other hangs a run just the
-# same.
 TERMINAL_AND_NOT_A_LIVE_PARENTS_CHILD = (
     f"status IN ({_TERMINAL_IN_LIST}) "
     "AND (parent_task_id IS NULL "
@@ -807,13 +908,26 @@ def clear_task_status(cur):
 
 
 _WORKER_SNAPSHOT = f"""
-    SELECT a.application_name, a.backend_start, t.task_id, t.task_type
-    FROM pg_stat_activity AS a
+    SELECT w.identity, w.backend_start, t.task_id, t.task_type, t.timestamp
+    FROM (
+        SELECT CASE WHEN a.application_name LIKE %s
+                    THEN left(a.application_name, -length(%s))
+                    ELSE a.application_name END AS identity,
+               MIN(a.backend_start) AS backend_start
+        FROM pg_stat_activity AS a
+        WHERE a.application_name LIKE %s AND a.datname = current_database()
+        GROUP BY 1
+    ) AS w
     LEFT JOIN task_status AS t
-      ON t.status = '{_RUNNING}' AND t.worker_id = a.application_name
-    WHERE a.application_name LIKE %s AND a.application_name NOT LIKE %s
-      AND a.datname = current_database()
-    ORDER BY a.application_name
+      ON t.status = '{_RUNNING}' AND t.worker_id = w.identity
+    UNION ALL
+    SELECT t.worker_id, NULL, t.task_id, t.task_type, t.timestamp
+    FROM task_status AS t
+    WHERE t.status = '{_RUNNING}' AND t.worker_id LIKE %s
+      AND NOT EXISTS (SELECT 1 FROM pg_stat_activity AS a
+                      WHERE a.datname = current_database()
+                        AND a.application_name IN (t.worker_id, t.worker_id || %s))
+    ORDER BY 1, 5 DESC NULLS LAST
 """
 
 WORKER_IDENTITY_PREFIX = 'audiomuse-worker-'
@@ -832,19 +946,24 @@ def parse_worker_identity(application_name):
 def worker_snapshot(cur):
     from tz_helper import to_local_str
 
+    listen_pattern = '%' + WORKER_LISTEN_SUFFIX
+    worker_pattern = WORKER_IDENTITY_PREFIX + '%'
     cur.execute(
         _WORKER_SNAPSHOT,
-        (WORKER_IDENTITY_PREFIX + '%', '%' + WORKER_LISTEN_SUFFIX),
+        (
+            listen_pattern, WORKER_LISTEN_SUFFIX, worker_pattern,
+            worker_pattern, WORKER_LISTEN_SUFFIX,
+        ),
     )
     seen = set()
     workers = []
-    for application_name, backend_start, task_id, task_type in (cur.fetchall() or ()):
-        if application_name in seen:
+    for identity, backend_start, task_id, task_type, _beat_at in (cur.fetchall() or ()):
+        if identity in seen:
             continue
-        seen.add(application_name)
-        queue, hostname = parse_worker_identity(application_name)
+        seen.add(identity)
+        queue, hostname = parse_worker_identity(identity)
         workers.append({
-            'hostname': hostname or application_name,
+            'hostname': hostname or identity,
             'queues': [queue] if queue else [],
             'state': 'busy' if task_id else 'idle',
             'current_job_id': task_id,
@@ -855,20 +974,26 @@ def worker_snapshot(cur):
 
 
 _QUEUE_BACKLOG = f"""
-    SELECT queue_name, COUNT(*)
+    SELECT queue_name,
+           COUNT(*) FILTER (WHERE status = '{_RUNNING}'),
+           COUNT(*) FILTER (WHERE status = '{_NEW}'
+                            AND (next_run_at IS NULL OR next_run_at <= NOW())),
+           COUNT(*) FILTER (WHERE status = '{_NEW}' AND next_run_at > NOW())
     FROM task_status
-    WHERE status = '{_NEW}' AND queue_name = ANY(%s)
+    WHERE status IN ('{_NEW}', '{_RUNNING}') AND queue_name = ANY(%s)
     GROUP BY queue_name
 """
 
 
 def queue_backlog(cur):
     cur.execute(_QUEUE_BACKLOG, (list(queue_names.QUEUE_NAMES),))
-    found = dict(cur.fetchall())
+    found = {row[0]: row[1:] for row in (cur.fetchall() or ())}
     return [
         {
             'queue_name': name,
-            'pending_count': found.get(name, 0),
+            'running_count': int(found.get(name, (0, 0, 0))[0] or 0),
+            'pending_count': int(found.get(name, (0, 0, 0))[1] or 0),
+            'delayed_count': int(found.get(name, (0, 0, 0))[2] or 0),
         }
         for name in queue_names.QUEUE_NAMES
     ]

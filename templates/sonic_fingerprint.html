@@ -146,14 +146,16 @@
                         Number of results:
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
-                            <span class="tooltip-text">How many songs to include in your personalized playlist. Higher numbers (200+) give you more variety based on your listening patterns. Try 100-200 for a comprehensive fingerprint.</span>
+                            <span class="tooltip-text">How many songs to include in your personalized playlist. Ask for more to explore a wider range of music based on your listening history.</span>
                         </span>
                     </label>
-                    <input type="number" id="n" name="n" value="200" min="40" max="1000">
+                    <input type="number" id="n" name="n" value="{{ sonic_fingerprint_n_default }}" min="{{ sonic_fingerprint_n_default|min_bound(1) }}" max="{{ sonic_fingerprint_n_default|max_bound(200) }}">
                 </div>
             </div>
         </fieldset>
 
+        {{ vocal_filter() }}
+        <div class="song-player-options"></div>
         <button type="submit" class="btn btn-primary btn-block">
             Generate My Sonic Fingerprint
         </button>
@@ -320,6 +322,7 @@
                 }
             });
 
+            let fingerprintRun = 0;
             fingerprintForm.addEventListener('submit', async function (event) {
                 event.preventDefault();
 
@@ -355,6 +358,9 @@
                 statusDiv.className = '';
                 resultsTableWrapper.innerHTML = '';
                 fingerprintSummary.classList.add('hidden');
+                AudioMusePlayer.hide(resultsTableWrapper);
+                const run = ++fingerprintRun;
+                currentTrackIds = [];
 
                 try {
                     const response = await fetch("{{ url_for('sonic_fingerprint_bp.generate_sonic_fingerprint_endpoint') }}", {
@@ -363,8 +369,9 @@
                         body: JSON.stringify(payload)
                     });
                     const data = await response.json();
+                    if (run !== fingerprintRun) return;
 
-                    if (!response.ok) throw new Error(data.error || `HTTP error! status: ${response.status}`);
+                    if (!response.ok) throw new Error(apiErrorText(data, `HTTP error! status: ${response.status}`));
 
                     if (data.length === 0) {
                         statusDiv.textContent = 'Could not generate fingerprint. No recommendations found. Check credentials and listening history.';
@@ -373,14 +380,18 @@
                         return;
                     }
 
-                    currentTrackIds = data.map(track => track.item_id);
-                    statusDiv.textContent = `Found ${data.length} recommended tracks.`;
-                    resultsTableWrapper.innerHTML = renderSongList(data, { metric: songDistanceBadge });
-                    renderFingerprint(data);
+                    const songs = await AudioMusePlayer.arrange(resultsTableWrapper, data, {});
+                    if (run !== fingerprintRun) return;
+                    currentTrackIds = songs.map(track => track.item_id);
+                    statusDiv.textContent = `Found ${songs.length} recommended tracks.`;
+                    resultsTableWrapper.innerHTML = renderSongList(songs, { metric: songDistanceBadge });
+                    AudioMusePlayer.show(resultsTableWrapper);
+                    renderFingerprint(songs);
                     playlistCreator.classList.remove('hidden');
                     playlistStatusDiv.textContent = '';
                     document.getElementById('playlist_name').value = 'My Sonic Fingerprint Mix';
                 } catch (error) {
+                    if (run !== fingerprintRun) return;
                     statusDiv.textContent = `Error: ${error.message}`;
                     statusDiv.className = 'status-error';
                     fingerprintSummary.classList.add('hidden');
@@ -424,7 +435,7 @@
                         body: JSON.stringify(payload),
                     });
                     const result = await response.json();
-                    if (!response.ok) throw new Error(result.error || `HTTP error! status: ${response.status}`);
+                    if (!response.ok) throw new Error(apiErrorText(result, `HTTP error! status: ${response.status}`));
                     playlistStatusDiv.textContent = result.message;
                     playlistStatusDiv.className = 'status-success';
                 } catch (error) {

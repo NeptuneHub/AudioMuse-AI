@@ -151,6 +151,13 @@ def _redact_navidrome_secrets(text):
 def _auth_kwargs_from_creds(user_creds):
     if not user_creds:
         return {}
+    if (
+        context.active_server() is None
+        and not user_creds.get('url')
+        and user_creds.get('user') == config.NAVIDROME_USER
+        and not (user_creds.get('password') or user_creds.get('api_key'))
+    ):
+        return {}
     return {
         'username': user_creds.get('user') or '',
         'password': user_creds.get('password') or '',
@@ -399,8 +406,12 @@ def get_all_songs(user_creds=None, apply_filter=True):
                 offset += len(songs)
                 if len(songs) < limit:
                     break
+            elif response is None:
+                logger.error("Failed to fetch all songs from Navidrome at offset %d.", offset)
+                raise RuntimeError(
+                    f"Navidrome song listing failed at offset {offset}; a partial catalogue is never returned."
+                )
             else:
-                logger.error("Failed to fetch all songs from Navidrome.")
                 break
 
     else:
@@ -419,7 +430,7 @@ def get_all_songs(user_creds=None, apply_filter=True):
                     "offset": offset,
                     "musicFolderId": folder_id,
                 }
-                response = _navidrome_request("getAlbumList2", params)
+                response = _navidrome_request("getAlbumList2", params, user_creds=user_creds)
 
                 if response and "albumList2" in response and "album" in response["albumList2"]:
                     albums = response["albumList2"]["album"]
@@ -431,8 +442,12 @@ def get_all_songs(user_creds=None, apply_filter=True):
 
                     if len(albums) < page_size:
                         break
-                else:
+                elif response is None:
                     logger.error(f"Failed to fetch albums from Navidrome folder ID {folder_id}.")
+                    raise RuntimeError(
+                        f"Navidrome album listing failed for folder {folder_id}; a partial catalogue is never returned."
+                    )
+                else:
                     break
 
         logger.info(
@@ -444,7 +459,12 @@ def get_all_songs(user_creds=None, apply_filter=True):
             if not album_id:
                 continue
 
-            album_songs = get_tracks_from_album(album_id, user_creds=user_creds)
+            album_songs, error = _album_tracks_ex(album_id, user_creds=user_creds)
+            if error is not None:
+                logger.error(f"Failed to fetch album {album_id} from Navidrome: {error.get('message')}")
+                raise RuntimeError(
+                    f"Navidrome album {album_id} could not be read; a partial catalogue is never returned."
+                )
             for song in album_songs:
                 all_songs.append(
                     {
@@ -691,6 +711,19 @@ def get_tracks_from_album(album_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
     params = {"id": album_id}
     response = _navidrome_request("getAlbum", params, user_creds=user_creds)
+    return _album_songs(response)
+
+
+def _album_tracks_ex(album_id, user_creds=None):
+    user_creds = context.active_creds(user_creds)
+    params = {"id": album_id}
+    response, error = _navidrome_request_ex("getAlbum", params, user_creds=user_creds)
+    if error is not None:
+        return [], error
+    return _album_songs(response), None
+
+
+def _album_songs(response):
     if response and "album" in response and "song" in response["album"]:
         songs = response["album"]["song"]
 

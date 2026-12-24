@@ -16,7 +16,8 @@ text-encoder side to embed queries against the stored audio embeddings.
 Main Features:
 * initialize/unload/get accessors that load the audio and text models lazily and
   free them independently to keep worker RSS low between jobs.
-* analyze_audio_file: segment audio, build mel spectrograms, and embed each track.
+* analyze_audio_file: segment audio, build mel spectrograms, and embed each track;
+  in the worker the next segment's spectrogram is built while the model runs.
 * get_text_embedding(_batch) plus other-feature label embeddings for CLAP-derived
   scalar features, cached on disk to avoid re-encoding fixed label sets.
 """
@@ -41,6 +42,8 @@ from tasks.memory_utils import (
     handle_onnx_memory_error,
     comprehensive_memory_cleanup,
 )
+from error import error_manager
+from error.error_dictionary import ERR_MODEL_INFERENCE
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +54,6 @@ _label_text_embeddings_cache = None
 
 _SEGMENT_LENGTH_SAMPLES = 480000
 
-# Providers whose graph compiler needs the CLAP audio model's symbolic
-# time-frame axis pinned to a fixed value before it can compile the graph
-# (none of them compiles a dynamic dim). Plugin providers join this set by
-# registering with needs_static_shapes=True, so core never has to know their names.
 _PREPARED_MODEL_PROVIDERS = {'CoreMLExecutionProvider'}
 
 
@@ -434,6 +433,8 @@ def analyze_audio_file(audio_path: str, native_audio=None, native_sr=None) -> Tu
         return None, 0, 0
 
     try:
+        from tasks.onnx_utils import prepared_inputs
+
         session = get_clap_audio_model()
 
         SAMPLE_RATE = 48000
@@ -474,31 +475,31 @@ def analyze_audio_file(audio_path: str, native_audio=None, native_sr=None) -> Tu
         logger.info(f"CLAP: Processing {num_segments} segments ({duration_sec:.1f}s audio)")
 
         all_embs = []
-        for seg_idx, seg in enumerate(segments):
-            mel_spec = compute_mel_spectrogram(seg, SAMPLE_RATE)
-            onnx_inputs = {'mel_spectrogram': mel_spec}
-            try:
-                outputs = session.run(None, onnx_inputs)
-                emb = outputs[0]
-            except Exception as e:
+        with prepared_inputs(segments, lambda segment: compute_mel_spectrogram(segment, SAMPLE_RATE)) as inputs:
+            for seg_idx, mel_spec in enumerate(inputs):
+                onnx_inputs = {'mel_spectrogram': mel_spec}
+                try:
+                    outputs = session.run(None, onnx_inputs)
+                    emb = outputs[0]
+                except Exception as e:
 
-                def cleanup_fn():
-                    cleanup_cuda_memory(force=True)
+                    def cleanup_fn():
+                        cleanup_cuda_memory(force=True)
 
-                def retry_fn(onnx_inputs=onnx_inputs):
-                    return session.run(None, onnx_inputs)
+                    def retry_fn(onnx_inputs=onnx_inputs):
+                        return session.run(None, onnx_inputs)
 
-                result = handle_onnx_memory_error(
-                    e,
-                    f"CLAP segment {seg_idx}/{num_segments}",
-                    cleanup_func=cleanup_fn,
-                    retry_func=retry_fn,
-                )
-                if result is not None:
-                    emb = result[0]
-                else:
-                    raise
-            all_embs.append(emb)
+                    result = handle_onnx_memory_error(
+                        e,
+                        f"CLAP segment {seg_idx}/{num_segments}",
+                        cleanup_func=cleanup_fn,
+                        retry_func=retry_fn,
+                    )
+                    if result is not None:
+                        emb = result[0]
+                    else:
+                        raise
+                all_embs.append(emb)
 
         if all_embs:
             audio_embeddings = np.vstack(all_embs)
@@ -514,8 +515,12 @@ def analyze_audio_file(audio_path: str, native_audio=None, native_sr=None) -> Tu
 
         return audio_embedding, duration_sec, num_segments
 
-    except Exception:
-        logger.exception(f"CLAP analysis failed for {audio_path}")
+    except Exception as e:
+        error_manager.record(
+            error_manager.classify(e, ERR_MODEL_INFERENCE),
+            f"CLAP analysis failed for {audio_path}",
+            exc=e, logger=logger,
+        )
         comprehensive_memory_cleanup(force_cuda=True, reset_onnx_pool=True)
         return None, 0, 0
     finally:

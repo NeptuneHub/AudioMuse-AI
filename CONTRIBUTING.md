@@ -10,19 +10,20 @@ Multiple information can be found in the [docs](docs/) folder.
 
 > Issues, discussions, PRs, comments in code, and any other interaction MUST be written in English. We reserve the right not to reply to and to close them if they are not.
 
+> The maintainer reserves the right to close any contribution that does not follow these rules.
+
 ## High-Level Architecture
 To contribute effectively, it is crucial to understand that AudioMuse-AI is not a monolithic program. It is a multi-service, containerized application designed for robustness, scalability, and a clear separation of concerns. This architecture is composed of several core components that work in concert.
 * **Flask Web Application (audiomuse-ai-flask):** Here is the front-end of the application, intended as both an HTML page and an API. Here also lives the logic of the services that are synchronous, such as getting similar songs.
 * **Queue Workers (audiomuse-ai-worker):** This is for tasks that need to be executed asynchronously, such as analyzing songs, performing clustering, or reconstructing the index for similar song searches. With a PostgreSQL-backed queue and a Kubernetes architecture, it is possible to spawn more workers to increase scalability and availability.
-* **Task Queue (`taskqueue/`):** the `task_status` table in PostgreSQL, where Flask writes the job and Workers claim it. There is no separate broker.
-* **PostgreSQL Database (postgres-deployment):** The database. Not only the analysis live here but also the log status o the async task.
+* **PostgreSQL Database (postgres-deployment):** The database. Not only the analysis live here but also the log status and the async task queue.
 
 ## Supported Architecture and Mediaserver
-Remember that this software support both Intel and Arm architecture. So avoid code that will not work on both except for very specific case. If you're not able to test on both architecture, add this in the PR description.
+AudioMuse-AI support both Intel and Arm architecture. Avoid code that will not work on both except for very specific case. If you're not able to test on both architecture, add this in the PR description.
 
-Remember that AudioMuse-AI is also shipped as native app for MacOS, Linux and Windows and your change must avoid to brake them-
+AudioMuse-AI is also shipped as native app for MacOS, Linux and Windows and your change must avoid to brake them-
 
-Remember also that this application support multiple mediaserver. So try to don't introduce change that can distrupt one or the other mediaserver. If you're not able to test on all mediaserver, add this in the PR description.
+Multiple mediaserver are supported. Try to don't introduce change that can distrupt one or the other mediaserver. If you're not able to test on all mediaserver, add this in the PR description.
 
 
 ## **The Codebase Map**
@@ -50,7 +51,7 @@ The development environment for AudioMuse-AI is fully containerized to ensure co
 
 * **Git:** For version control and interacting with the GitHub repository.  
 * **Docker and Docker Compose:** For building and running the containerized application stack.
-* ***Python dependencies:** Need to run unit and integration test locally before push the code.
+* **Python dependencies:** Need to run unit and integration test locally before push the code.
 
 ## **How to compile**
 
@@ -79,6 +80,13 @@ for both `flask` and `worker` container. Then you can just run&build with this c
 ```
 docker-compose up --build -d
 ```
+## Use of AI
+AudioMuse-AI is developed with the help of AI, so its use is accepted, but it must be done responsibly.
+
+- Issue and PR descriptions MUST be written by a human who understands and can explain the problem, proposal, and changes being submitted. At least 2/3 of the issue and PR description MUST be written by the human. AVOID wall of text full written by AI.
+- AI can be used to develop bug fixes and new functionality, provided that the contributor understands, reviews, and takes responsibility for 100% of the submitted code.
+- All changes MUST include appropriate unit, integration, and end-to-end tests. Contributors MUST also manually test the running software under different scenarios before submitting a PR.
+- PRs submitted autonomously by AI agents or bots without meaningful human supervision will be **CLOSED AUTOMATICALLY, WITHOUT REVIEW**.
 
 ## **PR**
 ### Before You Start
@@ -98,14 +106,12 @@ When submitting a pull request, ensure:
   * Song Path
   * Sonic Fingerprint
   * *(Basically, test each function in the integrated front-end menu at least once)*
-* **Automated tests:** Any PR that adds or changes major functionality MUST include automated tests (unit and/or integration, under `test/`) that cover that functionality. Run `pytest test/unit/` and `pytest test/integration/` locally before pushing, and make sure the CI Unit Tests and Integration Tests workflows pass.
+* **Automated tests:** Any PR that adds or changes major functionality MUST include automated tests (unit, integration and/or end-to-end, under `test/`) that cover that functionality. Run `pytest test/unit/`, `pytest test/integration/` and `bash test/e2e/run_local.sh` locally before pushing, and make sure the CI Unit Tests, Integration Tests and End-to-End Tests workflows pass. A change to a user-facing feature should keep (or extend) its module under `test/e2e/`, which drives the real stack (see `test/e2e/README.md`).
 * **AGPLv3 License compliance:** Your code must align with AudioMuse-AI's license
 * **CPU Compatibility:** AudioMuse-AI supports both Intel and ARM CPUs, including older Intel processors. PRs that introduce dependencies breaking compatibility with older CPUs will not be merged
 * **Documentation:** If needed, update the documentation
 
 > Important: Prefear opening small PR, focused on specific functionality that directly add value. Avoid to change multiple unrelated functionality to facilitate test.
-
-> Contributions generated with AI are welcome, provided that a qualified human reviewer verifies, tests, and understands the code. AI tools can assist in development, but all pull requests must be submitted by someone capable of ensuring correctness and maintainability. 
 
 > Missing requirements may lead to requests for additional information and, if not provided, the PR may be closed. Regardless of the above, the final decision to merge a pull request is at the maintainer’s discretion.
 
@@ -119,7 +125,8 @@ All of this is enforced by CI (`.github/workflows/lint-*.yml`), so run it locall
 * **flake8 + ruff:** `flake8 --select=E9,F,W605,E711,E712,E713,E714,E722,E401` catches syntax errors and pyflakes issues. Test it before raising a PR.
 * **codespell:** must pass repo-wide; fix real typos, and add genuine false positives (with a short reason) to `.codespellrc`.
 * **LF line endings & mypy:** every file must use LF line endings (no CRLF).
-* **Repo-wide unit and integration test:** beyond the lint tools above, `pytest test/unit/` and `pytest test/integration/` introduce unit and integration test.
+* **Backslashes in SQL:** a pattern passed as a `%s` parameter needs nothing, psycopg2 quotes it for the server. A backslash written inside the SQL text itself (an `ESCAPE` clause or an inline `LIKE` pattern) must be an E-prefixed literal, so `ESCAPE E'\\'` reaches the server and reads the same with `standard_conforming_strings` on or off (#901). Enforced by `test/unit/test_no_backslash_escape_clause_in_source.py`.
+* **Repo-wide unit, integration and end-to-end tests:** beyond the lint tools above, `pytest test/unit/` and `pytest test/integration/` run the unit and integration suites, and `bash test/e2e/run_local.sh` boots the real stack (Postgres, Navidrome, gunicorn, workers) for the end-to-end functional suite.
 * **Exeternal tools:** Sonarcloud and eventually AI review will run on PR.
 
 ### How to Open a Draft PR
@@ -131,6 +138,7 @@ All of this is enforced by CI (`.github/workflows/lint-*.yml`), so run it locall
 6. Once ready for review, click **"Ready for review"** in the PR
 
 This workflow helps avoid spending time on PRs that may not align with project goals.
+
 
 ##  **Related Repositories** 
 Below the full list of related repository. When you submit a PR avoid to introduce change that could brake one or more of this repository:

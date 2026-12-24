@@ -9,35 +9,52 @@
 """Flask blueprint for managing and running cron-scheduled tasks.
 
 Serves the `/cron` UI and CRUD over the `cron` table, plus the tick function
-that reads enabled rows and runs the matching task (analysis, clustering,
-sonic fingerprint, or alchemy radio) when its cron expression matches now.
+that runs every enabled row whose cron expression matches now.
 
 Main Features:
 * Routes: `/cron` page and `/api/cron` (GET list, POST create/update), rejecting a
   cron expression that could never fire before it is stored as enabled.
-* Cron evaluation that ENQUEUES the batch task types (analysis, clustering, sonic
-  fingerprint, plugin tasks) and runs the alchemy radio INLINE here in Flask,
-  because a radio is an online feature: it queries the in-memory similarity index,
-  which only this process holds.
+* Cron evaluation that ENQUEUES the batch task types (analysis, clustering,
+  cleaning, plugin tasks) on the worker and runs the online ones (alchemy radio, sonic
+  fingerprint, album of the week) INLINE here in Flask through one scaffold,
+  `_run_inline`, because they query the in-memory similarity index, which only
+  this process holds. Playlist builders resolve them from
+  task_types.CRON_INLINE_TASKS via taskqueue.resolve_func.
 * Each row is claimed atomically for its wall-clock minute, so a restart or a
-  second web process cannot double-fire it.
-* A central queue guard makes analysis, clustering, sonic fingerprint, plugin
-  tasks (and the manual cleaning / provider migration starts) mutually
-  exclusive; a scheduled run blocked by a live queue-guard task is recorded in
-  `cron_retry` and re-attempted every `CRON_RETRY_INTERVAL_MINUTES` up to
-  `CRON_RETRY_MAX_MINUTES`, then recorded as a visible skip (fail-safe).
-* An inline run can never wedge the app: its task type is self-managed (no Start
-  ever 409s behind it), it has no queue func so the maintenance reclaim cannot
-  mistake it for a dead worker's orphan, and `reap_interrupted_inline_runs` fails
-  at cron-thread startup whatever a restart left non-terminal.
+  second web process cannot double-fire it. A tick evaluates the current minute
+  only: a minute that passed while an inline run held the thread is simply
+  skipped, never replayed.
+* In one tick the batch rows are dispatched first (they only enqueue); then at
+  most ONE online row runs. Any other online row due in the same minute is
+  skipped with a warning and waits for its next occurrence: one online run at a
+  time, never several together (the page warns when schedules share a minute).
+* A central queue guard makes analysis, clustering, plugin tasks (and the
+  manual cleaning / provider migration starts) mutually exclusive; a scheduled
+  run blocked by a live queue-guard task is recorded in `cron_retry` and
+  re-attempted every `CRON_RETRY_INTERVAL_MINUTES` up to
+  `CRON_RETRY_MAX_MINUTES`, then recorded as a visible skip and never started
+  (fail-safe); the window is never extended. `cron_tick` runs the retry pass
+  before the minute pass, so a minute row cannot jump the queue, and no
+  plugin task starts while analysis or clustering waits there.
+* An inline run never gates batch work: its task type is self-managed (no Start
+  ever 409s behind it and it never waits for a batch), it has no queue func so
+  the maintenance reclaim cannot mistake it for a dead worker's orphan, its
+  terminal row merges into the details it reported, and an inline run that
+  executed is never re-run by the retry. `reap_interrupted_inline_runs` fails at
+  cron-thread startup whatever a restart left non-terminal. An inline run does
+  block the cron poll thread while it runs, the accepted trade.
 """
 
 from flask import Blueprint, render_template, jsonify, request
+from psycopg2.extensions import TRANSACTION_STATUS_INERROR
 from psycopg2.extras import DictCursor, Json
 from database import (
+    ConnectionLostError,
     get_db,
+    get_task_info_from_db,
     save_task_status,
     get_queue_blocking_task,
+    get_waiting_core_cron_retry,
     clean_up_previous_main_tasks,
     main_task_start_lock,
     record_cron_retry,
@@ -47,6 +64,8 @@ from database import (
     cron_retry_task_already_done,
     INLINE_FLASK_TASK_TYPES,
 )
+import config
+import task_types
 import taskqueue
 from config import (
     TASK_STATUS_FAILURE,
@@ -57,6 +76,7 @@ from config import (
     CRON_RETRY_MAX_MINUTES,
     CRON_RETRY_INTERVAL_MINUTES,
 )
+import json
 import uuid
 import time
 import logging
@@ -99,6 +119,11 @@ from config import (
     MISTRAL_MODEL_NAME,
     ENABLE_CLUSTERING_EMBEDDINGS,
 )
+from error.error_dictionary import (
+    ERR_INVALID_REQUEST,
+    ERR_SEARCH_FAILED,
+)
+from error.responses import json_error
 
 cron_bp = Blueprint('cron_bp', __name__)
 
@@ -106,6 +131,16 @@ logger = logging.getLogger(__name__)
 
 _ENQUEUED_BY_CRON = "Enqueued by cron."
 _STARTED_BY_CRON = "Started by cron."
+_RUNTIME_LIMIT_TASKS = {
+    cron for cron in task_types.CRON_TASK_TYPE_TO_QUEUE_TYPE
+    if cron not in task_types.CRON_INLINE_TASKS
+}
+_MAX_RUNTIME_MINUTES = 2_147_483_647
+
+# 'enqueued' = handed to the queue, 'ran' = an inline run that EXECUTED (success,
+# failure or cancel). Either way this occurrence happened, so the cron retry
+# must never start it again.
+_DISPATCH_DONE = ('enqueued', 'ran')
 
 
 @cron_bp.route('/cron')
@@ -120,7 +155,13 @@ def cron_page():
       200:
         description: HTML page rendered.
     """
-    return render_template('cron.html', title='AudioMuse-AI - Scheduled Tasks', active='cron')
+    # The page's same-minute warning quotes this, so it can never promise a
+    # retry window the scheduler does not actually apply.
+    return render_template(
+        'cron.html', title='AudioMuse-AI - Scheduled Tasks', active='cron',
+        cron_retry_max_minutes=CRON_RETRY_MAX_MINUTES,
+        max_runtime_minutes=_MAX_RUNTIME_MINUTES,
+    )
 
 
 @cron_bp.route('/api/cron', methods=['GET'])
@@ -147,7 +188,7 @@ def get_cron_entries():
                     type: string
                   task_type:
                     type: string
-                    enum: [analysis, clustering, sonic_fingerprint, alchemy_radio]
+                    enum: [analysis, clustering, cleaning, sonic_fingerprint, album_of_the_week, alchemy_radio]
                   cron_expr:
                     type: string
                     description: 5-field cron expression "min hour day month dow".
@@ -158,6 +199,9 @@ def get_cron_entries():
                     description: Unix timestamp of the most recent enqueue, or null.
                   created_at:
                     type: string
+                  options:
+                    type: object
+                    description: Schedule settings, including an optional runtime limit.
     """
     db = get_db()
     cur = db.cursor(cursor_factory=DictCursor)
@@ -222,12 +266,20 @@ def save_cron_entry():
                 type: string
               task_type:
                 type: string
-                enum: [analysis, clustering, sonic_fingerprint, alchemy_radio]
+                enum: [analysis, clustering, cleaning, sonic_fingerprint, album_of_the_week, alchemy_radio]
               cron_expr:
                 type: string
                 description: 5-field cron expression "min hour day month dow".
               enabled:
                 type: boolean
+              options:
+                type: object
+                properties:
+                  max_runtime_minutes:
+                    type: integer
+                    minimum: 0
+                    maximum: 2147483647
+                    description: Limit for a batch task, measured from its first start. Omit or set to 0 for no limit.
     responses:
       200:
         description: Saved.
@@ -244,7 +296,17 @@ def save_cron_entry():
     # Expected fields: id (optional), name, task_type, cron_expr, enabled
     options = data.get('options') or {}
     if not isinstance(options, dict):
-        return jsonify({'error': "'options' must be a JSON object"}), 400
+        return json_error(ERR_INVALID_REQUEST, "'options' must be a JSON object")
+
+    task_type = data.get('task_type')
+    if not isinstance(task_type, str) or not task_type:
+        return json_error(ERR_INVALID_REQUEST, "A task type is required.")
+    if task_type in _RUNTIME_LIMIT_TASKS and 'max_runtime_minutes' in options:
+        minutes = options['max_runtime_minutes']
+        if type(minutes) is not int or not 0 <= minutes <= _MAX_RUNTIME_MINUTES:
+            return json_error(
+                ERR_INVALID_REQUEST, "The runtime limit must be a whole number of minutes (0 for no limit)."
+            )
 
     # Coerced, never None: cron_expr is NOT NULL, so a POST that omitted it used to
     # 500 rather than answer.
@@ -258,7 +320,7 @@ def save_cron_entry():
     if bool(data.get('enabled')):
         problem = _cron_expr_problem(cron_expr)
         if problem:
-            return jsonify({'error': problem}), 400
+            return json_error(ERR_INVALID_REQUEST, problem)
 
     db = get_db()
     cur = db.cursor()
@@ -335,6 +397,9 @@ def get_plugin_cron_tasks():
                     type: string
                   task:
                     type: string
+                  description:
+                    type: string
+                    description: Optional text the plugin gave add_cron_task, shown as an info tooltip.
     """
     try:
         from plugin.manager import plugin_manager
@@ -449,19 +514,155 @@ def cron_matches_now(expr, ts=None):
     return True
 
 
-def _claim_cron_minute(db, row_id, minute_start):
+def _claim_cron_minute(db, row_id, minute_start, cron_expr):
     cur = db.cursor()
     try:
         cur.execute(
             "UPDATE cron SET last_run = %s "
-            "WHERE id = %s AND (last_run IS NULL OR last_run < %s)",
-            (minute_start, row_id, minute_start),
+            "WHERE id = %s AND enabled = true AND cron_expr = %s "
+            "AND (last_run IS NULL OR last_run < %s)",
+            (minute_start, row_id, cron_expr, minute_start),
         )
         claimed = cur.rowcount == 1
         db.commit()
         return claimed
     finally:
         cur.close()
+
+
+def _rollback_quietly(db):
+    try:
+        db.rollback()
+    except Exception:
+        logger.exception("Cron: rollback failed; the database connection is gone")
+
+
+def _usable_db(db):
+    if not db.closed:
+        return db
+    try:
+        return get_db()
+    except ConnectionLostError:
+        return get_db()
+
+
+def _clear_failed_transaction(db):
+    # A failure the run caught internally can leave the shared connection in an
+    # aborted transaction; clear it, or the terminal row is refused and the run
+    # stays RUNNING until the stale-row sweep fails it.
+    try:
+        if db.get_transaction_status() == TRANSACTION_STATUS_INERROR:
+            db.rollback()
+    except Exception:
+        logger.exception("Cron: could not clear an aborted transaction")
+
+
+def _row_details(job_id):
+    try:
+        info = get_task_info_from_db(job_id)
+    except Exception:
+        logger.exception("Cron: could not read the details of inline run %s", job_id)
+        return {}
+    details = (info or {}).get('details')
+    if isinstance(details, str):
+        try:
+            details = json.loads(details)
+        except ValueError:
+            logger.exception(
+                "Cron: the details of inline run %s are not valid JSON; the "
+                "terminal row replaces them", job_id,
+            )
+            return {}
+    return dict(details) if isinstance(details, dict) else {}
+
+
+def _inline_success_details(job_id, summary):
+    # The worker's own terminal-row builder, keeping the steps the run reported
+    # in its log instead of collapsing them, as a queued SUCCESS does.
+    return taskqueue.terminal_details(
+        TASK_STATUS_SUCCESS, None, summary, previous=_row_details(job_id), keep_log=True,
+    )
+
+
+def _inline_failure_details(job_id, task_type, exc, error_code):
+    return taskqueue.terminal_details(
+        TASK_STATUS_FAILURE, f"The {task_type} run failed; check the container logs.",
+        taskqueue.failure_record(exc, error_code),
+        previous=_row_details(job_id), keep_log=True,
+    )
+
+
+def _write_inline_terminal(job_id, task_type, status, details, db=None):
+    if db is not None:
+        _clear_failed_transaction(db)
+    try:
+        written = save_task_status(
+            job_id, task_type, status, progress=100, details=details,
+            raise_on_error=True,
+        )
+    except Exception:
+        logger.exception(
+            "Cron: could not write %s on inline run %s (%s); the stale-row sweep "
+            "fails it once QUEUE_INLINE_STALE_SECONDS pass", status, job_id, task_type,
+        )
+        return
+    if not written:
+        logger.warning(
+            "Cron: inline run %s (%s) finished but its row was already terminal "
+            "(cancelled, or failed by the stale-row sweep); %s was not written.",
+            job_id, task_type, status,
+        )
+
+
+def _run_inline(db, job_id, task_type, run, error_code):
+    # One scaffold for every inline cron row. The row is self-managed: it takes
+    # no one-live-main slot and refuses no batch start, so it is written without
+    # the start lock and runs beside whatever batch is live.
+    try:
+        save_task_status(
+            job_id, task_type, TASK_STATUS_STARTED, progress=0,
+            details={"message": _STARTED_BY_CRON}, raise_on_error=True,
+        )
+    except Exception:
+        logger.exception("Cron: could not write the row of inline run %s", task_type)
+        _rollback_quietly(db)
+        return 'failed'
+    try:
+        summary = run()
+    except taskqueue.TaskCancelled:
+        # The row was revoked (Cancel), so it already carries its verdict.
+        logger.info("Cron: inline run %s (%s) was cancelled.", job_id, task_type)
+        _rollback_quietly(_usable_db(db))
+        return 'ran'
+    except Exception as exc:
+        logger.exception("Cron: inline run of %s failed", task_type)
+        # A database drop during the run moves get_db() to a new connection, so
+        # every later step must act on that one, not the tick's dead one.
+        db = _usable_db(db)
+        _rollback_quietly(db)
+        _write_inline_terminal(
+            job_id, task_type, TASK_STATUS_FAILURE,
+            _inline_failure_details(job_id, task_type, exc, error_code), db,
+        )
+        return 'ran'
+    db = _usable_db(db)
+    _clear_failed_transaction(db)
+    _write_inline_terminal(
+        job_id, task_type, TASK_STATUS_SUCCESS, _inline_success_details(job_id, summary), db,
+    )
+    logger.info("Cron: ran %s inline (job_id=%s, summary=%s)", task_type, job_id, summary)
+    return 'ran'
+
+
+def _run_playlist_inline(db, job_id, task_type, server_scope):
+    dotted = task_types.CRON_INLINE_TASKS[task_type]
+    return _run_inline(
+        db, job_id, task_type,
+        lambda: taskqueue.resolve_func(dotted)(
+            server_scope=server_scope, inline_task_id=job_id
+        ),
+        taskqueue.TASK_FUNC_ERROR_CODES[dotted],
+    )
 
 
 def reap_interrupted_inline_runs():
@@ -471,7 +672,7 @@ def reap_interrupted_inline_runs():
         cur.execute(
             "SELECT task_id, task_type FROM task_status "
             "WHERE task_type = ANY(%s) AND parent_task_id IS NULL "
-            "AND status NOT IN (%s, %s, %s)",
+            "AND func IS NULL AND status NOT IN (%s, %s, %s)",
             (
                 list(INLINE_FLASK_TASK_TYPES),
                 TASK_STATUS_SUCCESS,
@@ -527,14 +728,33 @@ def _enqueue_cron_job(job_id, task_type, enqueue, *, conn=None):
         return _admit_and_enqueue_cron_job(job_id, task_type, enqueue, conn=conn)
 
 
+def _blocking_task(conn, task_type):
+    if task_type == 'cleaning':
+        return get_queue_blocking_task(conn=conn, include_server_sweep=True)
+    return get_queue_blocking_task(conn=conn)
+
+
 def _admit_and_enqueue_cron_job(job_id, task_type, enqueue, *, conn):
-    active = get_queue_blocking_task(conn=conn)
+    active = _blocking_task(conn, task_type)
     if active:
         logger.info(
             "Cron: skipping %s, task %s is still %s",
             task_type, active['task_id'], active['status'],
         )
         return 'blocked'
+
+    # AudioMuse-AI first: a scheduled batch waiting in
+    # cron_retry keeps every plugin task out of the queue, so it starts at the
+    # next retry pass instead of losing the queue to a plugin row due every
+    # minute. A plugin task already running just finishes.
+    if task_types.matches(task_type, prefixes=task_types.PREFIXES):
+        waiting = get_waiting_core_cron_retry(conn=conn)
+        if waiting:
+            logger.info(
+                "Cron: skipping %s, scheduled %s is waiting to retry and goes first",
+                task_type, waiting['task_type'],
+            )
+            return 'blocked'
 
     if task_type in ('main_analysis', 'main_clustering'):
         try:
@@ -562,35 +782,31 @@ def _admit_and_enqueue_cron_job(job_id, task_type, enqueue, *, conn):
     return 'enqueued'
 
 
-_CRON_RETRY_TASK_TYPES = ('analysis', 'clustering', 'sonic_fingerprint')
-
-# Plugin cron rows are not in the fixed tuple above (their task_type is the
+# Plugin cron rows are not in the registry's cron table (their task_type is the
 # plugin's own dotted path, not a fixed name), but they are still admitted
 # through the same blocking=True queue guard, so a busy queue can starve them
-# exactly like the three fixed types - they get the same retry coverage via
-# the startswith('plugin.') checks below.
-_CRON_TASK_TYPE_TO_QUEUE_TYPE = {
-    'analysis': 'main_analysis',
-    'clustering': 'main_clustering',
-    'sonic_fingerprint': 'sonic_fingerprint',
-}
-
-
+# exactly like the fixed types - they get the same retry coverage via the
+# task_types.PREFIXES checks below.
 def _cron_retry_eligible(task_type):
-    return task_type in _CRON_RETRY_TASK_TYPES or task_type.startswith('plugin.')
+    return task_type in task_types.CRON_RETRY_TASK_TYPES or task_types.matches(
+        task_type, prefixes=task_types.PREFIXES
+    )
 
 
 def _queue_type_for_cron_task_type(task_type):
-    return _CRON_TASK_TYPE_TO_QUEUE_TYPE.get(task_type, task_type)
+    return task_types.CRON_TASK_TYPE_TO_QUEUE_TYPE.get(task_type, task_type)
 
 
 def _dispatch_cron_row(db, r):
     task_type = r['task_type']
-    # Batch work always covers every configured server, one server at
-    # a time. There is no per-schedule scope: a "default server only"
-    # schedule left every other server's exclusive songs unanalyzed
-    # and without playlists, silently.
+    # Scheduled tasks cover all configured servers, as their manual runs do.
     server_scope = 'all'
+    options = r.get('options') if isinstance(r.get('options'), dict) else {}
+    minutes = options.get('max_runtime_minutes')
+    runtime_limit = {}
+    if task_type in _RUNTIME_LIMIT_TASKS and type(minutes) is int and 0 < minutes <= _MAX_RUNTIME_MINUTES:
+        runtime_limit['max_runtime_minutes'] = minutes
+
     job_id = str(uuid.uuid4())
     if task_type == 'analysis':
         return _enqueue_cron_job(
@@ -605,6 +821,7 @@ def _dispatch_cron_row(db, r):
                 queue=taskqueue.QUEUE_HIGH,
                 details={"message": _ENQUEUED_BY_CRON},
                 conn=db,
+                **runtime_limit,
             ),
             conn=db,
         )
@@ -670,6 +887,23 @@ def _dispatch_cron_row(db, r):
                 queue=taskqueue.QUEUE_HIGH,
                 details={"message": _ENQUEUED_BY_CRON},
                 conn=db,
+                **runtime_limit,
+            ),
+            conn=db,
+        )
+    elif task_type == 'cleaning':
+        return _enqueue_cron_job(
+            job_id,
+            task_type,
+            lambda: taskqueue.enqueue(
+                'tasks.cleaning.identify_and_clean_orphaned_albums_task',
+                args=(config.CLEANING_CATALOGUE,),
+                task_id=job_id,
+                task_type=task_type,
+                queue=taskqueue.QUEUE_HIGH,
+                details={"message": _ENQUEUED_BY_CRON},
+                conn=db,
+                **runtime_limit,
             ),
             conn=db,
         )
@@ -688,53 +922,23 @@ def _dispatch_cron_row(db, r):
         # reap_interrupted_inline_runs fails whatever a restart left behind.
         from tasks.radio_manager import run_radio_playlists
 
-        save_task_status(
-            job_id, task_type, TASK_STATUS_STARTED, progress=0,
-            details={"message": _STARTED_BY_CRON},
+        def run():
+            report = _inline_progress_reporter(job_id, task_type)
+            return run_radio_playlists(server_scope=server_scope, report=report)
+
+        return _run_inline(
+            db, job_id, task_type, run, ERR_SEARCH_FAILED,
         )
-        try:
-            summary = run_radio_playlists(
-                server_scope=server_scope,
-                report=_inline_progress_reporter(job_id, task_type),
-            )
-            save_task_status(
-                job_id, task_type, TASK_STATUS_SUCCESS, progress=100,
-                details=summary,
-            )
-            logger.info(
-                "Cron: ran radio playlists inline (job_id=%s, summary=%s)",
-                job_id, summary,
-            )
-            return 'enqueued'
-        except Exception:
-            logger.exception("Cron: radio playlist run failed")
-            db.rollback()
-            save_task_status(
-                job_id, task_type, TASK_STATUS_FAILURE, progress=100,
-                details={
-                    "error": "Radio playlist run failed; check the container logs."
-                },
-            )
-            return 'failed'
-    elif task_type == 'sonic_fingerprint':
-        # Enqueued, not run inline: this one walks the media server's play
-        # history per user, and doing that on the 60s poll thread let one
-        # unreachable provider swallow whole scheduling windows.
-        return _enqueue_cron_job(
-            job_id,
-            task_type,
-            lambda job_id=job_id, server_scope=server_scope, task_type=task_type: taskqueue.enqueue(
-                'tasks.sonic_fingerprint_manager.run_sonic_fingerprint_task',
-                kwargs={'server_scope': server_scope},
-                task_id=job_id,
-                task_type=task_type,
-                queue=taskqueue.QUEUE_DEFAULT,
-                details={"message": _ENQUEUED_BY_CRON},
-                conn=db,
-            ),
-            conn=db,
-        )
-    elif task_type.startswith('plugin.'):
+    elif task_type in task_types.CRON_INLINE_TASKS:
+        # Run INLINE here in Flask, like the radios above and for the same
+        # reason: both query the in-memory similarity index, and only this
+        # process loads it (app.py skips the load when AUDIOMUSE_ROLE=worker).
+        # They are online, self-managed types exactly like the radio: they hold
+        # no one-live-main slot, so they run beside a live batch and no batch
+        # start waits for them. The registry's dotted path is the whole
+        # difference between them.
+        return _run_playlist_inline(db, job_id, task_type, server_scope)
+    elif task_types.matches(task_type, prefixes=task_types.PREFIXES):
         from plugin.manager import plugin_manager
 
         cron_task = plugin_manager.get_cron_task(task_type)
@@ -754,10 +958,7 @@ def _dispatch_cron_row(db, r):
             lambda job_id=job_id, server_scope=server_scope, task_type=task_type, queue=queue, cron_task=cron_task: taskqueue.enqueue(
                 'plugin.manager.run_plugin_task',
                 args=(cron_task['dotted'],),
-                kwargs={
-                    'server_scope': server_scope,
-                    'task_claim_required': True,
-                },
+                kwargs={'server_scope': server_scope},
                 task_id=job_id,
                 task_type=task_type,
                 queue=queue,
@@ -769,15 +970,19 @@ def _dispatch_cron_row(db, r):
     return 'unknown'
 
 
-def _record_cron_retry(db, task_type):
+def _record_cron_retry(db, task_type, due_ts=None):
     if not _cron_retry_eligible(task_type):
         return
+    # The window counts from the minute the schedule was due, so a fire that was
+    # already late (the cron thread was busy) cannot stretch the total wait past
+    # CRON_RETRY_MAX_MINUTES.
     now_ts = time.time()
-    blocker = get_queue_blocking_task(conn=db)
+    first_blocked_at = now_ts if due_ts is None else min(due_ts, now_ts)
+    blocker = _blocking_task(db, task_type)
     record_cron_retry(
         task_type,
-        now_ts + CRON_RETRY_MAX_MINUTES * 60,
-        first_blocked_at=now_ts,
+        first_blocked_at + CRON_RETRY_MAX_MINUTES * 60,
+        first_blocked_at=first_blocked_at,
         blocker_task_id=blocker['task_id'] if blocker else None,
         blocker_task_type=blocker['task_type'] if blocker else None,
         conn=db,
@@ -801,8 +1006,10 @@ def _cron_row_for_retry(db, task_type):
 def _record_retry_expired(task_type, entry):
     job_id = str(uuid.uuid4())
     details = {
-        "message": f"Scheduled {task_type} did not run: it was blocked for over "
-                   f"{CRON_RETRY_MAX_MINUTES} minutes and never became free.",
+        "message": (
+            f"Scheduled {task_type} did not run: it was blocked for over "
+            f"{CRON_RETRY_MAX_MINUTES} minutes and never became free."
+        ),
         "status_message": f"Blocked for over {CRON_RETRY_MAX_MINUTES} minutes; not run.",
         "blocked_by": entry.get('blocker_task_type'),
         "attempts": entry.get('attempts', 0),
@@ -817,10 +1024,7 @@ def _record_retry_expired(task_type, entry):
         )
     except Exception:
         logger.exception("Cron: could not record expired retry for %s", task_type)
-    logger.warning(
-        "Cron: %s expired in the retry list after %s minutes without running.",
-        task_type, CRON_RETRY_MAX_MINUTES,
-    )
+    logger.warning("Cron: %s not run: %s", task_type, details['status_message'])
 
 
 def _touch_cron_last_run(db, row_id):
@@ -835,6 +1039,17 @@ def _touch_cron_last_run(db, row_id):
         logger.exception("Cron: could not update last_run for cron row %s", row_id)
 
 
+def _retry_deadline(entry):
+    # retry_until is nullable; a row without one falls back to its first refusal
+    # plus the window, and a row with neither expires at once, so no NULL can
+    # make an entry wait forever.
+    if entry.get('retry_until') is not None:
+        return entry['retry_until']
+    if entry.get('first_blocked_at') is not None:
+        return entry['first_blocked_at'] + CRON_RETRY_MAX_MINUTES * 60
+    return 0
+
+
 def retry_due_cron_jobs():
     pending = list_pending_cron_retries()
     if not pending:
@@ -843,7 +1058,11 @@ def retry_due_cron_jobs():
     now_ts = time.time()
     for entry in pending:
         task_type = entry['task_type']
-        if entry['retry_until'] is not None and now_ts >= entry['retry_until']:
+        if now_ts >= _retry_deadline(entry):
+            # The window is over: the schedule becomes a visible skip and is NOT
+            # dispatched, not even once more. A run may start only inside
+            # CRON_RETRY_MAX_MINUTES of its first refusal, never after, and the
+            # window is never extended, so nothing waits forever.
             clear_cron_retry(task_type, conn=db)
             _record_retry_expired(task_type, entry)
             continue
@@ -855,14 +1074,14 @@ def retry_due_cron_jobs():
             clear_cron_retry(task_type, conn=db)
             continue
         result = _dispatch_cron_row(db, row)
-        if result == 'enqueued':
+        if result in _DISPATCH_DONE:
             clear_cron_retry(task_type, conn=db)
             # The claim earlier stamped last_run for the blocked attempt; a
             # retried run actually happening now must move it forward too, or
             # the Scheduled Tasks page keeps showing the old blocked timestamp.
             _touch_cron_last_run(db, row['id'])
         elif result == 'blocked':
-            blocker = get_queue_blocking_task(conn=db)
+            blocker = _blocking_task(db, task_type)
             bump_cron_retry(
                 task_type,
                 blocker_task_id=blocker['task_id'] if blocker else None,
@@ -876,39 +1095,96 @@ def retry_due_cron_jobs():
     return len(pending)
 
 
+def _fire_cron_row(db, r, minute_start):
+    try:
+        # A long inline run earlier in this tick may have outlived the tick's
+        # connection (a database restart); save_task_status reconnects on its
+        # own, so pick up the live connection instead of the dead one.
+        db = _usable_db(db)
+        # Claim the row for THAT wall-clock minute before doing anything. The
+        # old guard read last_run and wrote it after enqueuing, with no
+        # predicate and a 55s window narrower than the 60s minute it was
+        # protecting, so a restart inside a matching minute could double-fire.
+        # Claiming must come AFTER the match: claiming every enabled row on
+        # every tick would stamp last_run continuously and corrupt the
+        # dashboard's Last-run display. The claim also re-checks that the row is
+        # still enabled with the same expression: the SELECT is from the tick
+        # start, and a schedule disabled on the page meanwhile must not run.
+        if not _claim_cron_minute(db, r['id'], minute_start, r['cron_expr']):
+            return None
+        result = _dispatch_cron_row(db, r)
+        db = _usable_db(db)
+        if result == 'blocked':
+            _record_cron_retry(db, r['task_type'], minute_start)
+        elif result in _DISPATCH_DONE:
+            # A later occurrence of the same task type ran: drop any stale
+            # retry so it cannot duplicate this fresh run.
+            clear_cron_retry(r['task_type'], conn=db)
+        # The dispatch result, so the caller can tell a run that happened
+        # (_DISPATCH_DONE) from one that never started; None when the row was
+        # not claimed (another web process took it, or it was disabled).
+        return result
+    except Exception:
+        _rollback_quietly(db)
+        logger.exception(f"Error processing cron row {r}")
+        return 'failed'
+
+
+def _due_cron_rows(rows, now_ts):
+    due = []
+    for r in rows:
+        try:
+            if cron_matches_now(r['cron_expr'], now_ts):
+                due.append(r)
+        except Exception:
+            logger.exception(f"Error processing cron row {r}")
+    return due
+
+
 def run_due_cron_jobs():
+    # The current minute only. A minute that passed while an inline run held
+    # this thread is skipped, never replayed: replaying missed minutes needs a
+    # clock the platforms do not agree on, and firing late is worse than not
+    # firing.
+    now_ts = time.time()
+    minute_start = now_ts - (now_ts % 60)
     db = get_db()
     cur = db.cursor(cursor_factory=DictCursor)
     cur.execute(
         "SELECT id, name, task_type, cron_expr, enabled, last_run, options "
-        "FROM cron WHERE enabled = true"
+        "FROM cron WHERE enabled = true ORDER BY id"
     )
     rows = cur.fetchall()
-    now_ts = time.time()
-    minute_start = now_ts - (now_ts % 60)
-    for r in rows:
-        try:
-            if cron_matches_now(r['cron_expr'], now_ts):
-                # Claim the row for THIS wall-clock minute before doing anything.
-                # The old guard read last_run and wrote it after enqueuing, with no
-                # predicate and a 55s window narrower than the 60s minute it was
-                # protecting, so a restart inside a matching minute could double-fire.
-                # Claiming must come AFTER the match: claiming every enabled row on
-                # every tick would stamp last_run continuously and corrupt the
-                # dashboard's Last-run display.
-                if not _claim_cron_minute(db, r['id'], minute_start):
-                    continue
-                result = _dispatch_cron_row(db, r)
-                if result == 'blocked':
-                    _record_cron_retry(db, r['task_type'])
-                elif result == 'enqueued':
-                    # A later occurrence of the same task type ran: drop any
-                    # stale retry so it cannot duplicate this fresh run.
-                    clear_cron_retry(r['task_type'], conn=db)
-        except Exception:
-            db.rollback()
-            logger.exception(f"Error processing cron row {r}")
     cur.close()
+    due = _due_cron_rows(rows, now_ts)
+    # Batch rows only enqueue, so they go first (in row order, so which of two
+    # batch schedules sharing a minute is queued and which waits is not left to
+    # the table scan) and never wait behind an online run.
+    for r in due:
+        if r['task_type'] not in INLINE_FLASK_TASK_TYPES:
+            _fire_cron_row(db, r, minute_start)
+    # Of the online rows due together at most ONE runs, in a fixed order. The
+    # others are not claimed (the page keeps showing they did not run) and wait
+    # for their next occurrence: one online run at a time, never several
+    # together. The Scheduled Tasks page warns when schedules share a minute.
+    # Only a run that actually happened takes the turn: a row another process
+    # claimed, or one whose STARTED row could not be written, ran nothing, so
+    # the next row is not skipped for it.
+    online = sorted(
+        (r for r in due if r['task_type'] in INLINE_FLASK_TASK_TYPES),
+        key=lambda r: (r['task_type'], r['id']),
+    )
+    ran = None
+    for r in online:
+        if ran is not None:
+            logger.warning(
+                "Cron: %s not started: %s already ran this minute and only one "
+                "online task runs at a time; it waits for its next occurrence.",
+                r['task_type'], ran,
+            )
+            continue
+        if _fire_cron_row(db, r, minute_start) in _DISPATCH_DONE:
+            ran = r['task_type']
 
 
 def cron_retry_interval_seconds():
@@ -920,3 +1196,26 @@ def cron_retry_interval_seconds():
         )
         return max(1, CRON_RETRY_MAX_MINUTES - 1) * 60
     return CRON_RETRY_INTERVAL_MINUTES * 60
+
+
+def cron_tick(last_retry_ts):
+    # The retry pass runs BEFORE the minute pass. Run after it, a plugin row due
+    # every minute was queued first and its NEW row refused every retry a few
+    # milliseconds later, so a blocked schedule could never start until its
+    # window expired. Here the retry sees the queue before this minute refills
+    # it, and a row the minute pass then finds blocked goes into cron_retry like
+    # any other.
+    now = time.time()
+    # Compare minute boundaries so a late tick or a slow retry pass cannot
+    # make the next scheduled retry miss its minute.
+    elapsed_minutes = now // 60 - last_retry_ts // 60
+    if elapsed_minutes * 60 >= cron_retry_interval_seconds():
+        # A failed retry pass must not cost this minute its schedules. The
+        # timestamp is not advanced, so the retry is attempted again next minute.
+        try:
+            retry_due_cron_jobs()
+            last_retry_ts = now
+        except Exception:
+            logger.exception("Cron: retry pass failed; it runs again next minute")
+    run_due_cron_jobs()
+    return last_retry_ts

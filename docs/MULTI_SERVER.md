@@ -232,20 +232,21 @@ never sent to that provider as canonical ids.
 
 The cleaning task fetches each server's current tracks with the same
 full-catalogue enumeration the alignment sweeps use (library filter applied)
-and removes ONLY that server's stale `track_server_map` rows. Analysis rows,
-embeddings and other servers' mappings are NEVER touched by that pass: a song
-that disappeared from one server keeps playing from the others. A server whose
-library cannot be fully read is skipped, so a partial view can never unbind
-valid mappings.
+and removes that server's stale `track_server_map` rows. A song that disappeared
+from one server keeps playing from the others. Cleaning skips a server if its
+fetch fails or returns an empty list despite having known tracks. A successful
+partial listing can still mark valid links as stale. Manual and scheduled
+cleaning remove stale links for up to `CLEANING_SAFETY_LIMIT` distinct albums
+across all servers per run (100 by default).
 
 A song left on NO server is an orphan. By default it is only REPORTED and stays
 in the catalogue as unbound - hidden by the per-server availability filter, and
-re-bound automatically if it ever comes back. Deleting orphans is opt-in
-(`CLEANING_CATALOGUE`, or the per-run checkbox on the cleaning page), and even
-then it is refused unless every server was read completely and the orphans are
-fewer than half the catalogue, because "half the library vanished" is far more
-likely to be a bad view than a real deletion. A deleted orphan is simply
-re-analyzed if its file ever returns.
+re-bound automatically if it ever comes back. `CLEANING_CATALOGUE` controls
+orphan deletion for scheduled cleaning and sets the initial value of the
+manual cleaning checkbox. Orphan deletion uses the same album limit as stale
+link removal. A track with a remaining server link, including a stale link
+deferred to a later run, is kept. A deleted orphan is re-analyzed if its file
+ever returns.
 
 Every cleaning run finishes with the same full similarity-index rebuild an
 analysis run does, INLINE, so the task is not reported complete until the

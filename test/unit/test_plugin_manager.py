@@ -139,12 +139,51 @@ class TestCronTaskFallback:
         assert mgr.get_cron_task('plugin.jobber.daily') is None
 
 
+class TestCronTaskDescription:
+    def _task(self):
+        def daily():
+            pass
+        daily.__module__ = 'audiomuse_plugins.jobber.tasks'
+        return daily
+
+    def test_add_cron_task_keeps_a_trimmed_bounded_description(self):
+        ctx = api.PluginContext('jobber', 'web')
+        ctx.add_cron_task('daily', self._task(), description='  Nightly cleanup.  ')
+        ctx.add_cron_task('long', self._task(), description='x' * 400)
+        ctx.add_cron_task('plain', self._task())
+        ctx.add_cron_task('blank', self._task(), description='   ')
+
+        assert ctx.cron_tasks['daily']['description'] == 'Nightly cleanup.'
+        assert len(ctx.cron_tasks['long']['description']) == api.CRON_DESCRIPTION_MAX
+        assert 'description' not in ctx.cron_tasks['plain']
+        assert 'description' not in ctx.cron_tasks['blank']
+
+    def test_listing_carries_loaded_then_persisted_descriptions(self):
+        mgr = manager.PluginManager()
+        record = _record('jobber', manifest={'cron_tasks': {
+            'daily': {'dotted': 'a.b.daily', 'queue': 'default', 'description': 'stale'},
+            'weekly': {'dotted': 'a.b.weekly', 'queue': 'default', 'description': 'Weekly report.'},
+            'bare': {'dotted': 'a.b.bare', 'queue': 'default'},
+        }})
+        record['cron_tasks'] = {
+            'daily': {'dotted': 'a.b.daily', 'queue': 'default', 'description': 'Nightly cleanup.'},
+        }
+        mgr.records = {'jobber': record}
+
+        items = {item['task']: item for item in mgr.available_cron_tasks()}
+
+        assert items['daily']['description'] == 'Nightly cleanup.'
+        assert items['weekly']['description'] == 'Weekly report.'
+        assert 'description' not in items['bare']
+
+
 def test_dequeued_cron_plugin_with_wiped_claim_does_not_import_plugin(monkeypatch):
     import taskqueue
+    from taskqueue import TaskCancelled
 
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'plugin-cancelled')
     monkeypatch.setattr(manager.plugin_manager, 'setup_namespace', lambda: None)
-    monkeypatch.setattr(database, 'get_task_info_from_db', lambda _task_id: None)
+    monkeypatch.setattr('tasks.task_run._read_task_statuses', lambda _conn, ids: {})
     import_module = pytest.MonkeyPatch()
     try:
         import_module.setattr(
@@ -154,15 +193,14 @@ def test_dequeued_cron_plugin_with_wiped_claim_does_not_import_plugin(monkeypatc
                 AssertionError('cancelled plugin must not be imported')
             ),
         )
-        result = manager.run_plugin_task(
-            'audiomuse_plugins.demo.tasks.daily',
-            server_scope='all',
-            task_claim_required=True,
-        )
+        with pytest.raises(TaskCancelled):
+            manager.run_plugin_task(
+                'audiomuse_plugins.demo.tasks.daily',
+                server_scope='all',
+                task_claim_required=True,
+            )
     finally:
         import_module.undo()
-
-    assert result['status'] == config.TASK_STATUS_REVOKED
 
 
 class TestRequirementPinning:
@@ -580,8 +618,11 @@ class TestAvailableCronTasks:
             'cron_tasks': {'never': {'dotted': 'audiomuse_plugins.off.t.never', 'queue': 'default'}},
         })
         mgr.records = {'loaded': loaded, 'persisted': persisted, 'off': off}
+        loaded['name'] = 'Loaded Plugin'
+        persisted['name'] = None
         tasks = mgr.available_cron_tasks()
         assert [t['task_type'] for t in tasks] == ['plugin.loaded.live', 'plugin.persisted.nightly']
+        assert [t['plugin_name'] for t in tasks] == ['Loaded Plugin', 'persisted']
 
 
 class TestInstallFromManifest:
@@ -1147,6 +1188,96 @@ class TestPluginTaskRunsPerServer:
         assert captured['args'] == ('x',)
         assert captured['kwargs'] == {'y': 1}
 
+    def test_the_runner_ends_its_read_transaction_before_the_plugin_runs(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from flask import Flask, g
+
+        from plugin.manager import _run_per_server
+
+        servers = [
+            {'server_id': 'd1', 'name': 'Main', 'server_type': 'jellyfin',
+             'creds': {}, 'music_libraries': '', 'is_default': True},
+        ]
+        self._servers(monkeypatch, servers)
+        order = []
+        db = MagicMock()
+        db.commit.side_effect = lambda: order.append('commit')
+
+        with Flask(__name__).app_context():
+            g.db = db
+            _run_per_server(lambda: order.append('plugin'), 'all', (), {})
+
+        assert order == ['commit', 'plugin'], (
+            'a long plugin run must not keep the music_servers read open: a restarting '
+            'Flask waits for that lock before it can serve a page'
+        )
+
+
+def test_a_plugin_whose_entry_point_is_gone_is_a_permanent_failure(monkeypatch):
+    import types
+
+    import taskqueue
+    from taskqueue import TaskFailed
+
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'plugin-gone')
+    monkeypatch.setattr(manager.plugin_manager, 'setup_namespace', lambda: None)
+    module = types.ModuleType('audiomuse_plugins.demo.tasks')
+    monkeypatch.setattr(manager.importlib, 'import_module', lambda _name: module)
+
+    with pytest.raises(TaskFailed):
+        manager.run_plugin_task('audiomuse_plugins.demo.tasks.daily', server_scope='all')
+
+
+def test_a_plugin_return_that_is_not_a_dict_is_not_stored_on_the_row(monkeypatch):
+    import datetime
+    import types
+
+    import taskqueue
+
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'plugin-scalar')
+    monkeypatch.setattr(manager.plugin_manager, 'setup_namespace', lambda: None)
+    module = types.ModuleType('audiomuse_plugins.demo.tasks')
+    module.daily = lambda *a, **k: datetime.datetime(2026, 9, 5)
+    monkeypatch.setattr(manager.importlib, 'import_module', lambda _name: module)
+    monkeypatch.setattr(
+        manager, '_run_per_server', lambda func, scope, args, kwargs, **_: func()
+    )
+
+    result = manager.run_plugin_task('audiomuse_plugins.demo.tasks.daily', server_scope='all')
+
+    assert result == {'message': 'Plugin task completed successfully.'}, (
+        'a scalar the plugin returns is not a summary; wrapped into the row it '
+        'reaches json.dumps in finish_task, and a value JSON cannot encode leaves '
+        'a blocking plugin row RUNNING with every cron start refused behind it'
+    )
+
+
+def test_a_row_queued_with_the_old_claim_flag_never_hands_it_to_the_plugin(monkeypatch):
+    import types
+
+    import taskqueue
+
+    monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'plugin-old-row')
+    monkeypatch.setattr(manager.plugin_manager, 'setup_namespace', lambda: None)
+    module = types.ModuleType('audiomuse_plugins.demo.tasks')
+    module.daily = lambda *a, **k: {'ok': True}
+    monkeypatch.setattr(manager.importlib, 'import_module', lambda _name: module)
+    seen = {}
+    monkeypatch.setattr(
+        manager, '_run_per_server',
+        lambda func, scope, args, kwargs, **_: seen.update({'kwargs': kwargs}) or {'ok': True},
+    )
+
+    manager.run_plugin_task(
+        'audiomuse_plugins.demo.tasks.daily', server_scope='all', task_claim_required=True,
+    )
+
+    assert seen['kwargs'] == {}, (
+        'a row queued before the flag was retired still carries it in its payload; '
+        'the plugin function must not receive an argument it never declared'
+    )
+
 
 def test_a_successful_plugin_run_records_a_one_line_recap(monkeypatch):
     import types
@@ -1155,15 +1286,11 @@ def test_a_successful_plugin_run_records_a_one_line_recap(monkeypatch):
 
     monkeypatch.setattr(taskqueue, 'current_task_id', lambda: 'plugin-ok')
     monkeypatch.setattr(manager.plugin_manager, 'setup_namespace', lambda: None)
-    monkeypatch.setattr(
-        database, 'get_task_info_from_db',
-        lambda _task_id: {'task_type': 'plugin.demo.daily', 'status': 'STARTED'},
-    )
     module = types.ModuleType('audiomuse_plugins.demo.tasks')
     module.daily = lambda *a, **k: {'ok': True}
     monkeypatch.setattr(manager.importlib, 'import_module', lambda _name: module)
     monkeypatch.setattr(
-        manager, '_run_per_server', lambda func, scope, args, kwargs: {'ok': True}
+        manager, '_run_per_server', lambda func, scope, args, kwargs, **_: {'ok': True}
     )
 
     saved = {}
@@ -1172,9 +1299,11 @@ def test_a_successful_plugin_run_records_a_one_line_recap(monkeypatch):
         lambda *a, **k: saved.update({'args': a, 'kwargs': k}),
     )
 
-    manager.run_plugin_task('audiomuse_plugins.demo.tasks.daily', server_scope='all')
+    result = manager.run_plugin_task('audiomuse_plugins.demo.tasks.daily', server_scope='all')
 
-    assert saved['args'][2] == config.TASK_STATUS_SUCCESS
-    details = saved['kwargs'].get('details')
-    assert details is not None
-    assert details.get('message')
+    assert saved == {}, (
+        'the plugin task writes no terminal row of its own any more; SUCCESS and '
+        'the one-line recap are written by the queue from what it returns'
+    )
+    assert result['ok'] is True
+    assert result['message'], 'the recap line is the message the task returns'

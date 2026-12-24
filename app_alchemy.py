@@ -13,10 +13,14 @@ blending to `tasks.song_alchemy.song_alchemy`. Also manages the persisted
 "anchors" and "radios" that let a saved blend be re-run on demand.
 
 Main Features:
-* Routes: `/alchemy` page, artist/playlist autocomplete, `/api/alchemy`, plus
+* Routes: `/alchemy` page, paged playlist autocomplete (artist autocomplete is
+  the one `/api/search_artists` route in app_artist_similarity), `/api/alchemy`, plus
   CRUD for `/api/anchors` and `/api/radios` (with `/api/radios/run`). Every one
   of them acts on the server selected in the sidebar - the radio run included,
   since only the cron row is the all-servers batch path.
+* An anchor saved with its run items keeps them as a `recipe` next to its
+  include points; GET `/api/anchors/<id>` returns them so the page can edit it.
+  An anchor without a recipe is returned as one item, the anchor itself.
 * Serves and builds the 2D artist projection; wraps the playlist list in a
   short-TTL in-process cache guarded by a lock.
 """
@@ -27,10 +31,27 @@ import math
 import threading
 import time
 
-from tasks.song_alchemy import song_alchemy
-from app_helper import attach_song_features
+from tasks import instrumental_manager as instrumental
+from tasks.song_alchemy import (
+    anchor_embedding_tag,
+    anchor_recipe,
+    embedding_tags_match,
+    find_playlist_id,
+    song_alchemy,
+)
+from app_helper import attach_song_features, search_page_response, search_page_window, search_query_arg
+from sanitization import sanitize_string_for_db
 import app_server_context
 import config
+from error.error_dictionary import (
+    ERR_CACHE_REFRESH_FAILED,
+    ERR_DB_QUERY,
+    ERR_INVALID_REQUEST,
+    ERR_NOT_FOUND,
+    ERR_SEARCH_FAILED,
+    UNKNOWN_ERROR_CODE,
+)
+from error.responses import json_error, json_exception
 
 logger = logging.getLogger(__name__)
 
@@ -53,43 +74,14 @@ def alchemy_page():
       200:
         description: HTML page rendered.
     """
-    return render_template('alchemy.html', title='AudioMuse-AI - Song Alchemy', active='alchemy')
-
-
-@alchemy_bp.route('/api/search_artists', methods=['GET'])
-def search_artists():
-    """
-    Artist autocomplete.
-    ---
-    tags:
-      - Alchemy
-    summary: Search artists by partial name for autocomplete suggestions.
-    parameters:
-      - name: query
-        in: query
-        schema: { type: string }
-        description: Partial artist name.
-      - name: start
-        in: query
-        schema: { type: integer, default: 0 }
-        description: 0-based pagination start.
-      - name: end
-        in: query
-        schema: { type: integer }
-        description: Exclusive pagination end. Default returns 20 items.
-    responses:
-      200:
-        description: List of matching artists.
-        content:
-          application/json:
-            schema:
-              type: array
-              items:
-                type: object
-    """
-    from app_artist_similarity import artist_search_from_request
-
-    return artist_search_from_request()
+    return render_template(
+        'alchemy.html',
+        title='AudioMuse-AI - Song Alchemy',
+        active='alchemy',
+        alchemy_n_results_default=config.ALCHEMY_DEFAULT_N_RESULTS,
+        alchemy_max_n_results=config.ALCHEMY_MAX_N_RESULTS,
+        alchemy_temperature_default=config.ALCHEMY_TEMPERATURE,
+    )
 
 
 def _cached_all_playlists(server_id):
@@ -122,18 +114,30 @@ def search_playlists():
       - name: query
         in: query
         schema: { type: string }
-        description: Partial playlist name.
+        description: Partial playlist name (one character is enough; a blank query returns nothing).
+      - name: start
+        in: query
+        schema: { type: integer, default: 0 }
+        description: 0-based pagination start.
+      - name: end
+        in: query
+        schema: { type: integer }
+        description: Exclusive pagination end (at most 100 rows per page). Default returns 50 items.
     responses:
       200:
-        description: List of matching playlists (id, name, count).
+        description: List of matching playlists (id, name, count), sorted by name.
     """
-    query = (request.args.get('query', '') or '').strip().lower()
+    query = search_query_arg(request.args, 'query').lower()
+    window = search_page_window(request.args, 100, default=50)
+    if not query or window is None:
+        return jsonify([])
+    offset, limit = window
     try:
         with app_server_context.use_request_server() as server_id:
             playlists = _cached_all_playlists(server_id)
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
     except Exception:
         logger.exception("Playlist search failed")
         return jsonify([]), 200
@@ -144,11 +148,22 @@ def search_playlists():
         pid = p.get('Id') or p.get('id')
         if not pid:
             continue
-        if query and query not in name.lower():
+        if query not in name.lower():
             continue
         count = p.get('songCount') if p.get('songCount') is not None else p.get('ChildCount')
         out.append({'id': str(pid), 'name': name, 'count': count})
-    return jsonify(out[:50])
+    out.sort(key=lambda row: (str(row['name']).casefold(), row['id']))
+    return search_page_response(out[offset:offset + limit], len(out) > offset + limit)
+
+
+def _canonicalize_items(entries, payload):
+    song_ids = [entry['id'] for entry in entries if entry.get('type', 'song') == 'song']
+    resolved_song_ids = app_server_context.resolve_input_item_ids(song_ids, payload)
+    for entry in entries:
+        if entry.get('type', 'song') == 'song':
+            entry['id'] = resolved_song_ids.get(str(entry['id']), entry['id'])
+        elif entry.get('type') == 'artist':
+            entry['id'] = app_server_context.resolve_artist_identifier(entry['id'], payload)
 
 
 @alchemy_bp.route('/api/alchemy', methods=['POST'])
@@ -191,6 +206,10 @@ def alchemy_api():
                 type: number
                 format: float
                 description: Softmax temperature for probabilistic sampling. Defaults to ALCHEMY_TEMPERATURE.
+              vocal_mode:
+                type: string
+                enum: [mixed, instrumental_only, vocals_only]
+                default: mixed
               subtract_distance:
                 type: number
                 format: float
@@ -208,13 +227,15 @@ def alchemy_api():
         app_server_context.resolve_request_server_id(payload)
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
     items = payload.get('items', [])
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return json_error(ERR_INVALID_REQUEST, '"items" must be a list of objects')
     try:
         n = int(payload.get('n', config.ALCHEMY_DEFAULT_N_RESULTS))
     except (TypeError, ValueError):
         n = config.ALCHEMY_DEFAULT_N_RESULTS
-    n = max(1, min(n, config.ALCHEMY_MAX_N_RESULTS))
+    n = max(1, n)
     # Temperature parameter for probabilistic sampling (softmax temperature)
     temperature = payload.get('temperature', config.ALCHEMY_TEMPERATURE)
 
@@ -230,22 +251,7 @@ def alchemy_api():
         if i.get('op', '').upper() == 'SUBTRACT' and i.get('id')
     ]
 
-    # Song seeds may arrive as the selected server's provider ids; canonicalize
-    # them before they reach the shared index (canonical ids pass through).
-    seed_ids = [
-        entry['id'] for entry in add_items + subtract_items
-        if entry.get('type', 'song') == 'song'
-    ]
-    resolved_seed_ids = app_server_context.resolve_input_item_ids(seed_ids, payload)
-    for entry in add_items + subtract_items:
-        if entry.get('type', 'song') == 'song':
-            entry['id'] = resolved_seed_ids.get(str(entry['id']), entry['id'])
-
-    # Artist IDs are provider-specific too. The shared artist index is keyed by
-    # normalized artist name, so resolve selected-server IDs before querying it.
-    for entry in add_items + subtract_items:
-        if entry.get('type') == 'artist':
-            entry['id'] = app_server_context.resolve_artist_identifier(entry['id'], payload)
+    _canonicalize_items(add_items + subtract_items, payload)
 
     # Allow optional override for subtract distance (from frontend slider)
     subtract_distance = payload.get('subtract_distance')
@@ -263,7 +269,7 @@ def alchemy_api():
         # main results, the filtered_out set, and the song-type add/sub points all
         # resolve to the selected server's provider ids from a single mapping (the
         # rest of add/sub points are synthetic anchor/mood/artist/playlist markers).
-        result_rows = results.get('results') or []
+        result_rows = instrumental.filter_rows(results.get('results') or [])
         filtered_rows = results.get('filtered_out') or []
         song_points = [
             point
@@ -290,6 +296,9 @@ def alchemy_api():
 
         results['results'] = _translate_song_rows(result_rows)[:n]
         results['filtered_out'] = _translate_song_rows(filtered_rows)
+        mode = instrumental.current().mode
+        if mode != instrumental.MIXED:
+            results.update(vocal_mode=mode, requested=n, shortfall=n - len(results['results']))
         for key in ('add_points', 'sub_points'):
             kept_points = []
             for point in results.get(key) or []:
@@ -305,10 +314,10 @@ def alchemy_api():
     except ValueError:
         # Log the validation error server-side but do not expose internal error text to clients
         logger.exception("Alchemy validation failure")
-        return jsonify({"error": "Invalid request"}), 400
-    except Exception:
+        return json_error(ERR_INVALID_REQUEST, "Invalid request")
+    except Exception as exc:
         logger.exception("Alchemy failure")
-        return jsonify({"error": "Internal error"}), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, "Internal error")
 
 
 @alchemy_bp.route('/api/anchors', methods=['GET'])
@@ -344,18 +353,106 @@ def list_anchors():
     try:
         anchors = get_alchemy_anchors()
         # no centroid returned here (name-only list)
-        return jsonify({'anchors': [{'id': a['id'], 'name': a['name']} for a in anchors]})
-    except Exception:
+        return jsonify({'anchors': [
+            {key: a[key] for key in ('id', 'name') if key in a}
+            for a in anchors
+        ]})
+    except Exception as exc:
         logger.exception('Failed to list anchors')
-        return jsonify({'anchors': [], 'error': 'Unable to retrieve anchors at this time.'}), 500
+        return json_exception(
+            exc, ERR_DB_QUERY, 'Unable to retrieve anchors at this time.', anchors=[]
+        )
 
 
-def _parse_anchor_exclusions(payload):
+def _anchor_point_allowance(payload):
+    cap = int(config.ALCHEMY_ANCHOR_MAX_STORED_POINTS)
+    total = sum(
+        len(payload.get(key)) for key in ('inclusions', 'exclusions')
+        if isinstance(payload.get(key), list)
+    )
+    return None if total <= cap else cap // 2
+
+
+def _dropped_anchor_points(payload, limit):
+    dropped = {'inclusions': 0, 'exclusions': 0}
+    if limit is None:
+        return dropped
+    for key in dropped:
+        value = payload.get(key)
+        if isinstance(value, list):
+            dropped[key] = max(0, len(value) - limit)
+    return dropped
+
+
+def _heaviest_first(entries, limit):
+    def weight_of(entry):
+        try:
+            return float(entry.get('weight', 1.0)) if isinstance(entry, dict) else 0.0
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    return sorted(entries, key=weight_of, reverse=True)[:limit]
+
+
+_ANCHOR_ITEM_TYPES = ('song', 'artist', 'anchor', 'mood', 'playlist')
+_ANCHOR_ITEM_OPS = ('ADD', 'SUBTRACT')
+
+
+def _anchor_contains_itself(name, items):
+    from database import get_alchemy_anchors
+
+    nested = {entry['id'] for entry in items if entry['type'] == 'anchor'}
+    return bool(nested) and any(
+        anchor['name'] == name and str(anchor['id']) in nested for anchor in get_alchemy_anchors()
+    )
+
+
+def _parse_anchor_recipe(payload, name):
+    items = payload.get('items')
+    if not items:
+        return None, None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return None, 'Anchor items must be a list of objects'
+    parsed = []
+    for item in items:
+        op = str(item.get('op') or '').upper()
+        kind = str(item.get('type') or 'song').lower()
+        item_id = sanitize_string_for_db(item.get('id'))
+        if not item_id or op not in _ANCHOR_ITEM_OPS or kind not in _ANCHOR_ITEM_TYPES:
+            continue
+        label = sanitize_string_for_db(item.get('label')) or ''
+        parsed.append({'op': op, 'type': kind, 'id': item_id, 'label': label})
+    if not parsed or len(parsed) > int(config.ALCHEMY_ANCHOR_MAX_STORED_POINTS):
+        return None, None
+    try:
+        server_id, _is_default = app_server_context.selected_server_scope(payload)
+    except ValueError:
+        logger.warning("Invalid server selection.", exc_info=True)
+        return None, 'Invalid server selection.'
+    _canonicalize_items(parsed, payload)
+    if _anchor_contains_itself(name, parsed):
+        return None, None
+    distance = payload.get('subtract_distance')
+    return {
+        'items': parsed,
+        'subtract_distance': float(distance) if _is_finite_number(distance) else None,
+        'server_id': server_id,
+    }, None
+
+
+def _playlist_tag(entry):
+    playlist = entry.get('playlist')
+    return {'playlist': playlist} if isinstance(playlist, str) and playlist else {}
+
+
+def _parse_anchor_exclusions(payload, limit=None):
     exclusions = payload.get('exclusions')
     if not exclusions:
         return None, None
     if not isinstance(exclusions, list):
         return None, 'Anchor exclusions must be a list'
+    if limit is not None:
+        exclusions = exclusions[:limit]
     parsed = []
     for entry in exclusions:
         if not isinstance(entry, dict):
@@ -367,12 +464,79 @@ def _parse_anchor_exclusions(payload):
         if distance is not None:
             try:
                 distance = float(distance)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None, 'Anchor exclusion distance must be a number'
             if not math.isfinite(distance):
                 return None, 'Anchor exclusion distance must be a finite number'
-        parsed.append({'vector': vector, 'distance': distance})
+        parsed.append({'vector': vector, 'distance': distance, **_playlist_tag(entry)})
     return parsed, None
+
+
+def _is_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _is_embedding_vector(value):
+    return (
+        isinstance(value, list)
+        and len(value) == int(config.EMBEDDING_DIMENSION)
+        and all(_is_finite_number(number) for number in value)
+    )
+
+
+def _parse_anchor_inclusions(payload, limit=None):
+    inclusions = payload.get('inclusions')
+    if not inclusions:
+        return None, None
+    if not isinstance(inclusions, list):
+        return None, 'Anchor inclusions must be a list'
+    if limit is not None:
+        inclusions = _heaviest_first(inclusions, limit)
+    current = anchor_embedding_tag()
+    run_embedding = payload.get('inclusions_embedding')
+    if run_embedding is not None and not embedding_tags_match(run_embedding, current):
+        return None, (
+            'These inclusions were computed with a different embedding model. '
+            'Run the alchemy again and save the anchor from the new run.'
+        )
+    dimension = int(config.EMBEDDING_DIMENSION)
+    parsed = []
+    for entry in inclusions:
+        if not isinstance(entry, dict):
+            return None, 'Each anchor inclusion must be an object'
+        if not _is_embedding_vector(entry.get('vector')):
+            return None, f'Each anchor inclusion needs a vector of {dimension} finite numbers'
+        try:
+            weight = float(entry.get('weight', 1.0))
+        except (TypeError, ValueError, OverflowError):
+            return None, 'Anchor inclusion weight must be a number'
+        if not math.isfinite(weight) or weight < 0:
+            return None, 'Anchor inclusion weight must be a finite number, 0 or greater'
+        seed = entry.get('seed', False)
+        if not isinstance(seed, bool):
+            return None, 'Anchor inclusion seed must be true or false'
+        group = entry.get('group')
+        if group is not None and (isinstance(group, bool) or not isinstance(group, int) or group < 0):
+            return None, 'Anchor inclusion group must be a whole number, 0 or greater'
+        signature = entry.get('signature')
+        if signature is not None and not (
+            isinstance(signature, list)
+            and len(signature) == 2
+            and all(isinstance(part, str) for part in signature)
+        ):
+            return None, 'Anchor inclusion signature must be a [title, artist] pair'
+        parsed.append(
+            {
+                'vector': entry['vector'], 'weight': weight, 'seed': seed, 'group': group,
+                'signature': signature, **_playlist_tag(entry),
+            }
+        )
+    return {**current, 'points': parsed}, None
 
 
 @alchemy_bp.route('/api/anchors', methods=['POST'])
@@ -382,7 +546,7 @@ def create_anchor():
     ---
     tags:
       - Alchemy
-    summary: Persist an anchor (named centroid plus exclusions) for later reuse in path-finding or alchemy.
+    summary: Persist an anchor (named centroid plus every include point and exclusion) for later reuse in path-finding or alchemy.
     requestBody:
       required: true
       content:
@@ -398,7 +562,7 @@ def create_anchor():
                 items:
                   type: number
                   format: float
-                description: Embedding vector representing the anchor.
+                description: Embedding vector representing the anchor (EMBEDDING_DIMENSION finite numbers).
               exclusions:
                 type: array
                 description: |
@@ -418,11 +582,79 @@ def create_anchor():
                       type: number
                       format: float
                       description: Exclusion radius around the vector.
+              inclusions:
+                type: array
+                description: |
+                  Every ADD point of the run being saved, not averaged (from the
+                  alchemy response `inclusions` field). When present the anchor
+                  is searched around each point instead of the single centroid,
+                  so re-runs and radios keep the geometry of the original run.
+                  The server stamps them with the current embedding model and
+                  dimension; after a model change the anchor is ignored until
+                  it is saved again.
+                items:
+                  type: object
+                  required: [vector]
+                  properties:
+                    vector:
+                      type: array
+                      items:
+                        type: number
+                        format: float
+                    weight:
+                      type: number
+                      format: float
+                      description: Relative weight of the point (default 1.0).
+                    seed:
+                      type: boolean
+                      description: True when the point is an input song, which is then kept out of the results.
+                    group:
+                      type: integer
+                      description: Index of the run input the point came from, so a re-run picks the same query points.
+                    signature:
+                      type: array
+                      items:
+                        type: string
+                      description: Lower-cased [title, artist] of a seed song, so its other copies stay out of the results too.
+              inclusions_embedding:
+                type: object
+                description: |
+                  The `inclusions_embedding` of the alchemy response the inclusions came
+                  from. When it names a different embedding model than the current one
+                  the save is refused, so a page left open across a model change cannot
+                  store old vectors under the new model.
+              items:
+                type: array
+                description: |
+                  Optional. The items of the run being saved, as sent to
+                  `/api/alchemy`, each with an optional display `label`. They are
+                  kept next to the inclusions so the anchor can be edited later
+                  and so a radio can read its playlists again. Ignored without
+                  `inclusions`, and when the anchor is one of its own items.
+                items:
+                  type: object
+                  required: [id, op]
+                  properties:
+                    id:
+                      type: string
+                    op:
+                      type: string
+                      enum: [ADD, SUBTRACT]
+                    type:
+                      type: string
+                      enum: [song, artist, anchor, mood, playlist]
+                      default: song
+                    label:
+                      type: string
+              subtract_distance:
+                type: number
+                format: float
+                description: Optional. The `subtract_distance` of that run, kept with the items.
     responses:
       200:
         description: Anchor saved.
       400:
-        description: Missing or invalid name/centroid/exclusions.
+        description: Missing or invalid name/centroid/inclusions/exclusions.
       500:
         description: Database failure.
     """
@@ -433,16 +665,173 @@ def create_anchor():
     name = raw_name.strip() if isinstance(raw_name, str) else ''
     centroid = payload.get('centroid')
     if not name:
-        return jsonify({'error': 'Anchor name is required'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Anchor name is required')
     if not centroid or not isinstance(centroid, list):
-        return jsonify({'error': 'Anchor centroid is required and must be a list'}), 400
-    exclusions, exclusions_error = _parse_anchor_exclusions(payload)
+        return json_error(ERR_INVALID_REQUEST, 'Anchor centroid is required and must be a list')
+    if not _is_embedding_vector(centroid):
+        return json_error(
+            ERR_INVALID_REQUEST,
+            f'Anchor centroid must be a list of {int(config.EMBEDDING_DIMENSION)} finite numbers',
+        )
+    limit = _anchor_point_allowance(payload)
+    exclusions, exclusions_error = _parse_anchor_exclusions(payload, limit)
     if exclusions_error:
-        return jsonify({'error': exclusions_error}), 400
-    anchor = save_alchemy_anchor(name, centroid, exclusions)
+        return json_error(ERR_INVALID_REQUEST, exclusions_error)
+    inclusions, inclusions_error = _parse_anchor_inclusions(payload, limit)
+    if inclusions_error:
+        return json_error(ERR_INVALID_REQUEST, inclusions_error)
+    recipe, recipe_error = _parse_anchor_recipe(payload, name)
+    if recipe_error:
+        return json_error(ERR_INVALID_REQUEST, recipe_error)
+    if inclusions and recipe:
+        inclusions['recipe'] = recipe
+    anchor = save_alchemy_anchor(name, centroid, exclusions, inclusions=inclusions)
     if not anchor:
-        return jsonify({'error': 'Failed to save anchor'}), 500
-    return jsonify({'anchor': {'id': anchor['id'], 'name': anchor['name']}})
+        return json_error(ERR_DB_QUERY, 'Failed to save anchor', http_status=500)
+    dropped = _dropped_anchor_points(payload, limit)
+    if dropped['inclusions'] or dropped['exclusions']:
+        logger.warning(
+            "Anchor %s kept the %s heaviest include points and the first %s exclusions; "
+            "%s and %s were dropped over the %s-point ceiling.",
+            anchor['id'], limit, limit, dropped['inclusions'], dropped['exclusions'],
+            config.ALCHEMY_ANCHOR_MAX_STORED_POINTS,
+        )
+    return jsonify({'anchor': {'id': anchor['id'], 'name': anchor['name']}, 'dropped_points': dropped})
+
+
+def _usable_items(items, server_id, stored_server_id):
+    from database import get_alchemy_anchors
+    from tasks.mediaserver import registry
+
+    def ids_of(kind):
+        return [item['id'] for item in items if item['type'] == kind]
+
+    song_ids = app_server_context.translate_ids_for_request(ids_of('song'))
+    artist_ids = registry.artist_ids_for_names(ids_of('artist'), server_id) if ids_of('artist') else {}
+    anchor_names = {str(a['id']): a['name'] for a in get_alchemy_anchors()} if ids_of('anchor') else {}
+    listing = []
+    if ids_of('playlist') and stored_server_id in (None, server_id):
+        with app_server_context.use_request_server() as bound_id:
+            listing = _cached_all_playlists(bound_id)
+
+    def resolve(item):
+        if item['type'] == 'song':
+            return song_ids.get(item['id'])
+        if item['type'] == 'artist':
+            return artist_ids.get(item['id']) or item['id']
+        if item['type'] == 'anchor':
+            return item['id'] if item['id'] in anchor_names else None
+        if item['type'] == 'playlist':
+            return find_playlist_id(listing, item)
+        return item['id']
+
+    usable, unavailable = [], []
+    for item in items:
+        label = anchor_names.get(item['id']) if item['type'] == 'anchor' else None
+        label = label or item.get('label') or ''
+        item_id = resolve(item)
+        if item_id is None:
+            unavailable.append({'type': item['type'], 'label': label})
+        else:
+            usable.append({'op': item['op'], 'type': item['type'], 'id': str(item_id), 'label': label})
+    return usable, unavailable
+
+
+@alchemy_bp.route('/api/anchors/<int:anchor_id>', methods=['GET'])
+def get_anchor(anchor_id):
+    """
+    Get the items of a saved anchor, to edit it.
+    ---
+    tags:
+      - Alchemy
+    summary: Return the items an anchor was built from, ready to send back to /api/alchemy (no vectors).
+    description: |
+      Ids are the selected server's own ids. An anchor saved without its items
+      is returned as one ADD item, the anchor itself, with `single_block` true.
+    parameters:
+      - name: anchor_id
+        in: path
+        required: true
+        schema: { type: integer }
+      - name: server
+        in: query
+        required: false
+        schema: { type: string }
+        description: Music server name or id. Defaults to the default server.
+    responses:
+      200:
+        description: Anchor items.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                anchor:
+                  type: object
+                  properties:
+                    id: { type: integer }
+                    name: { type: string }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      op: { type: string, enum: [ADD, SUBTRACT] }
+                      type: { type: string, enum: [song, artist, anchor, mood, playlist] }
+                      id: { type: string }
+                      label: { type: string }
+                subtract_distance:
+                  type: number
+                  format: float
+                  description: Distance used when the anchor was saved, or null.
+                single_block:
+                  type: boolean
+                unavailable:
+                  type: array
+                  description: Items that cannot be used on the selected server.
+                  items:
+                    type: object
+                    properties:
+                      type: { type: string }
+                      label: { type: string }
+      400:
+        description: Invalid server selection.
+      404:
+        description: Anchor not found.
+      500:
+        description: Failure to read the anchor items.
+    """
+    from database import get_alchemy_anchor_by_id
+
+    try:
+        server_id, _is_default = app_server_context.selected_server_scope()
+    except ValueError:
+        logger.warning("Invalid server selection.", exc_info=True)
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
+    anchor = get_alchemy_anchor_by_id(anchor_id)
+    if not anchor:
+        return json_error(ERR_NOT_FOUND, 'Anchor not found')
+    body = {'anchor': {'id': anchor['id'], 'name': anchor['name']}}
+    recipe = anchor_recipe(anchor)
+    if recipe is None:
+        block = {'op': 'ADD', 'type': 'anchor', 'id': str(anchor['id']), 'label': anchor['name']}
+        return jsonify(
+            {**body, 'items': [block], 'subtract_distance': None, 'single_block': True, 'unavailable': []}
+        )
+    try:
+        usable, unavailable = _usable_items(recipe['items'], server_id, recipe.get('server_id'))
+    except Exception as exc:
+        logger.exception('Failed to read the items of anchor id=%s', anchor_id)
+        return json_exception(exc, ERR_DB_QUERY, 'Unable to read the items of this anchor.')
+    return jsonify(
+        {
+            **body,
+            'items': usable,
+            'subtract_distance': recipe.get('subtract_distance'),
+            'single_block': False,
+            'unavailable': unavailable,
+        }
+    )
 
 
 @alchemy_bp.route('/api/anchors/<int:anchor_id>', methods=['DELETE'])
@@ -468,7 +857,7 @@ def remove_anchor(anchor_id):
 
     ok = delete_alchemy_anchor(anchor_id)
     if not ok:
-        return jsonify({'error': 'Anchor not found'}), 404
+        return json_error(ERR_NOT_FOUND, 'Anchor not found')
     return jsonify({'deleted': True})
 
 
@@ -509,20 +898,21 @@ def rename_anchor(anchor_id):
     raw_name = payload.get('name')
     name = raw_name.strip() if isinstance(raw_name, str) else ''
     if not name:
-        return jsonify({'error': 'Anchor name is required'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Anchor name is required')
     anchor = update_alchemy_anchor_name(anchor_id, name)
     if not anchor:
-        return jsonify({'error': 'Anchor not found or rename failed'}), 404
+        return json_error(ERR_NOT_FOUND, 'Anchor not found or rename failed')
     return jsonify({'anchor': {'id': anchor['id'], 'name': anchor['name']}})
 
 
-def _parse_radio_settings(payload):
+def _parse_radio_settings(payload, current=None):
+    current = current or {}
     temperature = payload.get('temperature')
     n_results = payload.get('n_results')
     if temperature is None:
-        return None, None, 'Radio temperature is required'
+        temperature = current.get('temperature', config.ALCHEMY_TEMPERATURE)
     if n_results is None:
-        return None, None, 'Radio number of results is required'
+        n_results = current.get('n_results', config.ALCHEMY_DEFAULT_N_RESULTS)
     try:
         temperature = float(temperature)
     except (TypeError, ValueError):
@@ -535,12 +925,8 @@ def _parse_radio_settings(payload):
         return None, None, 'Radio number of results must be an integer'
     if temperature < 0:
         return None, None, 'Radio temperature must be 0 or greater'
-    if n_results < 1 or n_results > config.ALCHEMY_MAX_N_RESULTS:
-        return (
-            None,
-            None,
-            f'Radio number of results must be between 1 and {config.ALCHEMY_MAX_N_RESULTS}',
-        )
+    if n_results < 1:
+        return None, None, 'Radio number of results must be 1 or greater'
     return temperature, n_results, None
 
 
@@ -579,6 +965,10 @@ def list_radios():
                         type: integer
                       enabled:
                         type: boolean
+                      vocal_mode:
+                        type: string
+                        enum: [mixed, instrumental_only, vocals_only]
+                        description: The radio's own instrumental filter, used by its manual and scheduled runs.
       500:
         description: Database error.
     """
@@ -596,14 +986,17 @@ def list_radios():
                         'temperature': r['temperature'],
                         'n_results': r['n_results'],
                         'enabled': bool(r['enabled']),
+                        **({'vocal_mode': r['vocal_mode']} if 'vocal_mode' in r else {}),
                     }
                     for r in radios
                 ]
             }
         )
-    except Exception:
+    except Exception as exc:
         logger.exception('Failed to list radios')
-        return jsonify({'radios': [], 'error': 'Unable to retrieve radios at this time.'}), 500
+        return json_exception(
+            exc, ERR_DB_QUERY, 'Unable to retrieve radios at this time.', radios=[]
+        )
 
 
 @alchemy_bp.route('/api/radios', methods=['POST'])
@@ -620,7 +1013,7 @@ def create_radio():
         application/json:
           schema:
             type: object
-            required: [anchor_id, temperature, n_results]
+            required: [anchor_id]
             properties:
               anchor_id:
                 type: integer
@@ -630,6 +1023,11 @@ def create_radio():
                 format: float
               n_results:
                 type: integer
+              vocal_mode:
+                type: string
+                enum: [mixed, instrumental_only, vocals_only]
+                default: mixed
+                description: The radio's own instrumental filter.
               enabled:
                 type: boolean
                 default: true
@@ -648,16 +1046,19 @@ def create_radio():
     try:
         anchor_id = int(anchor_id)
     except (TypeError, ValueError):
-        return jsonify({'error': 'Radio anchor is required'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Radio anchor is required')
     temperature, n_results, error = _parse_radio_settings(payload)
     if error:
-        return jsonify({'error': error}), 400
+        return json_error(ERR_INVALID_REQUEST, error)
     enabled = bool(payload.get('enabled', True))
-    radio = create_alchemy_radio(anchor_id, temperature, n_results, enabled)
+    mode = instrumental.current().mode
+    options = {'vocal_mode': mode} if mode != instrumental.MIXED else {}
+    radio = create_alchemy_radio(anchor_id, temperature, n_results, enabled, **options)
     if not radio:
-        return jsonify(
-            {'error': 'Failed to save radio. Check that the anchor exists and has no radio yet.'}
-        ), 400
+        return json_error(
+            ERR_INVALID_REQUEST,
+            'Failed to save radio. Check that the anchor exists and has no radio yet.',
+        )
     return jsonify({'radio': radio})
 
 
@@ -680,13 +1081,17 @@ def update_radio(radio_id):
         application/json:
           schema:
             type: object
-            required: [temperature, n_results, enabled]
+            required: []
             properties:
               temperature:
                 type: number
                 format: float
               n_results:
                 type: integer
+              vocal_mode:
+                type: string
+                enum: [mixed, instrumental_only, vocals_only]
+                description: The radio's own instrumental filter; left unchanged when omitted.
               enabled:
                 type: boolean
     responses:
@@ -697,16 +1102,20 @@ def update_radio(radio_id):
       404:
         description: Radio not found.
     """
-    from database import update_alchemy_radio
+    from database import get_alchemy_radios, update_alchemy_radio
 
     payload = request.get_json() or {}
-    temperature, n_results, error = _parse_radio_settings(payload)
+    current = next((r for r in get_alchemy_radios() if r['id'] == radio_id), None)
+    temperature, n_results, error = _parse_radio_settings(payload, current)
     if error:
-        return jsonify({'error': error}), 400
-    enabled = bool(payload.get('enabled', True))
-    radio = update_alchemy_radio(radio_id, temperature, n_results, enabled)
+        return json_error(ERR_INVALID_REQUEST, error)
+    enabled = bool(payload.get('enabled', current['enabled'] if current else True))
+    options = {}
+    if 'vocal_mode' in payload or 'vocal_mode' in request.args:
+        options['vocal_mode'] = instrumental.current().mode
+    radio = update_alchemy_radio(radio_id, temperature, n_results, enabled, **options)
     if not radio:
-        return jsonify({'error': 'Radio not found or update failed'}), 404
+        return json_error(ERR_NOT_FOUND, 'Radio not found or update failed')
     return jsonify({'radio': radio})
 
 
@@ -733,7 +1142,7 @@ def remove_radio(radio_id):
 
     ok = delete_alchemy_radio(radio_id)
     if not ok:
-        return jsonify({'error': 'Radio not found'}), 404
+        return json_error(ERR_NOT_FOUND, 'Radio not found')
     return jsonify({'deleted': True})
 
 
@@ -785,14 +1194,19 @@ def run_radio_playlists_endpoint():
         server_id = app_server_context.resolve_request_server_id()
     except ValueError:
         logger.warning('Invalid server selection.', exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
 
     try:
         summary = run_radio_playlists(server_scope=server_id or 'default')
         return jsonify(summary)
-    except Exception:
+    except Exception as exc:
         logger.exception('Radio playlist creation failed')
-        return jsonify({'error': 'Failed to create radio playlists. Check container logs.'}), 500
+        return json_exception(
+            exc,
+            UNKNOWN_ERROR_CODE,
+            'Failed to create radio playlists. Check container logs.',
+            http_status=500,
+        )
 
 
 @alchemy_bp.route('/api/artist_projections', methods=['GET'])
@@ -843,7 +1257,7 @@ def artist_projections_api():
         server_id = app_server_context.resolve_request_server_id()
     except ValueError:
         logger.warning("Invalid server selection.", exc_info=True)
-        return jsonify({'error': 'Invalid server selection.'}), 400
+        return json_error(ERR_INVALID_REQUEST, 'Invalid server selection.')
 
     try:
         if not ARTIST_PROJECTION_CACHE:
@@ -882,15 +1296,12 @@ def artist_projections_api():
                 )
 
         return jsonify({'components': components, 'count': len(components)})
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to retrieve artist projections")
-        return jsonify(
-            {
-                'components': [],
-                'count': 0,
-                'error': 'Unable to retrieve artist projections at this time.',
-            }
-        ), 500
+        return json_exception(
+            exc, ERR_SEARCH_FAILED, 'Unable to retrieve artist projections at this time.',
+            components=[], count=0,
+        )
 
 
 @alchemy_bp.route('/api/build_artist_projection', methods=['POST'])
@@ -934,17 +1345,11 @@ def build_artist_projection_endpoint():
                 }
             )
         else:
-            return jsonify(
-                {
-                    'status': 'error',
-                    'message': 'Artist projection build returned no data (no GMM parameters found?)',
-                }
-            ), 400
-    except Exception:
+            no_data = 'Artist projection build returned no data (no GMM parameters found?)'
+            return json_error(ERR_INVALID_REQUEST, no_data, status='error', message=no_data)
+    except Exception as exc:
         logger.exception("Failed to build artist projection")
-        return jsonify(
-            {
-                'status': 'error',
-                'message': 'Failed to build artist projection. Please try again later.',
-            }
-        ), 500
+        failed = 'Failed to build artist projection. Please try again later.'
+        return json_exception(
+            exc, ERR_CACHE_REFRESH_FAILED, failed, status='error', message=failed
+        )

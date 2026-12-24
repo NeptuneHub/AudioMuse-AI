@@ -21,9 +21,13 @@ Main Features:
   use, so the one queued task that still queries this index (the sonic
   fingerprint cron, which runs on a queue worker) finds it instead of finding none.
   Online features query it from Flask, which preloads it at startup.
+* The instrumental map rides on this index: the build stores it in the same
+  transaction and every load reads it back (tasks.instrumental_manager).
 * find_nearest_neighbors_by_id / _by_vector, search_tracks_unified, radius walk:
   neighbor queries with f32 re-rank overfetch, artist capping, content
-  de-duplication and optional mood-similarity filtering.
+  de-duplication and optional mood-similarity filtering. A by-id search that
+  de-duplication empties (alternate releases filling the pool) retries once
+  on a wider pool with the same filters.
 * TTL-bounded result caches and a shared thread pool for parallel cell fetches.
 """
 
@@ -59,6 +63,7 @@ from config import (
 )
 from database import like_contains_pattern
 
+from . import instrumental_manager as instrumental
 from .search_shaping import apply_artist_cap, dedup_by_content
 
 logger = logging.getLogger(__name__)
@@ -299,15 +304,18 @@ def load_ivf_index_for_querying(force_reload=False):
     except Exception:
         logger.exception("Failed to load audio IVF index")
         ivf_index, id_map, reverse_id_map = None, None, None
+        instrumental.drop_map()
         return
     if loaded is None:
         logger.warning(
             "Audio IVF index not found in the database. Cache will be empty (run analysis to build it)."
         )
         ivf_index, id_map, reverse_id_map = None, None, None
+        instrumental.drop_map()
         return
     ivf_index, id_map, reverse_id_map = loaded
     logger.info("Audio IVF index with %d items loaded successfully into memory.", len(id_map))
+    instrumental.load_map(conn, id_map, reverse_id_map, generation=ivf_index.generation)
 
 
 _lazy_load_lock = threading.Lock()
@@ -361,6 +369,8 @@ def build_and_store_ivf_index(db_conn=None):
             db_conn, INDEX_NAME, buf, item_ids, EMBEDDING_DIMENSION, IVF_METRIC,
             consume_vectors=True,
         ):
+            del buf
+            instrumental.store_map(db_conn, item_ids)
             db_conn.commit()
             logger.info("Audio IVF index build and database storage complete.")
     except Exception:
@@ -374,6 +384,12 @@ def build_and_store_ivf_index(db_conn=None):
 def get_vector_by_id(item_id: str) -> np.ndarray | None:
     ensure_ivf_index_loaded()
     return _get_cached_vector(item_id)
+
+
+def is_item_indexed(item_id: str) -> bool:
+    ensure_ivf_index_loaded()
+    index_map = reverse_id_map
+    return index_map is not None and item_id in index_map
 
 
 def get_cell_groups_for_items(item_ids):
@@ -416,40 +432,53 @@ def _normalize_string(text: str) -> str:
     return text.strip().lower()
 
 
-def _is_too_close(current_song, current_vector, window_songs, threshold, metric_name, details_map):
-    for recent_song in window_songs:
-        recent_vector = _get_cached_vector(recent_song['item_id'])
-        if recent_vector is None:
-            continue
-        direct_dist = get_direct_distance(current_vector, recent_vector)
-        if direct_dist < threshold:
-            current_details = details_map.get(
-                current_song['item_id'], {'title': 'N/A', 'author': 'N/A'}
-            )
-            recent_details = details_map.get(
-                recent_song['item_id'], {'title': 'N/A', 'author': 'N/A'}
-            )
-            logger.info(
-                f"Filtering song (DISTANCE FILTER) with {metric_name} distance: '{current_details['title']}' by '{current_details['author']}' "
-                f"due to direct distance of {direct_dist:.4f} from "
-                f"'{recent_details['title']}' by '{recent_details['author']}' (Threshold: {threshold})."
-            )
-            return True
-    return False
+def _direct_distance_matrix(rows, cols):
+    if IVF_METRIC == 'angular':
+        denom = np.outer(np.linalg.norm(rows, axis=1), np.linalg.norm(cols, axis=1))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            cosine = np.clip((rows @ cols.T) / denom, -1.0, 1.0).astype(np.float64)
+        return np.where(denom == 0, np.inf, 1.0 - cosine)
+    if IVF_METRIC == 'dot':
+        return -(rows @ cols.T).astype(np.float64)
+    return np.vstack([np.linalg.norm(row - cols, axis=1) for row in rows]).astype(np.float64)
 
 
-def _compute_distance_batch(song_batch, lookback_songs, threshold, metric_name, details_map):
-    batch_results = []
-    for current_song in song_batch:
-        current_vector = _get_cached_vector(current_song['item_id'])
-        if current_vector is None:
+def _log_distance_filtered(current_song, recent_song, direct_dist, threshold, metric_name, details_map):
+    current_details = details_map.get(current_song['item_id'], {'title': 'N/A', 'author': 'N/A'})
+    recent_details = details_map.get(recent_song['item_id'], {'title': 'N/A', 'author': 'N/A'})
+    logger.info(
+        f"Filtering song (DISTANCE FILTER) with {metric_name} distance: '{current_details['title']}' by '{current_details['author']}' "
+        f"due to direct distance of {direct_dist:.4f} from "
+        f"'{recent_details['title']}' by '{recent_details['author']}' (Threshold: {threshold})."
+    )
+
+
+def _accept_distance_chunk(positions, base, vectors, song_results, window_limit, log_args):
+    present = [p for p in positions if vectors[p] is not None]
+    if not present:
+        return []
+    columns = base + present
+    column_of = {position: column for column, position in enumerate(columns)}
+    matrix = _direct_distance_matrix(
+        np.vstack([vectors[p] for p in present]).astype(np.float32),
+        np.vstack([vectors[p] for p in columns]).astype(np.float32),
+    )
+    threshold = log_args[0]
+    accepted = []
+    for row, position in enumerate(present):
+        window = base + accepted
+        if window_limit:
+            window = window[-window_limit:]
+        hits = np.flatnonzero(matrix[row, [column_of[p] for p in window]] < threshold) if window else ()
+        if len(hits):
+            recent = window[hits[0]]
+            _log_distance_filtered(
+                song_results[position], song_results[recent],
+                float(matrix[row, column_of[recent]]), *log_args,
+            )
             continue
-        combined_recent = list(lookback_songs) + list(batch_results)
-        if not _is_too_close(
-            current_song, current_vector, combined_recent, threshold, metric_name, details_map
-        ):
-            batch_results.append(current_song)
-    return batch_results
+        accepted.append(position)
+    return accepted
 
 
 def _filter_by_distance(song_results: list, db_conn):
@@ -468,36 +497,26 @@ def _filter_by_distance(song_results: list, db_conn):
         else DUPLICATE_DISTANCE_THRESHOLD_EUCLIDEAN
     )
     metric_name = 'Angular' if IVF_METRIC == 'angular' else 'Euclidean'
+    log_args = (threshold, metric_name, details_map)
+    vectors = [_get_cached_vector(song['item_id']) for song in song_results]
+    total = len(song_results)
 
-    filtered_songs = []
-
-    if len(song_results) <= BATCH_SIZE_VECTOR_OPS:
-        for current_song in song_results:
-            current_vector = _get_cached_vector(current_song['item_id'])
-            if current_vector is None:
-                continue
-            lookback_window = filtered_songs[-DUPLICATE_DISTANCE_CHECK_LOOKBACK:]
-            if not _is_too_close(
-                current_song, current_vector, lookback_window, threshold, metric_name, details_map
-            ):
-                filtered_songs.append(current_song)
+    if total <= BATCH_SIZE_VECTOR_OPS:
+        kept = _accept_distance_chunk(
+            range(total), [], vectors, song_results, DUPLICATE_DISTANCE_CHECK_LOOKBACK, log_args
+        )
     else:
-        remaining_songs = song_results.copy()
-
-        while remaining_songs:
-            current_batch = remaining_songs[:BATCH_SIZE_VECTOR_OPS]
-            remaining_songs = remaining_songs[BATCH_SIZE_VECTOR_OPS:]
-
-            lookback_window = (
-                filtered_songs[-DUPLICATE_DISTANCE_CHECK_LOOKBACK:] if filtered_songs else []
+        kept = []
+        for start in range(0, total, BATCH_SIZE_VECTOR_OPS):
+            kept.extend(
+                _accept_distance_chunk(
+                    range(start, min(start + BATCH_SIZE_VECTOR_OPS, total)),
+                    kept[-DUPLICATE_DISTANCE_CHECK_LOOKBACK:],
+                    vectors, song_results, None, log_args,
+                )
             )
 
-            batch_results = _compute_distance_batch(
-                current_batch, lookback_window, threshold, metric_name, details_map
-            )
-            filtered_songs.extend(batch_results)
-
-    return filtered_songs
+    return [song_results[p] for p in kept]
 
 
 def _deduplicate_and_filter_neighbors(song_results: list, db_conn, original_song_details: dict):
@@ -1031,7 +1050,8 @@ def _find_nearest_neighbors_by_id_impl(
         active_availability_scope(), target_item_id, int(n), bool(eff_eliminate),
         bool(eff_mood), bool(eff_radius),
     )
-    _cached = _neighbor_result_cache.get(_result_key)
+    cacheable = instrumental.current().mode == instrumental.MIXED
+    _cached = _neighbor_result_cache.get(_result_key) if cacheable else None
     if _cached is not None:
         return [dict(r) for r in _cached]
 
@@ -1060,41 +1080,38 @@ def _find_nearest_neighbors_by_id_impl(
 
     num_to_query = _compute_num_to_query(n, radius_similarity, eliminate_duplicates, mood_similarity)
 
-    initial_results = _query_and_rerank_neighbors(
-        query_vector, anchor_f32, num_to_query, n, target_item_id, db_conn
-    )
-    if initial_results is None:
-        return []
-
-    if radius_similarity:
-        logger.info(f"Starting Radius Similarity walk for {n} songs...")
-
-        candidate_data = _radius_walk_get_candidates(
-            target_item_id=target_item_id,
-            anchor_vector=query_vector,
-            initial_results=initial_results,
-            db_conn=db_conn,
-            original_song_details=target_song_details,
-            eliminate_duplicates=eliminate_duplicates,
-            mood_similarity=mood_similarity,
+    retry_pool = min(len(ivf_index), max(100, num_to_query + min(3 * num_to_query, 256)))
+    pools = (num_to_query, retry_pool) if retry_pool > num_to_query else (num_to_query,)
+    for pool in pools:
+        initial_results = _query_and_rerank_neighbors(
+            query_vector, anchor_f32, pool, n, target_item_id, db_conn
         )
+        if initial_results is None:
+            return []
+        if radius_similarity:
+            candidate_data = _radius_walk_get_candidates(
+                target_item_id=target_item_id,
+                anchor_vector=query_vector,
+                initial_results=initial_results,
+                db_conn=db_conn,
+                original_song_details=target_song_details,
+                eliminate_duplicates=eliminate_duplicates,
+                mood_similarity=mood_similarity,
+            )
+            final_results = _execute_radius_walk(n=n, candidate_data=candidate_data, eliminate_duplicates=eliminate_duplicates)
+        else:
+            final_results = _finalize_nonradius_neighbors(
+                initial_results, target_item_id, db_conn, target_song_details,
+                mood_similarity, eliminate_duplicates, get_score_data_by_ids,
+            )[:n]
+        if instrumental.current().mode != instrumental.MIXED:
+            if len(final_results) >= n or len(initial_results) < pool:
+                break
+        elif final_results:
+            break
 
-        final_results = _execute_radius_walk(
-            n=n, candidate_data=candidate_data, eliminate_duplicates=eliminate_duplicates
-        )
-    else:
-        final_results = _finalize_nonradius_neighbors(
-            initial_results,
-            target_item_id,
-            db_conn,
-            target_song_details,
-            mood_similarity,
-            eliminate_duplicates,
-            get_score_data_by_ids,
-        )
-        final_results = final_results[:n]
-
-    _neighbor_result_cache.put(_result_key, final_results)
+    if cacheable:
+        _neighbor_result_cache.put(_result_key, final_results)
     return [dict(r) for r in final_results]
 
 
@@ -1187,7 +1204,8 @@ def get_max_distance_for_id(target_item_id: str):
 
     from .paged_ivf import active_availability_scope
     cache_key = (active_availability_scope(), target_item_id)
-    _cached = _max_distance_cache.get(cache_key)
+    cacheable = instrumental.current().mode == instrumental.MIXED
+    _cached = _max_distance_cache.get(cache_key) if cacheable else None
     if _cached is not None:
         return dict(_cached)
 
@@ -1202,7 +1220,8 @@ def get_max_distance_for_id(target_item_id: str):
         return None
     far_item_id = id_map.get(far_vec_id) if far_vec_id is not None else None
     result = {'max_distance': float(max_d), 'farthest_item_id': far_item_id}
-    _max_distance_cache.put(cache_key, result)
+    if cacheable:
+        _max_distance_cache.put(cache_key, result)
     return dict(result)
 
 
@@ -1252,6 +1271,7 @@ def search_tracks_unified(
     item_id_filter: set | None = None,
     server_id: str | None = None,
     include_legacy_default: bool = False,
+    extra_where: tuple | None = None,
 ):
     from database import get_db
     from psycopg2.extras import DictCursor
@@ -1273,12 +1293,12 @@ def search_tracks_unified(
         params = []
 
         for token in tokens:
-            like_pattern = f"%{token}%"
+            like_pattern = like_contains_pattern(token)
             where_clauses.append("search_u LIKE unaccent(%s)")
             params.append(like_pattern)
 
         for token in tokens:
-            like_pattern = f"%{token}%"
+            like_pattern = like_contains_pattern(token)
             score_clauses.append("""
                 (CASE WHEN lower(unaccent(title))  LIKE unaccent(%s) THEN 3 ELSE 0 END) +
                 (CASE WHEN lower(unaccent(author)) LIKE unaccent(%s) THEN 2 ELSE 0 END) +
@@ -1299,6 +1319,12 @@ def search_tracks_unified(
             id_filter_sql = f" AND item_id IN ({id_placeholders})"
             id_filter_params = list(item_id_filter)
 
+        extra_sql = ""
+        extra_params: list = []
+        if extra_where:
+            extra_sql = f" AND ({extra_where[0]})"
+            extra_params = list(extra_where[1])
+
         availability_sql = ""
         availability_params: list = []
         if server_id:
@@ -1310,6 +1336,7 @@ def search_tracks_unified(
         all_params = (
             params[: len(tokens)]
             + id_filter_params
+            + extra_params
             + availability_params
             + params[len(tokens) :]
         )
@@ -1317,11 +1344,12 @@ def search_tracks_unified(
         query = f"""
             SELECT item_id, title, author, album, album_artist
             FROM score
-            WHERE {where_sql}{id_filter_sql}{availability_sql}
+            WHERE {where_sql}{id_filter_sql}{extra_sql}{availability_sql}
             ORDER BY ({score_sql}) DESC,
                      title,
                      author,
-                     album
+                     album,
+                     item_id
             LIMIT %s OFFSET %s
         """
 

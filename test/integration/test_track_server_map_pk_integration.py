@@ -17,9 +17,14 @@ Main Features:
 * Migration is idempotent and never accumulates a duplicate unique index.
 * Two provider files for one item_id on one server can coexist after migration.
 * translate_ids picks one provider id deterministically (strongest tier wins).
+* Vocal checks and searches respect each server's track mappings, including
+  overlapping provider IDs, aliases and songs missing on one server.
 * The real provider-migration transaction collapses the duplicate default-server
   rows of one item before it stamps the new provider id, so the relaxed PK is
   never violated, and it leaves every non-default server untouched.
+* A song held as two files keeps both after the migration when the dry run found
+  the second file on the target: it is mapped back under its own path, and each
+  file keeps the Chromaprint of its own old file.
 """
 
 import os
@@ -71,7 +76,7 @@ def _drop_all(conn):
     with conn.cursor() as cur:
         cur.execute(
             "DROP TABLE IF EXISTS track_server_map, artist_server_map, "
-            "music_servers, score CASCADE"
+            "music_servers, score, chromaprint CASCADE"
         )
     conn.commit()
 
@@ -179,6 +184,103 @@ def _prepare_migration_session(conn):
     return session_id
 
 
+@pytest.fixture
+def vocal_client(old_schema_db, monkeypatch):
+    import numpy as np
+    from flask import Flask
+
+    import config
+    import database
+    from app_instrumental import instrumental_bp
+    from app_ivf import ivf_bp
+    from tasks import instrumental_manager as vocals
+    from tasks.mediaserver import registry
+
+    ids = ['fp_shared', 'fp_default', 'fp_sung', 'fp_unknown']
+    with old_schema_db.cursor() as cur:
+        database.relax_track_server_map_pk(cur)
+        cur.execute("INSERT INTO music_servers (server_id, name, server_type) VALUES ('nd', 'Navidrome', 'navidrome')")
+        cur.executemany("INSERT INTO score (item_id) VALUES (%s)", [(i,) for i in ids])
+        cur.execute(
+            "INSERT INTO track_server_map (item_id, server_id, provider_track_id, match_tier) VALUES "
+            "('fp_shared', 'srv', 'main', 'fingerprint'), ('fp_default', 'srv', 'collision', 'fingerprint'), "
+            "('fp_shared', 'nd', 'nav', 'fingerprint'), ('fp_shared', 'nd', 'alias', 'analysis'), "
+            "('fp_sung', 'nd', 'collision', 'fingerprint'), ('fp_unknown', 'nd', 'no-tags', 'analysis')"
+        )
+    old_schema_db.commit()
+    monkeypatch.setattr(registry, 'get_db', lambda: old_schema_db)
+    monkeypatch.setattr(config, 'CLAP_ENABLED', True)
+    monkeypatch.setattr(config, 'LYRICS_ENABLED', True)
+    monkeypatch.setattr(config, 'INSTRUMENTAL_FILTER_DEFAULT', vocals.INSTRUMENTAL)
+    monkeypatch.setattr(vocals, '_map', vocals._VocalMap(
+        ids, {i: p for p, i in enumerate(ids)}, np.array([1, 1, 2, 0], dtype=np.int8),
+    ))
+    app = Flask(__name__)
+    app.testing = True
+    app.register_blueprint(instrumental_bp)
+    app.register_blueprint(ivf_bp)
+    registry.invalidate_server_cache()
+    try:
+        yield app.test_client()
+    finally:
+        registry.invalidate_server_cache()
+
+
+def test_vocal_eligibility_respects_server_and_request_order(vocal_client):
+    url = '/api/instrumental'
+    assert vocal_client.get(url).json['count'] == 2
+    assert vocal_client.get(url + '?server=Navidrome').json['count'] == 1
+    assert vocal_client.get(url + '?server=missing').status_code == 400
+    query = {'item_id': ['collision', 'fp_default', 'alias', 'nav', 'alias', 'no-tags', 'missing'],
+             'server': 'nd', 'vocal_mode': 'instrumental_only'}
+    assert vocal_client.get(url, query_string=query).json['eligible'] == [
+        False, False, True, True, True, False, False,
+    ]
+    query['vocal_mode'] = 'vocals_only'
+    assert vocal_client.get(url, query_string=query).json['eligible'] == [
+        True, False, False, False, False, False, False,
+    ]
+    query = {'item_id': ['collision', 'fp_sung'], 'vocal_mode': 'vocals_only'}
+    assert vocal_client.get(url, query_string=query).json['eligible'] == [False, False]
+
+
+def test_legacy_search_and_save_stay_mixed_without_map(vocal_client, monkeypatch):
+    from unittest.mock import Mock
+
+    import app_ivf
+    from tasks import instrumental_manager as vocals, mediaserver
+
+    monkeypatch.setattr(vocals, '_map', None)
+    monkeypatch.setattr(vocals, '_loaded_map', Mock(side_effect=AssertionError('Mixed read the map')))
+    rows = [{'item_id': i} for i in ('fp_default', 'fp_shared', 'fp_sung', 'fp_unknown')]
+    search = Mock(return_value=rows)
+    monkeypatch.setattr(app_ivf, 'find_nearest_neighbors_by_id', search)
+    monkeypatch.setattr(app_ivf, 'serialize_neighbor_results', lambda results: [dict(row) for row in results])
+    provider = Mock()
+    provider.return_value.create_instant_playlist.return_value = {'Id': 'created'}
+    monkeypatch.setattr(mediaserver, '_provider', provider)
+    for mode in ({}, {'vocal_mode': 'mixed'}):
+        response = vocal_client.get('/api/similar_tracks', query_string={
+            'server': 'Navidrome', 'item_id': 'collision', **mode,
+        })
+        assert search.call_args.args == ('fp_sung',)
+        assert response.json == [{'item_id': i} for i in ('nav', 'collision', 'no-tags')]
+        saved = vocal_client.post('/api/create_playlist', json={
+            'server': 'nd', 'playlist_name': 'Legacy', 'track_ids': response.json, **mode,
+        })
+        assert saved.status_code == 201
+        assert saved.json['mapped'] == 3
+        assert saved.json['skipped'] == 0
+        assert 'filtered' not in saved.json
+        assert provider.return_value.create_instant_playlist.call_args.args[:2] == (
+            'Legacy', ['nav', 'collision', 'no-tags'],
+        )
+    assert vocal_client.get('/api/similar_tracks?item_id=collision').json == [
+        {'item_id': 'collision'}, {'item_id': 'main'},
+    ]
+    assert search.call_args.args == ('fp_default',)
+
+
 class TestRelaxTrackServerMapPk:
     def test_swaps_pk_and_indexes(self, old_schema_db):
         import database
@@ -248,18 +350,17 @@ class TestRelaxTrackServerMapPk:
             )
         old_schema_db.commit()
 
-        # Jellyfin holds TWO copies of the same audio; Plex holds one, elsewhere.
         registry.upsert_track_maps(
             'srv',
             {
-                'jf-1': ('X', 'fingerprint', '/music/Duran Duran/Rio/03 Rio.flac'),
-                'jf-2': ('X', 'fingerprint', '/music/Compilations/80s Hits/07 Rio.flac'),
+                'jf-1': ('X', 'fingerprint', '/music/Duo A/Album X/03 Song 1.flac'),
+                'jf-2': ('X', 'fingerprint', '/music/Compilations/80s Hits/07 Song 1.flac'),
             },
             conn=old_schema_db,
         )
         registry.upsert_track_maps(
             'plex',
-            {'plex-9': ('X', 'fingerprint', '/data/media/Duran Duran/Rio/03 Rio.flac')},
+            {'plex-9': ('X', 'fingerprint', '/data/media/Duo A/Album X/03 Song 1.flac')},
             conn=old_schema_db,
         )
         old_schema_db.commit()
@@ -275,13 +376,11 @@ class TestRelaxTrackServerMapPk:
             rows = cur.fetchall()
 
         assert rows == [
-            ('plex', 'plex-9', '/data/media/Duran Duran/Rio/03 Rio.flac'),
-            ('srv', 'jf-1', '/music/Duran Duran/Rio/03 Rio.flac'),
-            ('srv', 'jf-2', '/music/Compilations/80s Hits/07 Rio.flac'),
+            ('plex', 'plex-9', '/data/media/Duo A/Album X/03 Song 1.flac'),
+            ('srv', 'jf-1', '/music/Duo A/Album X/03 Song 1.flac'),
+            ('srv', 'jf-2', '/music/Compilations/80s Hits/07 Song 1.flac'),
         ]
 
-        # Three files, three paths, one song. This is the evidence the sweep matcher
-        # now offers a NEW server: every path the catalogue knows, not the default's.
         with old_schema_db.cursor() as cur:
             cur.execute(
                 "SELECT ARRAY(SELECT DISTINCT p.file_path FROM track_server_map p "
@@ -290,9 +389,9 @@ class TestRelaxTrackServerMapPk:
             )
             known_paths = cur.fetchone()[0]
         assert sorted(known_paths) == [
-            '/data/media/Duran Duran/Rio/03 Rio.flac',
-            '/music/Compilations/80s Hits/07 Rio.flac',
-            '/music/Duran Duran/Rio/03 Rio.flac',
+            '/data/media/Duo A/Album X/03 Song 1.flac',
+            '/music/Compilations/80s Hits/07 Song 1.flac',
+            '/music/Duo A/Album X/03 Song 1.flac',
         ]
 
     def test_a_path_less_writer_never_erases_a_path_a_sweep_recorded(self, old_schema_db):
@@ -323,8 +422,6 @@ class TestRelaxTrackServerMapPk:
 
         with old_schema_db.cursor() as cur:
             database.relax_track_server_map_pk(cur)
-            # A weaker-tier row whose provider id sorts BEFORE the fingerprint
-            # row, so only tier priority (not id ordering) can select 'provA'.
             cur.execute("UPDATE track_server_map SET provider_track_id = 'zzz' WHERE item_id = 'X'")
             cur.execute(
                 "INSERT INTO track_server_map (item_id, server_id, provider_track_id, match_tier) "
@@ -384,6 +481,140 @@ class TestRelaxTrackServerMapPk:
         old_schema_db.commit()
 
         assert rows == [('X', 'srv', 'navi-1', 'default')]
+
+    def test_run_migration_transaction_keeps_both_files_of_one_song(self, old_schema_db):
+        from tasks import provider_migration_tasks as mig
+
+        session_id = _prepare_migration_session(old_schema_db)
+        with old_schema_db.cursor() as cur:
+            for column in ('author TEXT', 'album TEXT', 'album_artist TEXT', 'year INTEGER'):
+                cur.execute('ALTER TABLE score ADD COLUMN IF NOT EXISTS ' + column)
+            cur.execute(
+                "INSERT INTO track_server_map "
+                "(item_id, server_id, provider_track_id, match_tier, file_path) "
+                "VALUES ('X', 'srv', 'provB', 'fingerprint', '/old/copy.flac')"
+            )
+        old_schema_db.commit()
+
+        with old_schema_db.cursor() as cur:
+            mig._run_migration_transaction(
+                cur, {'X': 'navi-1'},
+                {'navi-1': {'path': '/new/a.flac'}, 'navi-2': {'path': '/new/copy.flac'}},
+                'navidrome', {}, session_id,
+                duplicates={'navi-2': 'X', 'navi-ghost': 'NOT-A-SONG'},
+            )
+            cur.execute(
+                "SELECT item_id, server_id, provider_track_id, match_tier, file_path "
+                "FROM track_server_map ORDER BY provider_track_id"
+            )
+            rows = cur.fetchall()
+        old_schema_db.commit()
+
+        assert rows == [
+            ('X', 'srv', 'navi-1', 'default', '/new/a.flac'),
+            ('X', 'srv', 'navi-2', 'default', '/new/copy.flac'),
+        ], 'both files of the song survive, and a duplicate of an unknown song is never inserted'
+
+    def test_a_kept_duplicate_file_inherits_the_song_tier_and_fingerprint(self, old_schema_db):
+        from tasks import provider_migration_tasks as mig
+
+        session_id = _prepare_migration_session(old_schema_db)
+        with old_schema_db.cursor() as cur:
+            for column in ('author TEXT', 'album TEXT', 'album_artist TEXT', 'year INTEGER'):
+                cur.execute('ALTER TABLE score ADD COLUMN IF NOT EXISTS ' + column)
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS chromaprint (server_id TEXT NOT NULL, "
+                "provider_track_id TEXT NOT NULL, fingerprint BYTEA, "
+                "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+                "PRIMARY KEY (server_id, provider_track_id))"
+            )
+            cur.execute("UPDATE track_server_map SET match_tier = 'analysis' WHERE provider_track_id = 'provA'")
+            cur.execute(
+                "INSERT INTO track_server_map "
+                "(item_id, server_id, provider_track_id, match_tier, file_path) "
+                "VALUES ('X', 'srv', 'provB', 'analysis', '/old/copy.flac')"
+            )
+            cur.execute(
+                "INSERT INTO chromaprint (server_id, provider_track_id, fingerprint) "
+                "VALUES ('srv', 'provA', %s), ('srv', 'provB', %s)",
+                (b'print-a', b'print-b'),
+            )
+        old_schema_db.commit()
+
+        with old_schema_db.cursor() as cur:
+            mig._run_migration_transaction(
+                cur, {'X': 'navi-1'},
+                {'navi-1': {'path': '/new/a.flac'}, 'navi-2': {'path': '/new/copy.flac'}},
+                'navidrome', {}, session_id,
+                duplicates={'navi-2': 'X'},
+            )
+            cur.execute(
+                "SELECT provider_track_id, match_tier FROM track_server_map ORDER BY provider_track_id"
+            )
+            tiers = cur.fetchall()
+            cur.execute(
+                "SELECT provider_track_id, fingerprint FROM chromaprint ORDER BY provider_track_id"
+            )
+            prints = [(row[0], bytes(row[1])) for row in cur.fetchall()]
+        old_schema_db.commit()
+
+        assert tiers == [('navi-1', 'analysis'), ('navi-2', 'analysis')], (
+            'the unsignable marker belongs to the song, so its kept duplicate file carries it too'
+        )
+        assert prints == [('navi-1', b'print-a'), ('navi-2', b'print-b')], (
+            'each kept file carries the fingerprint of its own old file, never a copy of another one'
+        )
+
+    def test_every_file_of_a_song_keeps_its_own_fingerprint_even_when_the_primary_is_the_second_file(
+        self, old_schema_db
+    ):
+        from tasks import provider_migration_tasks as mig
+
+        session_id = _prepare_migration_session(old_schema_db)
+        with old_schema_db.cursor() as cur:
+            for column in ('author TEXT', 'album TEXT', 'album_artist TEXT', 'year INTEGER'):
+                cur.execute('ALTER TABLE score ADD COLUMN IF NOT EXISTS ' + column)
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS chromaprint (server_id TEXT NOT NULL, "
+                "provider_track_id TEXT NOT NULL, fingerprint BYTEA, "
+                "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+                "PRIMARY KEY (server_id, provider_track_id))"
+            )
+            cur.execute("UPDATE track_server_map SET file_path = '/music/Band Q/Album Y/a.flac' WHERE provider_track_id = 'provA'")
+            cur.execute(
+                "INSERT INTO track_server_map (item_id, server_id, provider_track_id, match_tier, file_path) "
+                "VALUES ('X', 'srv', 'provB', 'default', '/music/Band Q/Album Y/b.flac')"
+            )
+            cur.execute(
+                "INSERT INTO chromaprint (server_id, provider_track_id, fingerprint) "
+                "VALUES ('srv', 'provA', %s), ('srv', 'provB', %s)",
+                (b'print-a', b'print-b'),
+            )
+        old_schema_db.commit()
+
+        with old_schema_db.cursor() as cur:
+            mig._run_migration_transaction(
+                cur, {'X': 'new-b'},
+                {'new-b': {'path': '/lib/Band Q/Album Y/b.flac'}, 'new-a': {'path': '/lib/Band Q/Album Y/a.flac'}},
+                'navidrome', {}, session_id,
+                duplicates={'new-a': 'X'},
+            )
+            cur.execute(
+                "SELECT provider_track_id, fingerprint FROM chromaprint WHERE server_id = 'srv' "
+                "ORDER BY provider_track_id"
+            )
+            prints = [(row[0], bytes(row[1])) for row in cur.fetchall()]
+            cur.execute(
+                "SELECT provider_track_id FROM track_server_map WHERE server_id = 'srv' "
+                "ORDER BY provider_track_id"
+            )
+            files = [row[0] for row in cur.fetchall()]
+        old_schema_db.commit()
+
+        assert files == ['new-a', 'new-b']
+        assert prints == [('new-a', b'print-a'), ('new-b', b'print-b')], (
+            'the lowest old id must not hand its fingerprint to a different file'
+        )
 
     def test_run_migration_transaction_repoints_every_server_only_on_the_default_one(
         self, old_schema_db

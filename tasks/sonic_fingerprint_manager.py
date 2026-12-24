@@ -16,6 +16,13 @@ Main Features:
   a target size via nearest-neighbour lookups around each seed.
 * Falls back gracefully to an empty result when no play history or embeddings are
   available, and can scope play counts to per-user credentials.
+* run_sonic_fingerprint_task hands the ids it finds to the scheduled-playlist
+  scaffold in tasks.task_run.run_playlist_task_per_server, shared with the album
+  of the week, which owns the per-server loop, the cancel check, the reporter,
+  the heartbeat and the summary. The cron runs it INLINE in Flask, where the
+  index lives, and app_cron writes the terminal row. It raises
+  only when EVERY server failed, so one unreachable server never fails the
+  playlists the others got.
 """
 
 import logging
@@ -30,100 +37,19 @@ from .ivf_manager import find_nearest_neighbors_by_vector
 logger = logging.getLogger(__name__)
 
 
-def run_sonic_fingerprint_task(server_scope="all"):
-    import time
+def run_sonic_fingerprint_task(server_scope="all", inline_task_id=None):
+    from config import SONIC_FINGERPRINT_CRON_PLAYLIST_NAME
+    from .task_run import run_playlist_task_per_server
 
-    from flask_app import app
-    from database import save_task_status
-    from config import (
-        SONIC_FINGERPRINT_CRON_PLAYLIST_NAME,
-        TASK_STATUS_STARTED,
-        TASK_STATUS_SUCCESS,
-        TASK_STATUS_FAILURE,
+    def build_ids():
+        found = generate_sonic_fingerprint()
+        return [row['item_id'] for row in (found or []) if 'item_id' in row]
+
+    return run_playlist_task_per_server(
+        'sonic_fingerprint', 'sonic fingerprint',
+        SONIC_FINGERPRINT_CRON_PLAYLIST_NAME, 'Sonic Fingerprint',
+        build_ids, server_scope, inline_task_id, vocal_default=True,
     )
-
-    from .mediaserver import create_or_replace_playlist, registry
-    from .ivf_manager import create_playlist_from_ids
-
-    with app.app_context():
-        from .task_run import task_run_prologue, terminal_skip
-
-        claimed_task_id, task_id, task_info = task_run_prologue()
-        skip = terminal_skip(
-            task_id, claimed_task_id, task_info,
-            revoked_message="Sonic fingerprint was cancelled before execution.",
-            terminal_message="Sonic fingerprint task is already terminal.",
-        )
-        if skip is not None:
-            return skip
-        if claimed_task_id:
-            save_task_status(
-                task_id, 'sonic_fingerprint', TASK_STATUS_STARTED, progress=0,
-                details={"message": "Building the sonic fingerprint playlist..."},
-            )
-        created = 0
-        failed = []
-        try:
-            servers = registry.servers_for_scope(server_scope)
-            for server in servers:
-                server_name = server['name'] if server else 'default server'
-                try:
-                    with registry.bind(server):
-                        fingerprint_results = generate_sonic_fingerprint()
-                        if not fingerprint_results:
-                            logger.warning(
-                                "Sonic fingerprint found no results on %s; preserving "
-                                "the previous playlist.", server_name,
-                            )
-                            continue
-                        track_ids = [
-                            row['item_id'] for row in fingerprint_results if 'item_id' in row
-                        ]
-                        try:
-                            if create_or_replace_playlist(
-                                SONIC_FINGERPRINT_CRON_PLAYLIST_NAME, track_ids
-                            ) is None:
-                                raise RuntimeError(
-                                    "Media server reported failure upserting the "
-                                    "sonic fingerprint playlist"
-                                )
-                            name = SONIC_FINGERPRINT_CRON_PLAYLIST_NAME
-                        except NotImplementedError:
-                            name = f"Sonic Fingerprint (Cron {time.strftime('%Y-%m-%d')})"
-                            create_playlist_from_ids(name, track_ids)
-                        created += 1
-                        logger.info(
-                            "Sonic fingerprint playlist '%s' upserted on %s with %d tracks.",
-                            name, server_name, len(track_ids),
-                        )
-                except Exception:
-                    failed.append(server_name)
-                    logger.exception(
-                        "Sonic fingerprint failed on %s; continuing with remaining servers.",
-                        server_name,
-                    )
-        except Exception:
-            logger.exception("Sonic fingerprint cron run failed")
-            if task_id:
-                save_task_status(
-                    task_id, 'sonic_fingerprint', TASK_STATUS_FAILURE, progress=100,
-                    details={"error": "Sonic fingerprint run failed; check the container logs."},
-                )
-            raise
-
-        summary = {
-            "message": f"Created {created} sonic fingerprint playlist(s).",
-            "servers_enabled": len(servers),
-            "playlists_created": created,
-            "failed": failed,
-        }
-        if task_id:
-            save_task_status(
-                task_id, 'sonic_fingerprint', TASK_STATUS_SUCCESS, progress=100,
-                details=summary,
-            )
-        logger.info(f"Sonic fingerprint cron run finished: {summary}")
-        return summary
 
 
 def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
@@ -234,7 +160,13 @@ def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
         f"Calculated average vector (sonic fingerprint) from {len(weighted_vectors)} songs."
     )
 
+    from . import instrumental_manager as instrumental
+
     contributing_seed_ids = list(embeddings_map.keys())
+    selection = instrumental.current()
+    if selection.mode != instrumental.MIXED:
+        eligible = selection.eligible(contributing_seed_ids)
+        contributing_seed_ids = [i for i in contributing_seed_ids if i in eligible]
     num_seed_songs = len(contributing_seed_ids)
 
     neighbors_to_find = total_desired_size - num_seed_songs
@@ -253,8 +185,9 @@ def generate_sonic_fingerprint(num_neighbors=None, user_creds=None):
         logger.info(
             f"Searching for {neighbors_to_find} new neighbors to supplement the {num_seed_songs} seed songs."
         )
+        query_size = total_desired_size if selection.mode != instrumental.MIXED else neighbors_to_find
         similar_songs_from_ivf = find_nearest_neighbors_by_vector(
-            query_vector=average_vector, n=neighbors_to_find, eliminate_duplicates=True
+            query_vector=average_vector, n=query_size, eliminate_duplicates=True
         )
         logger.info(f"Found {len(similar_songs_from_ivf)} similar songs for the sonic fingerprint.")
 

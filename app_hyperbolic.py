@@ -15,7 +15,9 @@ selected server's provider ids on output, so no internal canonical id leaks.
 
 Main Features:
 * POST /api/hyperbolic/similar: seed-song hyperbolic similarity re-ranked by
-  exact Poincare distance, with similar / roots / niche radial modes.
+  exact Poincare distance, with similar / roots / niche radial modes; roots
+  and niche keep only songs at least radial_spread inward / outward of the
+  seed instead of hugging its radius band.
 * GET /api/hyperbolic/tree: served from the in-memory tree cache, lazily
   loaded on demand (see warmup below) and rebuilt on every index-reload
   NOTIFY while warm (like the music map), so a request is a dict lookup,
@@ -41,6 +43,14 @@ import logging
 
 import config
 from flask import Blueprint, jsonify, render_template, request
+from error.error_dictionary import (
+    ERR_CACHE_REFRESH_FAILED,
+    ERR_HYPERBOLIC_REJECTED,
+    ERR_INVALID_REQUEST,
+    ERR_SEARCH_FAILED,
+    UNKNOWN_ERROR_CODE,
+)
+from error.responses import json_error, json_exception
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +82,7 @@ def hyperbolic_page():
             title="AudioMuse-AI - Hyperbolic Explorer",
             active="hyperbolic",
             app_version=APP_VERSION,
+            hyperbolic_limit_default=config.HYPERBOLIC_DEFAULT_LIMIT,
             hyperbolic_radial_spread_default=min(max(config.HYPERBOLIC_RADIAL_SPREAD, 0.0), 0.99),
             hyperbolic_journey_length_default=config.HYPERBOLIC_JOURNEY_DEFAULT_LENGTH,
             hyperbolic_journey_dive_default=min(
@@ -90,13 +101,12 @@ def hyperbolic_similar_api():
     ---
     tags:
       - Hyperbolic Explorer
-    summary: Rank the projected catalogue by exact Poincare distance. similar
-      ranks every projected row directly (no IVF index and no cosine
-      shortcut); roots / niche draw their pool by radius (at least
-      radial_spread, default HYPERBOLIC_RADIAL_SPREAD and
-      caller-overridable, of the radial range away from the seed) so they
-      visibly move inward / outward instead of hugging the seed's radius
-      band.
+    summary: Rank the projected catalogue by exact Poincare distance through
+      the disk-paged Poincare index. roots / niche only keep songs at least
+      radial_spread (default HYPERBOLIC_RADIAL_SPREAD, caller-overridable)
+      of the radial range inward / outward of the seed, probing the index
+      from the seed moved along its own direction to that radius bound and
+      re-ranking the survivors by their distance to the seed.
     requestBody:
       required: true
       content:
@@ -115,8 +125,10 @@ def hyperbolic_similar_api():
               limit:
                 type: integer
                 minimum: 1
-                maximum: 100
-                default: 20
+                default: 50
+                description: >-
+                  Number of tracks to return. Not capped - ask for as many as
+                  the projected catalogue holds.
               radial_spread:
                 type: number
                 format: float
@@ -175,7 +187,7 @@ def hyperbolic_similar_api():
                   format: float
                   description: The radial_spread value actually used for this search.
       400:
-        description: Missing item_id, invalid mode, or seed without a projection.
+        description: Missing item_id, invalid mode, seed without a projection, or Poincare index not built yet.
       500:
         description: Internal error.
     """
@@ -185,17 +197,20 @@ def hyperbolic_similar_api():
 
     try:
         data = request.get_json() or {}
-        item_id = (data.get("item_id") or "").strip()
+        item_id = data.get("item_id") or ""
+        item_id = item_id.strip() if isinstance(item_id, str) else ""
         if not item_id:
-            return jsonify({"error": 'Missing "item_id".'}), 400
+            return json_error(ERR_INVALID_REQUEST, 'Missing "item_id".')
         mode = (data.get("mode") or "similar").strip().lower()
         if mode not in ("similar", "roots", "niche"):
-            return jsonify({"error": 'Invalid "mode"; use "similar", "roots" or "niche".'}), 400
+            return json_error(
+                ERR_INVALID_REQUEST, 'Invalid "mode"; use "similar", "roots" or "niche".'
+            )
         try:
             limit = int(data.get("limit", config.HYPERBOLIC_DEFAULT_LIMIT))
         except (TypeError, ValueError):
-            return jsonify({"error": 'Invalid "limit" value.'}), 400
-        limit = min(max(1, limit), config.HYPERBOLIC_MAX_LIMIT)
+            return json_error(ERR_INVALID_REQUEST, 'Invalid "limit" value.')
+        limit = max(1, limit)
 
         radial_spread = data.get("radial_spread")
         if radial_spread is None:
@@ -204,9 +219,11 @@ def hyperbolic_similar_api():
             try:
                 radial_spread = float(radial_spread)
             except (TypeError, ValueError):
-                return jsonify({"error": 'Invalid "radial_spread" value.'}), 400
+                return json_error(ERR_INVALID_REQUEST, 'Invalid "radial_spread" value.')
             if not (0.0 <= radial_spread <= 0.99):
-                return jsonify({"error": '"radial_spread" must be between 0 and 0.99.'}), 400
+                return json_error(
+                    ERR_INVALID_REQUEST, '"radial_spread" must be between 0 and 0.99.'
+                )
 
         canonical_id = app_server_context.resolve_input_item_id(item_id, data)
         server_id = app_server_context.resolve_request_server_id(data)
@@ -230,10 +247,10 @@ def hyperbolic_similar_api():
         })
 
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    except Exception:
+        return json_exception(exc, ERR_HYPERBOLIC_REJECTED)
+    except Exception as exc:
         logger.exception("Hyperbolic similar search failed")
-        return jsonify({"error": _INTERNAL_ERROR_MSG}), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, _INTERNAL_ERROR_MSG)
 
 
 def _attach_title_author(results):
@@ -388,10 +405,14 @@ def hyperbolic_journey_api():
 
     try:
         data = request.get_json() or {}
-        start_item_id = (data.get("start_item_id") or "").strip()
-        end_item_id = (data.get("end_item_id") or "").strip()
+        start_item_id = data.get("start_item_id") or ""
+        end_item_id = data.get("end_item_id") or ""
+        start_item_id = start_item_id.strip() if isinstance(start_item_id, str) else ""
+        end_item_id = end_item_id.strip() if isinstance(end_item_id, str) else ""
         if not start_item_id or not end_item_id:
-            return jsonify({"error": 'Both "start_item_id" and "end_item_id" are required.'}), 400
+            return json_error(
+                ERR_INVALID_REQUEST, 'Both "start_item_id" and "end_item_id" are required.'
+            )
 
         canonical_start = app_server_context.resolve_input_item_id(start_item_id, data)
         canonical_end = app_server_context.resolve_input_item_id(end_item_id, data)
@@ -419,10 +440,10 @@ def hyperbolic_journey_api():
         return jsonify(journey)
 
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    except Exception:
+        return json_exception(exc, ERR_HYPERBOLIC_REJECTED)
+    except Exception as exc:
         logger.exception("Hyperbolic geodesic journey failed")
-        return jsonify({"error": _INTERNAL_ERROR_MSG}), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, _INTERNAL_ERROR_MSG)
 
 
 @hyperbolic_bp.route("/api/hyperbolic/tree", methods=["GET"])
@@ -491,16 +512,20 @@ def hyperbolic_tree_api():
         # a server already sees only that server's genres/subgenres/clusters.
         server_id = app_server_context.resolve_request_server_id()
         node, _flat = build_hyperbolic_tree(node_id, server_id=server_id)
-        if node.get("leaf"):
-            tree = tree_for_server(server_id)
-            tree_nodes = tree.get("nodes") or {}
-            tree_flat_ids = tree.get("flat_ids") or {}
-            subtree_ids = _tree_subtree_ids(node["id"], tree_nodes, tree_flat_ids)
-            mapping = app_server_context.translate_ids_for_request(subtree_ids)
+        tree = tree_for_server(server_id)
+        tree_nodes = tree.get("nodes") or {}
+        tree_flat_ids = tree.get("flat_ids") or {}
+        is_leaf = bool(node.get("leaf"))
+        if is_leaf:
+            wanted_ids = _tree_subtree_ids(node["id"], tree_nodes, tree_flat_ids)
+        else:
+            wanted_ids = _payload_track_ids(node)
+        if wanted_ids or is_leaf:
+            mapping = app_server_context.translate_ids_for_request(wanted_ids)
             node = _translate_tree_ids(
                 node, mapping,
                 tree_nodes=tree_nodes, tree_flat_ids=tree_flat_ids,
-                present_ids=set(mapping),
+                present_ids=set(mapping) if is_leaf else None,
             )
         if node is None:
             node = {
@@ -513,10 +538,10 @@ def hyperbolic_tree_api():
         return jsonify({"node": node})
 
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    except Exception:
+        return json_exception(exc, ERR_HYPERBOLIC_REJECTED)
+    except Exception as exc:
         logger.exception("Hyperbolic tree browse failed")
-        return jsonify({"error": _INTERNAL_ERROR_MSG}), 500
+        return json_exception(exc, ERR_SEARCH_FAILED, _INTERNAL_ERROR_MSG)
 
 
 @hyperbolic_bp.route("/api/hyperbolic/warmup", methods=["POST"])
@@ -543,9 +568,9 @@ def hyperbolic_warmup_api():
 
     try:
         return jsonify(warmup_hyperbolic_tree_cache())
-    except Exception:
+    except Exception as exc:
         logger.exception("Hyperbolic tree cache warmup failed")
-        return jsonify({"error": _INTERNAL_ERROR_MSG, "loaded": False}), 500
+        return json_exception(exc, ERR_CACHE_REFRESH_FAILED, _INTERNAL_ERROR_MSG, loaded=False)
 
 
 @hyperbolic_bp.route("/api/hyperbolic/warmup/status", methods=["GET"])
@@ -613,9 +638,11 @@ def hyperbolic_cache_status():
             "node_count": len(nodes),
             "track_count": _TREE_CACHE.get("track_count") or 0,
         }), 200
-    except Exception:
+    except Exception as exc:
         logger.exception("hyperbolic_cache_status failed")
-        return jsonify({"ok": False, "reason": "exception", "error": "Internal server error"}), 500
+        return json_exception(
+            exc, UNKNOWN_ERROR_CODE, "Internal server error", ok=False, reason="exception"
+        )
 
 
 def _tree_subtree_ids(node_id, nodes, flat_ids):
@@ -634,6 +661,19 @@ def _tree_subtree_ids(node_id, nodes, flat_ids):
             cid = child.get("id")
             if cid:
                 stack.append(cid)
+    return ids
+
+
+def _payload_track_ids(node):
+    ids = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if not isinstance(current, dict):
+            continue
+        if current.get("type") == "track" and current.get("id"):
+            ids.add(current["id"])
+        stack.extend(current.get("items") or [])
     return ids
 
 
@@ -659,7 +699,10 @@ def _translate_track_node(n, mapping):
     translated = mapping.get(n["id"])
     if translated is None:
         return None
-    return {**n, "id": translated}
+    node = {**n, "id": translated}
+    if str(node.get("name") or "").startswith("fp_"):
+        node["name"] = translated
+    return node
 
 
 def _translate_folder_node(n, mapping, tree_nodes, tree_flat_ids, present_ids):

@@ -33,7 +33,6 @@ import os
 import re
 import signal
 import unicodedata
-import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -68,6 +67,8 @@ DEFAULT_SAMPLE_RATE = 16000
 MAX_AUDIO_SECONDS = float(os.environ.get('LYRICS_MAX_AUDIO_SECONDS', '240'))
 
 from cpu_budget import usable_cpu_count
+
+from .text_quality import compression_ratio as _compression_ratio
 
 from config import LYRICS_MIN_CHARS_FOR_EMBEDDING as MIN_CHARS_FOR_EMBEDDING
 from config import LYRICS_ASR_MIN_AVG_LOGPROB as ASR_MIN_AVG_LOGPROB
@@ -112,15 +113,6 @@ _NON_LATIN_SCRIPT_LANGS = {
     'ta',
     'te',
 }
-
-
-def _compression_ratio(text: str) -> float:
-    if not text:
-        return 0.0
-    encoded = text.encode('utf-8')
-    if not encoded:
-        return 0.0
-    return len(encoded) / max(1, len(zlib.compress(encoded)))
 
 
 def _text_quality_reject(text: str, lang: str = '') -> Optional[str]:
@@ -828,11 +820,6 @@ def _lyrics_result(
     }
 
 
-# Decides whether an ASR transcript is too poor to keep. asr_avg_logprob is None
-# when the backend reported no confidence at all (see _asr_confidence): the
-# confidence thresholds are then skipped rather than treated as the worst possible
-# score, so a plugin backend that omits the key loses no transcript. The language
-# checks still apply.
 def _asr_should_drop(
     raw_text: str, whisper_raw_len: int, asr_lang: str, asr_avg_logprob: Optional[float]
 ) -> bool:
@@ -979,11 +966,6 @@ def _run_asr_transcription(audio_clip: np.ndarray, sr: int, threads: int) -> Dic
             signal.signal(signal.SIGALRM, _old_handler)
 
 
-# Reads the backend's avg_logprob, or None when it reported none. The built-in
-# backend always returns it, but a plugin ASR backend registered with
-# register_analysis_provider may not. None means "unknown confidence" and switches
-# off the confidence gates in _asr_should_drop; assuming the worst score here would
-# silently turn a whole library into instrumentals.
 def _asr_confidence(transcription: Dict[str, object]) -> Optional[float]:
     value = transcription.get('avg_logprob')
     if value is None:

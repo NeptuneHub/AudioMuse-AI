@@ -30,7 +30,7 @@ import os
 import config
 
 from . import context
-from .helper import detect_path_format, detect_download_extension, is_auth_error
+from .helper import detect_path_format, detect_download_extension, is_auth_error, safe_path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +235,7 @@ def get_recent_albums(limit):
 
 def get_tracks_from_album(album_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
-    url = f"{_base_url(user_creds)}/library/metadata/{album_id}/children"
+    url = f"{_base_url(user_creds)}/library/metadata/{safe_path_segment(album_id)}/children"
     try:
         r = requests.get(url, headers=_headers(user_creds), timeout=REQUESTS_TIMEOUT)
         r.raise_for_status()
@@ -248,7 +248,7 @@ def get_tracks_from_album(album_id, user_creds=None):
 
 def _resolve_part(track_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
-    url = f"{_base_url(user_creds)}/library/metadata/{track_id}"
+    url = f"{_base_url(user_creds)}/library/metadata/{safe_path_segment(track_id)}"
     r = requests.get(url, headers=_headers(user_creds), timeout=REQUESTS_TIMEOUT)
     r.raise_for_status()
     items = _container(r.json()).get('Metadata') or []
@@ -457,7 +457,7 @@ def get_playlist_by_name(playlist_name):
 
 def _delete_playlist(playlist_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
-    url = f"{_base_url(user_creds)}/playlists/{playlist_id}"
+    url = f"{_base_url(user_creds)}/playlists/{safe_path_segment(playlist_id)}"
     try:
         r = requests.delete(url, headers=_headers(user_creds), timeout=REQUESTS_TIMEOUT)
         r.raise_for_status()
@@ -473,7 +473,7 @@ def delete_playlist(playlist_id):
 
 def get_playlist_track_ids(playlist_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
-    url = f"{_base_url(user_creds)}/playlists/{playlist_id}/items"
+    url = f"{_base_url(user_creds)}/playlists/{safe_path_segment(playlist_id)}/items"
     try:
         r = requests.get(url, headers=_headers(user_creds), timeout=REQUESTS_TIMEOUT)
         r.raise_for_status()
@@ -511,7 +511,7 @@ def _add_items(playlist_id, item_ids, machine_id, user_creds=None):
         params = {'uri': _metadata_uri(machine_id, batch)}
         try:
             r = requests.put(
-                f"{base}/playlists/{playlist_id}/items",
+                f"{base}/playlists/{safe_path_segment(playlist_id)}/items",
                 headers=_headers(user_creds),
                 params=params,
                 timeout=REQUESTS_TIMEOUT,
@@ -636,7 +636,7 @@ def get_top_played_songs(limit, user_creds=None):
 
 def get_last_played_time(item_id, user_creds=None):
     user_creds = context.active_creds(user_creds)
-    url = f"{_base_url(user_creds)}/library/metadata/{item_id}"
+    url = f"{_base_url(user_creds)}/library/metadata/{safe_path_segment(item_id)}"
     try:
         r = requests.get(url, headers=_headers(user_creds), timeout=REQUESTS_TIMEOUT)
         r.raise_for_status()
@@ -685,7 +685,7 @@ def get_lyrics(track_id, timeout=2.5):
     try:
         base = _base_url()
         r = requests.get(
-            f"{base}/library/metadata/{track_id}", headers=_headers(), timeout=timeout
+            f"{base}/library/metadata/{safe_path_segment(track_id)}", headers=_headers(), timeout=timeout
         )
         r.raise_for_status()
         items = _container(r.json()).get('Metadata') or []

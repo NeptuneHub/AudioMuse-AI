@@ -9,6 +9,10 @@
         margin-bottom: 0.75rem;
     }
 
+    #dashboard-refresh-status:not(:empty) {
+        display: block;
+    }
+
     .dash-grid {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -66,16 +70,6 @@
         overflow-x: auto;
         -webkit-overflow-scrolling: touch;
     }
-    /* Below this breakpoint tables stop shrinking and instead scroll so
-       content stays readable on phones. */
-    @media (max-width: 600px) {
-        .dash-table {
-            min-width: 560px;
-            table-layout: auto;
-        }
-        .dash-table td, .dash-table th { white-space: nowrap !important; }
-        .dash-table td code { white-space: nowrap !important; }
-    }
     .dash-table {
         width: 100%;
         border-collapse: collapse;
@@ -118,6 +112,39 @@
     }
     .dash-table .col-narrow { width: 70px; }
     .dash-table .col-medium { width: 110px; }
+    .task-type-toggle {
+        background: none;
+        border: none;
+        padding: 0;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+        overflow-wrap: anywhere;
+        word-break: normal;
+    }
+    .task-type-toggle::before {
+        content: '\25B8';
+        display: inline-block;
+        margin-right: 0.35rem;
+        transition: transform 0.15s;
+    }
+    .task-type-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+    .task-run-row > td { font-size: 0.85rem; }
+    #recent-tasks-table .col-type { width: 22%; }
+    #recent-tasks-table .col-when { width: 5.75rem; }
+    .task-run-count { display: block; font-size: 0.78rem; }
+    #recent-tasks-table td:nth-child(4),
+    #recent-tasks-table td:nth-child(6) {
+        overflow-wrap: normal;
+        word-break: normal;
+    }
+    #recent-tasks-table td:nth-child(5) {
+        overflow-wrap: break-word;
+        word-break: normal;
+    }
+    .task-run-row > td:first-child { border-left: 3px solid var(--border-color); }
+    .last-failure { color: var(--status-failure-text); }
     /* The Orphan and "on multiple servers" rows are accounting lines, not real
        servers: mute them so they read as adjustments under the configured ones. */
     .dash-note-row td { color: var(--text-muted); font-style: italic; }
@@ -144,6 +171,40 @@
     .workers-table td:nth-child(6) {
         word-break: break-all;
         overflow-wrap: anywhere;
+    }
+    /* Below this breakpoint tables stop shrinking and instead scroll so
+       content stays readable on phones. */
+    @media (max-width: 600px) {
+        .dash-table,
+        #music-servers-status-table {
+            min-width: 0;
+            table-layout: auto;
+        }
+        .dash-table td, .dash-table th,
+        .workers-table td, .workers-table th {
+            white-space: nowrap !important;
+            word-break: normal;
+            overflow-wrap: normal;
+        }
+        .dash-table td code {
+            white-space: nowrap !important;
+            word-break: normal;
+            max-width: none;
+        }
+        #recent-tasks-table td:nth-child(5) {
+            white-space: normal !important;
+            overflow-wrap: break-word;
+            min-width: 16rem;
+        }
+        .dash-table td[colspan] { white-space: normal !important; }
+        .dash-table th,
+        .dash-stat-card h3,
+        .dash-table .badge { font-size: 0.75rem; }
+        .dash-stat-link {
+            display: inline-block;
+            padding: 6px 8px;
+            margin: -6px -8px;
+        }
     }
 
     .badge {
@@ -226,7 +287,10 @@
                 <p class="subtitle">Where Music Takes Shape</p>
             </div>
         </div>
-        <p class="muted dash-updated" id="keynumbers-updated">Loading…</p>
+        <p class="muted dash-updated">
+            <span id="keynumbers-updated">Loading…</span>
+            <output id="dashboard-refresh-status"></output>
+        </p>
         <div class="dash-grid" id="key-numbers"></div>
     </section>
 
@@ -249,7 +313,7 @@
                     <th class="col-medium">Unique in catalogue</th>
                     <th class="col-narrow">Duplicate files</th>
                 </tr></thead>
-                <tbody><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+                <tbody><tr><td colspan="5" class="muted" data-placeholder>Loading…</td></tr></tbody>
             </table>
         </div>
     </section>
@@ -260,7 +324,7 @@
         <h2>Queue Workers
             <span class="info-tooltip" tabindex="0">
                 <span class="info-icon" aria-hidden="true"></span>
-                <span class="tooltip-text">Each worker container runs two queue worker processes: one serving the <strong>high</strong> priority queue and one serving the <strong>default</strong> queue. So a single physical node usually shows up as two rows here.</span>
+                <span class="tooltip-text">Each worker container runs two queue worker processes: one serving the <strong>high</strong> priority queue and one serving the <strong>default</strong> queue. So a single physical node usually shows up as two rows here. The two cards count, per queue, the tasks running right now, the ones queued behind them and any waiting out a retry delay.</span>
             </span>
         </h2>
         <p class="muted dash-updated" id="workers-updated">Loading…</p>
@@ -275,7 +339,7 @@
                     <th>Current Task</th>
                     <th>Current Job</th>
                 </tr></thead>
-                <tbody><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+                <tbody><tr><td colspan="6" class="muted" data-placeholder>Loading…</td></tr></tbody>
             </table>
         </div>
     </section>
@@ -286,20 +350,21 @@
         <h2>Recent tasks
             <span class="info-tooltip" tabindex="0">
                 <span class="info-icon" aria-hidden="true"></span>
-                <span class="tooltip-text">The last 10 completed top-level tasks. This is the full history AudioMuse-AI keeps: only the newest 10 rows are retained.</span>
+                <span class="tooltip-text">One line per task type: its last run, when it last failed (hover for why) and how many runs the history holds. Click a task type to see its runs. The history keeps the newest runs of each type (TASK_HISTORY_MAX_ROWS_PER_TYPE); the oldest go first. A cancelled run is not a failure.</span>
             </span>
         </h2>
         <p class="muted dash-updated" id="recent-updated">Loading…</p>
         <div class="dash-table-wrap" style="margin-top:1rem;">
             <table class="dash-table" id="recent-tasks-table">
                 <thead><tr>
-                    <th>Type</th>
+                    <th class="col-type">Type</th>
                     <th class="col-narrow">Status</th>
-                    <th class="col-medium">Duration</th>
-                    <th>When</th>
+                    <th class="col-narrow">Duration</th>
+                    <th class="col-when">When</th>
                     <th>Note</th>
+                    <th class="col-when">Last failure</th>
                 </tr></thead>
-                <tbody><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+                <tbody><tr><td colspan="6" class="muted" data-placeholder>Loading…</td></tr></tbody>
             </table>
         </div>
     </section>
@@ -365,7 +430,7 @@
                     <th class="col-narrow">Enabled</th>
                     <th>Last Triggered</th>
                 </tr></thead>
-                <tbody><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+                <tbody><tr><td colspan="5" class="muted" data-placeholder>Loading…</td></tr></tbody>
             </table>
         </div>
     </section>
@@ -376,6 +441,7 @@
 {% block postHTMLScripts %}
 <script src="{{ url_for('static', filename='menu.js') }}"></script>
 <script src="{{ url_for('static', filename='chart.js') }}"></script>
+<script src="{{ url_for('static', filename='visible_poll.js', v=app_version) }}"></script>
 <script>
 (function() {
     const charts = {};
@@ -548,13 +614,14 @@
             { title: 'Artists (unique)', value: totalArtists.toLocaleString(), kind: 'artists' },
             { title: 'Albums (unique)', value: (c.distinct_albums || 0).toLocaleString(), kind: 'albums' },
             { title: 'Unanalyzable songs', value: (c.unanalyzable_tracks || 0).toLocaleString(), kind: 'unanalyzable' },
+            { title: 'No voice songs', value: (c.no_voice_tracks || 0).toLocaleString(), kind: 'novoice', noun: 'no voice songs' },
         ];
 
         cards.forEach(card => {
             const div = document.createElement('div');
             div.className = 'dash-stat-card';
             const href = BROWSE_URL + '?kind=' + card.kind;
-            const tip = 'Click to open the full list of ' + card.kind;
+            const tip = 'Click to open the full list of ' + (card.noun || card.kind);
             div.innerHTML = `<h3>${card.title}</h3>
                              <div class="dash-stat"><a class="dash-stat-link" href="${href}" title="${tip}">${card.value}</a></div>`;
             host.appendChild(div);
@@ -595,11 +662,17 @@
         const host = document.getElementById('queue-backlog');
         host.innerHTML = '';
         (rows || []).forEach(q => {
-            const count = q.pending_count || 0;
+            const running = q.running_count || 0;
+            const pending = q.pending_count || 0;
+            const delayed = q.delayed_count || 0;
+            const detail = [pending.toLocaleString() + ' queued']
+                .concat(delayed ? [delayed.toLocaleString() + ' waiting to retry'] : [])
+                .join(', ');
             const div = document.createElement('div');
             div.className = 'dash-stat-card';
             div.innerHTML = `<h3>${QUEUE_LABELS[q.queue_name] || q.queue_name}</h3>
-                             <div class="dash-stat">${count.toLocaleString()}</div>`;
+                             <div class="dash-stat">${running.toLocaleString()} running</div>
+                             <div class="muted">${detail}</div>`;
             host.appendChild(div);
         });
     }
@@ -634,21 +707,138 @@
         });
     }
 
+    // Recent tasks: one line per task type. A line opens that type's earlier
+    // runs as rows under it, in the same columns, so the table keeps one header.
+    // Which types are open, and their last loaded runs, survive the 30s refresh,
+    // so an open line neither closes nor flickers back to "Loading".
+    const TASK_HISTORY_URL = "{{ url_for('dashboard_bp.task_history_api') }}";
+    const RECENT_TASK_COLUMNS = 6;
+    const openTaskTypes = new Set();
+    const taskRunsCache = new Map();
+
+    function failureCell(failure) {
+        if (!failure) return textCell('–');
+        const td = textCell(fmtTime(failure.timestamp));
+        td.className = 'last-failure';
+        if (failure.note) td.title = failure.note;
+        return td;
+    }
+
+    function noteRow(text, cls) {
+        const row = document.createElement('tr');
+        row.className = 'task-run-row';
+        const cell = document.createElement('td');
+        cell.colSpan = RECENT_TASK_COLUMNS;
+        cell.className = cls;
+        cell.textContent = text;
+        row.appendChild(cell);
+        return row;
+    }
+
+    function clearTaskRuns(line) {
+        while (line.nextElementSibling && line.nextElementSibling.classList.contains('task-run-row')) {
+            line.nextElementSibling.remove();
+        }
+    }
+
+    function fillTaskRuns(line, runs) {
+        clearTaskRuns(line);
+        const earlier = runs.filter(run => run.task_id !== line.dataset.taskId);
+        if (!earlier.length) {
+            line.after(noteRow('No earlier runs of this type are left in the history.', 'muted'));
+            return;
+        }
+        const rows = earlier.map(run => {
+            const tr = document.createElement('tr');
+            tr.className = 'task-run-row';
+            tr.appendChild(textCell(''));
+            tr.appendChild(badgeCell(run.status || '?', statusBadgeClass(run.status)));
+            tr.appendChild(textCell(fmtDuration(run.duration_seconds)));
+            tr.appendChild(textCell(fmtTime(run.timestamp)));
+            tr.appendChild(textCell(run.note || ''));
+            tr.appendChild(textCell(''));
+            return tr;
+        });
+        line.after(...rows);
+    }
+
+    async function loadTaskRuns(type, line) {
+        try {
+            const res = await fetch(TASK_HISTORY_URL + '?task_type=' + encodeURIComponent(type),
+                                    { credentials: 'same-origin' });
+            const body = await res.json().catch(() => null);
+            if (!res.ok) throw new Error(apiErrorText(body, 'HTTP ' + res.status));
+            const runs = (body && body.runs) || [];
+            taskRunsCache.set(type, runs);
+            if (line.isConnected && openTaskTypes.has(type)) fillTaskRuns(line, runs);
+        } catch (e) {
+            if (!line.isConnected || !openTaskTypes.has(type)) return;
+            clearTaskRuns(line);
+            line.after(noteRow('Could not load: ' + ((e && e.message) || 'check the container log.'),
+                               'status-failure'));
+        }
+    }
+
+    function openTaskRuns(line, type) {
+        if (taskRunsCache.has(type)) {
+            fillTaskRuns(line, taskRunsCache.get(type));
+        } else {
+            line.after(noteRow('Loading…', 'muted'));
+        }
+        loadTaskRuns(type, line);
+    }
+
+    function taskTypeCell(line, type, runs) {
+        const td = document.createElement('td');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'task-type-toggle';
+        // A break opportunity after every dot, so a long plugin type wraps
+        // between its parts instead of letter by letter in a narrow column.
+        type.split('.').forEach((part, index, parts) => {
+            const last = index === parts.length - 1;
+            button.appendChild(document.createTextNode(last ? part : part + '.'));
+            if (!last) button.appendChild(document.createElement('wbr'));
+        });
+        button.setAttribute('aria-expanded', openTaskTypes.has(type) ? 'true' : 'false');
+        button.addEventListener('click', () => {
+            if (openTaskTypes.has(type)) {
+                openTaskTypes.delete(type);
+                clearTaskRuns(line);
+                button.setAttribute('aria-expanded', 'false');
+            } else {
+                openTaskTypes.add(type);
+                openTaskRuns(line, type);
+                button.setAttribute('aria-expanded', 'true');
+            }
+        });
+        td.appendChild(button);
+        const count = document.createElement('span');
+        count.className = 'task-run-count muted';
+        count.textContent = runs === 1 ? '1 run' : runs.toLocaleString() + ' runs';
+        td.appendChild(count);
+        return td;
+    }
+
     function renderRecentTasks(tasks) {
         const tbody = document.querySelector('#recent-tasks-table tbody');
         tbody.innerHTML = '';
         if (!tasks || tasks.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="5" class="muted">No tasks yet.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="' + RECENT_TASK_COLUMNS + '" class="muted">No tasks yet.</td></tr>';
             return;
         }
         tasks.forEach(t => {
+            const type = t.task_type || '-';
             const tr = document.createElement('tr');
-            tr.appendChild(textCell(t.task_type || '-'));
+            tr.dataset.taskId = t.task_id || '';
+            tr.appendChild(taskTypeCell(tr, type, t.runs || 0));
             tr.appendChild(badgeCell(t.status || '?', statusBadgeClass(t.status)));
             tr.appendChild(textCell(fmtDuration(t.duration_seconds)));
             tr.appendChild(textCell(fmtTime(t.timestamp)));
             tr.appendChild(textCell(t.note || ''));
+            tr.appendChild(failureCell(t.last_failure));
             tbody.appendChild(tr);
+            if (openTaskTypes.has(type)) openTaskRuns(tr, type);
         });
     }
 
@@ -824,11 +1014,31 @@
         });
     }
 
-    async function loadDashboard() {
+    const refreshStatus = document.getElementById('dashboard-refresh-status');
+    let hasLoadedDashboard = false;
+
+    function showLoadStatus(caption) {
+        refreshStatus.textContent = caption;
+        if (hasLoadedDashboard) return;
+        FAST_CAPTIONS.concat(CHARTS_CAPTIONS).concat(LIVE_CAPTIONS)
+            .forEach(id => setText(id, id === 'keynumbers-updated' ? '' : caption));
+        ['music-servers-status-table', 'workers-table', 'recent-tasks-table', 'cron-table'].forEach(id => {
+            const cell = document.querySelector('#' + id + ' tbody td[data-placeholder]');
+            if (!cell) return;
+            cell.textContent = caption;
+            cell.className = 'status-failure';
+        });
+    }
+
+    async function loadDashboard(resumed, signal) {
         try {
-            const res = await fetch('/api/dashboard/summary', { credentials: 'same-origin' });
-            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const res = await fetch('/api/dashboard/summary', { credentials: 'same-origin', signal });
+            if (!res.ok) {
+                const body = await res.json().catch(() => null);
+                throw new Error(apiErrorText(body, 'HTTP ' + res.status));
+            }
             const d = await res.json();
+            if (signal && signal.aborted) return;
             // A snapshot written by an older version carries no music_servers
             // key. Treat that as "not in this snapshot yet", not as "no servers".
             const content = d.content || {};
@@ -843,18 +1053,13 @@
             renderMusicServers(servers);
             renderCron(d.cron);
 
-            // Three captions, one per cadence. A snapshot section stamps its own
-            // computed-at time and NEVER generated_at: stamping the request time
-            // made stale data look freshly computed, because the caption ticked
-            // every 30s while the data underneath it sat still. The charts section
-            // is hourly, so it uses its own charts_updated_at - not the fast tier's
-            // every-minute stamp, which is exactly what made the Genres/Moods
-            // charts read "recomputed every minute" when they are recomputed hourly.
+            // Snapshot timestamps advance when data is saved. The live section
+            // uses the current response time.
             const fast = d.stats_updated_at
-                ? 'Snapshot taken ' + d.stats_updated_at + ' - recomputed every minute'
+                ? 'Snapshot saved ' + d.stats_updated_at + ' - checked every minute'
                 : 'First snapshot is still being computed - it lands about a minute after startup';
             const charts = content.charts_updated_at
-                ? 'Snapshot taken ' + content.charts_updated_at + ' - recomputed hourly'
+                ? 'Charts saved ' + content.charts_updated_at + ' - checked hourly'
                 : 'Charts are still being computed - they land about a minute after startup';
             const live = d.generated_at
                 ? 'Live - updated ' + d.generated_at + ' - refreshes every 30s'
@@ -862,15 +1067,16 @@
             FAST_CAPTIONS.forEach(id => setText(id, fast));
             CHARTS_CAPTIONS.forEach(id => setText(id, charts));
             LIVE_CAPTIONS.forEach(id => setText(id, live));
+            hasLoadedDashboard = true;
+            refreshStatus.textContent = '';
         } catch (e) {
+            if (signal && signal.aborted) return;
             console.error('Dashboard load failed', e);
-            FAST_CAPTIONS.concat(CHARTS_CAPTIONS).concat(LIVE_CAPTIONS)
-                .forEach(id => setText(id, 'Could not load - check the container log.'));
+            showLoadStatus('Could not load: ' + (e?.message || 'check the container log.'));
         }
     }
 
-    loadDashboard();
-    setInterval(loadDashboard, 30000);
+    AudioMusePollWhenVisible(loadDashboard, 30000, () => showLoadStatus('Refresh timed out. Retrying…'));
 })();
 </script>
 {% endblock %}

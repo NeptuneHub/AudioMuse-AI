@@ -2,10 +2,13 @@
 
 {% block headAdditions %}
 <style>
-    label {
+    label, .field-label, .ai-prompt-block-title {
         display: block;
         margin-bottom: 0.35rem;
         font-weight: 600;
+    }
+    .ai-prompt-block-title {
+        margin-top: 0;
     }
     input[type="text"], input[type="password"], select, textarea {
         width: 100%;
@@ -33,7 +36,7 @@
         content: ' *';
         color: #c0392b;
     }
-    #setup-form button {
+    #setup-form button:not(.info-tooltip) {
         border: none;
         border-radius: 10px;
         padding: 0.95rem 1.25rem;
@@ -43,7 +46,7 @@
         font-weight: 700;
         font-size: 1rem;
     }
-    #setup-form button:disabled {
+    #setup-form button:not(.info-tooltip):disabled {
         opacity: 0.6;
         cursor: not-allowed;
     }
@@ -69,12 +72,13 @@
         flex: 1;
         min-width: 220px;
     }
-    .field-row label {
+    .field-row label,
+    .field-row .field-label {
         display: block;
         word-break: break-word;
         white-space: normal;
     }
-    .field-row input,
+    .field-row input:not([type="radio"]):not([type="checkbox"]),
     .field-row textarea,
     .field-row select {
         width: 100%;
@@ -83,6 +87,17 @@
     }
     .field-row small {
         color: var(--text-muted, #666);
+    }
+    .oidc-copy-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+    }
+    .oidc-copy-row input { flex: 1 1 220px; min-width: 0; }
+    #setup-form .oidc-copy-row button {
+        width: auto;
+        padding: 0.85rem 1rem;
     }
     .inline-feedback {
         display: block;
@@ -105,7 +120,7 @@
         margin: 0;
     }
     @media (max-width: 640px) {
-        #setup-form button {
+        #setup-form button:not(.info-tooltip) {
             width: 100%;
         }
         .field-row {
@@ -128,11 +143,111 @@
         border-color: var(--status-pending-border, #ecd8a9);
     }
     #advanced-config summary,
-    #lyrics-api-config summary {
+    #lyrics-api-config summary,
+    #ai-prompt-config summary,
+    #smart-fade-config summary {
         cursor: pointer;
     }
     #lyrics-api-config {
         margin-top: 1.5rem;
+    }
+    #ai-prompt-config {
+        margin-top: 1.5rem;
+    }
+    #smart-fade-config {
+        margin-top: 1.5rem;
+    }
+    .smart-fade-needs-neural {
+        margin: 1rem 0 0;
+        font-size: 0.85rem;
+        font-weight: 600;
+        color: var(--text-muted, #666);
+    }
+    .smart-fade-needs-neural[hidden] {
+        display: none;
+    }
+    #smart-fade-test {
+        padding: 0.85rem 0.95rem;
+    }
+    #smart-fade-test .smart-fade-tuning-help {
+        margin-top: 0.35rem;
+    }
+    #smart-fade-test .param-group {
+        margin: 1rem 0;
+    }
+    #setup-form .song-player .btn {
+        width: auto;
+        padding: 0.75rem 1.5rem;
+        border-radius: 0.5rem;
+    }
+    #setup-form .song-player .btn-ghost {
+        background: transparent;
+        color: var(--text-sub);
+        border: 1px solid var(--border-color-darker);
+    }
+    #setup-form .song-player .btn-ghost:hover:not(:disabled) {
+        background: var(--bg-body);
+    }
+    .smart-fade-tuning-help {
+        margin: 1rem 0 0;
+        font-size: 0.85rem;
+        color: var(--text-muted, #666);
+    }
+    .ai-prompt-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 0.6rem;
+        flex-wrap: wrap;
+        margin: 0.25rem 0 0.5rem;
+    }
+    #ai-prompt-config .ai-prompt-toolbar button {
+        width: auto;
+        padding: 0.45rem 0.95rem;
+        font-size: 0.85rem;
+        font-weight: 600;
+        background: var(--bg-input, #fff);
+        color: var(--text-main, #333);
+        border: 1px solid var(--border-color, #ccc);
+    }
+    .ai-prompt-help {
+        margin: 0 0 0.75rem;
+        font-size: 0.85rem;
+        color: var(--text-muted, #666);
+    }
+    .ai-prompt-preview {
+        margin: 0 0 1rem;
+        padding: 0.85rem 0.9rem;
+        border: 1px solid var(--border-color, #ccc);
+        border-radius: 8px;
+        background: var(--bg-code, #f5f5f7);
+        color: var(--text-main, #111);
+        font-size: 0.85rem;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 18rem;
+        overflow-y: auto;
+    }
+    .ai-prompt-titles {
+        margin: 0 0 1rem;
+        padding: 0.6rem 0.9rem 0.6rem 2.2rem;
+        border: 1px solid var(--border-color, #ccc);
+        border-radius: 8px;
+        background: var(--bg-card, #f8f9fb);
+        max-height: 26rem;
+        overflow-y: auto;
+    }
+    .ai-prompt-titles li {
+        padding: 0.3rem 0;
+        border-bottom: 1px solid var(--border-color, #eee);
+    }
+    .ai-prompt-titles li:last-child {
+        border-bottom: none;
+    }
+    .ai-prompt-title-meta {
+        margin-left: 0.5rem;
+        font-size: 0.8rem;
+        color: var(--text-muted, #666);
     }
     .advanced-section {
         margin-top: 0.75rem;
@@ -165,6 +280,240 @@
         background: var(--bg-input, #fff);
         color: var(--text-main, #333);
         border: 1px solid var(--border-color, #ccc);
+    }
+    .ml-model-list {
+        margin-top: 1rem;
+        border: 1px solid var(--border-color, #e0e0e0);
+        border-radius: 10px;
+        background: var(--bg-input, #fff);
+    }
+    .ml-model-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.85rem 1rem;
+        border-top: 1px solid var(--border-color, #eee);
+    }
+    .ml-model-row:first-child {
+        border-top: none;
+    }
+    .ml-model-name {
+        display: block;
+        margin-bottom: 0.15rem;
+        font-weight: 600;
+        cursor: default;
+    }
+    .ml-model-info {
+        flex: 1 1 0;
+        min-width: 0;
+    }
+    .ml-model-role {
+        display: block;
+        font-size: 0.85rem;
+        color: var(--text-muted, #666);
+    }
+    .ml-model-coverage {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        margin-top: 0.4rem;
+        font-size: 0.72rem;
+        line-height: 1;
+        color: var(--text-muted, #666);
+    }
+    .ml-model-coverage[hidden] {
+        display: none;
+    }
+    .ml-model-coverage-bar {
+        display: inline-flex;
+        gap: 3px;
+        flex: 0 0 auto;
+    }
+    .ml-model-coverage-seg {
+        display: block;
+        width: 16px;
+        height: 6px;
+        border-radius: 3px;
+        background: var(--border-color-darker, #d1d5db);
+    }
+    .ml-model-coverage[data-level="1"] { --coverage-color: #F97316; }
+    .ml-model-coverage[data-level="2"] { --coverage-color: #EAB308; }
+    .ml-model-coverage[data-level="3"] { --coverage-color: #A3E635; }
+    .ml-model-coverage[data-level="4"] { --coverage-color: #4ADE80; }
+    .ml-model-coverage[data-level="5"] { --coverage-color: #16A34A; }
+    body.dark-mode .ml-model-coverage[data-level="1"] { --coverage-color: #FB923C; }
+    body.dark-mode .ml-model-coverage[data-level="2"] { --coverage-color: #FACC15; }
+    body.dark-mode .ml-model-coverage[data-level="3"] { --coverage-color: #BEF264; }
+    body.dark-mode .ml-model-coverage[data-level="4"] { --coverage-color: #86EFAC; }
+    body.dark-mode .ml-model-coverage[data-level="5"] { --coverage-color: #22C55E; }
+    .ml-model-coverage[data-level="1"] .ml-model-coverage-seg:nth-child(-n+1),
+    .ml-model-coverage[data-level="2"] .ml-model-coverage-seg:nth-child(-n+2),
+    .ml-model-coverage[data-level="3"] .ml-model-coverage-seg:nth-child(-n+3),
+    .ml-model-coverage[data-level="4"] .ml-model-coverage-seg:nth-child(-n+4),
+    .ml-model-coverage[data-level="5"] .ml-model-coverage-seg {
+        background: var(--coverage-color);
+    }
+    .ml-model-coverage-label {
+        white-space: nowrap;
+    }
+    #setup-form button.ml-model-details-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.4rem;
+        width: auto;
+        margin: 0.5rem 0 0;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: none;
+        box-shadow: none;
+        color: var(--color-primary, #2563EB);
+        font-size: 0.8rem;
+        font-weight: 600;
+        line-height: 1.2;
+        cursor: pointer;
+    }
+    .ml-model-details-toggle::after {
+        content: "";
+        width: 6px;
+        height: 6px;
+        margin-top: -3px;
+        border-right: 2px solid currentColor;
+        border-bottom: 2px solid currentColor;
+        transform: rotate(45deg);
+        transition: transform 0.2s;
+    }
+    .ml-model-details-toggle[aria-expanded="true"]::after {
+        margin-top: 3px;
+        transform: rotate(225deg);
+    }
+    .ml-model-details {
+        flex: 1 1 100%;
+        order: 3;
+        margin: -0.25rem 0 0.1rem;
+        font-size: 0.85rem;
+        line-height: 1.5;
+        color: var(--text-main, #111);
+    }
+    .ml-model-details[hidden] {
+        display: none;
+    }
+    .ml-model-details ul {
+        margin: 0;
+        padding-left: 1.15rem;
+    }
+    .ml-model-details li {
+        margin-bottom: 0.3rem;
+    }
+    .ml-model-details li:last-child {
+        margin-bottom: 0;
+    }
+    .ml-model-details-note {
+        margin: 0.45rem 0 0;
+    }
+    .ml-model-state {
+        display: block;
+        margin-top: 0.2rem;
+        font-size: 0.7rem;
+        text-align: center;
+        color: var(--text-muted, #888);
+    }
+    .ml-model-switch {
+        flex: 0 0 auto;
+        text-align: center;
+    }
+    .ml-model-row.is-locked .ml-model-role,
+    .ml-model-row.is-locked .ml-model-name {
+        opacity: 0.6;
+    }
+    @media (max-width: 640px) {
+        input[type="text"], input[type="password"], select, textarea {
+            font-size: 1rem;
+        }
+        #setup-form input[type="radio"],
+        #ms-make-default,
+        #ms-libraries-boxes input[type="checkbox"] {
+            width: 20px;
+            height: 20px;
+        }
+        #setup-form button.ml-model-details-toggle {
+            min-height: 32px;
+            margin-top: 0.25rem;
+        }
+        #advanced-config > summary,
+        #lyrics-api-config > summary,
+        #ai-prompt-config > summary,
+        #smart-fade-config > summary {
+            padding: 0.55rem 0;
+        }
+        .ml-model-state,
+        .ml-model-coverage {
+            font-size: 0.75rem;
+        }
+        #music-servers-table {
+            min-width: 0 !important;
+        }
+        #music-servers-table,
+        #music-servers-table tbody {
+            display: block;
+            width: 100%;
+        }
+        #music-servers-table thead {
+            display: none;
+        }
+        #music-servers-table tbody tr {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            column-gap: 0.75rem;
+            row-gap: 0.2rem;
+            padding: 0.65rem 0;
+        }
+        #music-servers-table td {
+            display: block;
+            padding: 0 !important;
+            border: 0;
+            white-space: normal;
+            text-align: left !important;
+            overflow-wrap: anywhere;
+        }
+        #music-servers-table td.ms-cell-name {
+            grid-column: 1;
+            grid-row: 1;
+            font-weight: 600;
+        }
+        #music-servers-table td.ms-cell-type {
+            grid-column: 1;
+            grid-row: 2;
+            color: var(--text-muted);
+            font-size: 0.875rem;
+        }
+        #music-servers-table td.ms-cell-default {
+            grid-column: 2;
+            grid-row: 1;
+            color: var(--text-muted);
+            font-size: 0.875rem;
+        }
+        #music-servers-table td.ms-cell-default:not(:empty)::before {
+            content: attr(data-label) ": ";
+        }
+        #music-servers-table td.ms-cell-actions {
+            grid-column: 1 / -1;
+            grid-row: 3;
+            margin-top: 0.45rem;
+        }
+        #music-servers-table td.ms-cell-actions > div {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            white-space: normal !important;
+        }
+        #setup-form #music-servers-table td.ms-cell-actions button {
+            flex: 1 1 auto;
+            width: auto;
+            margin-right: 0 !important;
+        }
     }
 </style>
 {% endblock %}
@@ -265,14 +614,14 @@
                     <p id="test-feedback" class="inline-feedback" style="display:none; margin:0; width:100%;"></p>
                 </div>
                 <div id="music-libraries-section" class="field-row" style="display:none; flex-direction:column; align-items:flex-start;">
-                    <label class="label-with-tooltip" style="margin-bottom:0.5rem;">
+                    <span id="music-libraries-label" class="field-label label-with-tooltip" style="margin-bottom:0.5rem;">
                         Music libraries to scan
                         <span class="info-tooltip" tabindex="0">
                             <span class="info-icon"></span>
                             <span class="tooltip-text">Pick which libraries to analyze. Check "No restriction" to scan every library on the server (including any added later) - this disables the per-library checkboxes. Otherwise check only the specific libraries you want; the rest will be skipped. This list is fetched live from your media server after a successful connection test.</span>
                         </span>
-                    </label>
-                    <div id="music-libraries-list" style="display:flex; flex-direction:column; gap:0.25rem; width:100%;"></div>
+                    </span>
+                    <fieldset id="music-libraries-list" class="field-group" aria-labelledby="music-libraries-label" style="display:flex; flex-direction:column; gap:0.25rem; width:100%;"></fieldset>
                     <small style="margin-top:0.5rem; opacity:0.85;">Changes apply to new analyses only. Run a Cleaning task to remove already-analyzed tracks from libraries you uncheck.</small>
                     <small id="music-libraries-hint" style="display:none; margin-top:0.5rem;">Select at least one library, or check "No restriction" to scan everything.</small>
                 </div>
@@ -353,6 +702,340 @@
                         </span>
                     </label>
                     <input id="API_TOKEN" name="API_TOKEN" type="password" placeholder="api-token" autocomplete="new-password">
+                </div>
+                <div id="oidc-section" style="display:none;">
+                    <h3 style="margin-bottom:1rem;">Single sign-on (OIDC)</h3>
+                    <div class="field-row">
+                        <label for="OIDC_ENABLED" class="label-with-tooltip">
+                            Enable single sign-on
+                            <button type="button" class="info-tooltip" aria-label="More info">
+                                <span class="info-icon"></span>
+                                <span class="tooltip-text">Add a login button for your OpenID Connect (OIDC) provider. Keep a local admin account for recovery. See docs/AUTH.md for the setup guide.</span>
+                            </button>
+                        </label>
+                        <select id="OIDC_ENABLED" name="OIDC_ENABLED">
+                            <option value="false">Disabled</option>
+                            <option value="true">Enabled</option>
+                        </select>
+                        <p id="oidc-disable-notice" class="notice" hidden>Saving with single sign-on disabled removes the saved provider settings and ends existing SSO sessions.</p>
+                    </div>
+                    <div id="oidc-details">
+                    <div class="field-row">
+                        <label for="OIDC_REDIRECT_URI" class="required-label label-with-tooltip">
+                            Redirect URL to register at the provider
+                            <button type="button" class="info-tooltip" aria-label="More info">
+                                <span class="info-icon"></span>
+                                <span class="tooltip-text">Enter the exact public URL you register at your provider, including the scheme, host, port if any, and /auth/oidc/callback path. AudioMuse-AI sends this value unchanged as the OIDC redirect URI.</span>
+                            </button>
+                        </label>
+                        <div class="oidc-copy-row">
+                            <input id="OIDC_REDIRECT_URI" name="OIDC_REDIRECT_URI" type="text" placeholder="https://audiomuse.example.com/auth/oidc/callback">
+                            <button id="oidc-copy-callback" type="button">Copy URL</button>
+                        </div>
+                        <output id="oidc-copy-feedback"></output>
+                    </div>
+                    <div class="field-row">
+                        <label for="oidc-logout-url" class="label-with-tooltip">
+                            Back-channel logout URL to register at the provider
+                            <button type="button" class="info-tooltip" aria-label="More info">
+                                <span class="info-icon"></span>
+                                <span class="tooltip-text">Register this URL as the provider's back-channel logout URI. It is derived from the Redirect URL above. Revoking a provider session will immediately revoke its AudioMuse-AI access.</span>
+                            </button>
+                        </label>
+                        <div class="oidc-copy-row">
+                            <input id="oidc-logout-url" type="text" readonly>
+                            <button id="oidc-copy-logout" type="button">Copy URL</button>
+                        </div>
+                        <output id="oidc-logout-copy-feedback"></output>
+                    </div>
+                    <div class="field-grid">
+                        <div>
+                            <label for="OIDC_ISSUER_URL" class="required-label label-with-tooltip">
+                                Issuer URL
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Paste either the issuer or the full OpenID Configuration URL from your provider. Use the application-specific issuer URL.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_ISSUER_URL" name="OIDC_ISSUER_URL" type="text" placeholder="https://sso.example.com/application/o/audiomuse/">
+                        </div>
+                        <div>
+                            <label for="OIDC_CLIENT_ID" class="required-label label-with-tooltip">
+                                Client ID
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The client ID your provider shows for the AudioMuse-AI application.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_CLIENT_ID" name="OIDC_CLIENT_ID" type="text" placeholder="client-id">
+                        </div>
+                        <div>
+                            <label for="OIDC_CLIENT_SECRET" class="label-with-tooltip">
+                                Client secret
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Copy the secret from your confidential client in the provider. A public client uses PKCE and has no secret. If you change the issuer or client ID, enter the new secret.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_CLIENT_SECRET" name="OIDC_CLIENT_SECRET" type="password" placeholder="client-secret" autocomplete="new-password">
+                        </div>
+                        <div>
+                            <label for="OIDC_USER_GROUP" class="required-label label-with-tooltip">
+                                User group
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Exact name of the provider group whose members receive normal AudioMuse-AI access.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_USER_GROUP" name="OIDC_USER_GROUP" type="text" placeholder="audiomuseai-users">
+                        </div>
+                        <div>
+                            <label for="OIDC_ADMIN_GROUP" class="required-label label-with-tooltip">
+                                Admin group
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Exact name of the provider group whose members receive administrator access. Users outside both configured groups are denied access.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_ADMIN_GROUP" name="OIDC_ADMIN_GROUP" type="text" placeholder="audiomuseai-admin">
+                        </div>
+                    </div>
+                    <details id="oidc-advanced" class="advanced-section">
+                        <summary>Advanced provider settings</summary>
+                        <p class="subtitle">The defaults work with most OIDC providers. Change these if your provider requires different claims or scopes, or if you use a custom certificate or reverse proxy.</p>
+                        <div class="field-grid">
+                        <div>
+                            <label for="OIDC_SCOPES" class="label-with-tooltip">
+                                Scopes
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Space-separated scopes requested at login. openid is always added. Leave the defaults unless your provider needs extra scopes to release the username or group claims.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_SCOPES" name="OIDC_SCOPES" type="text" placeholder="openid profile email">
+                        </div>
+                        <div>
+                            <label for="OIDC_USERNAME_CLAIM" class="label-with-tooltip">
+                                Username claim
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The claim that becomes the AudioMuse-AI username. The account is created at the first login. A username that already belongs to a local account is refused, never merged.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_USERNAME_CLAIM" name="OIDC_USERNAME_CLAIM" type="text" placeholder="preferred_username">
+                        </div>
+                        <div>
+                            <label for="OIDC_GROUPS_CLAIM" class="label-with-tooltip">
+                                Groups claim
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The claim that lists the user's groups. Required to verify membership in one of the two allowed groups.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_GROUPS_CLAIM" name="OIDC_GROUPS_CLAIM" type="text" placeholder="groups">
+                        </div>
+                        <div>
+                            <label for="OIDC_BUTTON_LABEL" class="label-with-tooltip">
+                                Button label
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">The text of the single sign-on button on the login page.</span>
+                                </button>
+                            </label>
+                            <input id="OIDC_BUTTON_LABEL" name="OIDC_BUTTON_LABEL" type="text" placeholder="Sign in with SSO">
+                        </div>
+                        <div>
+                            <label for="OIDC_CA_CERT" class="label-with-tooltip">
+                                Provider certificate (PEM)
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">For a provider with a self-signed or private-CA certificate, paste the trusted certificate (BEGIN CERTIFICATE through END CERTIFICATE). Leave blank for normal public HTTPS certificates.</span>
+                                </button>
+                            </label>
+                            <textarea id="OIDC_CA_CERT" name="OIDC_CA_CERT" rows="6" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                        </div>
+                        <div>
+                            <label for="OIDC_VERIFY_TLS" class="label-with-tooltip">
+                                Check the provider certificate
+                                <button type="button" class="info-tooltip" aria-label="More info">
+                                    <span class="info-icon"></span>
+                                    <span class="tooltip-text">Keep verification enabled. Skipping verification lets anyone on the network path impersonate the provider and sign in as any user, including an admin.</span>
+                                </button>
+                            </label>
+                            <select id="OIDC_VERIFY_TLS" name="OIDC_VERIFY_TLS">
+                                <option value="true">Verify (recommended)</option>
+                                <option value="false">Skip verification (unsafe)</option>
+                            </select>
+                        </div>
+                        </div>
+                    </details>
+                    <div class="field-row" style="margin-top:1rem;">
+                        <button id="oidc-test-button" type="button">Test provider connection</button>
+                    </div>
+                    <div class="field-row">
+                        <output id="oidc-test-feedback" class="inline-feedback" style="display:none; margin:0; width:100%;"></output>
+                    </div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="section" id="ml-models-section">
+                <h2>Machine Learning Models</h2>
+                <p class="subtitle" style="margin-top:0.75rem;">Choose the models that run during analysis. Turning a model off also turns off every feature that depends on it: open "What it does" under a model to see which pages use it and why. The small bar under a model shows how much of your library that feature can find right now; it fills up as the analysis runs.</p>
+                <div class="ml-model-list">
+                    <div class="ml-model-row is-locked" data-model="musicnn">
+                        <div class="ml-model-info">
+                            <span class="ml-model-name">MusiCNN</span>
+                            <small class="ml-model-role">Audio embeddings, mood and genre tags</small>
+                            <div class="ml-model-coverage" data-coverage="musicnn" data-level="0" hidden>
+                                <span class="ml-model-coverage-bar" aria-hidden="true"><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span></span>
+                                <span class="ml-model-coverage-label">No index yet</span>
+                            </div>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-musicnn-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-musicnn-details" hidden>
+                            <ul>
+                                <li><strong>Playlist from Similar Song:</strong> takes the sound numbers of the song you pick and returns the songs whose numbers are closest.</li>
+                                <li><strong>Music Map:</strong> draws every song as a point, so songs that sound alike sit close together.</li>
+                                <li><strong>Song Path:</strong> builds a smooth route from one song to another through the same numbers.</li>
+                                <li><strong>Clustering:</strong> groups songs by their tags (rock, chill, female vocalist), tempo and energy, and puts those tag names into the playlist names.</li>
+                                <li><strong>Song Alchemy, Artist Similarity, Sonic Fingerprint, Hyperbolic Explorer:</strong> different ways to explore the same sound numbers.</li>
+                                <li><strong>Instant Playlist:</strong> the filters on genre, voice, tempo and key come from its tags.</li>
+                            </ul>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch" title="MusiCNN is always on">
+                                <input type="checkbox" id="ml-model-musicnn" checked disabled>
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">MusiCNN is always on</span>
+                            </label>
+                            <span class="ml-model-state">Always on</span>
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-model="clap">
+                        <div class="ml-model-info">
+                            <label for="ml-model-clap" class="ml-model-name">DCLAP</label>
+                            <small class="ml-model-role">Find songs by describing their sound</small>
+                            <div class="ml-model-coverage" data-coverage="clap" data-level="0" hidden>
+                                <span class="ml-model-coverage-bar" aria-hidden="true"><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span></span>
+                                <span class="ml-model-coverage-label">No index yet</span>
+                            </div>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-clap-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-clap-details" hidden>
+                            <ul>
+                                <li><strong>Text Search:</strong> the main use. You describe a sound in plain words, for example "pop song with a female vocalist", and it returns the songs that sound like that.</li>
+                                <li><strong>Mood scores:</strong> every song gets six scores (danceable, aggressive, happy, party, relaxed, sad). They appear as the mood pills next to songs on every result list.</li>
+                                <li><strong>Clustering:</strong> those scores shape the groups and add words like Happy or Danceable to the playlist names.</li>
+                                <li><strong>Dashboard:</strong> the Moods chart counts songs by their strongest mood score.</li>
+                                <li><strong>Instant Playlist:</strong> requests that describe a sound, such as "something dreamy with strings", go through it.</li>
+                            </ul>
+                            <p class="ml-model-details-note">We suggest keeping it on even if you never open Text Search: the mood scores feed the other pages, and new songs get none without it.</p>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="ml-model-clap" data-flag="CLAP_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">DCLAP on or off</span>
+                            </label>
+                            <input type="hidden" id="CLAP_ENABLED" name="CLAP_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-model="lyrics">
+                        <div class="ml-model-info">
+                            <label for="ml-model-lyrics" class="ml-model-name">GTE Lyrics</label>
+                            <small class="ml-model-role">Find songs by the meaning of their lyrics</small>
+                            <div class="ml-model-coverage" data-coverage="lyrics" data-level="0" hidden>
+                                <span class="ml-model-coverage-bar" aria-hidden="true"><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span></span>
+                                <span class="ml-model-coverage-label">No index yet</span>
+                            </div>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-lyrics-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-lyrics-details" hidden>
+                            <ul>
+                                <li><strong>Lyrics Search, By Text:</strong> search by what a song is about, for example "a song about leaving home", in any language of your library.</li>
+                                <li><strong>Lyrics Search, By Axes:</strong> five sliders rate the story of the lyrics (setting, people, feeling, time, weight of the theme).</li>
+                                <li><strong>Lyrics Search, By Song (SemGrove):</strong> songs that sound alike and talk about the same things, mixing lyrics meaning (75 percent) with sound (25 percent).</li>
+                                <li><strong>Song Path:</strong> the lyrics option builds the route on that mixed index, so the topic stays close as well as the sound.</li>
+                                <li><strong>Instant Playlist:</strong> requests about the topic of a song.</li>
+                            </ul>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="ml-model-lyrics" data-flag="LYRICS_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">GTE Lyrics on or off</span>
+                            </label>
+                            <input type="hidden" id="LYRICS_ENABLED" name="LYRICS_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-model="whisper">
+                        <div class="ml-model-info">
+                            <label for="ml-model-whisper" class="ml-model-name">Whisper ASR</label>
+                            <small class="ml-model-role">Transcribe lyrics when none are found</small>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-whisper-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-whisper-details" hidden>
+                            <p class="ml-model-details-note">A fallback: if a song has no lyrics on the music server and none from the configured Lyrics API, Whisper transcribes them from the audio. The song can then still be found in Lyrics Search.</p>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="ml-model-whisper" data-flag="LYRICS_ASR_ENABLE">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Whisper ASR on or off</span>
+                            </label>
+                            <input type="hidden" id="LYRICS_ASR_ENABLE" name="LYRICS_ASR_ENABLE" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-model="neural-fingerprint">
+                        <div class="ml-model-info">
+                            <label for="ml-model-neural-fingerprint" class="ml-model-name">Neural Fingerprint</label>
+                            <small class="ml-model-role">Identify a song from a recording</small>
+                            <div class="ml-model-coverage" data-coverage="neural-fingerprint" data-level="0" hidden>
+                                <span class="ml-model-coverage-bar" aria-hidden="true"><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span><span class="ml-model-coverage-seg"></span></span>
+                                <span class="ml-model-coverage-label">No index yet</span>
+                            </div>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-neural-fingerprint-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-neural-fingerprint-details" hidden>
+                            <ul>
+                                <li><strong>Search by Recording:</strong> record about 20 seconds with the phone, or upload a clip, and it tells you which song it is and where in the song you are. It works through room noise and a poor microphone.</li>
+                                <li><strong>Search by Song:</strong> pick a song from your library and it lists the other versions of it first (copies, remasters, compilation editions), then the closest candidates.</li>
+                                <li><strong>Smart fade:</strong> the option of the song lists that orders the songs so each one flows into the next and mixes them while they play. Without this model it is not offered; its transitions are chosen under Smart Fade at the bottom of this page.</li>
+                            </ul>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="ml-model-neural-fingerprint" data-flag="NEURAL_FINGERPRINT_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Neural Fingerprint on or off</span>
+                            </label>
+                            <input type="hidden" id="NEURAL_FINGERPRINT_ENABLED" name="NEURAL_FINGERPRINT_ENABLED" value="false">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-model="smart-fade-advanced">
+                        <div class="ml-model-info">
+                            <label for="ml-model-smart-fade-advanced" class="ml-model-name">Smart Fade Advanced</label>
+                            <small class="ml-model-role">Measure beats and keys of every song for Smart Fade</small>
+                            <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-smart-fade-advanced-details">What it does</button>
+                        </div>
+                        <div class="ml-model-details" id="ml-model-smart-fade-advanced-details" hidden>
+                            <ul>
+                                <li><strong>Beats:</strong> the analysis finds the beats of the whole song once and saves them, so a transition reads them instead of measuring the two songs while you wait.</li>
+                                <li><strong>Tempo:</strong> a BPM measured on the steady parts of the song steers the Smart Fade order.</li>
+                                <li><strong>Key:</strong> the key of every 8 seconds, of the intro and of the outro. The order puts songs with close keys next to each other, and a beat mix avoids a moment where the two keys clash.</li>
+                            </ul>
+                            <p class="ml-model-details-note">Turning it on makes the next analysis visit every song once more. Until a song is visited, Smart Fade uses its song-wide tempo and key, as it does with this switch off. Needs Neural Fingerprint.</p>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="ml-model-smart-fade-advanced" data-flag="SMART_FADE_ADVANCED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Smart Fade Advanced on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_ADVANCED" name="SMART_FADE_ADVANCED" value="false">
+                        </div>
+                    </div>
                 </div>
             </section>
 
@@ -436,6 +1119,204 @@
             </details>
             {% endif %}
 
+            <details id="ai-prompt-config">
+                <summary>AI Prompt</summary>
+                <div class="notice" style="margin-top: 1rem;">
+                    Choose how AudioMuse-AI asks your AI provider to name the playlists created by clustering.
+                    It is used only when a provider is selected under
+                    <strong>Advanced configuration &rarr; AI Provider &amp; Playlist Naming</strong>.
+                </div>
+
+                <div class="section" style="margin-top: 1.5rem;">
+                    <h3 style="margin-bottom: 1rem;">Clustering Naming</h3>
+
+                    <label for="AI_NAMING_PROMPT_MODE">Naming style</label>
+                    <select id="AI_NAMING_PROMPT_MODE" name="AI_NAMING_PROMPT_MODE">
+                        <option value="concept">Word + genre</option>
+                        <option value="title">Full AI title</option>
+                    </select>
+
+                    <p id="ai-prompt-concept-help" class="ai-prompt-help">
+                        The AI picks one word from the mood and lyrics of each playlist and AudioMuse-AI adds the genre,
+                        for example "Joyful Soul". This style has no prompt to edit.
+                    </p>
+                    <p id="ai-prompt-title-help" class="ai-prompt-help" style="display:none;">
+                        The AI writes the whole playlist title from your prompt and a sample of the playlist songs,
+                        for example "Raindrops on the Windshield".
+                    </p>
+
+                    <div id="ai-prompt-title-panel" style="display:none;">
+                        <div class="ai-prompt-toolbar">
+                            <label for="AI_NAMING_TITLE_PROMPT" style="margin-bottom:0;">Prompt</label>
+                            <button type="button" id="ai-prompt-reset">Reset to default</button>
+                        </div>
+                        <textarea id="AI_NAMING_TITLE_PROMPT" name="AI_NAMING_TITLE_PROMPT" rows="12" spellcheck="false"></textarea>
+
+                        <p class="ai-prompt-block-title">Added automatically after your prompt</p>
+                        <p class="ai-prompt-help">
+                            You cannot edit this part. For every playlist AudioMuse-AI appends up to
+                            <span id="ai-prompt-max-songs">25</span> of its songs, then the last titles
+                            already used so the AI does not repeat them. Example:
+                        </p>
+                        <pre id="ai-prompt-song-block" class="ai-prompt-preview"></pre>
+                    </div>
+
+                    <div class="ai-prompt-toolbar">
+                        <button type="button" id="ai-prompt-preview-start">Preview titles</button>
+                        <button type="button" id="ai-prompt-preview-stop" style="display:none;">Stop</button>
+                        <span class="ai-prompt-help" style="margin:0;">
+                            Runs one quick K-Means clustering on up to <span id="ai-prompt-preview-max">10000</span> of your songs
+                            and names every playlist with the selected naming style. Nothing is saved.
+                            It runs like any batch task, so it cannot start while another task is running.
+                        </span>
+                    </div>
+                    <p id="ai-prompt-preview-status" class="inline-feedback" style="display:none; margin:0 0 0.75rem;"></p>
+                    <ol id="ai-prompt-preview-titles" class="ai-prompt-titles" style="display:none;"></ol>
+                </div>
+            </details>
+
+            <details id="smart-fade-config">
+                <summary>Smart Fade</summary>
+                <div class="notice" style="margin-top: 1rem;">
+                    Smart fade, ticked on a song list before the search, mixes each song into the next with one of the transitions below, chosen from what the audio of the two songs allows.
+                    The default crossfade is always on. Switch off a transition you do not want: its songs then get the next transition that fits them, down to the default crossfade.
+                    The beat-matched transitions sound the most like a DJ when they work but are the most likely to miss the beat; the default crossfade and the EQ blend work on almost every pair.
+                    These switches apply to everyone who uses this AudioMuse-AI.
+                </div>
+                <p id="smart-fade-needs-neural" class="smart-fade-needs-neural" hidden>Smart fade needs the Neural Fingerprint model. Turn it on under Machine Learning Models to use these transitions.</p>
+                <div class="ml-model-list">
+                    <div class="ml-model-row is-locked" data-transition="crossfade">
+                        <div class="ml-model-info">
+                            <span class="ml-model-name">Default crossfade</span>
+                            <small class="ml-model-role">One song goes down while the next comes up, each at its own speed. It plays wherever no other transition fits.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch" title="The default crossfade is always on">
+                                <input type="checkbox" id="smart-fade-crossfade" checked disabled>
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">The default crossfade is always on</span>
+                            </label>
+                            <span class="ml-model-state">Always on</span>
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-transition="beat_mix">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-beat-mix" class="ml-model-name">Beat-matched mix with a bass swap</label>
+                            <small class="ml-model-role">Both songs play on the same beat for a few bars and the two bass lines swap on the beat, like a DJ mix. Only where the beats of both songs surely line up; the speed and pitch of the songs move slightly.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-beat-mix" data-flag="SMART_FADE_BEAT_MIX_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Beat-matched mix on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_BEAT_MIX_ENABLED" name="SMART_FADE_BEAT_MIX_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-transition="beat_rise">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-beat-rise" class="ml-model-name">Beat-matched rise</label>
+                            <small class="ml-model-role">The beat-matched mix for a next song that comes in clearly louder: it enters from the treble down, its bass last. Off, those songs get the beat-matched mix.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-beat-rise" data-flag="SMART_FADE_BEAT_RISE_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Beat-matched rise on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_BEAT_RISE_ENABLED" name="SMART_FADE_BEAT_RISE_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-transition="percussion_mix">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-percussion-mix" class="ml-model-name">Beat-matched percussion mix</label>
+                            <small class="ml-model-role">Where both songs play mostly drums (drum intros, outros and breaks), on the same beat: the two kick drums swap so only one plays at a time.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-percussion-mix" data-flag="SMART_FADE_PERCUSSION_MIX_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Beat-matched percussion mix on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_PERCUSSION_MIX_ENABLED" name="SMART_FADE_PERCUSSION_MIX_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-transition="eq_blend">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-eq-blend" class="ml-model-name">EQ blend</label>
+                            <small class="ml-model-role">Where one of the two songs has no drums, so no beats can clash: the bass lines swap in one move while the highs and mids cross over.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-eq-blend" data-flag="SMART_FADE_EQ_BLEND_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">EQ blend on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_EQ_BLEND_ENABLED" name="SMART_FADE_EQ_BLEND_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-transition="filter_rise">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-filter-rise" class="ml-model-name">Filter rise</label>
+                            <small class="ml-model-role">A louder next song at a related tempo comes in through a filter that opens from the treble down, so only one bass plays at a time.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-filter-rise" data-flag="SMART_FADE_FILTER_RISE_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Filter rise on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_FILTER_RISE_ENABLED" name="SMART_FADE_FILTER_RISE_ENABLED" value="true">
+                        </div>
+                    </div>
+                    <div class="ml-model-row" data-transition="vocal_handoff">
+                        <div class="ml-model-info">
+                            <label for="smart-fade-vocal-handoff" class="ml-model-name">Vocal handoff</label>
+                            <small class="ml-model-role">Where both songs sing at the same time, the voice moves from one singer to the other so the two are never loud together. Off, the default crossfade never filters the voices.</small>
+                        </div>
+                        <div class="ml-model-switch">
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="smart-fade-vocal-handoff" data-flag="SMART_FADE_VOCAL_HANDOFF_ENABLED">
+                                <span class="toggle-slider"></span>
+                                <span class="sr-only">Vocal handoff on or off</span>
+                            </label>
+                            <input type="hidden" id="SMART_FADE_VOCAL_HANDOFF_ENABLED" name="SMART_FADE_VOCAL_HANDOFF_ENABLED" value="true">
+                        </div>
+                    </div>
+                </div>
+                <div class="advanced-section" id="smart-fade-test">
+                    <span class="ml-model-name">Test the transitions</span>
+                    {% if neural_enabled and setup_saved %}
+                    <p class="smart-fade-tuning-help">
+                        Pick two songs and press Play: the first song plays, then the second comes in with the transition the switches above choose for them, saved or not.
+                        Skip to the fade jumps to the transition.
+                    </p>
+                    <div class="param-group">
+                        <div class="autocomplete-container">
+                            <label for="smart-fade-test-first">Song 1</label>
+                            <input type="text" id="smart-fade-test-first" placeholder="Start typing..." autocomplete="off">
+                            <div id="smart-fade-test-first-results" class="autocomplete-results hidden"></div>
+                        </div>
+                        <div class="autocomplete-container">
+                            <label for="smart-fade-test-second">Song 2</label>
+                            <input type="text" id="smart-fade-test-second" placeholder="Start typing..." autocomplete="off">
+                            <div id="smart-fade-test-second-results" class="autocomplete-results hidden"></div>
+                        </div>
+                    </div>
+                    <div id="smart-fade-test-list"></div>
+                    {% else %}
+                    <p class="smart-fade-tuning-help">The test needs a saved configuration with the Neural Fingerprint model on.</p>
+                    {% endif %}
+                </div>
+                <p class="smart-fade-tuning-help">
+                    Fine tuning holds the limits of the voice check that moves the mix points, the depth of the voice exchange and the size of the loudness cache.
+                    The defaults suit most libraries; read the
+                    <a href="https://github.com/NeptuneHub/AudioMuse-AI/blob/main/docs/PARAMETERS.md" target="_blank" rel="noopener noreferrer">PARAMETERS documentation</a>
+                    before changing them.
+                </p>
+                <div id="smart-fade-fields"></div>
+            </details>
+
             <div style="margin-top: 2rem;"></div>
             <div class="field-row">
                 <button id="save-button" type="submit">Save configuration</button>
@@ -452,4 +1333,63 @@
 <script src="{{ url_for('static', filename='setup.js') }}"></script>
 <script src="{{ url_for('static', filename='music_servers_admin.js') }}"></script>
 <script src="{{ url_for('static', filename='menu.js') }}"></script>
+{% if neural_enabled and setup_saved %}
+<script>
+(function() {
+    var list = document.getElementById('smart-fade-test-list');
+    if (!list || !window.AudioMusePlayer) {
+        return;
+    }
+    var songs = [null, null];
+    var run = 0;
+    var timer = null;
+    var switches = document.querySelectorAll('#smart-fade-config .ml-model-row[data-transition] input[type="checkbox"][data-flag]');
+
+    function plan() {
+        var token = ++run;
+        clearTimeout(timer);
+        if (!songs[0] || !songs[1]) {
+            return;
+        }
+        var rows = songs.slice();
+        var transitions = Array.prototype.filter.call(switches, function(checkbox) { return checkbox.checked; })
+            .map(function(checkbox) { return checkbox.closest('.ml-model-row').dataset.transition; });
+        AudioMusePlayer.arrange(list, rows, { keepOrder: true, smartFade: true, transitions: transitions }).then(function() {
+            if (token !== run) {
+                return;
+            }
+            list.innerHTML = renderSongList(rows, {});
+            AudioMusePlayer.show(list);
+        }).catch(function(error) {
+            console.error('Could not prepare the smart fade test.', error);
+        });
+    }
+
+    switches.forEach(function(checkbox) {
+        checkbox.addEventListener('change', function() {
+            clearTimeout(timer);
+            timer = setTimeout(plan, 400);
+        });
+    });
+    [['smart-fade-test-first', 0], ['smart-fade-test-second', 1]].forEach(function(pair) {
+        var input = document.getElementById(pair[0]);
+        AudioMuseAutocomplete.attach({
+            input: input,
+            box: document.getElementById(pair[0] + '-results'),
+            url: "{{ url_for('ivf_bp.search_tracks_endpoint') }}",
+            onSelect: function(track) {
+                input.value = track.title || '';
+                songs[pair[1]] = track;
+                plan();
+            }
+        });
+        input.addEventListener('keydown', function(event) {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+            }
+        });
+    });
+})();
+</script>
+{% endif %}
 {% endblock %}

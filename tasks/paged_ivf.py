@@ -23,6 +23,12 @@ Main Features:
   with opt-in IVF_PRELOAD_ALL; STORAGE EXTERNAL blobs avoid TOAST compression.
 * Idle mmap page-dropping (Windows and POSIX) and idle callbacks that return
   freed heap to the OS without touching glibc arena tuning.
+* paged_ivf_item_count reads the item count out of the stored directory header
+  alone (one substring of the first row), so the wizard's coverage bar costs no
+  directory load.
+* Vocal filters restrict both nearest and farthest searches to cells with
+  eligible tracks. Nearest searches scan IVF_NPROBE cells at a time until k
+  matches are available.
 """
 
 from __future__ import annotations
@@ -48,10 +54,10 @@ from psycopg2.extras import execute_values
 
 import config
 
-from cpu_budget import usable_cpu_count
+from cpu_budget import pin_blas_single_thread, usable_cpu_count
 
 from . import ivf_quant as quant
-from .index_availability import active_availability_scope, build_availability_mask
+from .index_availability import AvailabilityCache, active_availability_scope, build_availability_mask
 
 logger = logging.getLogger(__name__)
 
@@ -479,6 +485,7 @@ def get_global_cell_cache() -> _GlobalCellCache:
 
 
 def invalidate_global_cell_cache(index_name: str) -> None:
+    _SCOPED_COUNTS.invalidate()
     cache = _GLOBAL_CELL_CACHE
     if cache is not None:
         cache.invalidate_index(index_name)
@@ -508,7 +515,7 @@ def _query_thread_pool():
             if _QUERY_THREAD_POOL is None:
                 from concurrent.futures import ThreadPoolExecutor
 
-                _pin_blas_single_thread()
+                pin_blas_single_thread()
                 _QUERY_THREAD_POOL = ThreadPoolExecutor(
                     max_workers=_query_worker_count(),
                     thread_name_prefix=_QUERY_THREAD_PREFIX,
@@ -520,31 +527,16 @@ def _in_query_pool_thread() -> bool:
     return threading.current_thread().name.startswith(_QUERY_THREAD_PREFIX)
 
 
-_BLAS_LIMITER = None
-_BLAS_PIN_DONE = False
-
-
-def _pin_blas_single_thread() -> None:
-    global _BLAS_LIMITER, _BLAS_PIN_DONE
-    if _BLAS_PIN_DONE:
-        return
-    _BLAS_PIN_DONE = True
-    try:
-        from threadpoolctl import threadpool_limits
-
-        _BLAS_LIMITER = threadpool_limits(limits=1, user_api="blas")
-    except Exception:
-        _BLAS_LIMITER = None
-
-
 _LIVE_INDEXES: "weakref.WeakSet[PagedIvfIndex]" = weakref.WeakSet()
 _AVAILABILITY_CACHE = {}
+_SCOPED_COUNTS = AvailabilityCache()
 _AVAILABILITY_CACHE_LOCK = threading.Lock()
 _AVAILABILITY_CACHE_TTL = 30.0
 
 
 def invalidate_availability_cache(server_id=None):
     """Invalidate cached per-server index masks after mapping changes."""
+    _SCOPED_COUNTS.invalidate(server_id)
     with _AVAILABILITY_CACHE_LOCK:
         if server_id is None:
             _AVAILABILITY_CACHE.clear()
@@ -814,12 +806,6 @@ class PagedIvfIndex:
         try:
             from tasks.mediaserver import registry
 
-            # The fast path may only skip the mask on a catalogue that has NO
-            # canonical ids: there every id is legacy, the mask would be all-True
-            # and building it is waste. Once ids are canonical the mask is the ONLY
-            # thing hiding a song that no longer exists on any server, so skipping
-            # it merely because the install has one server left deleted tracks
-            # surfacing in Similar Songs forever.
             if (
                 server_id == str(registry.get_default_server_id() or '')
                 and not registry.has_secondary_servers()
@@ -848,6 +834,10 @@ class PagedIvfIndex:
 
     def __len__(self) -> int:
         return self._n_items
+
+    @property
+    def generation(self) -> str:
+        return self._generation
 
     def close(self) -> None:
         self._mmap = None
@@ -1006,29 +996,42 @@ class PagedIvfIndex:
             return [self._cell_distances(qp, v) for v in vecs_list]
 
     def query(self, vector, k: int):
-        q = np.asarray(vector, dtype=np.float32).reshape(-1)
-        order = self._rank_cells(q)
-        cache = self._cache()
-        probe = order[: max(1, self._nprobe)]
-        cells = self._read_cells(probe, cache)
+        q = np.nan_to_num(np.asarray(vector, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+        from . import instrumental_manager as instrumental
+
+        selection = instrumental.current() if self._track_scoped else None
         allowed = self._availability_mask()
+        if selection is not None and selection.mode != instrumental.MIXED:
+            allowed = selection.mask(self._item_ids, allowed, self._generation)
+            probe = self._held_cells(np.argsort(self._cell_scores(q)), allowed)
+        else:
+            probe = self._rank_cells(q)
+        step = max(1, self._nprobe)
+        cache = self._cache()
         cand_ids: List[np.ndarray] = []
         cand_vecs: List[np.ndarray] = []
-        for cell_id in probe:
-            cell = cells.get(cell_id)
-            if cell is None:
-                continue
-            ids, vecs = cell
-            if ids.shape[0] == 0:
-                continue
-            if allowed is not None:
-                keep = allowed[ids]
-                if not keep.any():
+        found = 0
+        for start in range(0, len(probe), step):
+            chunk = probe[start:start + step]
+            cells = self._read_cells(chunk, cache)
+            for cell_id in chunk:
+                cell = cells.get(cell_id)
+                if cell is None:
                     continue
-                ids = ids[keep]
-                vecs = vecs[keep]
-            cand_ids.append(ids)
-            cand_vecs.append(vecs)
+                ids, vecs = cell
+                if ids.shape[0] == 0:
+                    continue
+                if allowed is not None:
+                    keep = allowed[ids]
+                    if not keep.any():
+                        continue
+                    ids = ids[keep]
+                    vecs = vecs[keep]
+                cand_ids.append(ids)
+                cand_vecs.append(vecs)
+                found += int(ids.shape[0])
+            if found >= k:
+                break
         if not cand_ids:
             return [], []
         cand_dist = self._distances_over_cells(q, cand_vecs)
@@ -1094,6 +1097,12 @@ class PagedIvfIndex:
             if 0 <= cell_id < self._num_cells
         ]
 
+    def _held_cells(self, order: np.ndarray, allowed: np.ndarray) -> List[int]:
+        held = np.zeros(self._num_cells, dtype=bool)
+        held[self._id2cell[allowed]] = True
+        order = np.asarray(order)
+        return [int(c) for c in order[held[order]]]
+
     def _max_distance_cell_ids(self, q: np.ndarray, k: int) -> List[int]:
         if k <= 0 or k >= self._num_cells:
             return [int(c) for c in np.unique(self._id2cell)]
@@ -1133,10 +1142,20 @@ class PagedIvfIndex:
             return None, None
         q = np.asarray(anchor, dtype=np.float32).reshape(-1)
         k = config.IVF_MAX_DISTANCE_NPROBE if nprobe is None else int(nprobe)
-        cell_ids = self._max_distance_cell_ids(q, k)
         state = {"max_d": float("-inf"), "far_id": None}
         qp = self._prep_query(q)
         allowed = self._availability_mask()
+        from . import instrumental_manager as instrumental
+
+        selection = instrumental.current() if self._track_scoped else None
+        if selection is not None and selection.mode != instrumental.MIXED:
+            allowed = selection.mask(self._item_ids, allowed, self._generation).copy()
+            allowed[int(int_id)] = False
+            cell_ids = self._held_cells(np.argsort(-self._cell_scores(q)), allowed)
+            if 0 < k < len(cell_ids):
+                cell_ids = cell_ids[:k]
+        else:
+            cell_ids = self._max_distance_cell_ids(q, k)
 
         def _consume(ids: np.ndarray, vecs: np.ndarray) -> None:
             if vecs.shape[0] == 0:
@@ -1362,12 +1381,6 @@ def build_and_store_paged_ivf(
         n_items,
         dim,
     )
-    # init='random', not scikit-learn's default k-means++: seeding 8*sqrt(N) cells
-    # the k-means++ way is a sequential scan per cell (3394 of them at 180k tracks)
-    # and cost 29s at 200 dims, 126s at 768 - more than the whole rest of the build.
-    # The minibatch passes that follow do the actual fitting; measured against an
-    # exact brute-force top-10, both seedings give the same recall and the same
-    # cell balance, which is why FAISS trains its IVF cells this way too.
     km = MiniBatchKMeans(
         n_clusters=nlist, batch_size=10000, n_init=1, max_iter=25,
         random_state=0, init="random",
@@ -1408,13 +1421,7 @@ def build_and_store_paged_ivf(
     id2cell = np.empty(n_items, dtype=np.uint32)
     centroid_list: List[np.ndarray] = [centroids[c] for c in range(nlist)]
     next_cell_id = nlist
-    # One INSERT per cell is one network round trip per cell, and an index has
-    # 8*sqrt(N) of them - 3394 at 180k tracks, measured at 6.8s against a LOCAL
-    # database and far worse against one across a network. They go out in batches
-    # instead; the batch is small enough that only a few MB of packed cells are
-    # ever buffered.
     pending: List[tuple] = []
-    # Cell members come from one sort of the labels, not one scan of them per cell.
     order = np.argsort(labels, kind="stable")
     bounds = np.concatenate(([0], np.cumsum(np.bincount(labels, minlength=nlist))))
     with db_conn.cursor() as cur:
@@ -1482,6 +1489,64 @@ def has_paged_ivf(db_conn, index_name: str) -> bool:
         return size is not None and size >= _HEADER_SIZE
     except Exception:
         return False
+
+
+def paged_ivf_item_count(db_conn, index_name: str) -> Optional[int]:
+    from .index_build_helpers import like_escape
+
+    name = f"{index_name}__ivf_dir"
+    first_part = like_escape(name) + r"\_1\_%"
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                f"SELECT substring(blob_data from 1 for {_HEADER_SIZE}) FROM {IVF_DIR_TABLE} "
+                f"WHERE name = %s OR name LIKE %s ESCAPE E'\\\\' LIMIT 1",
+                (name, first_part),
+            )
+            row = cur.fetchone()
+    except Exception:
+        logger.exception("IVF '%s': directory header read failed", index_name)
+        try:
+            db_conn.rollback()
+        except Exception:
+            logger.exception("IVF '%s': rollback after the header read failed", index_name)
+        return None
+    if not row or row[0] is None:
+        return 0
+    header = bytes(row[0])
+    if len(header) < _HEADER_SIZE:
+        return 0
+    magic, version, _metric, _norm, _dtype, _dim, _nlist, n_items = struct.unpack_from(
+        _HEADER_FMT, header, 0
+    )
+    if magic != _MAGIC or version != _VERSION:
+        return 0
+    return int(n_items)
+
+
+def paged_ivf_scoped_item_count(db_conn, index_name: str, server_id: str) -> int:
+    """Count selected-server directory IDs, without loading cells or a search index.
+
+    Cache only the scalar for 30 seconds, invalidated with availability mappings
+    and index replacement. A cold scoped check reads the compact directory, not
+    embeddings or cells; global-only checks still read just the header.
+    """
+    from .index_build_helpers import load_segmented_blob
+
+    if not server_id:
+        raise ValueError('An explicit server is required for scoped coverage')
+
+    def count_available():
+        blob = load_segmented_blob(db_conn, IVF_DIR_TABLE, f'{index_name}__ivf_dir')
+        if not blob:
+            return 0
+        _centroids, _cells, ids, *_metadata = unpack_directory(bytes(blob))
+        mask = build_availability_mask(server_id, ids, lambda: db_conn)
+        if mask is None:
+            raise RuntimeError('Selected-server availability could not be determined')
+        return int(np.count_nonzero(mask))
+
+    return _SCOPED_COUNTS.get(server_id, index_name, count_available)
 
 
 def _setup_disk_cell_file(

@@ -10,7 +10,8 @@
     margin-top: 1rem;
   }
   .browse-field { display: flex; flex-direction: column; gap: 0.25rem; }
-  .browse-field > label {
+  .browse-field > label,
+  .browse-field > .field-label {
     font-size: 0.72rem;
     text-transform: uppercase;
     letter-spacing: 0.05em;
@@ -87,13 +88,77 @@
   .browse-pager { display: flex; justify-content: center; align-items: center; gap: 0.75rem; margin-top: 1rem; }
   .browse-pager .pageinfo { min-width: 10rem; text-align: center; color: var(--text-muted); font-size: 0.9rem; }
 
+  .browse-clean { margin: 0.5rem 0 1rem; }
+  .browse-clean-btn {
+    border: none;
+    border-radius: 10px;
+    padding: 0.95rem 1.25rem;
+    cursor: pointer;
+    color: #fff;
+    background: var(--accent-color, #3675f1);
+    font-weight: 700;
+    font-size: 1rem;
+  }
+  .browse-clean-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .browse-clean-confirm { margin-top: 1rem; }
+  .browse-clean-confirm label { display: block; font-weight: 600; margin: 1rem 0 0.25rem; }
+  .browse-clean-phrase { font-style: italic; margin: 0 0 0.5rem; }
+  .browse-clean-confirm input[type="text"] {
+    width: 100%;
+    box-sizing: border-box;
+    border: 1px solid var(--border-color, #ccc);
+    border-radius: 8px;
+    padding: 0.85rem 0.9rem;
+    margin-bottom: 1rem;
+    font-size: 0.98rem;
+    background: var(--bg-input, #fff);
+    color: var(--text-main, #111);
+  }
+  .browse-clean .inline-feedback {
+    display: block;
+    width: 100%;
+    min-height: 2.5rem;
+    padding: 0.8rem 1rem;
+    border-radius: 14px;
+    font-size: 0.96rem;
+    border: 1px solid transparent;
+    line-height: 1.3;
+    background: var(--bg-card, #f8f9fb);
+    color: var(--text-main, #111);
+    box-shadow: 0 2px 8px rgba(0,0,0,0.05);
+    word-break: break-word;
+    box-sizing: border-box;
+    margin: 1rem 0 0;
+  }
+  .browse-clean .inline-feedback.status-success {
+    background: var(--status-success-bg, #e6f4ea);
+    color: var(--status-success-text, #1f4f1f);
+    border-color: var(--status-success-border, #a0d8a8);
+  }
+  .browse-clean .inline-feedback.status-failure {
+    background: var(--status-failure-bg, #fdecea);
+    color: var(--status-failure-text, #7a1f1f);
+    border-color: var(--status-failure-border, #f5c2c0);
+  }
+  .browse-clean .inline-feedback.status-pending {
+    background: var(--status-pending-bg, #fff4db);
+    color: var(--status-pending-text, #7a5c1a);
+    border-color: var(--status-pending-border, #ecd8a9);
+  }
+  @media (max-width: 640px) {
+    .browse-clean-btn { width: 100%; }
+    .browse-clean-confirm input[type="text"] { font-size: 1rem; }
+  }
+
   /* Small screens (e.g. iPhone): keep the table at a readable minimum width and
      scroll the wrapper horizontally - like the dashboard tables. Only the TITLE
      column wraps (capped), so a long title drops to a second line instead of
      stretching the whole table even wider; every other column stays on one line. */
   @media (max-width: 600px) {
     table.browse-table { min-width: 520px; font-size: 0.85rem; }
+    table.browse-table.browse-narrow { min-width: 0; }
     table.browse-table th, table.browse-table td { white-space: nowrap; padding: 7px 8px; }
+    .browse-dup-detail .browse-files { position: sticky; left: 8px; max-width: calc(100vw - 4rem); }
     /* These two MUST out-specify the blanket nowrap above, or they never wrap.
        The title keeps at least ~15 characters before wrapping so it does not get
        squeezed down to a few letters per line. */
@@ -104,9 +169,26 @@
       max-width: 45vw;
     }
     table.browse-table .browse-dup-detail td { white-space: normal; }
+    table.browse-table td.browse-wrap-cell {
+      white-space: normal;
+      word-break: break-word;
+      min-width: 10ch;
+      max-width: 40vw;
+    }
     .browse-idx { width: 1%; }
     .browse-controls { gap: 0.5rem; }
     .browse-search { flex-basis: 100%; }
+    .browse-field { min-width: 0; max-width: 100%; }
+    .browse-tabs { display: flex; flex-wrap: wrap; }
+    .browse-tabs .btn-sm,
+    .browse-pager .btn-sm { min-height: 40px; }
+    .browse-field > label,
+    .browse-field > .field-label,
+    table.browse-table th,
+    .browse-copies,
+    .browse-chip { font-size: 0.75rem; }
+    .browse-field select,
+    .browse-field input { font-size: 1rem; }
   }
 </style>
 {% endblock %}
@@ -122,13 +204,14 @@
   </p>
   <div class="browse-controls">
     <div class="browse-field">
-      <label>View</label>
-      <div class="browse-tabs">
+      <span id="browse-view-label" class="field-label">View</span>
+      <fieldset class="browse-tabs field-group" aria-labelledby="browse-view-label">
         <button type="button" class="btn btn-ghost btn-sm" data-kind="songs">Songs</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="artists">Artists</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="albums">Albums</button>
         <button type="button" class="btn btn-ghost btn-sm" data-kind="unanalyzable">Unanalyzable</button>
-      </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-kind="novoice">No voice</button>
+      </fieldset>
     </div>
     <div class="browse-field">
       <label for="browse-server">Server</label>
@@ -155,6 +238,20 @@
 </section>
 
 <section id="browse-results">
+  {% if is_admin %}
+  <div id="browse-clean" class="browse-clean" hidden>
+    <button type="button" id="clean-open-btn" class="browse-clean-btn"></button>
+    <div id="clean-confirm" class="browse-clean-confirm" hidden>
+      <p id="clean-warning" class="inline-feedback status-failure"></p>
+      <label for="clean-confirm-input">To confirm, type the following phrase exactly:</label>
+      <p id="clean-phrase" class="browse-clean-phrase"></p>
+      <input type="text" id="clean-confirm-input" placeholder="Type the phrase above..." autocomplete="off"
+             autocapitalize="off" autocorrect="off" spellcheck="false">
+      <button type="button" id="clean-btn" class="browse-clean-btn" disabled>Clean</button>
+    </div>
+    <output id="clean-status" class="inline-feedback" style="display: none;"></output>
+  </div>
+  {% endif %}
   <div id="browse-status" role="status" aria-live="polite" class="browse-meta"></div>
   <div class="browse-table-wrap">
     <table class="browse-table">
@@ -174,7 +271,24 @@
 <script>
 (() => {
   const API = "{{ url_for('dashboard_bp.browse_api') }}";
-  const KINDS = ['songs', 'artists', 'albums', 'unanalyzable'];
+  const CLEANS = {
+    unanalyzable: {
+      api: "{{ url_for('analysis_bp.clear_analysis_exclusions_endpoint') }}",
+      phrase: {{ clean_phrase|tojson }},
+      button: 'Clean the unanalyzable list',
+      warning: 'Warning: this permanently deletes every unanalyzable mark from the database and it CANNOT be restored. The next analysis will try all these tracks again, and a file that is still broken is marked again.',
+      done: ' unanalyzable marks removed. The next analysis will try these tracks again.'
+    },
+    novoice: {
+      api: "{{ url_for('analysis_bp.clear_no_voice_endpoint') }}",
+      phrase: {{ no_voice_phrase|tojson }},
+      button: 'Clean the no voice list',
+      warning: 'Warning: this permanently deletes every no voice mark from the database and it CANNOT be restored. The next analysis will look for the lyrics of all these songs again, and a song that still has none is marked again.',
+      done: ' no voice marks removed. The next analysis will look for their lyrics again.'
+    }
+  };
+  let cleaning = false;
+  const KINDS = ['songs', 'artists', 'albums', 'unanalyzable', 'novoice'];
   const FILTERS = ['all', 'unique', 'duplicates', 'orphan'];
   const $ = id => document.getElementById(id);
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
@@ -196,7 +310,6 @@
   let hasMore = false, total = null, pageSize = {{ page_size }}, searchTimer = null, reqToken = 0;
   const MAX_OFFSET = {{ max_offset }};
   const MAX_PAGE = Math.floor(MAX_OFFSET / pageSize) + 1;  // deepest reachable page
-  const MIN_Q = 2;
 
   function readUrl() {
     const p = new URLSearchParams(location.search);
@@ -252,13 +365,30 @@
     }
     $('browse-q').value = state.q;
 
-    const label = state.kind.charAt(0).toUpperCase() + state.kind.slice(1);
+    const label = document.querySelector('.browse-tabs button[data-kind="' + state.kind + '"]').textContent;
     $('browse-title').textContent = 'Browse ' + label;
     const perServer = !!(state.server && state.server !== 'all');
     const chip = $('browse-scope-chip');
     chip.textContent = perServer ? state.server : (orphan ? 'Orphan' : 'Catalogue');
     chip.classList.toggle('srv', perServer);
     chip.classList.toggle('cat', !perServer);
+    syncClean();
+  }
+
+  function syncClean() {
+    if (!$('browse-clean')) return;
+    const clean = CLEANS[state.kind];
+    $('browse-clean').hidden = !clean;
+    if (clean && $('browse-clean').dataset.kind === state.kind) return;
+    $('clean-confirm').hidden = true;
+    $('clean-confirm-input').value = '';
+    $('clean-btn').disabled = true;
+    $('clean-status').style.display = 'none';
+    if (!clean) return;
+    $('browse-clean').dataset.kind = state.kind;
+    $('clean-open-btn').textContent = clean.button;
+    $('clean-warning').textContent = clean.warning;
+    $('clean-phrase').textContent = clean.phrase;
   }
 
   function colCount() {
@@ -277,6 +407,8 @@
     else if (state.kind === 'unanalyzable') cols = ['#', 'Title', 'Artist', 'Duration', 'Error', 'Server', 'First seen', 'Last seen'];
     else if (isDup()) cols = ['#', 'Copies', 'Title', 'Artist', 'Album'];
     else cols = ['#', 'Title', 'Artist', 'Album', 'Year'];
+    $('browse-thead').closest('table').classList.toggle('browse-narrow',
+      state.kind === 'artists' || state.kind === 'albums' || isDup());
     $('browse-thead').innerHTML = '<tr>' + cols.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr>';
   }
 
@@ -291,10 +423,10 @@
     items.forEach((r, i) => {
       const n = fmt(base + i + 1);
       if (state.kind === 'artists') {
-        html += '<tr><td class="browse-idx">' + n + '</td><td>' + esc(r.artist) + '</td></tr>';
+        html += '<tr><td class="browse-idx">' + n + '</td><td class="browse-wrap-cell">' + esc(r.artist) + '</td></tr>';
       } else if (state.kind === 'albums') {
-        html += '<tr><td class="browse-idx">' + n + '</td><td>' + esc(r.album_artist)
-              + '</td><td>' + esc(r.album) + '</td></tr>';
+        html += '<tr><td class="browse-idx">' + n + '</td><td class="browse-wrap-cell">' + esc(r.album_artist)
+              + '</td><td class="browse-wrap-cell">' + esc(r.album) + '</td></tr>';
       } else if (state.kind === 'unanalyzable') {
         const reason = r.reason_code == null ? null : 'ERR-' + r.reason_code;
         const reasonCell = reason
@@ -302,7 +434,7 @@
             + '" aria-label="' + esc(reasonText(r.reason_code)) + '">' + esc(reason) + '</span>'
           : '–';
         html += '<tr><td class="browse-idx">' + n + '</td><td class="browse-title-cell">'
-              + esc(r.title) + '</td><td>' + esc(r.artist) + '</td><td>'
+              + esc(r.title) + '</td><td class="browse-wrap-cell">' + esc(r.artist) + '</td><td>'
               + esc(fmtDuration(r.duration_seconds)) + '</td><td>' + reasonCell
               + '</td><td>' + esc(r.server) + '</td><td>' + esc(r.created_at)
               + '</td><td>' + esc(r.updated_at) + '</td></tr>';
@@ -313,13 +445,13 @@
         html += '<tr class="browse-dup-row">'
               + '<td class="browse-idx"><span class="browse-caret">&#9656;</span> ' + n + '</td>'
               + '<td><span class="browse-copies">' + esc(r.copies) + '</span></td>'
-              + '<td class="browse-title-cell">' + esc(r.title) + '</td><td>' + esc(r.author) + '</td>'
-              + '<td>' + esc(r.album) + '</td></tr>'
+              + '<td class="browse-title-cell">' + esc(r.title) + '</td><td class="browse-wrap-cell">' + esc(r.author) + '</td>'
+              + '<td class="browse-wrap-cell">' + esc(r.album) + '</td></tr>'
               + '<tr class="browse-dup-detail" hidden><td colspan="' + colCount() + '">'
               + '<div class="browse-files">' + files + '</div></td></tr>';
       } else {
         html += '<tr><td class="browse-idx">' + n + '</td><td class="browse-title-cell">' + esc(r.title)
-              + '</td><td>' + esc(r.author) + '</td><td>' + esc(r.album)
+              + '</td><td class="browse-wrap-cell">' + esc(r.author) + '</td><td class="browse-wrap-cell">' + esc(r.album)
               + '</td><td>' + esc(r.year) + '</td></tr>';
       }
     });
@@ -340,6 +472,7 @@
       let noun = state.kind;
       if (state.kind === 'songs' && state.filter === 'orphan') noun = 'orphan songs';
       if (state.kind === 'unanalyzable') noun = 'unanalyzable songs';
+      if (state.kind === 'novoice') noun = 'no voice songs';
       st.textContent = fmt(total) + ' ' + noun;
     } else {
       st.textContent = count ? ('Showing ' + fmt(count) + ' result' + (count === 1 ? '' : 's')) : '';
@@ -375,9 +508,9 @@
       // No ?server= is added by server_selector.js here (/api/dashboard/ is excluded),
       // so this endpoint sees exactly the server this page chose.
       const resp = await fetch(API + '?' + p.toString());
-      const data = await resp.json();
+      const data = await readJsonBody(resp);
       if (token !== reqToken) return;
-      if (!resp.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+      if (!resp.ok || data === null) throw new Error(apiErrorText(data, 'Server returned an error (HTTP ' + resp.status + ')'));
       if (data.capped) {
         $('browse-status').textContent =
           'Too many results to page this deep - refine with search or a filter to narrow them.';
@@ -429,18 +562,10 @@
   $('browse-q').addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
-      const v = $('browse-q').value.trim();
-      // Mirror the server's minimum: a single character is not a search, so a
-      // 1-char box never renders the whole catalogue as if it had matched.
-      if (v.length === 1) {
-        $('browse-status').className = 'browse-meta';
-        $('browse-status').textContent = 'Type at least ' + MIN_Q + ' characters to search.';
-        return;
-      }
-      state.q = v;
+      state.q = $('browse-q').value.trim();
       state.page = 1;
       load();
-    }, 300);
+    }, AudioMuseAutocomplete.DEBOUNCE_MS);
   });
   $('browse-prev').addEventListener('click', () => { if (state.page > 1) { state.page--; load(); } });
   $('browse-next').addEventListener('click', () => { if (hasMore) { state.page++; load(); } });
@@ -456,6 +581,50 @@
     if (show) detail.removeAttribute('hidden'); else detail.setAttribute('hidden', '');
     row.classList.toggle('expanded', show);
   });
+
+  if ($('browse-clean')) {
+    $('clean-open-btn').addEventListener('click', () => {
+      const box = $('clean-confirm');
+      box.hidden = !box.hidden;
+      if (!box.hidden) $('clean-confirm-input').focus();
+    });
+    const phraseTyped = () => $('clean-confirm-input').value.trim() === CLEANS[$('browse-clean').dataset.kind].phrase;
+    $('clean-confirm-input').addEventListener('input', () => {
+      $('clean-btn').disabled = cleaning || !phraseTyped();
+    });
+    $('clean-btn').addEventListener('click', async () => {
+      if (cleaning || !phraseTyped()) return;
+      const kind = $('browse-clean').dataset.kind;
+      const typed = $('clean-confirm-input').value;
+      const st = $('clean-status');
+      cleaning = true;
+      $('clean-btn').disabled = true;
+      st.style.display = 'block';
+      st.className = 'inline-feedback status-pending';
+      st.textContent = 'Cleaning...';
+      try {
+        const resp = await fetch(CLEANS[kind].api, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirmation: typed })
+        });
+        const data = await readJsonBody(resp);
+        if (!resp.ok || data === null) throw new Error(apiErrorText(data, 'Server returned an error (HTTP ' + resp.status + ')'));
+        $('clean-confirm-input').value = '';
+        $('clean-confirm').hidden = true;
+        st.className = 'inline-feedback status-success';
+        st.textContent = fmt(data.deleted) + CLEANS[kind].done;
+        if (state.kind === kind) { state.page = 1; load(); }
+      } catch (err) {
+        st.className = 'inline-feedback status-failure';
+        st.textContent = 'Error: ' + err.message;
+      } finally {
+        cleaning = false;
+        st.style.display = 'block';
+        $('clean-btn').disabled = !phraseTyped();
+      }
+    });
+  }
 
   readUrl();
   load();

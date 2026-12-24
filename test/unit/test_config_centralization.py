@@ -42,6 +42,12 @@ import config
 
 _DEFAULTS = (
     ('RADIUS_INSTRUMENTATION', False, 'RADIUS_INSTRUMENTATION', 'True', True),
+    ('FLASK_BUILTIN_HTTPS', True, 'FLASK_BUILTIN_HTTPS', 'false', False),
+    ('TASK_HISTORY_MAX_ROWS_PER_TYPE', 100, 'TASK_HISTORY_MAX_ROWS_PER_TYPE', '5', 5),
+    ('COREML_MODEL_CACHE_DIR', '', 'COREML_MODEL_CACHE_DIR', '/data/coreml_models', '/data/coreml_models'),
+    ('SMART_FADE_RECOVER_SECONDS', 4.0, 'SMART_FADE_RECOVER_SECONDS', '0', 0.0),
+    ('SMART_FADE_END_RECOVER_SECONDS', 4.0, 'SMART_FADE_END_RECOVER_SECONDS', '0', 0.0),
+    ('SMART_FADE_LEVEL_CACHE_SIZE', 128, 'SMART_FADE_LEVEL_CACHE_SIZE', '0', 0),
 )
 
 
@@ -231,6 +237,7 @@ _IMPORTERS = {
     'tasks/ivf_manager.py': ('RADIUS_INSTRUMENTATION',),
     'taskqueue/worker.py': ('QUEUE_MAX_JOBS', 'QUEUE_MAX_JOBS_HIGH'),
     'taskqueue/maintenance.py': ('QUEUE_ORPHAN_SCAN_SECONDS', 'QUEUE_RETENTION_SCAN_SECONDS'),
+    'database.py': ('TASK_HISTORY_MAX_ROWS_PER_TYPE',),
 }
 
 

@@ -15,22 +15,21 @@ reads liveness from ``pg_stat_activity`` and this worker process is still alive
 under the same identity, so its own row is excluded from reclaim for as long as
 the container lives.
 
-The free retry is narrow and it is bounded, and both halves are pinned here.
+The free retry is narrow and bounded, and both halves are pinned here.
 ``psycopg2.OperationalError`` is NOT a synonym for "the connection died": its
-hierarchy is flat, so the same base class covers ``QueryCanceled`` (which is what
-the app's own ``statement_timeout=600000`` produces), ``DeadlockDetected``,
+hierarchy is flat, so the same base class covers ``QueryCanceled`` (what the
+app's own ``statement_timeout=600000`` produces), ``DeadlockDetected``,
 ``SerializationFailure``, ``DiskFull`` and ``OutOfMemory``. Handing those the
 uncharged requeue meant a ten-minute statement timeout, or a deadlock that
-reproduces in milliseconds, requeued its row for ever with no attempt ever
-charged and no sleep anywhere on the path. Even a genuinely lost connection now
-gets only ``UNCHARGED_REQUEUE_LIMIT`` free passes per row before the requeue
-starts costing a worker-loss attempt, and a repeat pass waits first.
+reproduces in milliseconds, requeued its row for ever. Even a genuinely lost
+connection gets only ``UNCHARGED_REQUEUE_LIMIT`` free passes per row, and a
+repeat pass waits first.
 
 Main Features:
-* Only a lost connection remembers the row: the database refusing the work fails it
-* SQLSTATE class 08, the 57Pxx shutdown codes and 53300 are the lost-connection codes
-* A libpq error with no SQLSTATE at all, InterfaceError and ConnectionLostError count too
-* The abandoned row is requeued with no worker-loss attempt charged, bound to this worker
+* Only a lost connection remembers the row: the database refusing work fails it
+* SQLSTATE class 08, the 57Pxx shutdown codes and 53300 are the lost codes
+* A libpq error with no SQLSTATE, InterfaceError and ConnectionLostError count
+* The abandoned row is requeued uncharged, bound to this worker
 * After UNCHARGED_REQUEUE_LIMIT free passes the same row's requeue charges an attempt
 * A charged requeue is refused unless the row is still this worker's RUNNING row
 * A repeat pass sleeps first, doubling and capped, so the loop cannot spin hot
@@ -43,6 +42,7 @@ Main Features:
 * RUNNING is the ONLY status either statement's guard names: the status literals
   are collected out of the WHERE clause and compared as a whole set, so widening
   the guard to admit a terminal row is caught rather than merely un-asserted
+* A known outcome whose write failed is re-written later, the job never re-run
 """
 
 import re
@@ -88,6 +88,7 @@ def _worker():
     instance._jobs_done = 0
     instance._shared_cache = {}
     instance._abandoned = []
+    instance._unwritten = []
     instance._uncharged = {}
     instance._wake = threading.Event()
     instance._claim_txn = threading.Lock()
@@ -163,7 +164,22 @@ class TestOnlyALostConnectionHandsTheRowBack:
         assert instance._abandoned == ['task-1']
         assert finalized == []
 
-    def test_a_task_that_failed_on_its_own_merits_is_never_remembered(
+    @staticmethod
+    def _charged_requeue(monkeypatch, instance):
+        charged = []
+        monkeypatch.setattr(
+            worker_mod.sql, 'current_row',
+            lambda _cur, _task_id: _running_row(instance.identity),
+        )
+        monkeypatch.setattr(
+            worker_mod.sql, 'requeue_or_fail',
+            lambda _cur, task_id, _now, _details, delay_seconds=None: (
+                charged.append((task_id, delay_seconds)) or config.TASK_STATUS_NEW
+            ),
+        )
+        return charged
+
+    def test_a_task_that_failed_on_its_own_merits_is_retried_with_an_attempt_charged(
         self, monkeypatch, ran
     ):
         instance = _worker()
@@ -172,12 +188,194 @@ class TestOnlyALostConnectionHandsTheRowBack:
         monkeypatch.setattr(
             instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
         )
+        charged = self._charged_requeue(monkeypatch, instance)
         ran['func'] = _raising(ValueError('the album has no tracks'))
 
         instance.run_job(_job('task-1'))
 
-        assert instance._abandoned == []
+        assert instance._abandoned == [], (
+            'it is not a lost connection, so it gets none of the free passes'
+        )
+        assert finalized == [], (
+            'attempt 1 of 3 is not the last one, so the queue requeues instead of '
+            'writing the terminal row'
+        )
+        assert [task_id for task_id, _delay in charged] == ['task-1']
+        assert charged[0][1] > 0, 'a retry waits; a deterministic failure must not spin'
+
+    def test_the_last_allowed_attempt_fails_the_row_for_good(self, monkeypatch, ran):
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        charged = self._charged_requeue(monkeypatch, instance)
+        ran['func'] = _raising(ValueError('still no tracks'))
+        job = _job('task-1')
+        job['attempts'] = job['max_attempts']
+
+        instance.run_job(job)
+
+        assert charged == []
         assert finalized == [config.TASK_STATUS_FAIL]
+
+    def test_a_permanent_failure_is_never_retried(self, monkeypatch, ran):
+        from taskqueue import TaskFailed
+
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        charged = self._charged_requeue(monkeypatch, instance)
+        ran['func'] = _raising(TaskFailed('this server type is not supported'))
+
+        instance.run_job(_job('task-1'))
+
+        assert charged == [], (
+            'TaskFailed is the one thing a task may say that means "no retry can fix '
+            'this"; retrying it would only spend the budget a real failure needs'
+        )
+        assert finalized == [config.TASK_STATUS_FAIL]
+
+    def test_a_payload_the_function_cannot_accept_is_a_permanent_failure(
+        self, monkeypatch, ran
+    ):
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        charged = self._charged_requeue(monkeypatch, instance)
+        calls = []
+
+        def sweep_server(server_id, task_id=None):
+            calls.append(server_id)
+
+        ran['func'] = sweep_server
+        job = _job('task-1')
+        job['kwargs'] = {'server_id': 's1', 'bogus_kwarg': 1}
+
+        instance.run_job(job)
+
+        assert calls == [], 'the payload is checked against the signature before the call'
+        assert charged == [], (
+            'a stored payload the function cannot accept is input no retry can make '
+            'valid; the queue used to spend the whole restart budget on it'
+        )
+        assert finalized == [config.TASK_STATUS_FAIL]
+
+    def test_a_func_outside_the_allow_list_is_a_permanent_failure(self, monkeypatch):
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        charged = self._charged_requeue(monkeypatch, instance)
+        job = _job('task-1')
+        job['func'] = 'os.system'
+
+        instance.run_job(job)
+
+        assert charged == []
+        assert finalized == [config.TASK_STATUS_FAIL]
+
+    def test_a_declared_verdict_is_logged_as_one_line_without_a_traceback(
+        self, monkeypatch, ran, caplog
+    ):
+        import logging
+
+        from taskqueue import TaskFailed
+
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        monkeypatch.setattr(instance, 'finalize', lambda *a, **k: None)
+        self._charged_requeue(monkeypatch, instance)
+        ran['func'] = _raising(TaskFailed('no retry can change that'))
+
+        with caplog.at_level(logging.INFO, logger='taskqueue.worker'):
+            instance.run_job(_job('task-1'))
+
+        assert [r for r in caplog.records if r.getMessage().endswith('raised')] == [], (
+            'the task said exactly what happened; a chained traceback above the '
+            'verdict line only buries it'
+        )
+        verdicts = [r for r in caplog.records if 'failed permanently' in r.getMessage()]
+        assert len(verdicts) == 1
+        assert verdicts[0].exc_info is None
+
+    def test_a_cooperative_cancel_revokes_the_row_and_charges_nothing(
+        self, monkeypatch, ran
+    ):
+        from taskqueue import TaskCancelled
+
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        charged = self._charged_requeue(monkeypatch, instance)
+        ran['func'] = _raising(TaskCancelled('task-1 was revoked'))
+
+        instance.run_job(_job('task-1'))
+
+        assert charged == []
+        assert finalized == [config.TASK_STATUS_REVOKED]
+
+    def test_a_zero_attempt_budget_fails_on_the_first_error(self, monkeypatch, ran):
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        charged = self._charged_requeue(monkeypatch, instance)
+        ran['func'] = _raising(ValueError('planner blew up'))
+        job = _job('task-1')
+        job['max_attempts'] = 0
+
+        instance.run_job(job)
+
+        assert charged == [], (
+            'the migration planner is enqueued with max_attempts=0 on purpose: a dry '
+            'run that silently re-ran would hold the session claimed an extra attempt'
+        )
+        assert finalized == [config.TASK_STATUS_FAIL]
+
+    def test_the_retry_is_requeued_only_after_the_hold_is_dropped(
+        self, monkeypatch, ran
+    ):
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        monkeypatch.setattr(instance, 'finalize', lambda *a, **k: None)
+        held_at_requeue = []
+        monkeypatch.setattr(
+            worker_mod.sql, 'current_row',
+            lambda _cur, _task_id: _running_row(instance.identity),
+        )
+
+        def requeue(_cur, task_id, _now, _details, delay_seconds=None):
+            held_at_requeue.append((instance._held_task_id, instance._held_attempts))
+            return config.TASK_STATUS_NEW
+
+        monkeypatch.setattr(worker_mod.sql, 'requeue_or_fail', requeue)
+        ran['func'] = _raising(ValueError('boom'))
+        instance._held_task_id = 'task-1'
+        instance._held_attempts = 0
+
+        instance.run_job(_job('task-1'))
+
+        assert held_at_requeue == [(None, None)], (
+            'requeue_or_fail publishes the same reclaim notice a maintenance reclaim '
+            'does, and on_reclaimed ends a worker whose held task and attempt match '
+            'it; requeueing while still holding would make the worker end itself '
+            'on every retry'
+        )
 
     def test_a_task_that_succeeded_is_never_remembered(self, monkeypatch, ran):
         instance = _worker()
@@ -202,15 +400,13 @@ class TestOnlyALostConnectionHandsTheRowBack:
 
         assert instance._abandoned == ['task-1']
 
-    def test_a_statement_timeout_fails_the_row_instead_of_handing_it_back(
+    def test_a_statement_timeout_is_charged_and_bounded_never_free(
         self, monkeypatch, ran
     ):
         instance = _worker()
         monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
-        finalized = []
-        monkeypatch.setattr(
-            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
-        )
+        monkeypatch.setattr(instance, 'finalize', lambda *a, **k: None)
+        charged = self._charged_requeue(monkeypatch, instance)
         ran['func'] = _raising(
             psycopg2.errors.QueryCanceled(
                 'canceling statement due to statement timeout'
@@ -219,24 +415,25 @@ class TestOnlyALostConnectionHandsTheRowBack:
 
         instance.run_job(_job('task-1'))
 
-        assert instance._abandoned == []
-        assert finalized == [config.TASK_STATUS_FAIL]
+        assert instance._abandoned == [], (
+            'psycopg2 puts QueryCanceled under OperationalError, and treating it as a '
+            'lost connection once requeued it forever with no attempt charged and no '
+            'sleep. It is not a lost connection: it takes the charged, bounded, '
+            'backed-off path like any other failure'
+        )
+        assert [task_id for task_id, _delay in charged] == ['task-1']
 
-    def test_a_deadlock_fails_the_row_instead_of_handing_it_back(
-        self, monkeypatch, ran
-    ):
+    def test_a_deadlock_is_charged_and_bounded_never_free(self, monkeypatch, ran):
         instance = _worker()
         monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
-        finalized = []
-        monkeypatch.setattr(
-            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
-        )
+        monkeypatch.setattr(instance, 'finalize', lambda *a, **k: None)
+        charged = self._charged_requeue(monkeypatch, instance)
         ran['func'] = _raising(psycopg2.errors.DeadlockDetected('deadlock detected'))
 
         instance.run_job(_job('task-1'))
 
         assert instance._abandoned == []
-        assert finalized == [config.TASK_STATUS_FAIL]
+        assert [task_id for task_id, _delay in charged] == ['task-1']
 
     def test_a_terminal_outcome_gives_the_row_its_free_retries_back(
         self, monkeypatch, ran
@@ -341,6 +538,70 @@ class TestOperationalErrorIsNotASynonymForALostConnection:
 
     def test_an_error_that_is_not_a_database_error_at_all_is_not(self):
         assert worker_mod._is_connectivity_error(ValueError('the album has no tracks')) is False
+
+
+class TestAKnownOutcomeIsWrittenLaterNeverRunAgain:
+    def test_a_failed_terminal_write_is_retried_and_the_job_is_not_requeued(
+        self, monkeypatch
+    ):
+        instance = _worker()
+        monkeypatch.setattr(instance, '_drop_claim_conn', lambda: None)
+        writes = []
+
+        def write(task_id, status, error, result, error_at_claim=None):
+            writes.append(status)
+            if len(writes) <= 2:
+                raise psycopg2.OperationalError('server closed the connection')
+            return None
+
+        monkeypatch.setattr(instance, '_write_terminal_row', write)
+        requeued = []
+        monkeypatch.setattr(
+            worker_mod.sql, 'requeue_uncharged', lambda *a, **k: requeued.append(a) or True
+        )
+
+        instance.finalize(_job('task-1'), config.TASK_STATUS_SUCCESS, None, result={'done': True})
+
+        assert instance._abandoned == []
+        assert [task_id for task_id, _write in instance._unwritten] == ['task-1']
+
+        instance.retry_unwritten()
+        instance.requeue_abandoned()
+
+        assert writes == [config.TASK_STATUS_SUCCESS] * 3
+        assert instance._unwritten == []
+        assert requeued == []
+
+    def test_a_failed_retry_requeue_is_retried_and_still_charges_its_attempt(
+        self, monkeypatch
+    ):
+        instance = _worker()
+        monkeypatch.setattr(instance, '_drop_claim_conn', lambda: None)
+        reads = []
+
+        def current_row(_cur, task_id):
+            reads.append(task_id)
+            if len(reads) <= 2:
+                raise psycopg2.OperationalError('server closed the connection')
+            return _running_row(instance.identity)
+
+        monkeypatch.setattr(worker_mod.sql, 'current_row', current_row)
+        charged = []
+        monkeypatch.setattr(
+            worker_mod.sql, 'requeue_or_fail',
+            lambda _cur, task_id, _now, _details, delay_seconds=None: (
+                charged.append(task_id) or config.TASK_STATUS_NEW
+            ),
+        )
+
+        instance._requeue_for_retry(_job('task-1'), 'the album has no tracks')
+
+        assert instance._abandoned == [] and charged == []
+
+        instance.retry_unwritten()
+
+        assert charged == ['task-1']
+        assert instance._unwritten == []
 
 
 class TestEveryLoopStartsByPuttingTheAbandonedRowsBack:
@@ -818,3 +1079,137 @@ class TestHydratingASharedPayloadCannotRaceTheListener:
 
         assert instance.shared_body('owner-1', 'token-1') == 'body'
         instance._conn.cursor.assert_not_called()
+
+
+class TestTheClaimConnectionIsWatchedWhileAJobRuns:
+    def test_an_idle_listener_tick_re_checks_the_hold_of_the_running_task(self, monkeypatch):
+        instance = _worker()
+        instance._held_task_id = 'task-1'
+        checked = []
+        monkeypatch.setattr(
+            instance, 'ensure_hold', lambda task_id: checked.append(task_id) or True
+        )
+
+        instance.on_listener_idle()
+
+        assert checked == ['task-1'], (
+            'nothing touches the claim connection between claim and finalize, so a '
+            'backend Postgres dropped mid-job left the task running without its lock '
+            'for hours; the listener poll is the tick that notices it'
+        )
+
+    def test_an_idle_listener_tick_does_nothing_when_no_task_is_held(self, monkeypatch):
+        instance = _worker()
+        checked = []
+        monkeypatch.setattr(
+            instance, 'ensure_hold', lambda task_id: checked.append(task_id) or True
+        )
+
+        instance.on_listener_idle()
+
+        assert checked == []
+
+    def test_the_listener_calls_on_idle_at_a_poll_timeout(self, monkeypatch):
+        from taskqueue import listen
+
+        class _Stop(Exception):
+            pass
+
+        calls = {'n': 0}
+
+        def fake_select(_r, _w, _x, _timeout):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return ([], [], [])
+            raise _Stop()
+
+        monkeypatch.setattr(listen.select, 'select', fake_select)
+        ticks = []
+        listener = listen.Listener(
+            ('audiomuse_job',), lambda _c, _p: None, on_idle=lambda: ticks.append(1)
+        )
+        listener._conn = MagicMock(notifies=[])
+
+        with pytest.raises(_Stop):
+            listener._pump()
+
+        assert ticks == [1]
+
+    def test_an_idle_handler_that_raises_does_not_end_the_listener(self, monkeypatch):
+        from taskqueue import listen
+
+        class _Stop(Exception):
+            pass
+
+        calls = {'n': 0}
+
+        def fake_select(_r, _w, _x, _timeout):
+            calls['n'] += 1
+            if calls['n'] <= 2:
+                return ([], [], [])
+            raise _Stop()
+
+        monkeypatch.setattr(listen.select, 'select', fake_select)
+        ticks = []
+
+        def boom():
+            ticks.append(1)
+            raise RuntimeError('claim check failed')
+
+        listener = listen.Listener(('audiomuse_job',), lambda _c, _p: None, on_idle=boom)
+        listener._conn = MagicMock(notifies=[])
+
+        with pytest.raises(_Stop):
+            listener._pump()
+
+        assert ticks == [1, 1]
+
+
+class TestASpentRestartBudgetIsSaidOutLoud:
+    def test_the_last_failure_logs_that_no_restart_is_left(self, monkeypatch, ran, caplog):
+        import logging
+
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        finalized = []
+        monkeypatch.setattr(
+            instance, 'finalize', lambda job, status, *a, **k: finalized.append(status)
+        )
+        ran['func'] = _raising(ValueError('the media server keeps answering 502'))
+        job = _job('task-1')
+        job['attempts'] = 3
+
+        with caplog.at_level(logging.ERROR, logger='taskqueue.worker'):
+            instance.run_job(job)
+
+        assert finalized == [config.TASK_STATUS_FAIL]
+        assert any(
+            'no restart left of 3' in record.getMessage() and record.levelno == logging.ERROR
+            for record in caplog.records
+        ), (
+            'a retry says how long until the next attempt; the attempt that spends '
+            'the last restart said nothing but "raised" and "Finished", so an operator '
+            'reading the log could not tell a final failure from a retried one'
+        )
+
+    def test_a_retry_still_says_when_it_runs_again(self, monkeypatch, ran, caplog):
+        import logging
+
+        instance = _worker()
+        monkeypatch.setattr(instance, 'hydrate_config', lambda: None)
+        monkeypatch.setattr(instance, 'finalize', lambda *a, **k: None)
+        monkeypatch.setattr(
+            worker_mod.sql, 'current_row',
+            lambda _cur, _task_id: _running_row(instance.identity),
+        )
+        monkeypatch.setattr(
+            worker_mod.sql, 'requeue_or_fail',
+            lambda *a, **k: config.TASK_STATUS_NEW,
+        )
+        ran['func'] = _raising(ValueError('502'))
+
+        with caplog.at_level(logging.WARNING, logger='taskqueue.worker'):
+            instance.run_job(_job('task-1'))
+
+        assert any('restart 1 of 3 runs in' in r.getMessage() for r in caplog.records)
+        assert not any('no restart left' in r.getMessage() for r in caplog.records)

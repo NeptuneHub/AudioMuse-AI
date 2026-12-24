@@ -20,13 +20,21 @@ Main Features:
 * The template cannot regress to a percentage that rounds up into a false 100%
 * The FAST counts refresh every 60s; the distribution charts (Genres, Moods,
   Tempo) stay hourly with their own timestamp; neither walks a media server
+* Recent tasks shows one line per task type (its last run, its last failure and
+  how many runs the history holds), and a cancelled run is never a failure;
+  /api/dashboard/task_history lists one type's runs, newest first
 """
 
 import re
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 import app_dashboard as dash
+import config
+from error.error_dictionary import ERR_INVALID_REQUEST
 
 
 def _cursor_with(mood_rows=(('happy:0.9,sad:0.1', 'danceable:0.5'),),
@@ -43,16 +51,12 @@ def _cursor_with(mood_rows=(('happy:0.9,sad:0.1', 'danceable:0.5'),),
 
 class TestRefreshInterval:
     def test_fast_refresh_is_60s_with_no_db_probe(self, monkeypatch):
-        # The fast tier is cheap enough to recompute every 60s, and it must not
-        # touch the DB just to decide when to run again.
         def _fail_if_db_touched():
             raise AssertionError('refresh interval must not query the DB')
         monkeypatch.setattr(dash, 'get_db', _fail_if_db_touched)
         assert dash.dashboard_refresh_interval() == 60
 
     def test_charts_stay_on_their_own_hourly_cadence(self):
-        # The distribution charts (one needs a full-table scan) run far less often
-        # than the fast tier.
         assert dash.DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS == 3600
         assert (dash.DASHBOARD_CHARTS_REFRESH_INTERVAL_SECONDS
                 > dash.DASHBOARD_REFRESH_INTERVAL_SECONDS)
@@ -60,9 +64,6 @@ class TestRefreshInterval:
 
 class TestSnapshotCompleteness:
     def test_a_failed_count_blocks_the_whole_snapshot(self, monkeypatch):
-        # A transient DB error must not be published as a real 0. The old code
-        # used a 0-on-failure count for clap, so one blip pinned "CLAP: 0 (0.0%)"
-        # on screen until the next refresh.
         monkeypatch.setattr(dash, '_collect_music_server_metrics',
                             lambda cur, total_songs=None: [])
         monkeypatch.setattr(dash, '_counted_or_none', lambda cur, sql, params=None:
@@ -82,12 +83,21 @@ class TestSnapshotCompleteness:
 
         assert metrics['_complete'] is True
 
+    def test_the_no_voice_count_reads_only_lyrics_and_a_failure_blocks_it(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(dash, '_counted_or_none',
+                            lambda cur, sql, params=None: seen.append(sql) or None)
+
+        assert dash._collect_no_voice_metrics(_cursor_with()) == {
+            'no_voice_tracks': None, '_complete': False,
+        }
+        assert seen == ["SELECT COUNT(*) FROM lyrics_embedding WHERE axis_vector = %s"]
+        assert 'lyrics_embedding' not in dash._DASHBOARD_BLOCK_INPUTS['fast']
+        assert dash._DASHBOARD_BLOCK_INPUTS['novoice'] == ('lyrics_embedding',)
+
 
 class TestCadenceSplit:
     def test_fast_block_carries_no_distribution_chart_keys(self, monkeypatch):
-        # The distribution charts (Genres, Moods Coverage, Tempo) are the hourly
-        # block - one needs a full-table scan - so NONE of them may ride in the
-        # 60s fast block.
         monkeypatch.setattr(dash, '_collect_music_server_metrics',
                             lambda cur, total_songs=None: [])
         monkeypatch.setattr(dash, '_counted_or_none', lambda cur, sql, params=None: 10)
@@ -105,11 +115,8 @@ class TestCadenceSplit:
         assert 'top_genre' in metrics
         assert 'moods_coverage' in metrics
         assert 'tempo_profile' in metrics
-        # Its OWN stamp, so the UI can say "hourly" honestly instead of borrowing
-        # the fast tier's every-minute stamp.
         assert metrics['charts_updated_at']
         assert 'total_songs' not in metrics
-        # 'happy' is the dominant label of the single mocked row.
         assert metrics['top_genre'][0]['label'] == 'happy'
 
 
@@ -143,8 +150,6 @@ class TestMoodsCoverageIsAPartitionNotASumOfScores:
             assert isinstance(row['count'], int)
 
     def test_a_near_tie_library_still_separates_instead_of_flattening(self):
-        # The exact #826 shape: every score is ~0.6 and the labels differ only in
-        # the second decimal. Summing gives six ~equal slices; argmax gives 3:1.
         flat = tuple(
             ('happy:0.9', 'danceable:0.62,sad:0.61,party:0.60')
             for _ in range(3)
@@ -156,10 +161,6 @@ class TestMoodsCoverageIsAPartitionNotASumOfScores:
         assert counts == {'danceable': 3, 'party': 1}
 
     def test_a_song_awaiting_clap_is_left_out_entirely(self):
-        # analyze_track writes ZERO_OTHER_FEATURES up front; refresh_other_features
-        # fills it in only once CLAP lands. An all-zero row must not be credited to
-        # whichever label happens to parse first, or every un-CLAPped song in the
-        # library piles onto 'danceable'.
         zero = 'danceable:0.00,aggressive:0.00,happy:0.00,party:0.00,relaxed:0.00,sad:0.00'
         rows = (
             ('happy:0.9', zero),
@@ -173,8 +174,6 @@ class TestMoodsCoverageIsAPartitionNotASumOfScores:
         assert counts == {'relaxed': 1}
 
     def test_tempo_and_energy_are_not_emotional_labels(self):
-        # other_features also carries tempo_normalized / energy_normalized, which
-        # are near 1.0 for fast songs and would win every argmax.
         rows = (('happy:0.9',
                  'tempo_normalized:0.98,energy_normalized:0.95,relaxed:0.60'),)
 
@@ -196,9 +195,6 @@ class TestMoodsCoverageIsAPartitionNotASumOfScores:
 
 class TestSnapshotContract:
     def test_no_tautological_musicnn_percentage(self, monkeypatch):
-        # A song only enters `score` when it is analyzed, and its embedding row
-        # is written in the same transaction, so musicnn/total is ~100% by
-        # construction. Publishing it invited a permanent, meaningless 100%.
         monkeypatch.setattr(dash, '_collect_music_server_metrics',
                             lambda cur, total_songs=None: [])
         monkeypatch.setattr(dash, '_counted_or_none', lambda cur, sql, params=None: 10)
@@ -208,8 +204,6 @@ class TestSnapshotContract:
         assert 'musicnn_indexed' not in metrics
 
     def test_per_server_block_rides_in_the_snapshot(self, monkeypatch):
-        # The per-server counts are a GROUP BY over track_server_map. They belong
-        # to the snapshot tier, never to the 30s request path.
         monkeypatch.setattr(dash, '_counted_or_none', lambda cur, sql, params=None: 10)
         monkeypatch.setattr(
             dash, '_collect_music_server_metrics',
@@ -222,8 +216,6 @@ class TestSnapshotContract:
         assert metrics['music_servers'][0]['name'] == 'Jellyfin'
 
     def test_summary_never_recomputes_the_heavy_aggregates(self):
-        # dashboard_summary must not reach for a scan of `score`. It reads the
-        # precomputed snapshot and three cheap tables, nothing else.
         import inspect
 
         src = inspect.getsource(dash.dashboard_summary)
@@ -236,15 +228,11 @@ class TestSnapshotContract:
 class TestOrphanAndOverlapRows:
     @staticmethod
     def _cursor(server_rows, distinct_mapped):
-        # One fetchone() call: COUNT(DISTINCT item_id) over track_server_map. The
-        # orphan count is arithmetic from the passed total_songs, not a query.
         cur = MagicMock()
         cur.fetchall.return_value = server_rows
         cur.fetchone.return_value = (distinct_mapped,)
         return cur
 
-    # Jellyfin 181366 uniques + Plex 2166 = 183532; 183380 distinct mapped means
-    # 152 songs sit on both servers; with 186135 total, 2755 are bound to no server.
     _TWO_SERVERS = [
         ('s1', 'Jellyfin', 'jellyfin', True, 183732, 181366),
         ('s2', 'Plex', 'plex', False, 2212, 2166),
@@ -260,7 +248,6 @@ class TestOrphanAndOverlapRows:
         assert orphan['name'] == 'Orphan'
         assert orphan['is_orphan'] is True
         assert orphan['unique_songs'] == 2755
-        # An orphan is bound to no server, so it has no duplicate FILES.
         assert orphan['duplicate_copies'] == 0
 
     def test_shared_songs_become_a_negative_overlap_row(self, monkeypatch):
@@ -275,7 +262,6 @@ class TestOrphanAndOverlapRows:
         assert overlap[0]['unique_songs'] == -152
 
     def test_unique_column_sums_to_the_catalogue_total(self, monkeypatch):
-        # 181366 + 2166 - 152 (overlap) + 2755 (orphan) == 186135.
         monkeypatch.setattr(dash, '_table_exists', lambda cur, name: True)
         cur = self._cursor(self._TWO_SERVERS, 183380)
 
@@ -284,9 +270,6 @@ class TestOrphanAndOverlapRows:
         assert sum(s['unique_songs'] for s in servers) == 186135
 
     def test_orphan_derived_by_arithmetic_never_scans_score(self, monkeypatch):
-        # The orphan count is total_songs - distinct_mapped, so the ONLY query the
-        # helper runs past the per-server GROUP BY is the overlap COUNT(DISTINCT);
-        # it must never issue an anti-join / COUNT over score.
         monkeypatch.setattr(dash, '_table_exists', lambda cur, name: True)
         cur = self._cursor(self._TWO_SERVERS, 183380)
 
@@ -306,8 +289,6 @@ class TestOrphanAndOverlapRows:
         assert cur.connection.rollback.call_count == 0
 
     def test_no_synthetic_rows_when_disjoint_and_fully_bound(self, monkeypatch):
-        # distinct_mapped == sum of per-server uniques (no overlap) and == total
-        # (no orphan): neither adjustment row appears.
         monkeypatch.setattr(dash, '_table_exists', lambda cur, name: True)
         cur = self._cursor([('s1', 'Jellyfin', 'jellyfin', True, 100, 100)], 100)
 
@@ -329,11 +310,8 @@ class TestTemplateCannotRoundUpToOneHundred:
 
     def test_no_round_half_up_on_a_percentage(self):
         src = self._script()
-        # Math.round(100 * x / y) printed "100%" for anything >= 99.5%.
         assert not re.search(r'Math\.round\s*\(\s*100', src)
-        # Math.min(100, ...) hid a genuine overshoot instead of surfacing it.
         assert not re.search(r'Math\.min\s*\(\s*100\s*,', src)
-        # clampPct was the toFixed(1) helper that turned 99.97% into "100.0%".
         assert 'clampPct' not in src
 
     def test_the_shared_floor_formatter_is_present(self):
@@ -348,3 +326,129 @@ class TestTemplateCannotRoundUpToOneHundred:
         js = (Path(__file__).resolve().parents[2]
               / 'static' / 'server_selector.js').read_text(encoding='utf-8')
         assert "'/api/dashboard/'" in js
+
+
+def _history_row(task_id, task_type, status, minute, **extra):
+    row = {
+        'task_id': task_id, 'task_type': task_type, 'status': status,
+        'duration_seconds': 2.5, 'note': f'{task_id} note',
+        'recorded_at': datetime(2026, 10, 12, 10, minute),
+    }
+    row.update(extra)
+    return row
+
+
+class TestRecentTasksShowOneLinePerTaskType:
+    """A plugin task scheduled every minute filled the old 10-row list in 10
+    minutes and pushed AudioMuse's own last analysis, clustering or cleaning
+    run out of sight (#944). One line per task type keeps every type visible,
+    with or without plugins. The row-level cases run against a real Postgres in
+    test/integration/test_task_history_retention_integration.py."""
+
+    @staticmethod
+    def _collect(monkeypatch, rows=()):
+        monkeypatch.setattr(dash, '_table_exists', lambda cur, name: True)
+        cur = MagicMock()
+        cur.fetchall.return_value = list(rows)
+        recent = dash._collect_task_metrics(cur)
+        sql, params = cur.execute.call_args.args
+        return ' '.join(sql.split()), params, recent
+
+    def test_each_task_type_gets_one_line_with_its_last_run(self, monkeypatch):
+        sql, _params, _recent = self._collect(monkeypatch)
+
+        assert (
+            'SELECT DISTINCT ON (task_type) * FROM shown '
+            'ORDER BY task_type, recorded_at DESC, id DESC'
+        ) in sql
+        assert sql.endswith('ORDER BY l.recorded_at DESC, l.id DESC'), (
+            'the type that ran last comes first'
+        )
+        assert "task_type IS NOT NULL AND task_type <> '' AND task_type <> 'unknown'" in sql
+
+    def test_the_last_failure_is_a_failed_run_never_a_cancelled_one(self, monkeypatch):
+        sql, params, _recent = self._collect(monkeypatch)
+
+        assert 'WHERE status = %s' in sql
+        assert params == (config.TASK_STATUS_FAILURE,)
+        assert config.TASK_STATUS_REVOKED not in params, (
+            'cancelling a task is not an error: the task was cancelled successfully'
+        )
+
+    def test_a_line_carries_its_last_run_its_last_failure_and_its_run_count(self, monkeypatch):
+        rows = [
+            _history_row(
+                'plugin-9', 'plugin.demo.sync', 'SUCCESS', 59, runs=100,
+                failure_task_id='plugin-4', failure_note='Timed out.',
+                failure_recorded_at=datetime(2026, 10, 12, 10, 54),
+            ),
+            _history_row(
+                'analysis-1', 'main_analysis', 'REVOKED', 2, runs=3,
+                failure_task_id=None, failure_note=None, failure_recorded_at=None,
+            ),
+        ]
+
+        _sql, _params, recent = self._collect(monkeypatch, rows)
+
+        assert [line['task_type'] for line in recent] == ['plugin.demo.sync', 'main_analysis']
+        plugin, analysis = recent
+        assert plugin['task_id'] == 'plugin-9'
+        assert plugin['status'] == 'SUCCESS'
+        assert plugin['runs'] == 100
+        assert plugin['timestamp'] == dash.to_local_str(datetime(2026, 10, 12, 10, 59))
+        assert plugin['last_failure'] == {
+            'task_id': 'plugin-4', 'note': 'Timed out.',
+            'timestamp': dash.to_local_str(datetime(2026, 10, 12, 10, 54)),
+        }
+        assert analysis['last_failure'] is None
+        assert analysis['status'] == 'REVOKED'
+        assert analysis['runs'] == 3
+
+
+class TestTheTaskHistoryEndpoint:
+    @pytest.fixture
+    def client(self):
+        from flask import Flask
+        app = Flask(__name__)
+        app.register_blueprint(dash.dashboard_bp)
+        app.config['TESTING'] = True
+        return app.test_client()
+
+    @staticmethod
+    def _mock_db(monkeypatch, rows):
+        cur = MagicMock()
+        cur.fetchall.return_value = rows
+        cur.fetchone.return_value = (True,)
+        conn = MagicMock()
+        conn.cursor.return_value = cur
+        monkeypatch.setattr(dash, 'get_db', lambda: conn)
+        return cur
+
+    def test_a_task_type_is_required(self, client, monkeypatch):
+        self._mock_db(monkeypatch, [])
+
+        resp = client.get('/api/dashboard/task_history')
+
+        assert resp.status_code == 400
+        assert resp.get_json()['error_code'] == ERR_INVALID_REQUEST
+
+    def test_it_lists_one_types_runs_newest_first_up_to_the_per_type_cap(
+            self, client, monkeypatch):
+        monkeypatch.setattr(config, 'TASK_HISTORY_MAX_ROWS_PER_TYPE', 25)
+        cur = self._mock_db(monkeypatch, [
+            _history_row('analysis-2', 'main_analysis', 'FAIL', 30),
+            _history_row('analysis-1', 'main_analysis', 'SUCCESS', 1),
+        ])
+
+        resp = client.get('/api/dashboard/task_history?task_type=main_analysis')
+
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data['task_type'] == 'main_analysis'
+        assert [run['task_id'] for run in data['runs']] == ['analysis-2', 'analysis-1']
+        assert data['runs'][0]['status'] == 'FAIL'
+        assert data['runs'][0]['note'] == 'analysis-2 note'
+        sql, params = cur.execute.call_args.args
+        sql = ' '.join(sql.split())
+        assert 'WHERE task_type = %s ORDER BY recorded_at DESC, id DESC LIMIT %s' in sql
+        assert params == ('main_analysis', 25)

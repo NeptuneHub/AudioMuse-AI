@@ -8,104 +8,41 @@
 
 """Disk-paged Poincare IVF index for the Hyperbolic Explorer.
 
-A nearest-neighbour index over the Poincare-projected embeddings, built per
-music server and persisted as segmented blobs in ivf_dir (the same storage
-pattern the tree cache and the other indexes use). Only the cell directory and
-the coarse centroids are held in memory; the projected vectors live on disk and
-are decoded cell by cell on demand under a process-wide byte cap, so the full
-projected catalogue never stays resident.
+Only the cell directory and the coarse centroids stay in memory; the projected
+vectors live in ivf_dir blobs and are decoded cell by cell under a process-wide
+byte cap. hyperbolic_nearest / hyperbolic_nearest_multi return item ids by
+exact Poincare distance, or None when nothing is built yet.
 
 Main Features:
-* The catalogue is partitioned by HYPERBOLIC k-means (tasks.hyperbolic_geometry
-  .poincare_kmeans): k-means++ seeding, assignment and the Frechet-mean centroid
-  update all run in the exact Poincare metric, so no Euclidean or cosine step
-  enters the partition. Cell count follows the same rule as the other IVF
-  indexes, 8*sqrt(n) capped at IVF_NLIST_MAX, and training runs on an
-  IVF_TRAIN_POINTS_PER_CELL sample before every track is assigned to its
-  nearest centroid.
-* This REPLACED a radial-band split, which measured out as useless: radius
-  alone cannot separate points in 200 dimensions, because almost all of the
-  distance between two tracks comes from direction. On a 200k catalogue the
-  band layout still scanned 63-95% of the library per query and adding bands
-  barely moved it (8 bands 97.2%, 384 bands 93.8%). A centroid encodes
-  direction as well as radius, which is what makes IVF_NPROBE cells out of
-  8*sqrt(n) an actual reduction rather than a full scan with extra steps.
-* Querying takes the exact Poincare distance to every coarse centroid, probes
-  the nearest IVF_NPROBE cells, and heaps the top-k over their members. Like
-  every IVF this is approximate: a neighbour parked in an unprobed cell is
-  missed, and IVF_NPROBE is the recall/latency knob. Probing N cells would be N
-  Postgres round trips, so _prefetch_cells pulls every uncached probed cell in
-  ONE ANY() read and hands the arrays straight to the scan. It returns them
-  rather than relying on the cell cache to still hold them, because a probe set
-  larger than HYPERBOLIC_INDEX_CACHE_MB would otherwise evict its own earlier
-  cells during the prefetch and the scan would re-read them one at a time,
-  which is the exact round-trip storm the bulk read exists to prevent.
-* IVF_NPROBE and _RERANK_OVERFETCH are NOT redundant: IVF_NPROBE decides which
-  cells are looked at at all, while the overfetch decides how many of the
-  scanned candidates survive i8 ranking error into the exact re-rank. Neither
-  covers the other's failure mode.
-* Cell vectors are quantized through tasks.ivf_quant on config.IVF_STORAGE_DTYPE
-  (default i8), the same knob and the same codec every other index uses, so the
-  projected catalogue on disk costs 1 byte per dimension instead of 4. This
-  path deliberately does NOT go through ivf_quant.effective_code: that helper
-  downgrades i8 to f16 for any non-angular metric, and the Poincare metric is
-  non-angular, but the storage dtype here is taken literally so i8 means i8.
-  The coarse centroids stay float32, exactly as they do for the paged IVF.
-* i8 makes the cell scan coarser here than it would for an angular index,
-  because the Poincare metric divides by (1 - ||u||^2), which for a track near
-  the ball boundary is ~1e-6 while the i8 grid of 1/127 moves a radius by
-  ~1e-2. Two things absorb that. Decoded cells are pushed back inside the ball
-  with clip_into_ball, so a quantized point can never land on or past the
-  boundary and blow the denominator up. And the scan overfetches
-  _RERANK_OVERFETCH-fold (capped at _RERANK_SCAN_CAP) before hyperbolic_nearest
-  re-ranks those candidates against the exact float32 poincare_embedding rows,
-  so the distances and ordering it returns are exact for everything the probed
-  cells reached. Measured on a 60k catalogue, 4x already recovers 100% of the
-  exact top-20 and 1x recovers 85%, at every nprobe from 32 to 1024, so the
-  factor is set to 8 for margin rather than the 32 the retired radial layout
-  needed. Cells are why: a boundary track whose i8 distances are scrambled now
-  lands in its own cell instead of polluting every query's global ranking.
-  hyperbolic_nearest_multi skips the re-rank on purpose: it is a candidate
-  generator whose caller (the geodesic journey) already re-ranks on the exact
-  vectors itself.
-* Those two callers want OPPOSITE things from the scan width, so they size it
-  separately. hyperbolic_nearest wants PRECISION at rank k, and 8x delivers it.
-  hyperbolic_nearest_multi wants BREADTH: waypoints along one geodesic are
-  near-duplicates of each other, so their top-k lists overlap almost entirely
-  and the union collapses to a narrow tube of songs. Sizing it on top-k recall
-  starves it - on a 198-step journey 8x yielded 903 distinct candidates where
-  64x (_MULTI_OVERFETCH) yields 3776, and a journey that has to fill 198 steps
-  from 903 songs runs dry against content-dedup and MAX_SONGS_PER_ARTIST and
-  returns a truncated walk. _multi_scan_width is also deliberately independent
-  of the storage dtype: breadth is a property of the geodesic, not of i8.
-* hyperbolic_nearest_multi is BATCHED over its waypoints rather than looping
-  the single-vector search. Waypoints along one geodesic are neighbours, so
-  their probe sets overlap almost completely, and looping meant decoding the
-  same cells once per waypoint: on a 198-step journey that was ~4s of pure
-  repeated decode. It instead takes the union of the probed cells, decodes each
-  one ONCE, and scores it against every waypoint that probed it in a single
-  hyperbolic_distance_matrix call. Measured 4-6x faster end to end, and the
-  candidate pool it returns is a strict superset of what the loop produced.
-* hyperbolic_nearest / hyperbolic_nearest_multi return item ids ranked by exact
-  Poincare distance, or None when no index is built yet; callers surface that
-  as a "run analysis to build it" error instead of scanning the catalogue.
-* The index stores ONE union of every server's projected tracks. A request
-  scoped to a server filters candidates through the shared availability mask
-  from tasks.index_availability, so no per-server copy of the index is built.
-  A rebuild also sweeps the blobs of the retired radial-band layout and any
-  legacy per-server index, which nothing names any more.
-* hyperbolic_nearest_multi applies that mask (and the exclude set) to each
-  probed cell's members BEFORE the per-waypoint top-k selection, not after:
-  filtering the already-selected top candidates could throw away every
-  visible one in favour of ids from another server that merely outrank them
-  on raw distance, starving the geodesic journey's candidate pool.
-* invalidate_availability_cache clears that mask cache on demand.
-  tasks.multiserver_sync calls it (alongside the paged-IVF one) whenever a
-  sweep actually removes track_server_map rows, so a server's availability
-  view corrects itself immediately instead of waiting out the TTL - it was
-  missing that hook until it was found only replaying the 30s poll forever,
-  never the event a real membership change already fires for every other
-  index.
+* The catalogue is partitioned by HYPERBOLIC k-means (poincare_kmeans, random
+  init + Einstein midpoint update), 8*sqrt(n) cells capped at IVF_NLIST_MAX.
+  This REPLACED a radial-band split that scanned 63-95% of a 200k library:
+  radius alone cannot separate points in 200 dimensions
+* A query takes the exact distance to every centroid, probes IVF_NPROBE cells
+  and heaps the top-k. _prefetch_cells pulls every uncached probed cell in ONE
+  ANY() read and returns the arrays rather than trusting the cache, which a
+  probe set larger than HYPERBOLIC_INDEX_CACHE_MB would evict mid-read
+* Cells are quantized through ivf_quant on config.IVF_STORAGE_DTYPE taken
+  LITERALLY; centroids stay float32. Decoded points are clipped back inside the
+  ball, since the i8 grid moves a boundary radius past the metric's pole
+* The scan overfetches _RERANK_OVERFETCH-fold (capped at _RERANK_SCAN_CAP)
+  before re-ranking on the exact float32 rows: 4x recovered 100% of the top-20
+  on a 60k catalogue. An optional radius_window (bound, below) serves the
+  roots/niche modes: wrong-side points score inf in the scan (per-dtype slack)
+  and are dropped again in the re-rank
+* hyperbolic_nearest_multi skips that re-rank (the geodesic journey re-ranks
+  itself) and sizes its scan on BREADTH, since waypoints of one geodesic are
+  near-duplicates. It decodes the union of probed cells ONCE, scores every
+  waypoint in one hyperbolic_distance_matrix call, and masks each cell BEFORE
+  its top-k, since filtering after can drop every visible id
+* Cell blobs are named per build, so a process holding an older directory
+  never pairs it with a new build's cells; a missing or mismatched cell is
+  logged and marks the index for reload on the next query
+* ONE union of every server's tracks is stored; a scoped request filters
+  through tasks.index_availability, whose cache multiserver_sync drops when a
+  sweep removes mappings. A rebuild also sweeps the retired radial layout's
+  blobs and any legacy per-server index
+* Vocal modes probe cells with playable matches, excluding journey seeds.
 """
 
 import gzip
@@ -114,13 +51,15 @@ import json
 import logging
 import re
 import threading
-import time
+import uuid
 from collections import OrderedDict
 
 import numpy as np
 
 import config
 from tasks import ivf_quant as quant
+from tasks import instrumental_manager as instrumental
+from tasks.index_availability import AvailabilityCache, single_server_mask_unneeded
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +76,7 @@ _MULTI_OVERFETCH = 64
 _RERANK_SCAN_CAP = 4096
 _SCAN_CHUNK = 4096
 _TRAIN_ITERATIONS = 10
+_WINDOW_SLACK = {quant.DTYPE_F32: 1e-6, quant.DTYPE_F16: 1e-3, quant.DTYPE_I8: 0.025}
 
 _INDEX_CACHE = {"loaded": False, "servers": {}}
 _INDEX_CACHE_LOCK = threading.RLock()
@@ -159,8 +99,8 @@ def _dir_name(server_key):
     return _scoped_name(_DIR_PREFIX, server_key)
 
 
-def _cell_name(server_key, cell):
-    return _scoped_name(_CELL_PREFIX, server_key) + f"__{cell}"
+def _cell_name(server_key, cell, build=""):
+    return _scoped_name(_CELL_PREFIX, server_key) + (f"__b{build}" if build else "") + f"__{cell}"
 
 
 def _centroids_name(server_key):
@@ -179,23 +119,27 @@ def _partition_into_cells(vectors):
     n_cells = _cell_count(n)
     sample_n = min(n, int(config.IVF_TRAIN_POINTS_PER_CELL) * n_cells)
     if sample_n >= n:
-        centroids, _labels = poincare_kmeans(vectors, n_cells, iterations=_TRAIN_ITERATIONS)
+        centroids, _labels = poincare_kmeans(
+            vectors, n_cells, iterations=_TRAIN_ITERATIONS, init="random", update="einstein"
+        )
         return centroids, nearest_centroid(vectors, centroids)
     picks = np.random.default_rng(0).choice(n, sample_n, replace=False)
     centroids, _labels = poincare_kmeans(
-        vectors[picks], n_cells, iterations=_TRAIN_ITERATIONS
+        vectors[picks], n_cells, iterations=_TRAIN_ITERATIONS, init="random", update="einstein"
     )
     return centroids, nearest_centroid(vectors, centroids)
 
 
 def _delete_index(db_conn, server_key):
+    from tasks.index_build_helpers import like_escape, segment_like_pattern
+
     key = server_key or _DEFAULT_SERVER_KEY
     dir_name = _scoped_name(_DIR_PREFIX, key)
     exact = [dir_name, _centroids_name(key)]
-    patterns = [dir_name.replace("_", r"\_") + r"\_%\_%"]
+    patterns = [segment_like_pattern(dir_name)]
     for prefix in (_CELL_PREFIX, _CENTROID_PREFIX, _LEGACY_BAND_PREFIX):
-        patterns.append(_scoped_name(prefix, key).replace("_", r"\_") + r"%")
-    clause = " OR ".join(["name = %s"] * len(exact) + ["name LIKE %s ESCAPE '\\'"] * len(patterns))
+        patterns.append(like_escape(_scoped_name(prefix, key)) + "%")
+    clause = " OR ".join(["name = %s"] * len(exact) + ["name LIKE %s ESCAPE E'\\\\'"] * len(patterns))
     with db_conn.cursor() as cur:
         cur.execute(f"DELETE FROM ivf_dir WHERE {clause}", tuple(exact + patterns))  # nosec B608 - %s-placeholder template only; values are bound params
 
@@ -227,10 +171,11 @@ def build_and_store_hyperbolic_index(db_conn=None):
             cell_item_ids[int(cell)].append(item_id)
             cell_rows[int(cell)].append(position)
 
+        build = uuid.uuid4().hex[:12]
         cells = []
         for cell in range(n_cells):
             members = cell_item_ids[cell]
-            blob = _cell_name(server_key, cell)
+            blob = _cell_name(server_key, cell, build)
             if members:
                 matrix = vectors[cell_rows[cell]].astype(np.float32, copy=False)
                 store_segmented_blob(
@@ -293,15 +238,16 @@ def _load_directory(db_conn, name):
 
 def _scan_index_names():
     from database import get_db
+    from tasks.index_build_helpers import like_escape
 
     prefix = _DIR_PREFIX + "__"
-    like = prefix.replace("_", r"\_") + "%"
+    like = like_escape(prefix) + "%"
     out = set()
     try:
         db_conn = get_db()
         with db_conn.cursor() as cur:
             cur.execute(
-                "SELECT DISTINCT name FROM ivf_dir WHERE name LIKE %s ESCAPE '\\'",
+                "SELECT DISTINCT name FROM ivf_dir WHERE name LIKE %s ESCAPE E'\\\\'",
                 (like,),
             )
             for (raw,) in cur.fetchall():
@@ -413,25 +359,16 @@ def _index_for(server_id):
     return servers.get(server_id) or servers.get(_DEFAULT_SERVER_KEY)
 
 
-_AVAILABILITY_CACHE = {}
-_AVAILABILITY_CACHE_LOCK = threading.Lock()
-_AVAILABILITY_CACHE_TTL = 30.0
+_AVAILABILITY = AvailabilityCache()
 
 
 def _invalidate_availability():
-    with _AVAILABILITY_CACHE_LOCK:
-        _AVAILABILITY_CACHE.clear()
+    _AVAILABILITY.invalidate()
 
 
 def invalidate_availability_cache(server_id=None):
     """Invalidate cached per-server availability masks after mapping changes."""
-    with _AVAILABILITY_CACHE_LOCK:
-        if server_id is None:
-            _AVAILABILITY_CACHE.clear()
-            return
-        sid = str(server_id)
-        for key in [key for key in _AVAILABILITY_CACHE if key[1] == sid]:
-            _AVAILABILITY_CACHE.pop(key, None)
+    _AVAILABILITY.invalidate(server_id)
 
 
 def _any_fingerprint_id(item_ids):
@@ -441,21 +378,18 @@ def _any_fingerprint_id(item_ids):
 
 
 def _mask_unneeded(index, server):
-    try:
-        from tasks.mediaserver import registry
-
-        if (
-            server == str(registry.get_default_server_id() or '')
-            and not registry.has_secondary_servers()
-            and not index.get("has_canonical", False)
-        ):
-            return True
-    except Exception:
-        pass
-    return False
+    return single_server_mask_unneeded(server, index.get("has_canonical", False))
 
 
 def _server_available(index, server_id):
+    available = _server_ids(index, server_id)
+    matching = instrumental.current().matching_ids
+    if matching is not None:
+        return matching if available is None else matching & available
+    return available
+
+
+def _server_ids(index, server_id):
     from tasks.index_availability import active_availability_scope, available_item_ids
 
     server = server_id or active_availability_scope()
@@ -465,16 +399,7 @@ def _server_available(index, server_id):
         return None
     from database import get_db
 
-    key = (id(index), server)
-    now = time.monotonic()
-    with _AVAILABILITY_CACHE_LOCK:
-        cached = _AVAILABILITY_CACHE.get(key)
-        if cached is not None and now - cached[0] < _AVAILABILITY_CACHE_TTL:
-            return cached[1]
-    available = available_item_ids(server, index["item_ids"], get_db)
-    with _AVAILABILITY_CACHE_LOCK:
-        _AVAILABILITY_CACHE[key] = (now, available)
-    return available
+    return _AVAILABILITY.get(server, id(index), lambda: available_item_ids(server, index["item_ids"], get_db))
 
 
 def _cache_cell(key, vectors, item_ids):
@@ -530,6 +455,10 @@ def _prefetch_cells(cells, index):
             vectors = np.empty((0, index["dim"]), dtype=stored_dtype)
         else:
             vectors = np.frombuffer(data, dtype=stored_dtype).reshape(-1, index["dim"])
+        if vectors.shape[0] != len(meta["item_ids"]):
+            _stale_cell(index, cell)
+            loaded[cell] = (vectors[:0], [])
+            continue
         _cache_cell((server_key, cell), vectors, meta["item_ids"])
         loaded[cell] = (vectors, meta["item_ids"])
     return loaded
@@ -554,8 +483,20 @@ def _load_cell(cell, index):
     else:
         vectors = np.frombuffer(data, dtype=stored_dtype).reshape(-1, index["dim"])
     item_ids = meta["item_ids"]
+    if vectors.shape[0] != len(item_ids):
+        _stale_cell(index, cell)
+        return vectors[:0], []
     _cache_cell(key, vectors, item_ids)
     return vectors, item_ids
+
+
+def _stale_cell(index, cell):
+    logger.warning(
+        "Hyperbolic Poincare index cell %s of '%s' is gone or no longer matches the loaded "
+        "directory (the index was rebuilt); the index is reloaded on the next query",
+        cell, index["server_key"],
+    )
+    _INDEX_CACHE["loaded"] = False
 
 
 def _decode_cell(vectors, code):
@@ -566,16 +507,34 @@ def _decode_cell(vectors, code):
     return clip_into_ball(quant.decode_row(vectors, code).astype(np.float32))
 
 
-def _cell_distances(vec, vectors, code):
+def _in_window(radius, radius_window):
+    if radius_window is None:
+        return True
+    bound, below = radius_window
+    return radius < bound if below else radius > bound
+
+
+def _outside_window(decoded, radius_window, code):
+    bound, below = radius_window
+    slack = _WINDOW_SLACK.get(int(code), _WINDOW_SLACK[quant.DTYPE_I8])
+    norms = np.linalg.norm(decoded, axis=1)
+    if below:
+        return norms >= bound + slack
+    return norms <= bound - slack
+
+
+def _cell_distances(vec, vectors, code, radius_window=None):
     from tasks.hyperbolic_geometry import hyperbolic_distances_to
 
     n = vectors.shape[0]
     out = np.empty(n, dtype=np.float32)
     for start in range(0, n, _SCAN_CHUNK):
         stop = start + _SCAN_CHUNK
-        out[start:stop] = hyperbolic_distances_to(
-            vec, _decode_cell(vectors[start:stop], code)
-        )
+        decoded = _decode_cell(vectors[start:stop], code)
+        chunk = hyperbolic_distances_to(vec, decoded)
+        if radius_window is not None:
+            chunk[_outside_window(decoded, radius_window, code)] = np.inf
+        out[start:stop] = chunk
     return out
 
 
@@ -595,47 +554,77 @@ def _probe_order(vec, index):
     return picked[np.argsort(distances[picked])]
 
 
-def _probe_matrix(points, index):
+def _probe_matrix(points, index, held=None):
     from tasks.hyperbolic_geometry import hyperbolic_distance_matrix
 
     n_cells = index["centroids"].shape[0]
     nprobe = _probe_count(index)
     probed = np.zeros((points.shape[0], n_cells), dtype=bool)
-    if nprobe >= n_cells:
+    if held is not None and int(held.sum()) <= nprobe:
+        probed[:, held] = True
+        return probed
+    if held is None and nprobe >= n_cells:
         probed[:] = True
         return probed
     distances = hyperbolic_distance_matrix(points, index["centroids"])
+    if held is not None:
+        distances[:, ~held] = np.inf
     picked = np.argpartition(distances, nprobe - 1, axis=1)[:, :nprobe]
     np.put_along_axis(probed, picked, True, axis=1)
     return probed
 
 
-def _nearest(vector, k, index, exclude, available=None):
+def _held_cells(index, available):
+    return np.fromiter(
+        (not available.isdisjoint(meta["item_ids"]) for meta in index["cells"]),
+        dtype=bool, count=len(index["cells"]),
+    )
+
+
+def _held_probe_order(vec, index, available):
+    from tasks.hyperbolic_geometry import hyperbolic_distances_to
+
+    order = np.argsort(hyperbolic_distances_to(vec, index["centroids"]))
+    return order[_held_cells(index, available)[order]]
+
+
+def _nearest(vector, k, index, exclude, available=None, radius_window=None):
     k = max(1, int(k))
     vec = np.asarray(vector, dtype=np.float32).reshape(-1)
-    probe = _probe_order(vec, index)
-    try:
-        prefetched = _prefetch_cells(probe, index)
-    except Exception:
-        logger.exception("Hyperbolic Poincare cell prefetch failed; falling back to per-cell reads")
-        prefetched = {}
+    if instrumental.current().mode != instrumental.MIXED:
+        probe = _held_probe_order(vec, index, available)
+        step = _probe_count(index)
+    else:
+        probe = _probe_order(vec, index)
+        step = len(probe)
     heap = []
-    for cell in probe:
-        cell = int(cell)
-        vectors, item_ids = prefetched.get(cell) or _load_cell(cell, index)
-        if vectors.shape[0] == 0:
-            continue
-        distances = _cell_distances(vec, vectors, index["code"])
-        for item_id, distance in zip(item_ids, distances):
-            if item_id in exclude:
+    for start in range(0, len(probe), max(1, step)):
+        chunk = probe[start:start + step]
+        try:
+            prefetched = _prefetch_cells(chunk, index)
+        except Exception:
+            logger.exception("Hyperbolic Poincare cell prefetch failed; falling back to per-cell reads")
+            prefetched = {}
+        for cell in chunk:
+            cell = int(cell)
+            vectors, item_ids = prefetched.get(cell) or _load_cell(cell, index)
+            if vectors.shape[0] == 0:
                 continue
-            if available is not None and item_id not in available:
-                continue
-            dist = float(distance)
-            if len(heap) < k:
-                heapq.heappush(heap, (-dist, item_id))
-            elif dist < -heap[0][0]:
-                heapq.heapreplace(heap, (-dist, item_id))
+            distances = _cell_distances(vec, vectors, index["code"], radius_window)
+            for item_id, distance in zip(item_ids, distances):
+                if item_id in exclude:
+                    continue
+                if available is not None and item_id not in available:
+                    continue
+                dist = float(distance)
+                if dist == np.inf:
+                    continue
+                if len(heap) < k:
+                    heapq.heappush(heap, (-dist, item_id))
+                elif dist < -heap[0][0]:
+                    heapq.heapreplace(heap, (-dist, item_id))
+        if len(heap) >= k:
+            break
     ranked = sorted(((-neg, item_id) for neg, item_id in heap), key=lambda pair: pair[0])
     return [(item_id, dist) for dist, item_id in ranked]
 
@@ -650,7 +639,7 @@ def _multi_scan_width(k):
     return min(max(k * _MULTI_OVERFETCH, k), max(k, _RERANK_SCAN_CAP))
 
 
-def _rerank_exact(vector, candidates, k, code):
+def _rerank_exact(vector, candidates, k, code, radius_window=None):
     if code == quant.DTYPE_F32 or not candidates:
         return candidates[:k]
     from tasks.hyperbolic_geometry import hyperbolic_distances_to
@@ -658,16 +647,21 @@ def _rerank_exact(vector, candidates, k, code):
 
     ids = [item_id for item_id, _distance in candidates]
     rows = fetch_poincare_rows(ids)
-    exact_ids = [item_id for item_id in ids if item_id in rows]
-    if not exact_ids:
+    if not any(item_id in rows for item_id in ids):
         return candidates[:k]
+    exact_ids = [
+        item_id for item_id in ids
+        if item_id in rows and _in_window(rows[item_id][1], radius_window)
+    ]
+    if not exact_ids:
+        return []
     vectors = np.stack([rows[item_id][0] for item_id in exact_ids]).astype(np.float32)
     distances = hyperbolic_distances_to(np.asarray(vector, dtype=np.float32), vectors)
     order = np.argsort(distances)
     return [(exact_ids[i], float(distances[i])) for i in order[:k]]
 
 
-def hyperbolic_nearest(vector, k, server_id=None, exclude=frozenset()):
+def hyperbolic_nearest(vector, k, server_id=None, exclude=frozenset(), radius_window=None):
     if not ensure_hyperbolic_index_loaded():
         return None
     index = _index_for(server_id)
@@ -676,9 +670,9 @@ def hyperbolic_nearest(vector, k, server_id=None, exclude=frozenset()):
     k = max(1, int(k))
     code = index["code"]
     available = _server_available(index, server_id)
-    return _rerank_exact(
-        vector, _nearest(vector, _scan_width(k, code), index, exclude, available), k, code
-    )
+    width = _scan_width(k, code)
+    scanned = _nearest(vector, width, index, exclude, available, radius_window)
+    return _rerank_exact(vector, scanned, k, code, radius_window)
 
 
 def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
@@ -695,7 +689,12 @@ def hyperbolic_nearest_multi(vectors, k, server_id=None, exclude=frozenset()):
     available = _server_available(index, server_id)
     keep = _multi_scan_width(max(1, int(k)))
 
-    probed = _probe_matrix(points, index)
+    held = None
+    if instrumental.current().mode != instrumental.MIXED:
+        if exclude and not available.isdisjoint(exclude):
+            available = available.difference(exclude)
+        held = _held_cells(index, available)
+    probed = _probe_matrix(points, index, held)
     cells = np.nonzero(probed.any(axis=0))[0]
     if cells.size == 0:
         return []
