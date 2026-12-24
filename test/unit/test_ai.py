@@ -938,6 +938,17 @@ class TestProviderModelList:
         assert get.call_args[1]['headers']['Authorization'] == 'Bearer test-key'
         assert get.call_args[1]['timeout'] == 5
 
+    def test_failed_lookup_never_logs_a_password_from_the_url(self, caplog):
+        password = 'hidden-word'
+        base = f'https://user:{password}@provider.example/api/v1'
+        refused = requests.Response()
+        refused.status_code, refused.url = 401, base + '/models'
+        with patch.object(ai_openai.requests, 'get', return_value=refused):
+            _, sent = _name_against(_NAMED, url=base + '/chat/completions')
+        assert sent[0]['reasoning_effort'] == 'none'
+        assert 'HTTP 401' in caplog.text
+        assert password not in caplog.text
+
     def test_failed_lookup_waits_before_asking_again(self):
         with patch.object(ai_openai.time, 'monotonic') as clock:
             clock.return_value = 1000.0

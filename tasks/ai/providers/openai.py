@@ -111,7 +111,8 @@ def _model_entry(server_url: str, model_name: str, headers: Dict[str, str]) -> D
         response = requests.get(
             models_url, headers=headers, timeout=_MODEL_LOOKUP_TIMEOUT_SECONDS
         )
-        response.raise_for_status()
+        if not response.ok:
+            raise requests.HTTPError(f"HTTP {response.status_code}")
         body = response.json()
         models = body.get("data") if isinstance(body, dict) else body
         for model in models or []:
@@ -121,8 +122,7 @@ def _model_entry(server_url: str, model_name: str, headers: Dict[str, str]) -> D
         lifetime = math.inf
     except Exception:
         logger.warning(
-            "Could not read the model list at %s; sending the default AI request",
-            models_url,
+            "Could not read the model list of the AI provider; sending the default AI request",
             exc_info=True,
         )
     _MODEL_ENTRIES[key] = (entry, time.monotonic() + lifetime)
@@ -145,7 +145,7 @@ def _report_missing_tool_support(
 ) -> None:
     supported = entry.get("supported_parameters")
     if isinstance(supported, list) and supported and "tools" not in supported:
-        logger.warning("The provider lists no tool calling support for model '%s'", model_name)
+        logger.warning("The AI provider lists no tool calling support for the chosen model")
         log_messages.append(
             f"The AI provider says that model '{model_name}' does not support tool calling, "
             "which AI chat needs. Choose another model."
