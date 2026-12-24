@@ -43,6 +43,8 @@ from error.responses import json_error, json_exception
 
 logger = logging.getLogger(__name__)
 
+MISSING_ARTIST_MESSAGE = "Missing 'artist' or 'artist_id' parameter"
+
 # Create Blueprint
 artist_similarity_bp = Blueprint('artist_similarity_bp', __name__, template_folder='templates')
 
@@ -218,7 +220,7 @@ def get_similar_artists_endpoint():
         return json_exception(exc, ERR_INVALID_REQUEST)
 
     if not query_artist:
-        return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
+        return json_error(ERR_INVALID_REQUEST, MISSING_ARTIST_MESSAGE)
 
     # Overfetch only when the per-server availability filter can drop rows;
     # single-server installs keep the exact requested n.
@@ -355,7 +357,7 @@ def get_dissimilar_artist_endpoint():
         return json_exception(exc, ERR_INVALID_REQUEST)
 
     if not query_artist:
-        return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
+        return json_error(ERR_INVALID_REQUEST, MISSING_ARTIST_MESSAGE)
 
     try:
         found = find_dissimilar_artist(query_artist, min_tracks=min_tracks, server_id=server_id)
@@ -424,7 +426,7 @@ def get_artist_tracks_endpoint():
         return json_exception(exc, ERR_INVALID_REQUEST)
 
     if not query_artist:
-        return json_error(ERR_INVALID_REQUEST, "Missing 'artist' or 'artist_id' parameter")
+        return json_error(ERR_INVALID_REQUEST, MISSING_ARTIST_MESSAGE)
 
     try:
         tracks = get_artist_tracks(query_artist)

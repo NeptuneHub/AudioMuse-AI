@@ -279,13 +279,13 @@
                 <input type="number" id="n" name="n" value="{{ artist_similarity_n_default }}" min="{{ artist_similarity_n_default|min_bound(1) }}" max="{{ artist_similarity_n_default|max_bound(200) }}">
             </div>
             <div>
-                <label for="min_tracks" class="label-with-tooltip">
-                    Minimum songs per artist:
-                    <span class="info-tooltip" tabindex="0">
+                <div class="label-with-tooltip">
+                    <label for="min_tracks">Minimum songs per artist:</label>
+                    <button type="button" class="info-tooltip" aria-label="Help" aria-describedby="min-tracks-help">
                         <span class="info-icon"></span>
-                        <span class="tooltip-text">Leave out artists with fewer songs than this in your library. 1 keeps every artist. Raise it to hide artists that only appear on a compilation or as a guest.</span>
-                    </span>
-                </label>
+                        <span class="tooltip-text" id="min-tracks-help">Leave out artists with fewer songs than this in your library. 1 keeps every artist. Raise it to hide artists that only appear on a compilation or as a guest.</span>
+                    </button>
+                </div>
                 <input type="number" id="min_tracks" name="min_tracks" value="1" min="1">
             </div>
             <div>

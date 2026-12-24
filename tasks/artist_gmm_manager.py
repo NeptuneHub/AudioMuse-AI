@@ -789,7 +789,7 @@ def find_similar_artists(
         try:
             labels, _distances = artist_index.query(query_vector, k=k_candidates)
         except Exception:
-            logger.exception(f"IVF query failed for artist '{artist_name}'")
+            logger.exception("Artist IVF query failed during the similar-artists search")
             return []
 
         scored = _score_candidate_artists(labels, query_id, query_gmm)
