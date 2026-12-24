@@ -25,6 +25,9 @@ Main Features:
   dimension; inclusions from a run under another model are refused; omitted
   inclusions are stored as None.
 * The legacy payload (name + centroid + exclusions, no inclusions) keeps working.
+* The optional run items are stored as a recipe beside the include points, and
+  the Edit endpoint gives them back with the selected server's ids; an anchor
+  without a recipe is returned as one item, itself.
 """
 
 import pytest
@@ -344,3 +347,187 @@ class TestRenameAnchorValidation:
         assert response.get_json()['error'] == 'Anchor name is required'
         assert response.get_json()['error_code'] == 1003
         mock_update.assert_not_called()
+
+
+STAMPED_POINT = {'vector': VECTOR_A, 'weight': 1.0, 'seed': False, 'group': None, 'signature': None}
+
+
+@pytest.fixture
+def server_context(monkeypatch):
+    import app_server_context
+    from tasks.mediaserver import registry
+
+    canonical = {'song-1': 'fp_one', 'song-2': 'fp_two'}
+    monkeypatch.setattr(app_server_context, 'selected_server_scope', lambda data=None: ('srv-a', True))
+    monkeypatch.setattr(
+        app_server_context, 'resolve_input_item_ids',
+        lambda ids, data=None: {str(i): canonical.get(str(i), str(i)) for i in ids},
+    )
+    monkeypatch.setattr(
+        app_server_context, 'resolve_artist_identifier',
+        lambda identifier, data=None: {'artist-9': 'Some Band'}.get(identifier, identifier),
+    )
+    monkeypatch.setattr(
+        app_server_context, 'translate_ids_for_request', lambda ids: {'fp_one': 'song-1'} if 'fp_one' in ids else {}
+    )
+    monkeypatch.setattr(
+        registry, 'artist_ids_for_names', lambda names, server_id=None: {'Some Band': 'artist-9'}
+    )
+
+
+def _save(client, **extra):
+    return client.post(
+        '/api/anchors',
+        json={'name': 'A', 'centroid': CENTROID, 'inclusions': [{'vector': VECTOR_A}], **extra},
+    )
+
+
+@pytest.mark.usefixtures('server_context')
+class TestAnchorRecipeIsStored:
+    @patch('database.get_alchemy_anchors', return_value=[{'id': 3, 'name': 'A'}, {'id': 4, 'name': 'B'}])
+    @patch('database.save_alchemy_anchor', return_value={'id': 3, 'name': 'A'})
+    def test_items_are_stored_with_catalogue_ids_and_the_server(self, mock_save, _anchors, client):
+        response = _save(client, subtract_distance=0.25, items=[
+            {'op': 'ADD', 'type': 'song', 'id': 'song-1', 'label': 'one'},
+            {'op': 'add', 'id': 'song-2'},
+            {'op': 'ADD', 'type': 'artist', 'id': 'artist-9', 'label': 'Some Band'},
+            {'op': 'ADD', 'type': 'anchor', 'id': 4, 'label': 'B'},
+            {'op': 'SUBTRACT', 'type': 'playlist', 'id': 'pl-1', 'label': 'Skip these'},
+        ])
+        assert response.status_code == 200
+        assert response.get_json() == {
+            'anchor': {'id': 3, 'name': 'A'}, 'dropped_points': {'inclusions': 0, 'exclusions': 0},
+        }
+        assert mock_save.call_args.kwargs['inclusions']['recipe'] == {
+            'items': [
+                {'op': 'ADD', 'type': 'song', 'id': 'fp_one', 'label': 'one'},
+                {'op': 'ADD', 'type': 'song', 'id': 'fp_two', 'label': ''},
+                {'op': 'ADD', 'type': 'artist', 'id': 'Some Band', 'label': 'Some Band'},
+                {'op': 'ADD', 'type': 'anchor', 'id': '4', 'label': 'B'},
+                {'op': 'SUBTRACT', 'type': 'playlist', 'id': 'pl-1', 'label': 'Skip these'},
+            ],
+            'subtract_distance': 0.25,
+            'server_id': 'srv-a',
+        }
+
+    @pytest.mark.parametrize('extra', [
+        {}, {'items': []}, {'items': None}, {'subtract_distance': 0.2},
+        {'items': [{'op': 'ADD', 'type': 'song'}, {'op': 'KEEP', 'id': 'x'}, {'op': 'ADD', 'type': 'album', 'id': 'x'}]},
+    ])
+    @patch('database.save_alchemy_anchor', return_value={'id': 3, 'name': 'A'})
+    def test_a_save_without_usable_items_stores_what_it_always_did(self, mock_save, client, extra):
+        assert _save(client, **extra).status_code == 200
+        assert mock_save.call_args.kwargs == {
+            'inclusions': {**anchor_embedding_tag(), 'points': [STAMPED_POINT]}
+        }
+
+    @patch('database.save_alchemy_anchor', return_value={'id': 3, 'name': 'A'})
+    def test_items_without_inclusions_are_ignored(self, mock_save, client):
+        response = client.post('/api/anchors', json={
+            'name': 'A', 'centroid': CENTROID, 'items': [{'op': 'ADD', 'type': 'song', 'id': 'song-1'}],
+        })
+        assert response.status_code == 200
+        assert mock_save.call_args.kwargs == {'inclusions': None}
+
+    @patch('database.get_alchemy_anchors', return_value=[{'id': 3, 'name': 'A'}])
+    @patch('database.save_alchemy_anchor', return_value={'id': 3, 'name': 'A'})
+    def test_an_anchor_saved_over_itself_keeps_no_items(self, mock_save, _anchors, client):
+        items = [{'op': 'ADD', 'type': 'anchor', 'id': '3'}, {'op': 'ADD', 'type': 'song', 'id': 'song-1'}]
+        assert _save(client, items=items).status_code == 200
+        assert 'recipe' not in mock_save.call_args.kwargs['inclusions']
+        assert client.post('/api/anchors', json={
+            'name': 'A copy', 'centroid': CENTROID, 'inclusions': [{'vector': VECTOR_A}], 'items': items,
+        }).status_code == 200
+        assert len(mock_save.call_args.kwargs['inclusions']['recipe']['items']) == 2, 'a copy keeps them'
+
+    @pytest.mark.parametrize('items', ['nope', {'id': 'x'}, ['song-1']])
+    @patch('database.save_alchemy_anchor')
+    def test_malformed_items_return_400(self, mock_save, client, items):
+        response = _save(client, items=items)
+        assert response.status_code == 400
+        assert response.get_json()['error'] == 'Anchor items must be a list of objects'
+        mock_save.assert_not_called()
+
+    @patch('database.save_alchemy_anchor', return_value={'id': 3, 'name': 'A'})
+    def test_the_playlist_of_a_point_is_kept_on_both_sides(self, mock_save, client):
+        response = client.post('/api/anchors', json={
+            'name': 'A', 'centroid': CENTROID,
+            'inclusions': [{'vector': VECTOR_A, 'playlist': 'pl-1'}, {'vector': VECTOR_B, 'playlist': 7}],
+            'exclusions': [{'vector': VECTOR_B, 'distance': 0.2, 'playlist': 'pl-2'}],
+        })
+        assert response.status_code == 200
+        points = mock_save.call_args.kwargs['inclusions']['points']
+        assert points[0] == {**STAMPED_POINT, 'playlist': 'pl-1'}
+        assert 'playlist' not in points[1]
+        assert mock_save.call_args.args[2] == [{'vector': VECTOR_B, 'distance': 0.2, 'playlist': 'pl-2'}]
+
+
+def _stored_anchor(items, server_id='srv-a', distance=0.25):
+    return {
+        'id': 3, 'name': 'A', 'centroid': CENTROID, 'exclusions': None, 'created_at': None,
+        'inclusions': {
+            **anchor_embedding_tag(), 'points': [STAMPED_POINT],
+            'recipe': {'items': items, 'subtract_distance': distance, 'server_id': server_id},
+        },
+    }
+
+
+@pytest.mark.usefixtures('server_context')
+class TestGetAnchorForEditing:
+    ITEMS = [
+        {'op': 'ADD', 'type': 'song', 'id': 'fp_one', 'label': 'one'},
+        {'op': 'ADD', 'type': 'song', 'id': 'fp_gone', 'label': 'gone'},
+        {'op': 'ADD', 'type': 'artist', 'id': 'Some Band', 'label': 'Some Band'},
+        {'op': 'ADD', 'type': 'mood', 'id': 'happy:2', 'label': 'Happy'},
+        {'op': 'ADD', 'type': 'anchor', 'id': '4', 'label': 'old name'},
+        {'op': 'ADD', 'type': 'anchor', 'id': '5', 'label': 'deleted anchor'},
+        {'op': 'SUBTRACT', 'type': 'playlist', 'id': 'pl-1', 'label': 'Skip these'},
+    ]
+
+    @patch('app_alchemy._cached_all_playlists', return_value=[{'Id': 'pl-1', 'Name': 'Skip these'}])
+    @patch('database.get_alchemy_anchors', return_value=[{'id': 4, 'name': 'new name'}])
+    @patch('database.get_alchemy_anchor_by_id')
+    def test_items_come_back_with_the_ids_of_the_server(self, mock_get, _anchors, _playlists, client):
+        mock_get.return_value = _stored_anchor(self.ITEMS)
+        response = client.get('/api/anchors/3')
+        assert response.status_code == 200
+        assert 'fp_' not in response.get_data(as_text=True)
+        assert 'vector' not in response.get_data(as_text=True)
+        assert response.get_json() == {
+            'anchor': {'id': 3, 'name': 'A'},
+            'items': [
+                {'op': 'ADD', 'type': 'song', 'id': 'song-1', 'label': 'one'},
+                {'op': 'ADD', 'type': 'artist', 'id': 'artist-9', 'label': 'Some Band'},
+                {'op': 'ADD', 'type': 'mood', 'id': 'happy:2', 'label': 'Happy'},
+                {'op': 'ADD', 'type': 'anchor', 'id': '4', 'label': 'new name'},
+                {'op': 'SUBTRACT', 'type': 'playlist', 'id': 'pl-1', 'label': 'Skip these'},
+            ],
+            'subtract_distance': 0.25,
+            'single_block': False,
+            'unavailable': [{'type': 'song', 'label': 'gone'}, {'type': 'anchor', 'label': 'deleted anchor'}],
+        }
+
+    @patch('app_alchemy._cached_all_playlists')
+    @patch('database.get_alchemy_anchor_by_id')
+    def test_a_playlist_of_another_server_is_reported_without_asking_the_server(self, mock_get, mock_list, client):
+        mock_get.return_value = _stored_anchor(self.ITEMS[-1:], server_id='srv-b')
+        body = client.get('/api/anchors/3').get_json()
+        assert body['items'] == []
+        assert body['unavailable'] == [{'type': 'playlist', 'label': 'Skip these'}]
+        mock_list.assert_not_called()
+
+    @pytest.mark.parametrize('inclusions', [None, {'points': []}, {'points': [], 'recipe': None}, {'recipe': {'items': []}}])
+    @patch('app_alchemy._cached_all_playlists')
+    @patch('database.get_alchemy_anchor_by_id')
+    def test_an_old_anchor_opens_as_one_block(self, mock_get, mock_list, client, inclusions):
+        mock_get.return_value = {**_stored_anchor([]), 'inclusions': inclusions}
+        assert client.get('/api/anchors/3').get_json() == {
+            'anchor': {'id': 3, 'name': 'A'},
+            'items': [{'op': 'ADD', 'type': 'anchor', 'id': '3', 'label': 'A'}],
+            'subtract_distance': None, 'single_block': True, 'unavailable': [],
+        }
+        mock_list.assert_not_called()
+
+    @patch('database.get_alchemy_anchor_by_id', return_value=None)
+    def test_unknown_anchor_returns_404(self, _get, client):
+        assert client.get('/api/anchors/99').status_code == 404

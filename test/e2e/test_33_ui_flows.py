@@ -28,6 +28,8 @@ Main Features:
 * the songs shown equal the recorded expectation (re-record with
   AUDIOMUSE_E2E_RECORD_GOLDEN=1 bash test/e2e/run_local.sh -k ui_flows)
 * a playlist created from the similarity page exists on Navidrome
+* a saved anchor opens in the Alchemy form with its items, is changed and saved
+  over itself, then saved as a copy
 * the Scheduled Tasks page warns, without blocking the save, when two enabled
   schedules share a minute (cron's either-day rule included), then every
   schedule is restored
@@ -274,6 +276,76 @@ def test_alchemy_at_temperature_zero(flow, lib, ui_golden):
     assert shown == _pairs(results), (shown, _pairs(results))
     assert 1 <= len(shown) <= 5
     ui_golden.check('alchemy: ADD Aria da Capo e Fine, SUBTRACT Figaro overture, temperature 0, 5 songs', _ranking(shown, results, 'distance'))
+    _clean(problems, '/alchemy')
+
+
+def _edit_anchor(page, name):
+    page.click('#tab-anchors')
+    row = page.locator('#saved-anchors-table-body tr').filter(has=page.get_by_text(name, exact=True))
+    row.locator('.btn-edit-anchor').click()
+    expect(page.locator('#anchor-edit-text')).to_contain_text(name, timeout=PICK_TIMEOUT_MS)
+
+
+def _anchors_named(page, prefix):
+    listed = page.request.get('/api/anchors').json()['anchors']
+    return {anchor['name']: anchor['id'] for anchor in listed if anchor['name'].startswith(prefix)}
+
+
+def test_a_saved_anchor_is_edited_and_copied(flow, lib):
+    page, problems = flow
+    name = unique_name('ui-anchor')
+    tracks = [lib.track('A03'), lib.track('B01')]
+    _open(page, '/alchemy', '#alchemy-form')
+    cards = page.locator('.alchemy-card')
+    cards.nth(1).wait_for(state='attached', timeout=PICK_TIMEOUT_MS)
+    for index, track in enumerate(tracks):
+        card = cards.nth(index)
+        _pick(page, card.locator('input.song'), card.locator('.autocomplete-results .autocomplete-item'), track.title)
+    cards.nth(1).locator('.op-sub').click()
+    page.fill('#subtract_distance_angular_input', '0.12')
+    page.fill('#n_results', '5')
+    try:
+        _submit(page, '#run-alchemy', '/api/alchemy', 'POST')
+        page.fill('#anchor_name_input', name)
+        _submit(page, '#save-anchor-btn', '/api/anchors', 'POST')
+        expect(page.locator('#anchor_name_input')).to_have_value('')
+        saved = _anchors_named(page, name)
+        assert list(saved) == [name]
+
+        page.reload(wait_until='networkidle')
+        _edit_anchor(page, name)
+        expect(cards).to_have_count(2)
+        for index, track in enumerate(tracks):
+            expect(cards.nth(index).locator('.selected-song-name')).to_have_text(f'{track.title} - {track.artist}')
+        expect(cards.nth(0).locator('.op-add')).to_have_class(re.compile('active'))
+        expect(cards.nth(1).locator('.op-sub')).to_have_class(re.compile('active'))
+        expect(page.locator('#subtract_distance_angular_input')).to_have_value('0.12')
+        cards.nth(1).locator('.card-close').click()
+        _submit(page, '#run-alchemy', '/api/alchemy', 'POST')
+        expect(page.locator('#anchor_name_input')).to_have_value(name)
+        expect(page.locator('#anchor-save-hint')).to_contain_text('updates it and its radio')
+        _submit(page, '#save-anchor-btn', '/api/anchors', 'POST')
+        assert _anchors_named(page, name) == saved, 'saving under the same name updates the anchor'
+
+        page.fill('#anchor_name_input', name + '-copy')
+        _submit(page, '#save-anchor-btn', '/api/anchors', 'POST')
+        expect(page.locator('#anchor-edit-text')).to_contain_text(name + '-copy')
+        copies = _anchors_named(page, name)
+        assert copies[name] == saved[name]
+        assert set(copies) == {name, name + '-copy'}
+
+        questions = []
+        page.once('dialog', lambda dialog: (questions.append(dialog.message), dialog.dismiss()))
+        page.fill('#anchor_name_input', name)
+        page.click('#save-anchor-btn')
+        assert len(questions) == 1, questions
+        assert 'already exists' in questions[0]
+        page.click('#stop-anchor-edit-btn')
+        expect(page.locator('#anchor-edit-note')).to_be_hidden()
+        expect(page.locator('#anchor_name_input')).to_have_value('')
+    finally:
+        for anchor_id in _anchors_named(page, name).values():
+            page.request.delete(f'/api/anchors/{anchor_id}')
     _clean(problems, '/alchemy')
 
 

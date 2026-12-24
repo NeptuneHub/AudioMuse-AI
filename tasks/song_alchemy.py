@@ -30,6 +30,8 @@ Main Features:
   ALCHEMY_MAX_ANCHOR_POINTS, inputs are ranked by total weight, then the stored
   groups inside an anchor, each taking its heaviest point before the rest fill
   by point weight, so a re-run of a saved anchor queries the same points.
+* A point that came from a playlist carries its id as `playlist`, so a radio run
+  can renew it.
 * Every run input gets an equal share of the candidate pool; with the artist cap
   on, each query over-fetches 5x and the quotas are filled after the cap.
 * Anchors are loaded once per run; one whose centroid size differs from the
@@ -487,6 +489,26 @@ def _anchor_exclusion_points(items: List[dict], anchor_cache=None) -> List[dict]
     return points
 
 
+def anchor_recipe(anchor) -> dict | None:
+    stored = anchor.get('inclusions')
+    recipe = stored.get('recipe') if isinstance(stored, dict) else None
+    items = recipe.get('items') if isinstance(recipe, dict) else None
+    return recipe if isinstance(items, list) and items else None
+
+
+def find_playlist_id(listing, item) -> str | None:
+    wanted, name = str(item.get('id')), item.get('label')
+    matches = [
+        str(playlist.get('Id') or playlist.get('id'))
+        for playlist in listing or []
+        if (playlist.get('Id') or playlist.get('id'))
+        and (not name or (playlist.get('Name') or playlist.get('name')) == name)
+    ]
+    if wanted in matches:
+        return wanted
+    return matches[0] if name and matches else None
+
+
 _ANCHOR_POINT_HANDLERS = {
     'song': _song_anchor_points,
     'artist': _artist_anchor_points,
@@ -512,6 +534,10 @@ def _gather_anchor_points(items: List[dict], anchor_cache=None) -> List[dict]:
     return points
 
 
+def _playlist_tag(point) -> dict:
+    return {'playlist': str(point['source_id'])} if point.get('source_type') == 'playlist' else {}
+
+
 def _export_inclusions(points: List[dict], signature_by_id: dict) -> List[dict]:
     groups: dict = {}
     exported = []
@@ -528,6 +554,7 @@ def _export_inclusions(points: List[dict], signature_by_id: dict) -> List[dict]:
                 'seed': bool(point.get('seed')),
                 'group': group,
                 'signature': list(signature) if signature else None,
+                **_playlist_tag(point),
             }
         )
     return exported
@@ -821,6 +848,7 @@ def song_alchemy(
         (p['vector'], threshold if p['distance'] is None else p['distance'])
         for p in anchor_exclusions
     )
+    exclusion_tags = [_playlist_tag(p) for p in sub_anchor_points] + [{} for _ in anchor_exclusions]
 
     filtered_out = []
     filtered = candidate_ids
@@ -1392,8 +1420,8 @@ def song_alchemy(
         'add_points': add_points,
         'sub_points': sub_points,
         'exclusions': [
-            {'vector': np.asarray(vec, dtype=float).tolist(), 'distance': float(limit)}
-            for vec, limit in exclusion_checks
+            {'vector': np.asarray(vec, dtype=float).tolist(), 'distance': float(limit), **tag}
+            for (vec, limit), tag in zip(exclusion_checks, exclusion_tags)
         ],
         'inclusions': _export_inclusions(add_anchor_points, signature_by_id),
         'inclusions_embedding': anchor_embedding_tag(),

@@ -149,7 +149,8 @@ installs with sudo; without them, run the page smoke from a Windows Python with
   hyperbolic neighbours, sonic fingerprint and the library browser. The rows
   on screen must equal the answer the page received, in order, and the songs
   shown are recorded in `seed/golden/test_33_ui_flows.json`; one flow creates
-  a playlist from the page and reads it back from Navidrome.
+  a playlist from the page and reads it back from Navidrome, another edits a
+  saved alchemy anchor and saves it over itself.
 - `test_pages_smoke.py` (marker `browser`): every page in headless Chromium.
 
 ## Conventions

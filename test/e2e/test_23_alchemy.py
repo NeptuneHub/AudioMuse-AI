@@ -18,12 +18,16 @@ Main Features:
 * POST /api/alchemy with ADD and SUBTRACT items, seeds never in the results
 * anchors CRUD with a 200-float centroid, wrong length refused
 * radios CRUD, one radio per anchor, /api/radios/run writes the playlist
+* an anchor saved with its items gives them back to edit, and saving it again
+  keeps its id and its radio
+* a radio follows the playlists of its anchor, include and exclude, and keeps
+  their last songs once they are deleted
 * /api/artist_projections lists components and the rebuild succeeds
 """
 
 import pytest
 
-from test.e2e.e2e_helpers import assert_no_fp_ids, scalar, unique_name
+from test.e2e.e2e_helpers import assert_no_fp_ids, rows, scalar, unique_name
 
 pytestmark = pytest.mark.e2e
 
@@ -123,6 +127,117 @@ def test_anchor_and_radio_lifecycle(stack, api, db, library, navidrome, analyzed
             navidrome.delete_playlists_named(lambda n: n == playlist_name)
     assert scalar(db, 'SELECT count(*) FROM alchemy_radios WHERE anchor_id = %s', (anchor_id,)) == 0
     assert scalar(db, 'SELECT count(*) FROM alchemy_anchors WHERE id = %s', (anchor_id,)) == 0
+
+
+def _run_blend(api, items, n=5, distance=0.2):
+    body = api.json(
+        'POST', '/api/alchemy',
+        json={'items': items, 'n': n, 'temperature': 0, 'subtract_distance': distance},
+    )
+    assert_no_fp_ids(body)
+    return body
+
+
+def _save_blend(api, name, blend, items, distance=0.2):
+    return api.json('POST', '/api/anchors', json={
+        'name': name, 'centroid': blend['add_centroid_vector'], 'items': items, 'subtract_distance': distance,
+        **{key: blend[key] for key in ('inclusions', 'exclusions', 'inclusions_embedding')},
+    })['anchor']['id']
+
+
+def _stored(db, anchor_id):
+    return rows(
+        db, "SELECT inclusions->'points', exclusions, centroid FROM alchemy_anchors WHERE id = %s", (anchor_id,)
+    )[0]
+
+
+def _vectors(entries):
+    return sorted(entry['vector'] for entry in entries or [])
+
+
+def test_a_saved_anchor_opens_again_and_keeps_its_radio(stack, api, db, library, analyzed_library):
+    keep, drop, late = (library.pid(key) for key in ('A03', 'E03', 'B01'))
+    items = [
+        {'id': keep, 'op': 'ADD', 'type': 'song', 'label': 'keep'},
+        {'id': drop, 'op': 'SUBTRACT', 'type': 'song', 'label': 'drop'},
+    ]
+    name = unique_name('edit')
+    anchor_id = _save_blend(api, name, _run_blend(api, items), items)
+    try:
+        radio = api.json('POST', '/api/radios', json={'anchor_id': anchor_id, 'n_results': 5})['radio']
+        opened = api.json('GET', f'/api/anchors/{anchor_id}')
+        assert_no_fp_ids(opened)
+        assert opened['items'] == items
+        assert opened['subtract_distance'] == 0.2
+        assert (opened['single_block'], opened['unavailable']) == (False, [])
+
+        edited = opened['items'] + [{'id': late, 'op': 'ADD', 'type': 'song', 'label': 'late'}]
+        assert _save_blend(api, name, _run_blend(api, edited), edited) == anchor_id
+        assert api.json('GET', f'/api/anchors/{anchor_id}')['items'] == edited
+        assert len(_stored(db, anchor_id)[0]) == 2
+        radios = api.json('GET', '/api/radios')['radios']
+        assert [r['anchor_id'] for r in radios if r['id'] == radio['id']] == [anchor_id]
+
+        plain = api.json('POST', '/api/anchors', json={'name': name, 'centroid': _stored(db, anchor_id)[2]})
+        assert plain['anchor']['id'] == anchor_id
+        block = api.json('GET', f'/api/anchors/{anchor_id}')
+        assert block['single_block'] is True
+        assert block['items'] == [{'op': 'ADD', 'type': 'anchor', 'id': str(anchor_id), 'label': name}]
+        assert _run_blend(api, block['items'])['results']
+        assert api.get('/api/anchors/999999').status_code == 404
+    finally:
+        api.json('DELETE', f'/api/anchors/{anchor_id}')
+
+
+def test_a_radio_follows_the_playlists_of_its_anchor(stack, api, db, library, navidrome, analyzed_library):
+    more, less, name = unique_name('more'), unique_name('less'), unique_name('live')
+    for playlist, key in ((more, 'A03'), (less, 'D01')):
+        navidrome.call('createPlaylist', name=playlist, songId=[library.pid(key)])
+    ids = {playlist: navidrome.playlist_by_name(playlist)['id'] for playlist in (more, less)}
+    items = [
+        {'id': ids[more], 'op': 'ADD', 'type': 'playlist', 'label': more},
+        {'id': ids[less], 'op': 'SUBTRACT', 'type': 'playlist', 'label': less},
+    ]
+    anchor_id = None
+    try:
+        first = _run_blend(api, items)
+        assert first['results']
+        anchor_id = _save_blend(api, name, first, items)
+        api.json('POST', '/api/radios', json={'anchor_id': anchor_id, 'temperature': 0, 'n_results': 5})
+        before = _stored(db, anchor_id)
+
+        summary = api.json('POST', '/api/radios/run', timeout=180)
+        assert 'playlists_kept' not in summary, summary
+        assert _stored(db, anchor_id) == before, 'the same songs change nothing'
+
+        for playlist, key in ((more, 'E03'), (less, 'B01')):
+            navidrome.call(
+                'updatePlaylist', playlistId=ids[playlist], songIndexToRemove=0, songIdToAdd=library.pid(key)
+            )
+        summary = api.json('POST', '/api/radios/run', timeout=180)
+        assert not summary['failed'], summary
+        after = _stored(db, anchor_id)
+        live = _run_blend(api, items)
+        assert _vectors(after[0]) != _vectors(before[0])
+        assert _vectors(after[1]) != _vectors(before[1])
+        assert _vectors(after[0]) == _vectors(live['inclusions'])
+        assert _vectors(after[1]) == _vectors(live['exclusions'])
+        assert after[2] == pytest.approx(live['add_centroid_vector'])
+        written = navidrome.playlist_entry_ids(navidrome.playlist_by_name(name)['id'])
+        assert written == [row['item_id'] for row in live['results']], 'the radio is what Alchemy gives today'
+
+        navidrome.delete_playlists_named(lambda candidate: candidate in (more, less))
+        summary = api.json('POST', '/api/radios/run', timeout=180)
+        assert not summary['failed'], summary
+        assert summary['playlists_kept'] == [f'{more} ({name})', f'{less} ({name})']
+        assert _stored(db, anchor_id) == after, 'the last known songs stay'
+        gone = api.json('GET', f'/api/anchors/{anchor_id}')
+        assert gone['items'] == []
+        assert [row['label'] for row in gone['unavailable']] == [more, less]
+    finally:
+        if anchor_id is not None:
+            api.json('DELETE', f'/api/anchors/{anchor_id}')
+        navidrome.delete_playlists_named(lambda candidate: candidate in (more, less, name))
 
 
 def test_artist_projections(stack, api, analyzed_library):

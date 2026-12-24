@@ -70,6 +70,20 @@
         }
     }
 
+    .anchor-edit-note:not(.hidden) {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding: 0.6rem 0.8rem;
+        margin-bottom: 1rem;
+        border: 1px solid var(--color-primary);
+        border-radius: 0.5rem;
+    }
+    #anchor-edit-text { min-width: 0; overflow-wrap: anywhere; }
+    #stop-anchor-edit-btn { flex: 0 0 auto; }
+    #anchor-save-hint { margin: 0.5rem 0 0; font-size: 0.9rem; color: var(--text-muted); overflow-wrap: anywhere; }
+
     #radio-manager table { width: 100%; border-collapse: collapse; }
     #radio-manager th { text-align: left; }
     #radio-manager th, #radio-manager td { padding: 0.4rem 0.3rem; vertical-align: middle; }
@@ -180,6 +194,10 @@
     </header>
 
     <form id="alchemy-form">
+        <div id="anchor-edit-note" class="anchor-edit-note hidden">
+            <span id="anchor-edit-text"></span>
+            <button type="button" id="stop-anchor-edit-btn" class="btn btn-sm btn-ghost">Stop editing</button>
+        </div>
         <fieldset>
             <legend>Artist, Song, and/or Anchor and Mood Selection</legend>
             <div id="song-rows" class="param-group">
@@ -270,6 +288,7 @@
         </div>
         <button id="save-anchor-btn" type="button" class="btn btn-primary">Save Anchor</button>
     </div>
+    <p id="anchor-save-hint" class="hidden"></p>
 </section>
 
 <section id="anchor-manager" class="hidden" style="margin-top: 1.5rem;">
@@ -290,7 +309,7 @@
         <h2>Radios</h2>
         <button type="button" id="radio-back-to-alchemy-btn" class="btn btn-ghost btn-sm">← Back to Alchemy</button>
     </div>
-    <p style="font-size:0.9rem; color:var(--text-muted); margin-top:0.3rem;">Each radio uses its saved instrumental filter, temperature and result count. <strong>Create Radio Playlists</strong> builds them on the selected server only; the scheduled run in Cron covers every server.</p>
+    <p style="font-size:0.9rem; color:var(--text-muted); margin-top:0.3rem;">Each radio uses its saved instrumental filter, temperature and result count. <strong>Create Radio Playlists</strong> builds them on the selected server only; the scheduled run in Cron covers every server. When an anchor was made from a playlist, every run reads that playlist again, so the radio follows it. Anchors saved before this was possible have to be created again.</p>
     <div class="responsive-table-wrapper" style="margin-top: 0.7rem;">
         <table>
             <thead><tr><th style="text-align:center;">Enabled</th><th>Name</th><th>Temp (τ)</th><th title="Number of results">Results</th>{% if vocal_filter_enabled %}<th>Instrumental</th>{% endif %}<th></th></tr></thead>
@@ -347,12 +366,30 @@
         };
 
         let _sunburstTree = null; // shared tree built once
+        let editingAnchor = null;
+
+        const showEditingAnchor = () => {
+            document.getElementById('anchor-edit-note').classList.toggle('hidden', !editingAnchor);
+            document.getElementById('anchor-save-hint').classList.toggle('hidden', !editingAnchor);
+            if (!editingAnchor) return;
+            document.getElementById('anchor-edit-text').textContent = `Editing anchor '${editingAnchor.name}'. Change its items, run Alchemy, then save it below the results.`;
+            document.getElementById('anchor-save-hint').textContent = `Saving as '${editingAnchor.name}' updates it and its radio. Change the name to save a copy.`;
+        };
+        const setEditingAnchor = (anchor) => {
+            editingAnchor = anchor;
+            document.getElementById('anchor_name_input').value = anchor ? anchor.name : '';
+            showEditingAnchor();
+        };
 
         const refreshAnchors = async () => {
             try {
                 const response = await fetch('/api/anchors');
                 const payload = await response.json();
                 _alchemyAnchorsCache = Array.isArray(payload.anchors) ? payload.anchors : [];
+                if (editingAnchor && response.ok) {
+                    const current = _alchemyAnchorsCache.find(anchor => anchor.id === editingAnchor.id) || null;
+                    if (!current || current.name !== editingAnchor.name) setEditingAnchor(current);
+                }
                 document.querySelectorAll('.anchor-select').forEach(select => {
                     const curVal = select.value;
                     select.innerHTML = '<option value="">-- Select anchor --</option>';
@@ -372,6 +409,7 @@
                         tr.innerHTML = `
                             <td></td>
                             <td>
+                                <button type="button" class="btn btn-sm btn-ghost btn-edit-anchor" data-id="${anchor.id}">Edit</button>
                                 <button type="button" class="btn btn-sm btn-ghost btn-rename-anchor" data-id="${anchor.id}">Rename</button>
                                 <button type="button" class="btn btn-sm btn-danger btn-delete-anchor" data-id="${anchor.id}">Delete</button>
                             </td>
@@ -391,7 +429,9 @@
 
         let cardFieldSeq = 0;
 
-        function makeRow() {
+        const itemLabelPrefix = { playlist: 'Playlist: ', anchor: 'Anchor: ', mood: 'Mood: ' };
+
+        function makeRow(preset) {
             const rowCount = document.querySelectorAll('.alchemy-card').length;
             const fieldSeq = ++cardFieldSeq;
             const card = document.createElement('div');
@@ -454,6 +494,11 @@
             const moodSelect = card.querySelector('.mood-select');
             const centroidSelect = card.querySelector('.centroid-select');
 
+            const showSelection = (label) => {
+                selectedSongNameEl.dataset.label = label;
+                selectedSongNameEl.textContent = label ? (itemLabelPrefix[itemTypeHidden.value] || '') + label : '';
+            };
+
             const searches = [
                 AudioMuseAutocomplete.attach({
                     input: searchInput,
@@ -465,7 +510,7 @@
                     enabled: () => itemTypeHidden.value === 'artist',
                     onSelect: (artist) => {
                         idEl.value = artist.artist_id || artist.artist;
-                        selectedSongNameEl.textContent = artist.artist;
+                        showSelection(artist.artist);
                     }
                 }),
                 AudioMuseAutocomplete.attach({
@@ -478,7 +523,7 @@
                     enabled: () => itemTypeHidden.value === 'playlist',
                     onSelect: (playlist) => {
                         idEl.value = playlist.id;
-                        selectedSongNameEl.textContent = `Playlist: ${playlist.name}`;
+                        showSelection(playlist.name);
                     }
                 }),
                 AudioMuseAutocomplete.attach({
@@ -493,7 +538,7 @@
                             return false;
                         }
                         idEl.value = track.item_id;
-                        selectedSongNameEl.textContent = `${track.title} - ${track.author}`;
+                        showSelection(`${track.title} - ${track.author}`);
                     }
                 })
             ];
@@ -501,7 +546,7 @@
             const clearSelection = () => {
                 searchInput.value = '';
                 idEl.value = '';
-                selectedSongNameEl.textContent = '';
+                showSelection('');
                 searches.forEach(search => search.reset());
                 anchorSelect.value = '';
                 moodSelect.value = '';
@@ -567,7 +612,7 @@
             anchorSelect.addEventListener('change', () => {
                 if (itemTypeHidden.value === 'anchor') {
                     idEl.value = anchorSelect.value || '';
-                    selectedSongNameEl.textContent = anchorSelect.value ? `Anchor: ${anchorSelect.options[anchorSelect.selectedIndex].text}` : '';
+                    showSelection(anchorSelect.value ? anchorSelect.options[anchorSelect.selectedIndex].text : '');
                 }
             });
 
@@ -588,9 +633,9 @@
                         centroidSelect.appendChild(opt);
                         centroidSelect.value = opt.value;
                         idEl.value = opt.value;
-                        selectedSongNameEl.textContent = 'Mood: ' + node.mood.charAt(0).toUpperCase() + node.mood.slice(1) + ' \u2014 ' + best.tags.slice(0, 3).join(' / ');
+                        showSelection(node.mood.charAt(0).toUpperCase() + node.mood.slice(1) + ' \u2014 ' + best.tags.slice(0, 3).join(' / '));
                     },
-                    () => { moodSelect.value = ''; centroidSelect.value = ''; idEl.value = ''; selectedSongNameEl.textContent = ''; }
+                    () => { moodSelect.value = ''; centroidSelect.value = ''; idEl.value = ''; showSelection(''); }
                 );
             };
 
@@ -621,8 +666,16 @@
 
             songRows.appendChild(card);
             updateNumbers();
+            if (preset) {
+                setType(preset.type);
+                if (preset.op === 'SUBTRACT') opSubBtn.click();
+                idEl.value = preset.id;
+                showSelection(preset.label);
+            }
             // Refresh anchor options so newly added rows can select from current anchors immediately.
-            refreshAnchors().catch(() => {});
+            refreshAnchors().catch(() => {}).then(() => {
+                if (itemTypeHidden.value === 'anchor' && !anchorSelect.value) anchorSelect.value = idEl.value;
+            });
         }
 
         const updateNumbers = () => {
@@ -667,6 +720,11 @@
             subtractLabel.textContent = subtractSlider.value;
         }
 
+        const setSubtractDistance = (value) => {
+            subtractSlider.value = value;
+            subtractSlider.dispatchEvent(new Event('input'));
+        };
+
         // Keep label (and angular numeric) in sync with slider
         subtractSlider.addEventListener('input', () => {
             const val = subtractSlider.value;
@@ -695,6 +753,8 @@
             window.lastAlchemyExclusions = [];
             window.lastAlchemyInclusions = [];
             window.lastAlchemyInclusionsEmbedding = null;
+            window.lastAlchemyItems = [];
+            window.lastAlchemySubtractDistance = null;
         }
         const form = document.getElementById('alchemy-form');
         form.addEventListener('submit', async (e) => {
@@ -708,6 +768,7 @@
                     type: r.querySelector('.item-type').value
                 }));
                 const valid = items.filter(i => i.id);
+                const labelled = rows.map((r, idx) => ({ ...items[idx], label: r.querySelector('.selected-song-name').dataset.label || '' })).filter(i => i.id);
                 // Require at least one ADD item (song or artist)
                 const addCount = valid.filter(i => i.op && i.op.toUpperCase() === 'ADD').length;
                 if (addCount < 1) { showMessageBox('Input Error', 'Please include at least one ADD item (song or artist).', true); return }
@@ -748,6 +809,8 @@
                     window.lastAlchemyExclusions = data.exclusions || [];
                     window.lastAlchemyInclusions = data.inclusions || [];
                     window.lastAlchemyInclusionsEmbedding = data.inclusions_embedding || null;
+                    window.lastAlchemyItems = labelled;
+                    window.lastAlchemySubtractDistance = payload.subtract_distance;
                     // Show results, playlist creator, and save-anchor control for this run
                     alchemyHasRun = true;
                     resultsSection.classList.remove('hidden');
@@ -1366,11 +1429,14 @@
                 showMessageBox('Anchor Error', 'Run Alchemy first so the centroid is available to save.', true);
                 return;
             }
+            const sameName = _alchemyAnchorsCache.find(anchor => anchor.name === name);
+            if (sameName && sameName.id !== editingAnchor?.id
+                && !window.confirm(`An anchor named '${name}' already exists. Replace it? A radio built on it will use the new one.`)) return;
             try {
                 const resp = await fetch('/api/anchors', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name, centroid: window.lastAddCentroidVector, exclusions: window.lastAlchemyExclusions || [], inclusions: window.lastAlchemyInclusions || [], inclusions_embedding: window.lastAlchemyInclusionsEmbedding }),
+                    body: JSON.stringify({ name, centroid: window.lastAddCentroidVector, exclusions: window.lastAlchemyExclusions || [], inclusions: window.lastAlchemyInclusions || [], inclusions_embedding: window.lastAlchemyInclusionsEmbedding, items: window.lastAlchemyItems || [], subtract_distance: window.lastAlchemySubtractDistance }),
                 });
                 const resData = await readJsonBody(resp);
                 if (!resp.ok || resData === null || resData.error) throw new Error(apiErrorText(resData, `Failed to save anchor (HTTP ${resp.status})`));
@@ -1380,7 +1446,7 @@
                 } else {
                     showMessageBox('Anchor Saved', `Anchor '${name}' saved successfully.`);
                 }
-                anchorNameInput.value = '';
+                setEditingAnchor(editingAnchor ? resData.anchor : null);
                 await refreshAnchors();
             } catch (e) {
                 console.error(e);
@@ -1388,8 +1454,41 @@
             }
         });
 
+        document.getElementById('stop-anchor-edit-btn').addEventListener('click', () => setEditingAnchor(null));
+
+        const openAnchorEditor = async (id) => {
+            const resp = await fetch(`/api/anchors/${id}`);
+            const data = await readJsonBody(resp);
+            if (!resp.ok || data === null || data.error) throw new Error(apiErrorText(data, `Failed to open anchor (HTTP ${resp.status})`));
+            alchemyRun += 1;
+            clearAlchemyResults();
+            document.querySelectorAll('.alchemy-card .card-close').forEach(button => button.click());
+            data.items.forEach(item => makeRow(item));
+            if (!data.items.length) makeRow();
+            if (data.subtract_distance !== null) setSubtractDistance(data.subtract_distance);
+            setEditingAnchor(data.anchor);
+            setTab('alchemy');
+            const notes = [];
+            if (data.single_block) {
+                notes.push('The items of this anchor were not stored, so it opens as one block. You can include or exclude more around it, but not take a song out. Save it under a new name to keep the items you add.');
+            }
+            if (data.unavailable.length) {
+                notes.push(`Not available on this server, so left out: ${data.unavailable.map(item => item.label || item.type).join(', ')}. The anchor changes only when you save it.`);
+            }
+            if (notes.length) showMessageBox('Edit Anchor', notes.join(' '), true);
+        };
+
         document.getElementById('saved-anchors-table-body').addEventListener('click', async (event) => {
             const target = event.target;
+            if (target.matches('.btn-edit-anchor')) {
+                try {
+                    await openAnchorEditor(target.dataset.id);
+                } catch (e) {
+                    console.error('edit anchor', e);
+                    showMessageBox('Error', String(e), true);
+                }
+                return;
+            }
             if (target.matches('.btn-delete-anchor')) {
                 const id = target.dataset.id;
                 try {
