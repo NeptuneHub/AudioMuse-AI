@@ -159,6 +159,13 @@ def test_non_numeric_weight_is_rejected(steering):
     assert 'non numeric weight' in warnings[0]
 
 
+@pytest.mark.parametrize('weight', [float('nan'), float('inf'), float('-inf'), True, False])
+def test_non_finite_or_boolean_weight_is_rejected(steering, weight):
+    terms, warnings = steering.normalize_terms([{'term': 'techno', 'weight': weight}])
+    assert terms == []
+    assert 'non numeric weight' in warnings[0]
+
+
 def test_a_bare_string_is_accepted_as_a_concept(steering):
     terms, warnings = steering.normalize_terms(['techno'])
     assert [t['term'] for t in terms] == ['techno']

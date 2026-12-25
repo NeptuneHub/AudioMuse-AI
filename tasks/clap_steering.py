@@ -51,6 +51,7 @@ Main Features:
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -262,9 +263,14 @@ def _clean_term(item, known, seen):
     if term in seen:
         return None, f'"{term}" was passed more than once'
 
+    raw_weight = item.get('weight', CLAP_SAE_DEFAULT_ALPHA)
+    if isinstance(raw_weight, bool):
+        return None, f'"{term}" has a non numeric weight'
     try:
-        weight = float(item.get('weight', CLAP_SAE_DEFAULT_ALPHA))
+        weight = float(raw_weight)
     except (TypeError, ValueError):
+        return None, f'"{term}" has a non numeric weight'
+    if not math.isfinite(weight):
         return None, f'"{term}" has a non numeric weight'
 
     direction = str(item.get('direction') or 'more').lower()
