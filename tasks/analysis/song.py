@@ -270,8 +270,14 @@ def extract_basic_features(audio, sr):
         return tempo.result(), energy, musical_key, scale
 
 
+_MEL_HOP = 256
+_MEL_N_FFT = 512
+_PATCH_FRAMES = 187
+_MIN_PATCH_SAMPLES = _MEL_N_FFT + (_PATCH_FRAMES - 1) * _MEL_HOP
+
+
 def prepare_spectrogram_patches(audio, sr):
-    n_mels, hop, n_fft, frame = 96, 256, 512, 187
+    n_mels, hop, n_fft, frame = 96, _MEL_HOP, _MEL_N_FFT, _PATCH_FRAMES
     mel = librosa.feature.melspectrogram(
         y=audio,
         sr=sr,
@@ -628,6 +634,12 @@ class AudioNotDecodableError(RuntimeError):
     pass
 
 
+class AudioTooShortError(RuntimeError):
+    def __init__(self, message, seconds):
+        super().__init__(message)
+        self.seconds = seconds
+
+
 def _analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
                    return_audio=False, raise_on_unreadable=False,
                    native_audio=None, native_sr=None):
@@ -657,6 +669,11 @@ def _analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
             )
         tempo, average_energy, musical_key, scale = features.result()
     if embedding is None:
+        if raise_on_unreadable and final_patches is None and audio.size < _MIN_PATCH_SAMPLES:
+            seconds = float(audio.size) / float(sr)
+            raise AudioTooShortError(
+                f"{name} holds {seconds:.2f}s of audio, less than one MusiCNN patch", seconds
+            )
         return nothing
 
     analysis_result = {

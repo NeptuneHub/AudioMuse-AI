@@ -40,6 +40,7 @@ import numpy as np
 
 from config import (
     ANALYSIS_MONITOR_DB_INTERVAL,
+    DURATION_TOLERANCE_SECONDS,
 )
 from database import (
     get_db,
@@ -125,6 +126,11 @@ def track_duration_seconds(item):
     except (TypeError, ValueError):
         return None
     return value if value > 0 else None
+
+
+def listed_as_longer(item, decoded_seconds):
+    listed = track_duration_seconds(item)
+    return listed is not None and listed > decoded_seconds + DURATION_TOLERANCE_SECONDS
 
 
 def analysis_exclusion_metadata(item):
