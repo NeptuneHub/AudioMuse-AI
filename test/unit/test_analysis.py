@@ -4288,12 +4288,12 @@ class TestATrackShorterThanOnePatchIsMarkedNotAnalyzable:
         monkeypatch.setattr(song, 'extract_basic_features', lambda audio, sr: (120.0, 0.5, 'C', 'major'))
         for name, fake in (song_overrides or {}).items():
             monkeypatch.setattr(song, name, fake)
+        plan = TrackPlan(musicnn=True, clap=True, lyrics=False)
+        calls = _StageCalls()
+        overrides = {'_stage_musicnn': real_stage, 'decode_audio_once': lambda path: (_tone(samples), 16000)}
+        track = {'Id': 'x', 'Name': 'x', **(item or {})}
         with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
-            _run_single_track(
-                TrackPlan(musicnn=True, clap=True, lyrics=False), _StageCalls(), monkeypatch,
-                {'_stage_musicnn': real_stage, 'decode_audio_once': lambda path: (_tone(samples), 16000)},
-                item={'Id': 'x', 'Name': 'x', **(item or {})},
-            )
+            _run_single_track(plan, calls, monkeypatch, overrides, item=track)
         return excinfo.value
 
     @staticmethod
@@ -4343,11 +4343,11 @@ class TestATrackShorterThanOnePatchIsMarkedNotAnalyzable:
         def broken(*args, **kwargs):
             raise error
 
-        with pytest.raises(type(error)):
-            _run_single_track(
-                TrackPlan(musicnn=True, clap=False, lyrics=False), _StageCalls(), monkeypatch,
-                {'_stage_musicnn': broken},
-            )
+        plan = TrackPlan(musicnn=True, clap=False, lyrics=False)
+        calls = _StageCalls()
+        expected = type(error)
+        with pytest.raises(expected):
+            _run_single_track(plan, calls, monkeypatch, {'_stage_musicnn': broken})
 
     def test_the_next_run_skips_the_short_track_without_downloading_it(self, monkeypatch, tmp_path):
         from tasks import simhash
@@ -4377,13 +4377,15 @@ class TestATrackShorterThanOnePatchIsMarkedNotAnalyzable:
             )
 
         first = run()
-        assert first['status'] == 'SUCCESS' and first['tracks_not_analyzable'] == 1
+        assert first['status'] == 'SUCCESS'
+        assert first['tracks_not_analyzable'] == 1
         assert exclusions['short']['server_id'] == 'srv-def'
         assert exclusions['short']['reason_code'] == 2007
         assert downloads == ['short']
 
         second = run()
-        assert second['status'] == 'SUCCESS' and second['tracks_not_analyzable'] == 1
+        assert second['status'] == 'SUCCESS'
+        assert second['tracks_not_analyzable'] == 1
         assert downloads == ['short']
 
 
