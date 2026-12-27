@@ -1017,6 +1017,7 @@ def get_tracks_from_album(album_id, user_creds=None):
                 'Year': _lyrion_year(s),
                 'Rating': _lyrion_rating(s),
                 'FilePath': _decode_lyrion_url(s.get('url')),
+                'DurationSeconds': s.get('duration'),
             }
         )
 
