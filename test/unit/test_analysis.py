@@ -3879,7 +3879,7 @@ class _StageCalls:
         return ('NATIVE_AUDIO', 44100)
 
 
-def _run_single_track(plan, calls, monkeypatch, overrides=None):
+def _run_single_track(plan, calls, monkeypatch, overrides=None, item=None):
     from tasks.analysis import album as album_mod
     from tasks.analysis.helper import TrackPlan
 
@@ -3922,7 +3922,7 @@ def _run_single_track(plan, calls, monkeypatch, overrides=None):
 
     assert isinstance(plan, TrackPlan)
     album_mod._analyze_single_track(
-        {'Id': 'x', 'Name': 'x'}, plan, 'Artist - Track', 'album-1', 'Album',
+        item or {'Id': 'x', 'Name': 'x'}, plan, 'Artist - Track', 'album-1', 'Album',
         'parent-1', 3, {}, Mock(), None, None, None, {}, {},
     )
     return calls
@@ -4270,6 +4270,124 @@ class TestUndecodableAudioOnAReanalysisIsMarkedNotAnalyzable:
             _StageCalls(), monkeypatch,
         )
         assert error.cacheable is False
+
+
+def _tone(samples, rate=16000):
+    return (0.2 * np.sin(2 * np.pi * 440 * np.arange(samples) / rate)).astype(np.float32)
+
+
+class TestATrackShorterThanOnePatchIsMarkedNotAnalyzable:
+    ONE_PATCH = 512 + 186 * 256
+
+    def _error(self, monkeypatch, samples, item=None, song_overrides=None):
+        from tasks.analysis import album as album_mod, song
+        from tasks.analysis.helper import TrackPlan
+
+        real_stage = album_mod._stage_musicnn
+        monkeypatch.setattr(album_mod._ah, 'ensure_musicnn_sessions', lambda *a, **k: {})
+        monkeypatch.setattr(song, 'extract_basic_features', lambda audio, sr: (120.0, 0.5, 'C', 'major'))
+        for name, fake in (song_overrides or {}).items():
+            monkeypatch.setattr(song, name, fake)
+        plan = TrackPlan(musicnn=True, clap=True, lyrics=False)
+        calls = _StageCalls()
+        overrides = {'_stage_musicnn': real_stage, 'decode_audio_once': lambda path: (_tone(samples), 16000)}
+        track = {'Id': 'x', 'Name': 'x', **(item or {})}
+        with pytest.raises(album_mod.TrackNotAnalyzable) as excinfo:
+            _run_single_track(plan, calls, monkeypatch, overrides, item=track)
+        return excinfo.value
+
+    @staticmethod
+    def _failed_models(*args, **kwargs):
+        return None, None
+
+    @pytest.mark.parametrize('samples', [100, 13000, ONE_PATCH - 1])
+    def test_a_track_under_one_patch_is_cacheable(self, monkeypatch, samples):
+        error = self._error(monkeypatch, samples)
+        assert error.cacheable is True
+        assert 'too short' in str(error)
+
+    def test_the_limit_is_exactly_the_first_length_that_yields_a_patch(self):
+        from tasks.analysis import song
+
+        assert song._MIN_PATCH_SAMPLES == self.ONE_PATCH
+        assert song.prepare_spectrogram_patches(_tone(self.ONE_PATCH - 1), 16000) is None
+        assert song.prepare_spectrogram_patches(_tone(self.ONE_PATCH), 16000).shape == (1, 187, 96)
+
+    def test_failed_inference_on_a_track_with_one_patch_is_retried(self, monkeypatch):
+        error = self._error(monkeypatch, self.ONE_PATCH, song_overrides={'_run_musicnn_models': self._failed_models})
+        assert error.cacheable is False
+
+    def test_a_spectrogram_error_on_a_long_enough_track_is_retried(self, monkeypatch):
+        def broken(audio, sr):
+            raise MemoryError('no memory for the spectrogram')
+
+        error = self._error(monkeypatch, self.ONE_PATCH, song_overrides={'prepare_spectrogram_patches': broken})
+        assert error.cacheable is False
+
+    @pytest.mark.parametrize('listed', [
+        {'DurationSeconds': 215}, {'RunTimeTicks': 2_150_000_000}, {'duration': 215.0},
+    ])
+    def test_a_cut_off_download_of_a_longer_track_is_retried(self, monkeypatch, listed):
+        assert self._error(monkeypatch, 13000, item=listed).cacheable is False
+
+    @pytest.mark.parametrize('listed', [
+        {}, {'DurationSeconds': None}, {'DurationSeconds': 0}, {'DurationSeconds': 1}, {'RunTimeTicks': 8_100_000},
+    ])
+    def test_a_short_or_unknown_listed_length_is_cacheable(self, monkeypatch, listed):
+        assert self._error(monkeypatch, 13000, item=listed).cacheable is True
+
+    @pytest.mark.parametrize('error', [ConnectionError('server went away'), TimeoutError('timed out'), OSError('disk')])
+    def test_a_generic_error_never_becomes_a_not_analyzable_mark(self, monkeypatch, error):
+        from tasks.analysis.helper import TrackPlan
+
+        def broken(*args, **kwargs):
+            raise error
+
+        plan = TrackPlan(musicnn=True, clap=False, lyrics=False)
+        calls = _StageCalls()
+        expected = type(error)
+        with pytest.raises(expected):
+            _run_single_track(plan, calls, monkeypatch, {'_stage_musicnn': broken})
+
+    def test_the_next_run_skips_the_short_track_without_downloading_it(self, monkeypatch, tmp_path):
+        from tasks import simhash
+        from tasks.analysis import album, helper, song
+
+        item = {'Id': 'short', 'Name': 'Filler', 'AlbumArtist': 'Artist'}
+        downloads, exclusions = [], {}
+
+        def download(directory, track):
+            downloads.append(track['Id'])
+            return _write_download(directory, track)
+
+        def record(server_id, provider_id, **row):
+            exclusions[provider_id] = {'server_id': server_id, **row}
+
+        def musicnn(path, *args, native_audio, native_sr):
+            return song.analyze_track_for_album(path, ['happy'], {}, native_audio=native_audio, native_sr=native_sr)
+
+        monkeypatch.setattr(album, '_stage_musicnn', musicnn)
+        monkeypatch.setattr(album, 'record_analysis_exclusion', record)
+        monkeypatch.setattr(helper, 'load_album_analysis_exclusions', lambda tracks: dict(exclusions))
+
+        def run():
+            return _run_album_impl(
+                monkeypatch, tmp_path, item, simhash.CatalogResolver(), [], [],
+                download_fn=download, decode_fn=lambda path: (_tone(35000, 44100), 44100),
+            )
+
+        first = run()
+        assert first['status'] == 'SUCCESS'
+        assert first['tracks_not_analyzable'] == 1
+        assert exclusions['short']['server_id'] == 'srv-def'
+        assert exclusions['short']['reason_code'] == 2007
+        assert downloads == ['short']
+
+        second = run()
+        assert second['status'] == 'SUCCESS'
+        assert second['tracks_not_analyzable'] == 1
+        assert downloads == ['short']
+
 
 class _BaseCalls:
     def __init__(self):
