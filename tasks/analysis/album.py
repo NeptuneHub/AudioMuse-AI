@@ -108,6 +108,7 @@ from ..task_run import TaskCancelled, make_cancel_check
 from .song import (
     analyze_track_for_album,
     AudioNotDecodableError,
+    AudioTooShortError,
     cleanup_musicnn_sessions,
     cleanup_optional_models,
     decode_audio_once,
@@ -605,6 +606,11 @@ def _analyze_single_track(
             top_moods, album_id, album_name, parent_task_id,
         )
         return onnx_sessions, fingerprint_index
+    except AudioTooShortError as exc:
+        raise TrackNotAnalyzable(
+            f"{track_name_full} is too short: {exc}",
+            cacheable=not _ah.listed_as_longer(item, exc.seconds),
+        ) from exc
     finally:
         decoder_ready.set()
         if path and os.path.exists(path):

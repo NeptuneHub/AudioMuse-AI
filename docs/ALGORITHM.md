@@ -308,7 +308,9 @@ BLAS on one thread: every stage brings its own threads, and a multi-threaded
 BLAS beside them only slowed them down. A one-thread pin the IVF query pool
 makes for the whole process stays when the job ends. A track that holds no
 analyzable audio (silent hidden track, corrupt file) is skipped as error 2007
-and never fails the album.
+and never fails the album. So is a track shorter than one MusiCNN patch (about 3
+seconds). It is also marked as not analyzable, unless the media server lists it as
+longer than what decoded: that is a cut-off download, retried on the next run.
 
 #### Stage 4: Per-song pipeline (`analyze_track` and friends)
 
