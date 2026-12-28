@@ -1048,7 +1048,7 @@ LYRICS_STUDENT_SURE_SINGING = float(os.environ.get("LYRICS_STUDENT_SURE_SINGING"
 # Free memory (GB) needed to load the lyrics student. With less it is not loaded and the
 # song is stored as instrumental, so it is not analyzed again at every run.
 LYRICS_STUDENT_MIN_FREE_RAM_GB = float(os.environ.get("LYRICS_STUDENT_MIN_FREE_RAM_GB", "1.5"))
-LYRICS_MUSICNN_SKIP = os.environ.get("LYRICS_MUSICNN_SKIP", "true").lower() == "true"
+LYRICS_MUSICNN_SKIP = os.environ.get("LYRICS_MUSICNN_SKIP", "false").lower() == "true"
 # Timeout (seconds) for fetching embedded lyrics from the configured media server
 # (Jellyfin / Emby / Navidrome / Lyrion). Increase if your server fetches lyrics
 # on-the-fly via plugins (e.g. Navidrome lyrics plugins) that may take several

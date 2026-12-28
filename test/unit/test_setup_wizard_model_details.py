@@ -26,6 +26,9 @@ Main Features:
   the Dashboard and Instant Playlist, and the sentence after it suggests
   keeping the model on
 * The lyrics, Lyrics from Audio and neural lists name what the code actually does
+* Smart fade, Demo, Album Creation and the Instrumental filter are named under
+  every model they need, and the clustering lines match its default settings
+* The Smart Fade Advanced note tells the order from the first transition
 * Opening one list closes every other one (one open at a time), the toggle
   flips aria-expanded and the list's hidden flag in setup.js, and the subtitle
   points at the list instead of a hover
@@ -194,6 +197,50 @@ def test_the_musicnn_list_names_the_pages_its_tooltip_names():
                  'Artist Similarity', 'Sonic Fingerprint', 'Hyperbolic Explorer', 'Instant Playlist'):
         assert page in text, page
     assert 'Always on' not in text
+
+
+def test_a_feature_that_needs_several_models_is_named_under_each_of_them():
+    section = _section(_template())
+    needs = {
+        'Smart fade': ('musicnn', 'clap', 'neural-fingerprint'),
+        'Album Creation': ('musicnn', 'clap', 'lyrics'),
+        'Instrumental filter': ('clap', 'lyrics'),
+        'Demo:': ('neural-fingerprint',),
+        'By Song': ('clap', 'lyrics'),
+        'Clustering': ('musicnn', 'clap', 'lyrics'),
+        'Dashboard': ('musicnn', 'clap'),
+    }
+    for feature, models in needs.items():
+        for model in models:
+            assert feature in re.sub(r'<[^>]+>', '', _panel(section, model)), '%s misses %s' % (model, feature)
+    for model, partner in (('clap', 'GTE Lyrics'), ('lyrics', 'DCLAP')):
+        for name in ('Album Creation', 'Instrumental filter'):
+            bullet = next(b for b in _bullets(_panel(section, model)) if b.startswith('<strong>' + name + ':'))
+            assert bullet.endswith('Needs ' + partner + ' too.'), '%s, %s' % (model, name)
+
+
+def test_the_clustering_lines_match_the_default_settings():
+    config_source = _read('config.py')
+    assert '"ENABLE_CLUSTERING_EMBEDDINGS", "True"' in config_source
+    for weight in ('SCORE_WEIGHT_OTHER_FEATURE_DIVERSITY', 'SCORE_WEIGHT_OTHER_FEATURE_PURITY'):
+        assert '"%s", "0.0"' % weight in config_source
+    section = _section(_template())
+    assert 'groups songs by the same sound numbers' in _text(_panel(section, 'musicnn'))
+    assert 'shape the groups' not in _text(_panel(section, 'clap'))
+
+
+def test_the_by_axes_line_names_the_control_the_page_shows():
+    page = _read(os.path.join('templates', 'lyrics_search.html'))
+    assert '<select name="axis-' in page
+    text = _text(_panel(_section(_template()), 'lyrics'))
+    assert 'five lists' in text and 'slider' not in text
+
+
+def test_the_smart_fade_advanced_note_tells_the_order_from_the_first_transition():
+    text = _text(_panel(_section(_template()), 'smart-fade-advanced'))
+    for phrase in ('the order uses its song-wide tempo and key', 'The first transition that plays it', 'saves the result',
+                   'Needs Neural Fingerprint'):
+        assert phrase in text, phrase
 
 
 def test_opening_one_list_closes_the_others_and_the_toggle_flips_aria_expanded_and_hidden():
