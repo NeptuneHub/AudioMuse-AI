@@ -329,6 +329,10 @@
   "unanalyzable": [
     "G01"
   ],
+  "also_sung": [
+    "D01",
+    "E02"
+  ],
   "lyrics": {
     "H01": {
       "file": "01 - It Came Upon A Midnight Clear.lrc",

@@ -8,18 +8,22 @@
 
 """Lyrics analysis and search (ALGORITHM.md sections 3 and 13) plus SemGrove.
 
-The four clips with .lrc sidecars were embedded by the lyrics stage through
-the provider's own lyrics endpoint; a line of one poem must rank its clip
-first in the text search, the axis catalogue and axis search answer, and the
-SemGrove index that fuses lyrics and audio finds the seed and its neighbours.
+The lyrics stage embedded one clip from the lyrics of the provider and heard the
+other sung clips in their audio. A line of any of these songs must find the sung
+clips before the instrumental ones, the axis catalogue and axis search answer,
+and the SemGrove index that fuses lyrics and audio finds the seed and its
+neighbours.
 
 Main Features:
-* exactly the lyric clips carry a non-sentinel embedding
-* /api/lyrics/search/text retrieves the four lyric clips ahead of every
-  instrumental row for a line quoted from any of the poems
+* exactly the sung clips carry a non-sentinel embedding: the five of album H and
+  the two of other albums where somebody sings as well (also_sung in the manifest)
+* /api/lyrics/search/text retrieves the sung clips ahead of every instrumental
+  row for a line quoted from any of the songs
 * /api/lyrics/axes lists the axes and /api/lyrics/search/axes matches them
 * /api/sem_grove/search returns the seed first
 """
+
+from collections import Counter
 
 import pytest
 
@@ -45,15 +49,14 @@ def test_warmup_and_stats(stack, api, library, analyzed_library):
     assert stats['song_count'] == stack.catalogue_rows, stats
 
 
-def test_text_search_retrieves_the_lyric_clips(stack, api, library, analyzed_library):
-    lyric_pids = {library.pid(k) for k in library.lyric_keys()}
+def test_text_search_retrieves_the_sung_clips(stack, api, library, analyzed_library):
+    sung_pids = {library.pid(k) for k in library.sung_keys()}
     for key, spec in library.lyrics.items():
-        body = api.json('POST', '/api/lyrics/search/text', json={'query': spec['probe_phrase'], 'limit': len(lyric_pids) + 2}, timeout=120)
+        body = api.json('POST', '/api/lyrics/search/text', json={'query': spec['probe_phrase'], 'limit': len(sung_pids) + 2}, timeout=120)
         assert_no_fp_ids(body)
-        assert body['count'] == len(body['results']) >= len(lyric_pids)
-        top = [r['item_id'] for r in body['results'][:len(lyric_pids)]]
-        assert set(top) == lyric_pids, (key, top)
-        assert library.pid(key) in top, (key, top)
+        assert body['count'] == len(body['results']) >= len(sung_pids)
+        top = [r['item_id'] for r in body['results'][:len(sung_pids)]]
+        assert set(top) == sung_pids, (key, top)
     assert api.post('/api/lyrics/search/text', json={'query': ''}).status_code == 400
     assert api.post('/api/lyrics/search/text', json={'query': 'anything', 'limit': 'x'}).status_code == 400
 
@@ -85,8 +88,9 @@ def test_sem_grove_search(stack, api, library, analyzed_library):
     assert stats['song_count'] == stack.catalogue_rows
 
 
-def test_only_lyric_clips_have_real_embeddings(stack, db, library, analyzed_library):
-    lyric_items = {item_id_of(db, library.pid(k)) for k in library.lyric_keys()}
-    sentinel_first = rows(db, 'SELECT item_id FROM lyrics_embedding')
-    assert len(sentinel_first) == stack.catalogue_rows
-    assert lyric_items <= {r[0] for r in sentinel_first}
+def test_only_sung_clips_have_real_embeddings(stack, db, library, analyzed_library):
+    stored = {item_id: bytes(axes) for item_id, axes in rows(db, 'SELECT item_id, axis_vector FROM lyrics_embedding')}
+    assert len(stored) == stack.catalogue_rows
+    sentinel = Counter(stored.values()).most_common(1)[0][0]
+    sung = {item_id for item_id, axes in stored.items() if axes != sentinel}
+    assert sung == {item_id_of(db, library.pid(k)) for k in library.sung_keys()}

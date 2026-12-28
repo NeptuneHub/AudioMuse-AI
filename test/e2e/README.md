@@ -17,7 +17,8 @@ module per user-facing functionality:
 - a real `fpcalc` for Chromaprint,
 - the real lyrics student (with the Whisper-small encoder, both ONNX) on
   five real CC0 sung tracks (album H of the library); one of them also carries
-  its real public-domain text as an `.lrc` sidecar for the provider path,
+  its real public-domain text as an `.lrc` sidecar for the provider path. It also
+  hears the singer in two clips of other albums (`also_sung` in the manifest),
 - a seed catalogue of a few hundred real songs (see below) so clustering,
   search and the indexes run at a realistic library size.
 

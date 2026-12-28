@@ -2744,7 +2744,7 @@
     "unique_songs": 310
    }
   ],
-  "no_voice_tracks": 305,
+  "no_voice_tracks": 303,
   "orphan_songs": 0,
   "total_songs": 310,
   "unanalyzable_tracks": 1
@@ -5635,78 +5635,6 @@
    },
    {
     "album": "CC0 Vocal Songs",
-    "author": "orrisroot",
-    "item_id": "track:Missing Person | orrisroot",
-    "mood_vector": {
-     "female vocalists": 0.58,
-     "folk": 0.537,
-     "jazz": 0.54,
-     "pop": 0.537,
-     "rock": 0.523
-    },
-    "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.63,
-     "party": 0.61,
-     "relaxed": 0.59,
-     "sad": 0.56
-    },
-    "similarity": 0.157,
-    "title": "Missing Person",
-    "top_genre": "jazz",
-    "top_mood": "happy"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "U-Man",
-    "item_id": "track:Pizza | U-Man",
-    "mood_vector": {
-     "acoustic": 0.525,
-     "blues": 0.553,
-     "folk": 0.544,
-     "indie": 0.545,
-     "rock": 0.542
-    },
-    "other_features": {
-     "aggressive": 0.54,
-     "danceable": 0.53,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.51,
-     "sad": 0.58
-    },
-    "similarity": 0.126,
-    "title": "Pizza",
-    "top_genre": "blues",
-    "top_mood": "happy"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "Frederic Lardon",
-    "item_id": "track:Un week-end avec papy | Frederic Lardon",
-    "mood_vector": {
-     "Hip-Hop": 0.591,
-     "electronic": 0.552,
-     "experimental": 0.521,
-     "indie": 0.516,
-     "rock": 0.52
-    },
-    "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.61,
-     "happy": 0.6,
-     "party": 0.63,
-     "relaxed": 0.5,
-     "sad": 0.5
-    },
-    "similarity": 0.119,
-    "title": "Un week-end avec papy",
-    "top_genre": "Hip-Hop",
-    "top_mood": "party"
-   },
-   {
-    "album": "CC0 Vocal Songs",
     "author": "MC Shadow",
     "item_id": "track:What Im sayin (streetmix) | MC Shadow",
     "mood_vector": {
@@ -5724,10 +5652,82 @@
      "relaxed": 0.56,
      "sad": 0.48
     },
-    "similarity": 0.086,
+    "similarity": 0.134,
     "title": "What Im sayin (streetmix)",
     "top_genre": "electronic",
     "top_mood": "party"
+   },
+   {
+    "album": "CC0 Vocal Songs",
+    "author": "orrisroot",
+    "item_id": "track:Missing Person | orrisroot",
+    "mood_vector": {
+     "female vocalists": 0.58,
+     "folk": 0.537,
+     "jazz": 0.54,
+     "pop": 0.537,
+     "rock": 0.523
+    },
+    "other_features": {
+     "aggressive": 0.59,
+     "danceable": 0.57,
+     "happy": 0.63,
+     "party": 0.61,
+     "relaxed": 0.59,
+     "sad": 0.56
+    },
+    "similarity": 0.133,
+    "title": "Missing Person",
+    "top_genre": "jazz",
+    "top_mood": "happy"
+   },
+   {
+    "album": "Acoustic Recordings 1908-1911",
+    "author": "Enrico Caruso",
+    "item_id": "track:La donna e mobile | Enrico Caruso",
+    "mood_vector": {
+     "blues": 0.544,
+     "female vocalists": 0.527,
+     "folk": 0.526,
+     "jazz": 0.547,
+     "rock": 0.538
+    },
+    "other_features": {
+     "aggressive": 0.56,
+     "danceable": 0.56,
+     "happy": 0.61,
+     "party": 0.58,
+     "relaxed": 0.56,
+     "sad": 0.59
+    },
+    "similarity": 0.118,
+    "title": "La donna e mobile",
+    "top_genre": "jazz",
+    "top_mood": "happy"
+   },
+   {
+    "album": "Air Force Jazz",
+    "author": "Airmen of Note",
+    "item_id": "track:Skyscrapers | Airmen of Note",
+    "mood_vector": {
+     "country": 0.521,
+     "female vocalists": 0.587,
+     "folk": 0.528,
+     "jazz": 0.589,
+     "pop": 0.535
+    },
+    "other_features": {
+     "aggressive": 0.58,
+     "danceable": 0.6,
+     "happy": 0.65,
+     "party": 0.63,
+     "relaxed": 0.63,
+     "sad": 0.59
+    },
+    "similarity": 0.118,
+    "title": "Skyscrapers",
+    "top_genre": "jazz",
+    "top_mood": "happy"
    }
   ]
  },
@@ -5762,104 +5762,8 @@
      "relaxed": 0.59,
      "sad": 0.56
     },
-    "similarity": 0.654,
+    "similarity": 0.702,
     "title": "Missing Person",
-    "top_genre": "jazz",
-    "top_mood": "happy"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "MC Shadow",
-    "item_id": "track:What Im sayin (streetmix) | MC Shadow",
-    "mood_vector": {
-     "Hip-Hop": 0.579,
-     "dance": 0.524,
-     "electro": 0.53,
-     "electronic": 0.585,
-     "electronica": 0.523
-    },
-    "other_features": {
-     "aggressive": 0.56,
-     "danceable": 0.59,
-     "happy": 0.6,
-     "party": 0.62,
-     "relaxed": 0.56,
-     "sad": 0.48
-    },
-    "similarity": 0.558,
-    "title": "What Im sayin (streetmix)",
-    "top_genre": "electronic",
-    "top_mood": "party"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "Frederic Lardon",
-    "item_id": "track:Un week-end avec papy | Frederic Lardon",
-    "mood_vector": {
-     "Hip-Hop": 0.591,
-     "electronic": 0.552,
-     "experimental": 0.521,
-     "indie": 0.516,
-     "rock": 0.52
-    },
-    "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.61,
-     "happy": 0.6,
-     "party": 0.63,
-     "relaxed": 0.5,
-     "sad": 0.5
-    },
-    "similarity": 0.552,
-    "title": "Un week-end avec papy",
-    "top_genre": "Hip-Hop",
-    "top_mood": "party"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "U-Man",
-    "item_id": "track:Pizza | U-Man",
-    "mood_vector": {
-     "acoustic": 0.525,
-     "blues": 0.553,
-     "folk": 0.544,
-     "indie": 0.545,
-     "rock": 0.542
-    },
-    "other_features": {
-     "aggressive": 0.54,
-     "danceable": 0.53,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.51,
-     "sad": 0.58
-    },
-    "similarity": 0.505,
-    "title": "Pizza",
-    "top_genre": "blues",
-    "top_mood": "happy"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "narva9",
-    "item_id": "track:It Came Upon A Midnight Clear | narva9",
-    "mood_vector": {
-     "female vocalists": 0.555,
-     "folk": 0.539,
-     "indie": 0.531,
-     "jazz": 0.539,
-     "rock": 0.529
-    },
-    "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.55,
-     "happy": 0.64,
-     "party": 0.58,
-     "relaxed": 0.59,
-     "sad": 0.58
-    },
-    "similarity": 0.478,
-    "title": "It Came Upon A Midnight Clear",
     "top_genre": "jazz",
     "top_mood": "happy"
    },
@@ -5882,9 +5786,105 @@
      "relaxed": 0.63,
      "sad": 0.59
     },
-    "similarity": -0.047,
+    "similarity": 0.587,
     "title": "Skyscrapers",
     "top_genre": "jazz",
+    "top_mood": "happy"
+   },
+   {
+    "album": "CC0 Vocal Songs",
+    "author": "Frederic Lardon",
+    "item_id": "track:Un week-end avec papy | Frederic Lardon",
+    "mood_vector": {
+     "Hip-Hop": 0.591,
+     "electronic": 0.552,
+     "experimental": 0.521,
+     "indie": 0.516,
+     "rock": 0.52
+    },
+    "other_features": {
+     "aggressive": 0.58,
+     "danceable": 0.61,
+     "happy": 0.6,
+     "party": 0.63,
+     "relaxed": 0.5,
+     "sad": 0.5
+    },
+    "similarity": 0.583,
+    "title": "Un week-end avec papy",
+    "top_genre": "Hip-Hop",
+    "top_mood": "party"
+   },
+   {
+    "album": "Acoustic Recordings 1908-1911",
+    "author": "Enrico Caruso",
+    "item_id": "track:La donna e mobile | Enrico Caruso",
+    "mood_vector": {
+     "blues": 0.544,
+     "female vocalists": 0.527,
+     "folk": 0.526,
+     "jazz": 0.547,
+     "rock": 0.538
+    },
+    "other_features": {
+     "aggressive": 0.56,
+     "danceable": 0.56,
+     "happy": 0.61,
+     "party": 0.58,
+     "relaxed": 0.56,
+     "sad": 0.59
+    },
+    "similarity": 0.548,
+    "title": "La donna e mobile",
+    "top_genre": "jazz",
+    "top_mood": "happy"
+   },
+   {
+    "album": "CC0 Vocal Songs",
+    "author": "MC Shadow",
+    "item_id": "track:What Im sayin (streetmix) | MC Shadow",
+    "mood_vector": {
+     "Hip-Hop": 0.579,
+     "dance": 0.524,
+     "electro": 0.53,
+     "electronic": 0.585,
+     "electronica": 0.523
+    },
+    "other_features": {
+     "aggressive": 0.56,
+     "danceable": 0.59,
+     "happy": 0.6,
+     "party": 0.62,
+     "relaxed": 0.56,
+     "sad": 0.48
+    },
+    "similarity": 0.534,
+    "title": "What Im sayin (streetmix)",
+    "top_genre": "electronic",
+    "top_mood": "party"
+   },
+   {
+    "album": "CC0 Vocal Songs",
+    "author": "U-Man",
+    "item_id": "track:Pizza | U-Man",
+    "mood_vector": {
+     "acoustic": 0.525,
+     "blues": 0.553,
+     "folk": 0.544,
+     "indie": 0.545,
+     "rock": 0.542
+    },
+    "other_features": {
+     "aggressive": 0.54,
+     "danceable": 0.53,
+     "happy": 0.62,
+     "party": 0.59,
+     "relaxed": 0.51,
+     "sad": 0.58
+    },
+    "similarity": 0.517,
+    "title": "Pizza",
+    "top_genre": "blues",
     "top_mood": "happy"
    }
   ]
@@ -10180,6 +10180,30 @@
     "top_mood": "happy"
    },
    {
+    "album": "Air Force Jazz",
+    "author": "Airmen of Note",
+    "item_id": "track:Skyscrapers | Airmen of Note",
+    "mood_vector": {
+     "country": 0.521,
+     "female vocalists": 0.587,
+     "folk": 0.528,
+     "jazz": 0.589,
+     "pop": 0.535
+    },
+    "other_features": {
+     "aggressive": 0.58,
+     "danceable": 0.6,
+     "happy": 0.65,
+     "party": 0.63,
+     "relaxed": 0.63,
+     "sad": 0.59
+    },
+    "similarity": 0.601,
+    "title": "Skyscrapers",
+    "top_genre": "jazz",
+    "top_mood": "happy"
+   },
+   {
     "album": "CC0 Vocal Songs",
     "author": "narva9",
     "item_id": "track:It Came Upon A Midnight Clear | narva9",
@@ -10198,58 +10222,34 @@
      "relaxed": 0.59,
      "sad": 0.58
     },
-    "similarity": 0.525,
+    "similarity": 0.492,
     "title": "It Came Upon A Midnight Clear",
     "top_genre": "jazz",
     "top_mood": "happy"
    },
    {
-    "album": "CC0 Vocal Songs",
-    "author": "MC Shadow",
-    "item_id": "track:What Im sayin (streetmix) | MC Shadow",
+    "album": "Acoustic Recordings 1908-1911",
+    "author": "Enrico Caruso",
+    "item_id": "track:La donna e mobile | Enrico Caruso",
     "mood_vector": {
-     "Hip-Hop": 0.579,
-     "dance": 0.524,
-     "electro": 0.53,
-     "electronic": 0.585,
-     "electronica": 0.523
+     "blues": 0.544,
+     "female vocalists": 0.527,
+     "folk": 0.526,
+     "jazz": 0.547,
+     "rock": 0.538
     },
     "other_features": {
      "aggressive": 0.56,
-     "danceable": 0.59,
-     "happy": 0.6,
-     "party": 0.62,
+     "danceable": 0.56,
+     "happy": 0.61,
+     "party": 0.58,
      "relaxed": 0.56,
-     "sad": 0.48
+     "sad": 0.59
     },
-    "similarity": 0.338,
-    "title": "What Im sayin (streetmix)",
-    "top_genre": "electronic",
-    "top_mood": "party"
-   },
-   {
-    "album": "CC0 Vocal Songs",
-    "author": "Frederic Lardon",
-    "item_id": "track:Un week-end avec papy | Frederic Lardon",
-    "mood_vector": {
-     "Hip-Hop": 0.591,
-     "electronic": 0.552,
-     "experimental": 0.521,
-     "indie": 0.516,
-     "rock": 0.52
-    },
-    "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.61,
-     "happy": 0.6,
-     "party": 0.63,
-     "relaxed": 0.5,
-     "sad": 0.5
-    },
-    "similarity": 0.272,
-    "title": "Un week-end avec papy",
-    "top_genre": "Hip-Hop",
-    "top_mood": "party"
+    "similarity": 0.41,
+    "title": "La donna e mobile",
+    "top_genre": "jazz",
+    "top_mood": "happy"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -10270,7 +10270,7 @@
      "relaxed": 0.51,
      "sad": 0.58
     },
-    "similarity": 0.261,
+    "similarity": 0.322,
     "title": "Pizza",
     "top_genre": "blues",
     "top_mood": "happy"
