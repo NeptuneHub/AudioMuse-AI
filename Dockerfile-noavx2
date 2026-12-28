@@ -265,14 +265,14 @@ RUN set -eux; \
         sleep $((n*n)); \
     done; \
     if [ "$n" -ge 5 ]; then \
-        echo "ERROR: failed to download student bundle"; exit 1; \
+        echo "ERROR: failed to download student bundle" >&2; exit 1; \
     fi; \
     mkdir -p /app/model; \
     tar -xzf "$student_dest" -C /app/model; \
     rm -f "$student_dest"; \
     for f in lyrics_encoder_v2.onnx lyrics_student_v2.onnx; do \
         if [ ! -f "$student_dir/$f" ]; then \
-            echo "ERROR: Lyrics student file missing: $student_dir/$f"; \
+            echo "ERROR: Lyrics student file missing: $student_dir/$f" >&2; \
             echo "Actual /app/model contents:"; \
             ls -laR /app/model | head -50; \
             exit 1; \
