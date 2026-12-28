@@ -78,7 +78,7 @@ jobs:
             -p beat_this_small.onnx \
             -p huggingface_models.tar.gz \
             -p clap_text_model.onnx \
-            -p lyrics_model_whisper.tar.gz \
+            -p lyrics_model_student_v2.tar.gz \
             -p lyrics_model_silero_vad.tar.gz \
             -p lyrics_model_gte_vnni.tar.gz
           echo "Downloaded:"
@@ -95,7 +95,7 @@ jobs:
             beat_this_small.onnx \
             huggingface_models.tar.gz \
             clap_text_model.onnx \
-            lyrics_model_whisper.tar.gz \
+            lyrics_model_student_v2.tar.gz \
             lyrics_model_silero_vad.tar.gz \
             lyrics_model_gte_vnni.tar.gz \
           )
@@ -123,7 +123,7 @@ jobs:
           - beat_this_small.onnx
           - huggingface_models.tar.gz
           - clap_text_model.onnx
-          - lyrics_model_whisper.tar.gz
+          - lyrics_model_student_v2.tar.gz
           - lyrics_model_silero_vad.tar.gz
           - lyrics_model_gte_vnni.tar.gz
 

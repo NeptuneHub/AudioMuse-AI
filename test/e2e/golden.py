@@ -17,15 +17,15 @@ dropped (the UMAP projection is not seeded, so they change at every
 analysis), unique test names are masked and floats are rounded. In compare
 mode every name, label and count must equal the one stored in
 seed/golden/<module>.json. What is derived from analyzing the real clips on
-the machine at hand (their embeddings, the Whisper transcript of the sung
+the machine at hand (their embeddings, the lyrics heard in the sung
 ones) differs in the last digits from one CPU to another, so numbers may
 differ by a hundredth, a value hashed from those numbers (the sync `fp`) is
 not recorded, nor are the recording search `votes` (an approximate index
 lookup that may gather one candidate more or less), and a ranked list is compared as a ranking: the same songs,
 each with the same fields, where two songs may swap places, or a song may
 enter or leave at the end of the list, only when their scores are within a
-hundredth of each other (three hundredths for what comes out of the Whisper
-transcript, which varies most). A different nearest song, a song ranked across a
+hundredth of each other (three hundredths for what comes out of the
+lyrics heard in the audio, which varies most). A different nearest song, a song ranked across a
 real gap, or a changed field still fails, with the differing paths and their
 expected and actual values. In record mode
 (AUDIOMUSE_E2E_RECORD_GOLDEN=1) the answers are written instead, merged

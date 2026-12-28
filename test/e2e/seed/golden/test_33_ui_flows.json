@@ -150,27 +150,27 @@
  "lyrics text search: a line of Missing Person, 6 songs": [
   {
    "item_id": "Missing Person | orrisroot",
-   "similarity": 0.654
-  },
-  {
-   "item_id": "What Im sayin (streetmix) | MC Shadow",
-   "similarity": 0.558
-  },
-  {
-   "item_id": "Un week-end avec papy | Frederic Lardon",
-   "similarity": 0.552
-  },
-  {
-   "item_id": "Pizza | U-Man",
-   "similarity": 0.505
-  },
-  {
-   "item_id": "It Came Upon A Midnight Clear | narva9",
-   "similarity": 0.478
+   "similarity": 0.702
   },
   {
    "item_id": "Skyscrapers | Airmen of Note",
-   "similarity": -0.047
+   "similarity": 0.587
+  },
+  {
+   "item_id": "Un week-end avec papy | Frederic Lardon",
+   "similarity": 0.583
+  },
+  {
+   "item_id": "La donna e mobile | Enrico Caruso",
+   "similarity": 0.548
+  },
+  {
+   "item_id": "What Im sayin (streetmix) | MC Shadow",
+   "similarity": 0.534
+  },
+  {
+   "item_id": "Pizza | U-Man",
+   "similarity": 0.517
   }
  ],
  "path: Figaro overture to the last Airmen of Note clip, 5 steps": [

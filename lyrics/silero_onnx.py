@@ -9,9 +9,9 @@
 """Silero voice-activity-detection runtime (ONNX) that gates lyrics ASR.
 
 Runs the Silero VAD model on onnxruntime to find the voiced spans of a clip so
-lyrics_transcriber can send only speech to whisper_onnx, cutting wasted ASR on
-instrumental sections. Provides both the segment list and the raw window
-probabilities so callers can retry at a lower threshold.
+lyrics_transcriber can send only speech to the ASR backend of a plugin, cutting
+wasted ASR on instrumental sections. Provides both the segment list and the raw
+window probabilities so callers can retry at a lower threshold.
 
 Main Features:
 * Streaming per-window inference at 8 kHz or 16 kHz, carrying the recurrent

@@ -110,3 +110,10 @@ scripts/music_similarity.py
 scripts/requirements.txt
 plan.md
 handover.md
+
+# Lyrics student: the checkpoints kept in the root and the bundle for the model release.
+/student_*.pt
+/student_*.json
+/lyrics_student_*.pt
+/lyrics_student_*.json
+/lyrics_model_student*.tar.gz

@@ -898,9 +898,10 @@
                                 <li><strong>Playlist from Similar Song:</strong> takes the sound numbers of the song you pick and returns the songs whose numbers are closest.</li>
                                 <li><strong>Music Map:</strong> draws every song as a point, so songs that sound alike sit close together.</li>
                                 <li><strong>Song Path:</strong> builds a smooth route from one song to another through the same numbers.</li>
-                                <li><strong>Clustering:</strong> groups songs by their tags (rock, chill, female vocalist), tempo and energy, and puts those tag names into the playlist names.</li>
-                                <li><strong>Song Alchemy, Artist Similarity, Sonic Fingerprint, Hyperbolic Explorer:</strong> different ways to explore the same sound numbers.</li>
-                                <li><strong>Instant Playlist:</strong> the filters on genre, voice, tempo and key come from its tags.</li>
+                                <li><strong>Clustering:</strong> groups songs by the same sound numbers. The tags (rock, chill, female vocalist) then help to pick the best groups and to name the playlists.</li>
+                                <li><strong>Song Alchemy, Artist Similarity, Sonic Fingerprint, Hyperbolic Explorer, Album Creation:</strong> other ways to explore or combine the same sound numbers.</li>
+                                <li><strong>Smart fade:</strong> hears where somebody sings, so a transition can keep two singers apart. The sound numbers, tempo and key also help to order the songs.</li>
+                                <li><strong>Instant Playlist, Dashboard:</strong> the filters on genre, voice, tempo and key, and the Genres and Tempo Profile charts, come from this analysis.</li>
                             </ul>
                         </div>
                         <div class="ml-model-switch">
@@ -924,11 +925,13 @@
                         </div>
                         <div class="ml-model-details" id="ml-model-clap-details" hidden>
                             <ul>
-                                <li><strong>Text Search:</strong> the main use. You describe a sound in plain words, for example "pop song with a female vocalist", and it returns the songs that sound like that.</li>
-                                <li><strong>Mood scores:</strong> every song gets six scores (danceable, aggressive, happy, party, relaxed, sad). They appear as the mood pills next to songs on every result list.</li>
-                                <li><strong>Clustering:</strong> those scores shape the groups and add words like Happy or Danceable to the playlist names.</li>
-                                <li><strong>Dashboard:</strong> the Moods chart counts songs by their strongest mood score.</li>
+                                <li><strong>Text Search:</strong> the main use. You describe a sound in plain words, for example "pop song with a female vocalist", and it returns the songs that sound like that. The By Song tab starts from one of your songs instead.</li>
+                                <li><strong>Mood scores:</strong> every song gets six scores (danceable, aggressive, happy, party, relaxed, sad). They appear as the mood pills next to songs on every result list. The mood filter of Playlist from Similar Song compares them, and Smart fade uses them to keep songs of similar intensity together.</li>
+                                <li><strong>Clustering:</strong> those scores add words like Happy or Danceable to the playlist names.</li>
+                                <li><strong>Dashboard:</strong> the Moods Coverage chart counts songs by their strongest mood score.</li>
                                 <li><strong>Instant Playlist:</strong> requests that describe a sound, such as "something dreamy with strings", go through it.</li>
+                                <li><strong>Album Creation:</strong> picks songs that belong together, and can start from a description instead of a song. Needs GTE Lyrics too.</li>
+                                <li><strong>Instrumental filter:</strong> the Mixed, Only and Exclude buttons on the search pages. DCLAP hears whether somebody sings. Needs GTE Lyrics too.</li>
                             </ul>
                             <p class="ml-model-details-note">We suggest keeping it on even if you never open Text Search: the mood scores feed the other pages, and new songs get none without it.</p>
                         </div>
@@ -954,10 +957,12 @@
                         <div class="ml-model-details" id="ml-model-lyrics-details" hidden>
                             <ul>
                                 <li><strong>Lyrics Search, By Text:</strong> search by what a song is about, for example "a song about leaving home", in any language of your library.</li>
-                                <li><strong>Lyrics Search, By Axes:</strong> five sliders rate the story of the lyrics (setting, people, feeling, time, weight of the theme).</li>
+                                <li><strong>Lyrics Search, By Axes:</strong> five lists to choose the story of the lyrics (setting, people, feeling, time, weight of the theme).</li>
                                 <li><strong>Lyrics Search, By Song (SemGrove):</strong> songs that sound alike and talk about the same things, mixing lyrics meaning (75 percent) with sound (25 percent).</li>
                                 <li><strong>Song Path:</strong> the lyrics option builds the route on that mixed index, so the topic stays close as well as the sound.</li>
-                                <li><strong>Instant Playlist:</strong> requests about the topic of a song.</li>
+                                <li><strong>Instant Playlist, Clustering:</strong> requests about the topic of a song. With an AI provider on, the themes of the lyrics also help to name the clustering playlists.</li>
+                                <li><strong>Album Creation:</strong> prefers songs whose lyrics are close to those of the song you start from. Needs DCLAP too.</li>
+                                <li><strong>Instrumental filter:</strong> the Mixed, Only and Exclude buttons on the search pages check whether a song has lyrics. Needs DCLAP too.</li>
                             </ul>
                         </div>
                         <div class="ml-model-switch">
@@ -971,18 +976,18 @@
                     </div>
                     <div class="ml-model-row" data-model="whisper">
                         <div class="ml-model-info">
-                            <label for="ml-model-whisper" class="ml-model-name">Whisper ASR</label>
-                            <small class="ml-model-role">Transcribe lyrics when none are found</small>
+                            <label for="ml-model-whisper" class="ml-model-name">Lyrics from Audio</label>
+                            <small class="ml-model-role">Understand the lyrics by listening when none are found</small>
                             <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-whisper-details">What it does</button>
                         </div>
                         <div class="ml-model-details" id="ml-model-whisper-details" hidden>
-                            <p class="ml-model-details-note">A fallback: if a song has no lyrics on the music server and none from the configured Lyrics API, Whisper transcribes them from the audio. The song can then still be found in Lyrics Search.</p>
+                            <p class="ml-model-details-note">A fallback, for a song without lyrics on the music server and on the Lyrics API: the model listens to the song to understand what it is about. The song can then still be found in Lyrics Search.</p>
                         </div>
                         <div class="ml-model-switch">
                             <label class="toggle-switch">
                                 <input type="checkbox" id="ml-model-whisper" data-flag="LYRICS_ASR_ENABLE">
                                 <span class="toggle-slider"></span>
-                                <span class="sr-only">Whisper ASR on or off</span>
+                                <span class="sr-only">Lyrics from Audio on or off</span>
                             </label>
                             <input type="hidden" id="LYRICS_ASR_ENABLE" name="LYRICS_ASR_ENABLE" value="true">
                         </div>
@@ -1002,6 +1007,7 @@
                                 <li><strong>Search by Recording:</strong> record about 20 seconds with the phone, or upload a clip, and it tells you which song it is and where in the song you are. It works through room noise and a poor microphone.</li>
                                 <li><strong>Search by Song:</strong> pick a song from your library and it lists the other versions of it first (copies, remasters, compilation editions), then the closest candidates.</li>
                                 <li><strong>Smart fade:</strong> the option of the song lists that orders the songs so each one flows into the next and mixes them while they play. Without this model it is not offered; its transitions are chosen under Smart Fade at the bottom of this page.</li>
+                                <li><strong>Demo:</strong> the option of the song lists that plays only the chorus or drop of each song, one after the other.</li>
                             </ul>
                         </div>
                         <div class="ml-model-switch">
@@ -1025,7 +1031,7 @@
                                 <li><strong>Tempo:</strong> a BPM measured on the steady parts of the song steers the Smart Fade order.</li>
                                 <li><strong>Key:</strong> the key of every 8 seconds, of the intro and of the outro. The order puts songs with close keys next to each other, and a beat mix avoids a moment where the two keys clash.</li>
                             </ul>
-                            <p class="ml-model-details-note">Turning it on makes the next analysis visit every song once more. Until a song is visited, Smart Fade uses its song-wide tempo and key, as it does with this switch off. Needs Neural Fingerprint.</p>
+                            <p class="ml-model-details-note">Turning it on makes the next analysis visit every song once more. Until a song is visited, the order uses its song-wide tempo and key. The first transition that plays it analyses it on the spot and saves the result, which takes a few seconds more. Needs Neural Fingerprint.</p>
                         </div>
                         <div class="ml-model-switch">
                             <label class="toggle-switch">
@@ -1060,7 +1066,7 @@
                 <div class="notice" style="margin-top: 1rem;">
                     These are the external APIs used to fetch lyrics before analysis.
                     If no API is configured, or if all configured APIs fail or time out,
-                    AudioMuse-AI will fall back to local transcription with <strong>Whisper</strong>.
+                    AudioMuse-AI will listen to the song instead (<strong>Lyrics from Audio</strong>).
                     <br><br>
                     Paste a real example URL (with actual artist and track values) including http:// or https:// and click <strong>Analyze</strong>.
                     AudioMuse-AI will call the URL, detect the parameters automatically, and show the JSON response
@@ -1080,7 +1086,7 @@
                     <div id="lyrics-api-1-analyze-area" style="display:none; margin-top:1rem;"></div>
                     <div id="lyrics-api-1-config-summary" style="display:none; margin-top:1rem; padding:1rem; border-radius:10px; background:var(--bg-card,#f8f9fb); border:1px solid var(--border-color,#ccc);"></div>
                     <div id="lyrics-api-1-timeout-row" class="field-row" style="display:none; margin-top:0.75rem; align-items:center; gap:0.75rem; flex-wrap:wrap;">
-                        <label for="LYRICS_API_1_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before falling back to Whisper (seconds)</label>
+                        <label for="LYRICS_API_1_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before listening to the audio (seconds)</label>
                         <input id="LYRICS_API_1_TIMEOUT" name="LYRICS_API_1_TIMEOUT" type="number" min="1" step="0.5"
                                style="width:100px; margin-bottom:0;" value="5">
                     </div>
@@ -1105,7 +1111,7 @@
                     <div id="lyrics-api-2-analyze-area" style="display:none; margin-top:1rem;"></div>
                     <div id="lyrics-api-2-config-summary" style="display:none; margin-top:1rem; padding:1rem; border-radius:10px; background:var(--bg-card,#f8f9fb); border:1px solid var(--border-color,#ccc);"></div>
                     <div id="lyrics-api-2-timeout-row" class="field-row" style="display:none; margin-top:0.75rem; align-items:center; gap:0.75rem; flex-wrap:wrap;">
-                        <label for="LYRICS_API_2_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before falling back to Whisper (seconds)</label>
+                        <label for="LYRICS_API_2_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before listening to the audio (seconds)</label>
                         <input id="LYRICS_API_2_TIMEOUT" name="LYRICS_API_2_TIMEOUT" type="number" min="1" step="0.5"
                                style="width:100px; margin-bottom:0;" value="5">
                     </div>

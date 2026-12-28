@@ -15,7 +15,7 @@ an index, shown as a band and never as a number, hidden while the model is
 off, colored per band in both themes, with no hover tooltip and no help cursor.
 
 Main Features:
-* Every model but Whisper carries a bar of five segments and a text label
+* Every model but Lyrics from Audio carries a bar of five segments and a text label
 * Every bar ships hidden at band 0, so a wizard without a database shows nothing
 * The bar carries no tooltip and no help cursor
 * The five labels carry no digit and no percent sign: a band, never a number

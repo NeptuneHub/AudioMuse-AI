@@ -37,7 +37,7 @@ Find answers to common questions about setting up, configuring, and deploying Au
 <details>
 <summary>How can I make the analysis faster?</summary>
 
-> 1. **Configure a Lyrics API** in the Setup Wizard (or have lyrics on your music server). Whisper ASR is by far the slowest part of the analysis and only runs when no lyrics are found.
+> 1. **Configure a Lyrics API** in the Setup Wizard (or have lyrics on your music server). Listening to the song to understand its lyrics is the slowest part of the analysis and only runs when no lyrics are found.
 > 2. **Add more workers in parallel.** Just deploy another worker container, for example on another PC, using [these worker examples](../deployment/test/). It only needs to reach the database and the music server, see [ARCHITECTURE](ARCHITECTURE.md). This works only with the container version, not with the native apps.
 > 3. **As a last resort, turn off some models** under Machine Learning Models in the Setup Wizard. You lose the features that use them, but everything runs faster. Musicnn alone is enough for the basic features, but we suggest keeping DCLAP too.
 

@@ -67,6 +67,7 @@ class Library:
         self.copies = manifest.get('copies', {})
         self.unanalyzable = list(manifest.get('unanalyzable', []))
         self.lyrics = manifest.get('lyrics', {})
+        self.also_sung = list(manifest.get('also_sung', []))
         self.clap_probe = manifest.get('clap_probe', {})
         self.counts = manifest['counts']
         self.holding_dir = None
@@ -101,6 +102,9 @@ class Library:
 
     def lyric_keys(self):
         return list(self.lyrics)
+
+    def sung_keys(self):
+        return self.lyric_keys() + self.also_sung
 
     def bind_provider_ids(self, songs):
         by_suffix = {}

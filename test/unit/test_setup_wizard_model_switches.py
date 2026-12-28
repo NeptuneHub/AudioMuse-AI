@@ -22,7 +22,7 @@ Main Features:
 * MusiCNN is a checked, disabled switch with no flag to submit
 * No model name carries a tooltip any more; the list under the model explains it
 * The flags are no longer listed in ADVANCED_SECTIONS nor rendered as leftovers
-* The Whisper switch is locked whenever the GTE Lyrics switch is off
+* The Lyrics from Audio switch is locked whenever the GTE Lyrics switch is off
 * Smart Fade Advanced is the last model, ships off and is locked while the
   Neural Fingerprint switch is off
 * A boolean advanced field saved as 'True' counts as unchanged, so Save sends only
