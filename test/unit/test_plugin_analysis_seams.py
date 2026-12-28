@@ -26,16 +26,14 @@ Main Features:
   rejecting unknown components and swallowing broken plugins
 * a factory that raises or returns None is logged with its plugin id and skipped,
   so the fallback to the built-in component is visible and not cached
-* lyrics.get_asr_backend prefers a registered override, and falls back to the
-  built-in when there is none or the override misses part of the whisper surface
+* lyrics.get_asr_backend answers a registered override, and nothing (the lyrics
+  student listens) when there is none or it misses part of the whisper surface
 """
 
-import sys
 import types
 
 import pytest
 
-import lyrics
 import lyrics._asr_backend as asr_backend
 import plugin.api as api
 import plugin.manager as manager
@@ -530,18 +528,6 @@ class TestGetAsrBackend:
         surface.update(overrides)
         return types.SimpleNamespace(**{k: v for k, v in surface.items() if v is not None})
 
-    def _stub_builtin(self, monkeypatch):
-        """Replace the built-in whisper backend with an empty module.
-
-        ``from . import whisper_onnx`` reads the attribute off the package once
-        the submodule has been imported by anything else in the session, so
-        patching sys.modules alone is not enough.
-        """
-        stub = types.ModuleType('lyrics.whisper_onnx')
-        monkeypatch.setitem(sys.modules, 'lyrics.whisper_onnx', stub)
-        monkeypatch.setattr(lyrics, 'whisper_onnx', stub, raising=False)
-        return stub
-
     def test_override_is_used_when_registered(self, monkeypatch):
         backend = self._backend()
         monkeypatch.setattr(
@@ -558,8 +544,7 @@ class TestGetAsrBackend:
         monkeypatch.setattr(
             manager.plugin_manager, 'get_analysis_provider', lambda component: backend
         )
-        stub = self._stub_builtin(monkeypatch)
-        assert asr_backend.get_asr_backend() is stub
+        assert asr_backend.get_asr_backend() is None
         assert missing in caplog.text
 
     def test_incomplete_override_warning_names_the_owning_plugin(self, monkeypatch, caplog):
@@ -570,8 +555,7 @@ class TestGetAsrBackend:
         monkeypatch.setattr(
             manager.plugin_manager, 'analysis_provider_owner', lambda component: 'gpu_plugin'
         )
-        stub = self._stub_builtin(monkeypatch)
-        assert asr_backend.get_asr_backend() is stub
+        assert asr_backend.get_asr_backend() is None
         assert 'gpu_plugin' in caplog.text
         assert 'unload' in caplog.text
 
@@ -580,9 +564,8 @@ class TestGetAsrBackend:
         monkeypatch.setattr(
             manager.plugin_manager, 'get_analysis_provider', lambda component: backend
         )
-        stub = self._stub_builtin(monkeypatch)
-        assert asr_backend.get_asr_backend() is stub
-        assert asr_backend.get_asr_backend() is stub
+        assert asr_backend.get_asr_backend() is None
+        assert asr_backend.get_asr_backend() is None
         assert len([r for r in caplog.records if 'is missing' in r.getMessage()]) == 2
 
     def test_non_callable_attribute_is_not_enough(self, monkeypatch):
@@ -590,20 +573,17 @@ class TestGetAsrBackend:
         monkeypatch.setattr(
             manager.plugin_manager, 'get_analysis_provider', lambda component: backend
         )
-        stub = self._stub_builtin(monkeypatch)
-        assert asr_backend.get_asr_backend() is stub
+        assert asr_backend.get_asr_backend() is None
 
     def test_falls_back_to_builtin_when_no_override(self, monkeypatch):
         monkeypatch.setattr(
             manager.plugin_manager, 'get_analysis_provider', lambda component: None
         )
-        stub = self._stub_builtin(monkeypatch)
-        assert asr_backend.get_asr_backend() is stub
+        assert asr_backend.get_asr_backend() is None
 
     def test_manager_error_falls_back_to_builtin(self, monkeypatch):
         def boom(component):
             raise RuntimeError('plugin manager exploded')
 
         monkeypatch.setattr(manager.plugin_manager, 'get_analysis_provider', boom)
-        stub = self._stub_builtin(monkeypatch)
-        assert asr_backend.get_asr_backend() is stub
+        assert asr_backend.get_asr_backend() is None

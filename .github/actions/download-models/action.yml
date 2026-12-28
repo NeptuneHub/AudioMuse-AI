@@ -23,7 +23,7 @@ runs:
           ${{ inputs.models-dir }}
           ${{ inputs.hf-cache-dir }}
         # Bump the trailing -rN to invalidate by hand; the release tags are immutable.
-        key: models-v4.0.0-model-v5.0.0-model-dclap-v1-sae-v1-r3
+        key: models-v4.0.0-model-v5.0.0-model-dclap-v1-sae-v1-r5
 
     - name: Download on a cache miss
       if: steps.cache.outputs.cache-hit != 'true'
@@ -77,12 +77,13 @@ runs:
         rm -f /tmp/lyrics_model_gte_vnni.tar.gz
         test -f "$MODELS_DIR/gte-multilingual-base-int8.onnx"
         test -f "$MODELS_DIR/gte-multilingual-base/tokenizer.json"
-        echo "Downloading lyrics_model_whisper.tar.gz (Whisper-small ONNX bundle for the lyrics ASR, ~570 MB)..."
-        fetch "${neural_url}/lyrics_model_whisper.tar.gz" -o /tmp/lyrics_model_whisper.tar.gz
-        tar -xzf /tmp/lyrics_model_whisper.tar.gz -C "$MODELS_DIR"
-        rm -f /tmp/lyrics_model_whisper.tar.gz
-        test -f "$MODELS_DIR/whisper-small-onnx/encoder_model.onnx"
-        echo "Downloading lyrics_model_silero_vad.tar.gz (voice activity detection for the lyrics ASR)..."
+        echo "Downloading lyrics_model_student_v2.tar.gz (Whisper-small encoder + lyrics student, ~330 MB)..."
+        fetch "${neural_url}/lyrics_model_student_v2.tar.gz" -o /tmp/lyrics_model_student_v2.tar.gz
+        tar -xzf /tmp/lyrics_model_student_v2.tar.gz -C "$MODELS_DIR"
+        rm -f /tmp/lyrics_model_student_v2.tar.gz
+        test -f "$MODELS_DIR/lyrics-student-onnx/lyrics_encoder_v2.onnx"
+        test -f "$MODELS_DIR/lyrics-student-onnx/lyrics_student_v2.onnx"
+        echo "Downloading lyrics_model_silero_vad.tar.gz (voice activity detection)..."
         fetch "${neural_url}/lyrics_model_silero_vad.tar.gz" -o /tmp/lyrics_model_silero_vad.tar.gz
         tar -xzf /tmp/lyrics_model_silero_vad.tar.gz -C "$MODELS_DIR"
         rm -f /tmp/lyrics_model_silero_vad.tar.gz
@@ -102,7 +103,7 @@ runs:
         echo "NEURAL_FINGERPRINT_MODEL_PATH=${GITHUB_WORKSPACE}/${MODELS_DIR}/neural_fingerprint.onnx" >> "$GITHUB_ENV"
         echo "NEURAL_FINGERPRINT_CODEBOOK_PATH=${GITHUB_WORKSPACE}/${MODELS_DIR}/neural_fingerprint_pq.npz" >> "$GITHUB_ENV"
         echo "BEAT_THIS_MODEL_PATH=${GITHUB_WORKSPACE}/${MODELS_DIR}/beat_this_small.onnx" >> "$GITHUB_ENV"
-        echo "LYRICS_WHISPER_MODEL_DIR=${GITHUB_WORKSPACE}/${MODELS_DIR}/whisper-small-onnx" >> "$GITHUB_ENV"
+        echo "LYRICS_STUDENT_MODEL_DIR=${GITHUB_WORKSPACE}/${MODELS_DIR}/lyrics-student-onnx" >> "$GITHUB_ENV"
         echo "SILERO_VAD_ONNX_PATH=${GITHUB_WORKSPACE}/${MODELS_DIR}/silero_vad.onnx" >> "$GITHUB_ENV"
         echo "Models in ${MODELS_DIR}:"
         ls -lh "$MODELS_DIR"

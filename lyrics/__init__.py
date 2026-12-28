@@ -8,18 +8,18 @@
 
 """Public entry point and lifecycle guard for the lyrics analysis package.
 
-Re-exports the lyrics transcription and embedding surface (analyze_lyrics,
+Re-exports the lyrics analysis and embedding surface (analyze_lyrics,
 axis_columns, embed_query_text and the model loaders) while degrading
 gracefully when the feature is disabled or its optional dependencies are
 missing. It shields the rest of the app from import-time failures in the
-whisper_onnx, gte_onnx and silero_onnx submodules.
+student_onnx, gte_onnx and silero_onnx submodules.
 
 Main Features:
 * Honors the LYRICS_ENABLED flag and swaps every export for a _disabled stub
   that raises a clear RuntimeError instead of a bare ImportError.
 * Exposes is_lyrics_loaded / unload_lyrics_models to report and release the
   loaded ONNX sessions, running gc plus comprehensive_memory_cleanup to free
-  roughly 2 GB of resident model memory.
+  their resident memory.
 """
 
 import logging as _logging
@@ -80,12 +80,12 @@ def is_lyrics_loaded() -> bool:
         return False
     try:
         from ._asr_backend import get_asr_backend
-        from . import gte_onnx, silero_onnx
+        from . import gte_onnx, silero_onnx, student_onnx
 
-        whisper_mod = get_asr_backend()
+        plugin_asr = get_asr_backend()
     except Exception:
         return False
-    for mod in (whisper_mod, gte_onnx, silero_onnx):
+    for mod in filter(None, (plugin_asr, student_onnx, gte_onnx, silero_onnx)):
         try:
             if mod.is_loaded():
                 return True
@@ -101,12 +101,13 @@ def unload_lyrics_models() -> bool:
     try:
         try:
             from ._asr_backend import get_asr_backend
+            from . import student_onnx
 
-            whisper_mod = get_asr_backend()
-            if whisper_mod.is_loaded():
-                released_any = bool(_safe_call('whisper.unload', whisper_mod.unload))
+            for listener in filter(None, (get_asr_backend(), student_onnx)):
+                if listener.is_loaded():
+                    released_any = bool(_safe_call('listener.unload', listener.unload)) or released_any
         except Exception as exc:
-            _logger.warning("Lyrics whisper release failed: %s", exc)
+            _logger.warning("Lyrics listener release failed: %s", exc)
 
         try:
             from . import gte_onnx
@@ -139,7 +140,7 @@ def unload_lyrics_models() -> bool:
         except Exception as exc:
             _logger.warning("Lyrics final memory cleanup failed: %s", exc)
     if released_any:
-        _logger.info("Lyrics models unloaded (~2 GB freed)")
+        _logger.info("Lyrics models unloaded")
     return released_any
 
 

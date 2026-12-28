@@ -384,23 +384,6 @@ def test_get_lyrics_threads_matches_host_when_unrestricted(monkeypatch):
     assert get_lyrics_threads() == 8
 
 
-def test_whisper_resolve_threads_uses_the_container_count(monkeypatch):
-    from lyrics import whisper_onnx
-
-    monkeypatch.delenv('LYRICS_WHISPER_INTRA_OP_THREADS', raising=False)
-    monkeypatch.setattr(whisper_onnx, 'usable_cpu_count', lambda: 2)
-    assert whisper_onnx._resolve_whisper_threads() == 1
-
-
-def test_whisper_resolve_threads_matches_host_when_unrestricted(monkeypatch):
-    from lyrics import whisper_onnx
-
-    monkeypatch.delenv('LYRICS_WHISPER_INTRA_OP_THREADS', raising=False)
-    monkeypatch.setattr(whisper_onnx, 'usable_cpu_count', lambda: None)
-    monkeypatch.setattr(os, 'cpu_count', lambda: 16)
-    assert whisper_onnx._resolve_whisper_threads() == 5
-
-
 def test_ivf_manager_max_worker_threads_uses_the_container_count(monkeypatch):
     import tasks.ivf_manager as ivf
 

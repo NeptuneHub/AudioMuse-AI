@@ -104,10 +104,10 @@ Components and responsibilities:
   read through memory mapping at query time. See
   [chapter 4](#4-similarity-indexes-disk-paged-ivf).
 - **Models**: ONNX Runtime runs MusiCNN (embedding and mood prediction), DCLAP
-  (audio and text), Whisper-small (speech recognition), Silero (voice activity
-  detection) and gte-multilingual-base (text embedding). The Docker image
-  pre-fetches the model files and pins the runtime flags so results are the same
-  on different CPUs.
+  (audio and text), gte-multilingual-base (lyrics text embedding) and the lyrics
+  student (the same lyrics embedding heard in the audio, on top of the
+  Whisper-small encoder). The Docker image pre-fetches the model files and pins
+  the runtime flags so results are the same on different CPUs.
 - **Media server adapters (`tasks/mediaserver/`)**: Navidrome, Jellyfin, Emby,
   Lyrion and Plex. They expose one common interface for listing albums,
   downloading a track, reading play history and creating playlists.
@@ -141,7 +141,7 @@ Runtime and model paths:
 
 - `TEMP_DIR`: where audio files are downloaded before analysis.
 - `EMBEDDING_MODEL_PATH`, `PREDICTION_MODEL_PATH`, `CLAP_AUDIO_MODEL_PATH`,
-  `CLAP_TEXT_MODEL_PATH`, `LYRICS_MODEL_DIR`, `LYRICS_WHISPER_MODEL_DIR`:
+  `CLAP_TEXT_MODEL_PATH`, `LYRICS_MODEL_DIR`, `LYRICS_STUDENT_MODEL_DIR`:
   filesystem paths to the ONNX models.
 - `PER_SONG_MODEL_RELOAD`: reload the model between songs. It costs time but it
   keeps memory flat, which matters on GPU.
@@ -550,7 +550,7 @@ prunes mappings whose track is no longer on that server.
 
 ## 3. Lyrics Analysis
 
-The lyrics pipeline turns a track into a multilingual text embedding plus a set
+The lyrics pipeline turns a track into a multilingual lyrics embedding plus a set
 of axis scores, or falls back to an instrumental sentinel when there are no
 usable lyrics. It runs inside Song Analysis and feeds Lyrics Search, SemGrove and
 the AI naming context.
@@ -558,8 +558,12 @@ the AI naming context.
 ### 3.1. Functional Analysis (High-Level)
 
 - Lyrics are preferred from **text** sources: first the media server, then an
-  optional external lyrics API. Speech recognition on the audio is only the last
-  resort, because it is slow and it can hallucinate.
+  optional external lyrics API. Listening to the audio is only the last resort,
+  because real lyrics are always more exact than what a model hears.
+- When the audio is used, **no text is written**. A small model, the lyrics
+  student, listens to the song and gives directly the embedding that the real
+  lyrics would have. So the song is found in Lyrics Search like any other song,
+  but there are no words to show.
 - The embedding model (`gte-multilingual-base`) is language-agnostic, so there is
   **no translation step**. Language detection is used only as metadata and as a
   quality gate.
@@ -577,35 +581,87 @@ the AI naming context.
 | # | Step | Control applied |
 |---|------|-----------------|
 | 1 | MusiCNN instrumental check | If MusiCNN flagged the track as instrumental, skip everything and emit the instrumental sentinel |
-| 2 | Media server lyrics | Fetch by track id, then sanitize. Non-empty text means steps 3 to 5 are skipped |
-| 3 | External lyrics API | Only if enabled and the media server missed. A hit skips steps 4 and 5, a miss falls through to speech recognition |
+| 2 | Media server lyrics | Fetch by track id, then sanitize. Non-empty text means steps 3 to 6 are skipped |
+| 3 | External lyrics API | Only if enabled and the media server missed. A hit skips steps 4 to 6, a miss falls through to the audio |
 | 4 | Audio preparation | Load and trim the audio up to `LYRICS_MAX_AUDIO_SECONDS` (240 s) |
-| 4b | Voice activity detection | Keep only the voiced parts. Too little voice means instrumental, unless MusiCNN already flagged a vocalist |
-| 5 | Whisper-small transcription | Transcribe under a 300 s watchdog, sanitize, record the detected language and the average log probability |
-| 6 | Language detection (text path only) | `detect_langs` gives a language and a confidence. Without CJK script, a confidence below `LYRICS_LANG_CONFIDENCE_MIN` drops the track |
-| 7 | Speech recognition reliability gate | Low log probability or an unknown language drops the transcript |
+| 5 | Lyrics student | Hear the embedding in the audio. If nobody seems to sing, emit the instrumental sentinel |
+| 6 | Voice check | Only if the student is not sure: with little or no voice, emit the instrumental sentinel. Otherwise score the axes. The track is done here |
+| 7 | Language detection | `detect_langs` gives a language and a confidence. Without CJK script, a confidence below `LYRICS_LANG_CONFIDENCE_MIN` drops the track |
 | 8 | Final text gate | The content quality checks run on the final text with the resolved language |
 | 9 | Embedding and axis scoring | If the text is long enough, embed it and score the axes; otherwise emit the instrumental sentinel |
 
-Steps 4 and 5 only run when neither text source produced lyrics.
+Steps 4 to 6 only run when neither text source produced lyrics. Steps 7 to 9
+only run on written lyrics.
+
+#### The lyrics student
+
+The student was trained to give the same vector that `gte-multilingual-base`
+gives for the real lyrics of the song, starting from the audio:
+
+1. The first 240 seconds are cut into windows of 30 seconds. The last window is
+   dropped if it is shorter than 5 seconds. The parts where nobody sings are
+   **not** cut away: the student learned on whole songs and gets worse without
+   them.
+2. The Whisper-small **encoder** listens to each window. This is the frozen
+   openai/whisper-small encoder; its decoder, the part that writes the text one
+   word at a time, is not used. After its fourth layer the sound is joined two
+   steps at a time (40 ms instead of 20). This saves a third of the work of the
+   encoder and keeps the same result.
+3. The student looks at all the windows together, plus the embedding of the song
+   title. Additions such as *remaster* or *live* are removed from the title
+   first, and a missing title is simply left empty.
+4. It answers with a 768 dimension unit vector, in the same space as the written
+   lyrics, and with one number from 0 to 1 that says how sure it is that somebody
+   sings.
+
+Inside, the student is a pair: a small network that looks at each window by
+itself and a bigger one that looks at the whole song. A learned gate decides how
+much the second one counts, and the two results are added and normalized.
+
+Instrumental tracks are recognised by three checks:
+
+1. MusiCNN, before anything else runs (step 1).
+2. The singing number: below `LYRICS_STUDENT_MIN_SINGING` (0.7) the track is
+   instrumental.
+3. The voice activity detection, only when the student is not sure, which means
+   between 0.7 and `LYRICS_STUDENT_SURE_SINGING` (0.9). It is not asked for every
+   track because alone it misses many real songs: a voice over loud music does not
+   look like speech.
+
+Together they keep about 99 percent of the songs with lyrics and recognise about
+96 percent of the instrumental ones.
+
+The encoder runs on the GPU when there is one, with the same file. The student
+always runs on the CPU. On the CPU both use one thread for every three cores.
+
+If less than `LYRICS_STUDENT_MIN_FREE_RAM_GB` (1.5) of memory is free, the student
+is not loaded. The log shows an error and the track is stored as instrumental, so
+it is not analyzed again at every run.
+
+#### Transcription instead of the student
+
+A plugin can register its own `asr` backend (see [PLUGIN](PLUGIN.md)). Only then
+the text is written first and embedded afterwards: step 6 is a transcription
+under a 300 s watchdog, and the text goes through steps 7 to 9 like written
+lyrics. The transcription path of the reliability gate, below, applies only to
+this case.
 
 #### Voice activity detection
 
-The Silero ONNX model finds the parts of the clip that actually contain a voice
-before anything is sent to the transcriber:
+The Silero ONNX model finds the parts of the clip that actually contain a voice.
+It decides when the student is not sure, and it runs before every transcription of
+a plugin:
 
 - It scans with `LYRICS_VAD_THRESHOLD` (0.2) and retries once at a lower floor
   (`LYRICS_VAD_RETRY_FLOOR`, 0.15) if nothing is found.
-- If even the retry finds nothing it sends the **full** clip rather than dropping
-  the track.
+- If even the retry finds nothing, a track the student is not sure about is
+  instrumental. A transcriber gets the **full** clip instead, because it can still
+  decide by itself.
 - If the voiced audio is shorter than `VAD_VOICE_RECOGNITION` seconds the track
   is treated as instrumental, unless MusiCNN already detected a vocalist, in
   which case the gate is bypassed.
-- Otherwise only the voiced segments are concatenated and sent on, so the
-  transcriber is not fed long instrumental stretches.
-
-This improves the transcription and filters instrumentals before the expensive
-step.
+- Otherwise the track has a voice. A transcriber gets only the voiced segments,
+  one after the other, so it is not fed long instrumental stretches.
 
 #### Sanitizing
 
@@ -649,7 +705,7 @@ not mean the same thing on each source:
   text is bad; it may just be a language the detector handles poorly. This makes
   it a weak signal: it catches garbled text, but it can also wrongly reject valid
   lyrics.
-- **Transcription path.** Whisper *generates* the text from audio, so a low
+- **Transcription path.** The model *generates* the text from audio, so a low
   average log probability directly means the transcript is wrong. That is a
   strong signal. The transcript is dropped when the log probability is below
   `LYRICS_ASR_MIN_AVG_LOGPROB` (-1.0), when the language is unknown, or when the
@@ -660,13 +716,13 @@ not mean the same thing on each source:
 the text path the confidence gate sits after the CJK branch, so detected CJK
 script skips it. The presence of Hangul, kana or Han proves the text really is
 CJK, so the detector's low score can be ignored. The transcription gate has no
-CJK branch and always runs, because Whisper may have hallucinated those
+CJK branch and always runs, because the model may have hallucinated those
 characters in the first place. On both paths CJK still goes through the content
 checks; the only thing it ever bypasses is the text-path confidence drop. Other
 under-supported languages with no script test can still be wrongly dropped, and
 that is a known limitation.
 
-**Asymmetry 2: a stricter bar for non-English transcription.** Whisper-small is
+**Asymmetry 2: a stricter bar for non-English transcription.** Speech models are
 less reliable on non-English audio, so a medium-confidence non-English transcript
 is more likely to be a hallucination than an English one with the same score. The
 trade-off is real: a genuine non-English song scoring between -1.0 and -0.85 is
@@ -715,9 +771,15 @@ This only affects lyrics. The audio analysis is untouched.
 
 - `LYRICS_ENABLED`: master switch for the whole stage.
 - `LYRICS_API_ENABLE`: allow the external lyrics API.
-- `LYRICS_ASR_ENABLE`: allow Whisper transcription as the last resort.
+- `LYRICS_ASR_ENABLE`: allow listening to the audio as the last resort.
 - `LYRICS_MUSICNN_SKIP`: trust the MusiCNN instrumental flag and skip early.
 - `MUSICSERVER_LYRICS_TIMEOUT`: timeout for the media server lyrics call.
+
+**Lyrics student**
+
+- `LYRICS_MAX_AUDIO_SECONDS`, `LYRICS_STUDENT_MIN_SINGING`,
+  `LYRICS_STUDENT_SURE_SINGING`, `LYRICS_STUDENT_MIN_FREE_RAM_GB`,
+  `LYRICS_STUDENT_MODEL_DIR`.
 
 **Voice activity detection**
 
@@ -725,11 +787,9 @@ This only affects lyrics. The audio analysis is untouched.
   `LYRICS_VAD_MIN_SILENCE_MS`, `LYRICS_VAD_MIN_SPEECH_MS`,
   `LYRICS_VAD_SPEECH_PAD_MS`, `VAD_VOICE_RECOGNITION`.
 
-**Transcription**
+**Transcription (only with the `asr` backend of a plugin)**
 
-- `LYRICS_MAX_AUDIO_SECONDS`, `LYRICS_ASR_BEAM_SIZE`,
-  `LYRICS_ASR_MIN_AVG_LOGPROB`, `LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB`,
-  `LYRICS_WHISPER_MODEL_DIR`.
+- `LYRICS_ASR_MIN_AVG_LOGPROB`, `LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB`.
 
 **Text quality and language**
 

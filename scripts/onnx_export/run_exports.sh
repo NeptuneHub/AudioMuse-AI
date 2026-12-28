@@ -9,7 +9,8 @@
 # Outputs:
 #   model/gte-multilingual-base-int8.onnx  (~325 MB) - lyrics embedding (INT8 ONNX)
 #   model/gte-multilingual-base/           (~5 MB)   - gte tokenizer files (no weights)
-#   model/whisper-small-onnx/              (~1.1 GB) - speech-to-text (multilingual)
+#   model/whisper-small-onnx/              (~1.1 GB) - only its encoder is used, it feeds
+#                                                      the lyrics student
 #   model/neural_fingerprint.onnx          (~71 MB)  - Search by Recording encoder (step 4,
 #                                                      needs a python3.11 for TensorFlow 2.13)
 #   model/neural_fingerprint_pq.npz        (~130 KB) - its 32-byte codebook (step 5, needs
@@ -96,7 +97,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # 3) openai/whisper-small -> ONNX (encoder + decoder, no past KV cache)
-#    Used by lyrics/whisper_onnx.py with a custom mel + greedy decode loop.
+#    Only the encoder is used, beside the lyrics student (lyrics/student_onnx.py).
 # ---------------------------------------------------------------------------
 if [ ! -f "${WHISPER_OUT}/encoder_model.onnx" ] || [ ! -f "${WHISPER_OUT}/decoder_model.onnx" ]; then
     echo "==> Exporting ${WHISPER_SRC} -> ${WHISPER_OUT}..."

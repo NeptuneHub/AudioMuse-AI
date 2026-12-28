@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 REM Download all AudioMuse-AI ML models from GitHub releases
-REM Total: ~2.4 GB compressed, ~5 GB extracted
+REM Total: ~2.2 GB compressed, ~4.5 GB extracted
 
 set MODEL_REL=v5.0.0-model
 set DCLAP_REL=v1
@@ -13,7 +13,7 @@ set SAE=https://github.com/NeptuneHub/AudioMuse-AI-SAE/releases/download/%SAE_RE
 if not exist model mkdir model
 
 echo ============================================================
-echo Downloading AudioMuse-AI models (~2.4 GB total)
+echo Downloading AudioMuse-AI models (~2.2 GB total)
 echo ============================================================
 
 echo.
@@ -49,8 +49,8 @@ echo [8/14] huggingface_models.tar.gz (~985 MB)
 curl -fsSL -o model\huggingface_models.tar.gz %BASE%/huggingface_models.tar.gz
 if errorlevel 1 exit /b 1
 
-echo [9/14] lyrics_model_whisper.tar.gz (~570 MB)
-curl -fsSL -o model\lyrics_model_whisper.tar.gz %BASE%/lyrics_model_whisper.tar.gz
+echo [9/14] lyrics_model_student_v2.tar.gz (~330 MB)
+curl -fsSL -o model\lyrics_model_student_v2.tar.gz %BASE%/lyrics_model_student_v2.tar.gz
 if errorlevel 1 exit /b 1
 
 echo [10/14] lyrics_model_silero_vad.tar.gz (~2 MB)
@@ -88,10 +88,10 @@ echo Trimming HF cache to roberta-base tokenizer only...
 if exist "model\huggingface\hub\models--bert-base-uncased" rmdir /s /q "model\huggingface\hub\models--bert-base-uncased"
 if exist "model\huggingface\hub\models--facebook--bart-base" rmdir /s /q "model\huggingface\hub\models--facebook--bart-base"
 
-echo Extracting whisper models...
-tar -xzf model\lyrics_model_whisper.tar.gz -C model
+echo Extracting lyrics student...
+tar -xzf model\lyrics_model_student_v2.tar.gz -C model
 if errorlevel 1 exit /b 1
-del model\lyrics_model_whisper.tar.gz
+del model\lyrics_model_student_v2.tar.gz
 
 echo Extracting silero VAD model...
 tar -xzf model\lyrics_model_silero_vad.tar.gz -C model

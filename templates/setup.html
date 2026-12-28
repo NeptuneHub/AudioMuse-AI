@@ -971,18 +971,18 @@
                     </div>
                     <div class="ml-model-row" data-model="whisper">
                         <div class="ml-model-info">
-                            <label for="ml-model-whisper" class="ml-model-name">Whisper ASR</label>
-                            <small class="ml-model-role">Transcribe lyrics when none are found</small>
+                            <label for="ml-model-whisper" class="ml-model-name">Lyrics from Audio</label>
+                            <small class="ml-model-role">Understand the lyrics by listening when none are found</small>
                             <button type="button" class="ml-model-details-toggle" aria-expanded="false" aria-controls="ml-model-whisper-details">What it does</button>
                         </div>
                         <div class="ml-model-details" id="ml-model-whisper-details" hidden>
-                            <p class="ml-model-details-note">A fallback: if a song has no lyrics on the music server and none from the configured Lyrics API, Whisper transcribes them from the audio. The song can then still be found in Lyrics Search.</p>
+                            <p class="ml-model-details-note">A fallback, for a song without lyrics on the music server and on the Lyrics API: the model listens to the song to understand what it is about. The song can then still be found in Lyrics Search.</p>
                         </div>
                         <div class="ml-model-switch">
                             <label class="toggle-switch">
                                 <input type="checkbox" id="ml-model-whisper" data-flag="LYRICS_ASR_ENABLE">
                                 <span class="toggle-slider"></span>
-                                <span class="sr-only">Whisper ASR on or off</span>
+                                <span class="sr-only">Lyrics from Audio on or off</span>
                             </label>
                             <input type="hidden" id="LYRICS_ASR_ENABLE" name="LYRICS_ASR_ENABLE" value="true">
                         </div>
@@ -1060,7 +1060,7 @@
                 <div class="notice" style="margin-top: 1rem;">
                     These are the external APIs used to fetch lyrics before analysis.
                     If no API is configured, or if all configured APIs fail or time out,
-                    AudioMuse-AI will fall back to local transcription with <strong>Whisper</strong>.
+                    AudioMuse-AI will listen to the song instead (<strong>Lyrics from Audio</strong>).
                     <br><br>
                     Paste a real example URL (with actual artist and track values) including http:// or https:// and click <strong>Analyze</strong>.
                     AudioMuse-AI will call the URL, detect the parameters automatically, and show the JSON response
@@ -1080,7 +1080,7 @@
                     <div id="lyrics-api-1-analyze-area" style="display:none; margin-top:1rem;"></div>
                     <div id="lyrics-api-1-config-summary" style="display:none; margin-top:1rem; padding:1rem; border-radius:10px; background:var(--bg-card,#f8f9fb); border:1px solid var(--border-color,#ccc);"></div>
                     <div id="lyrics-api-1-timeout-row" class="field-row" style="display:none; margin-top:0.75rem; align-items:center; gap:0.75rem; flex-wrap:wrap;">
-                        <label for="LYRICS_API_1_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before falling back to Whisper (seconds)</label>
+                        <label for="LYRICS_API_1_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before listening to the audio (seconds)</label>
                         <input id="LYRICS_API_1_TIMEOUT" name="LYRICS_API_1_TIMEOUT" type="number" min="1" step="0.5"
                                style="width:100px; margin-bottom:0;" value="5">
                     </div>
@@ -1105,7 +1105,7 @@
                     <div id="lyrics-api-2-analyze-area" style="display:none; margin-top:1rem;"></div>
                     <div id="lyrics-api-2-config-summary" style="display:none; margin-top:1rem; padding:1rem; border-radius:10px; background:var(--bg-card,#f8f9fb); border:1px solid var(--border-color,#ccc);"></div>
                     <div id="lyrics-api-2-timeout-row" class="field-row" style="display:none; margin-top:0.75rem; align-items:center; gap:0.75rem; flex-wrap:wrap;">
-                        <label for="LYRICS_API_2_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before falling back to Whisper (seconds)</label>
+                        <label for="LYRICS_API_2_TIMEOUT" style="margin-bottom:0; white-space:nowrap;">Timeout before listening to the audio (seconds)</label>
                         <input id="LYRICS_API_2_TIMEOUT" name="LYRICS_API_2_TIMEOUT" type="number" min="1" step="0.5"
                                style="width:100px; margin-bottom:0;" value="5">
                     </div>

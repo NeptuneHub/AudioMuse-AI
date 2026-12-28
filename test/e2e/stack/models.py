@@ -44,7 +44,7 @@ MODEL_FILES = {
 
 MODEL_DIRS = {
     'LYRICS_GTE_TOKENIZER_DIR': 'gte-multilingual-base',
-    'LYRICS_WHISPER_MODEL_DIR': 'whisper-small-onnx',
+    'LYRICS_STUDENT_MODEL_DIR': 'lyrics-student-onnx',
 }
 
 COMPANION_FILES = ('model_epoch_36.onnx.data',)

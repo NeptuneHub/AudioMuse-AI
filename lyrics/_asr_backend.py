@@ -6,14 +6,14 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Resolves the Whisper/ASR backend for the lyrics pipeline.
+"""Decides who listens to a song that has no written lyrics.
 
-The default is the built-in ONNX backend (whisper_onnx). A plugin can replace it
-by registering an alternative with ``ctx.register_analysis_provider('asr', ...)``
-- used, for example, by an AMD/ROCm plugin that swaps in faster-whisper because
-MIGraphX cannot run the ONNX Whisper decoder. The replacement must expose the
-same public surface: ``load_whisper_model()``, ``transcribe(wav, sr, language=None)``,
-``is_loaded()`` and ``unload()``.
+The built-in way writes no text: student_onnx hears the lyrics embedding in the
+audio, and get_asr_backend answers None. A plugin can have the song transcribed
+instead by registering an ASR backend with
+``ctx.register_analysis_provider('asr', ...)``, for example an AMD/ROCm plugin
+that brings faster-whisper. A backend exposes ``load_whisper_model()``,
+``transcribe(wav, sr, language=None)``, ``is_loaded()`` and ``unload()``.
 
 ``transcribe`` must return a dict with ``text`` (the transcript), ``language``
 (the detected language code) and ``avg_logprob`` (the mean per-token log
@@ -23,8 +23,8 @@ skipped instead of reading a value that would drop every transcript.
 
 Main Features:
 * Consults the loaded plugins for an 'asr' analysis provider before the built-in
-* Falls back to the built-in whisper_onnx backend when no plugin registered one,
-  or when the replacement is missing part of the required surface
+* Falls back to the built-in way when no plugin registered one, or when the
+  replacement is missing part of the required surface
 * Rejection of an incomplete replacement is warned on every resolution, naming
   the owning plugin so the user knows which one to fix or remove
 * Swallows any plugin-resolution error so a broken plugin never breaks lyrics
@@ -43,9 +43,7 @@ def get_asr_backend():
     override = _plugin_asr_backend()
     if override is not None and _has_required_surface(override):
         return override
-    from . import whisper_onnx
-
-    return whisper_onnx
+    return None
 
 
 def _plugin_asr_backend():
@@ -73,7 +71,7 @@ def _has_required_surface(backend):
     if not missing:
         return True
     logger.warning(
-        'Plugin %s: its ASR backend %r is missing %s; using the built-in whisper instead',
+        'Plugin %s: its ASR backend %r is missing %s; using the built-in lyrics student instead',
         _provider_owner() or 'unknown', backend, ', '.join(missing),
     )
     return False

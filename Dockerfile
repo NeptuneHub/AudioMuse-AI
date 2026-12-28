@@ -255,47 +255,43 @@ RUN set -eux; \
     echo "SAE models downloaded successfully"; \
     ls -lh /app/model/dclap_sae_k20_d1024_best_encoder.onnx /app/model/dclap_sae_k20_d1024_best_decoder.onnx
 
-# Download Whisper-small ONNX bundle (~570 MB) - HuggingFace optimum export
-# of openai/whisper-small (encoder_model.onnx + decoder_model_merged.onnx +
-# tokenizer files + preprocessor config). Re-hosted on the project's GitHub
-# release for mirror independence. Bundle ships `whisper-small-onnx/` as
-# its top-level directory. Loaded at runtime by lyrics/whisper_onnx.py via
+# Download the lyrics student ONNX bundle (~330 MB) - the openai/whisper-small
+# encoder and the student that turns what it hears into a lyrics embedding.
+# Hosted on the project's GitHub release. Bundle ships `lyrics-student-onnx/` as
+# its top-level directory. Loaded at runtime by lyrics/student_onnx.py via
 # raw onnxruntime.
 RUN set -eux; \
-    whisper_dir="/app/model/whisper-small-onnx"; \
-    whisper_url="https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/lyrics_model_whisper.tar.gz"; \
-    whisper_dest="/tmp/lyrics_model_whisper.tar.gz"; \
-    echo "Downloading Whisper-small ONNX bundle (~570 MB)..."; \
+    student_dir="/app/model/lyrics-student-onnx"; \
+    student_url="https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model/lyrics_model_student_v2.tar.gz"; \
+    student_dest="/tmp/lyrics_model_student_v2.tar.gz"; \
+    echo "Downloading lyrics student ONNX bundle (~330 MB)..."; \
     n=0; \
     until [ "$n" -ge 5 ]; do \
         if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
             --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "$whisper_dest" "$whisper_url"; then \
-            echo "✓ whisper bundle downloaded"; break; \
+            -O "$student_dest" "$student_url"; then \
+            echo "✓ student bundle downloaded"; break; \
         fi; \
         n=$((n+1)); \
-        echo "wget attempt $n for whisper bundle failed - retrying in $((n*n))s"; \
+        echo "wget attempt $n for student bundle failed - retrying in $((n*n))s"; \
         sleep $((n*n)); \
     done; \
     if [ "$n" -ge 5 ]; then \
-        echo "ERROR: failed to download whisper bundle"; exit 1; \
+        echo "ERROR: failed to download student bundle"; exit 1; \
     fi; \
     mkdir -p /app/model; \
-    tar -xzf "$whisper_dest" -C /app/model; \
-    rm -f "$whisper_dest"; \
-    for f in encoder_model.onnx decoder_model_merged.onnx \
-             tokenizer.json tokenizer_config.json \
-             special_tokens_map.json preprocessor_config.json \
-             config.json generation_config.json vocab.json merges.txt; do \
-        if [ ! -f "$whisper_dir/$f" ]; then \
-            echo "ERROR: Whisper file missing: $whisper_dir/$f"; \
+    tar -xzf "$student_dest" -C /app/model; \
+    rm -f "$student_dest"; \
+    for f in lyrics_encoder_v2.onnx lyrics_student_v2.onnx; do \
+        if [ ! -f "$student_dir/$f" ]; then \
+            echo "ERROR: Lyrics student file missing: $student_dir/$f"; \
             echo "Actual /app/model contents:"; \
             ls -laR /app/model | head -50; \
             exit 1; \
         fi; \
     done; \
-    echo "✓ Whisper-small ONNX model ready in $whisper_dir"; \
-    du -sh "$whisper_dir"
+    echo "✓ Lyrics student ONNX model ready in $student_dir"; \
+    du -sh "$student_dir"
 
 # Download silero VAD ONNX (~2 MB) - re-hosted on the project's GitHub release
 # for mirror independence (original source: snakers4/silero-vad). Bundle ships
@@ -526,7 +522,7 @@ ENV LANG=C.UTF-8 \
     GUNICORN_CMD_ARGS="--config /app/gunicorn.conf.py"
 
 # Note: bundled HuggingFace models (RoBERTa, ...) load with
-# local_files_only=True per call. The gte/whisper/silero ONNX bundles are
+# local_files_only=True per call. The gte/student/silero ONNX bundles are
 # pre-downloaded as release tarballs; HF_HUB_OFFLINE is intentionally NOT set.
 
 WORKDIR /app

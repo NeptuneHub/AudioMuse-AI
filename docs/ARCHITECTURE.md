@@ -38,7 +38,7 @@ graph TB
 
 ### Worker Container
 - **Job Processing**: Claims tasks from the PostgreSQL queue with `FOR UPDATE SKIP LOCKED`
-- **Audio Analysis**: Performs sonic analysis using Librosa and ONNX models (MusiCNN, DCLAP, Whisper, Silero, GTE)
+- **Audio Analysis**: Performs sonic analysis using Librosa and ONNX models (MusiCNN, DCLAP, GTE and the lyrics student)
 - **Clustering**: Executes playlist generation algorithms (KMeans, DBSCAN, GMM, Spectral)
 - **Index Building**: Rebuilds the similarity indexes and the 2D projections, then publishes a reload message
 - **Data Persistence**: Writes analysis results and embeddings to PostgreSQL

@@ -10,7 +10,7 @@
 
 Loads the quantized gte-multilingual-base model on onnxruntime and turns raw
 lyric or query text into 768-dim CLS-pooled embeddings, the text side of the
-lyrics pipeline that complements whisper_onnx (audio) and silero_onnx (VAD).
+lyrics pipeline that complements student_onnx (audio) and silero_onnx (VAD).
 Consumed by lyrics_transcriber for both stored lyric vectors and search queries.
 
 Main Features:

@@ -263,7 +263,7 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
     'CLAP_SAE_CONCEPTS_PATH',
     'BEAT_THIS_MODEL_PATH',
     'LYRICS_MODEL_DIR',
-    'LYRICS_WHISPER_MODEL_DIR',
+    'LYRICS_STUDENT_MODEL_DIR',
     'LYRICS_DEFAULT_TOPIC_EMBEDDING_CACHE_DIR',
     'CLAP_OTHER_FEATURES_CACHE_DIR',
     'CLAP_OTHER_FEATURES_CACHE_FILE',
@@ -343,7 +343,7 @@ SETUP_BOOTSTRAP_EXCLUDED_KEYS = {
 }
 
 # --- General Constants (Read from Environment Variables where applicable) ---
-APP_VERSION = "v3.8.5"
+APP_VERSION = "v3.9.0"
 MAX_DISTANCE = float(os.environ.get("MAX_DISTANCE", "0.5"))
 MAX_SONGS_PER_CLUSTER = int(os.environ.get("MAX_SONGS_PER_CLUSTER", "0"))
 MAX_SONGS_PER_ARTIST = int(os.getenv("MAX_SONGS_PER_ARTIST", "3")) # Max songs per artist in similarity results and clustering
@@ -1033,9 +1033,21 @@ HYPERBOLIC_JOURNEY_CANDIDATES_PER_STEP = int(os.environ.get("HYPERBOLIC_JOURNEY_
 CLAP_ENABLED = os.environ.get("CLAP_ENABLED", "true").lower() == "true"
 # Lyrics analysis feature toggle. When false, the lyrics step is skipped entirely.
 LYRICS_ENABLED = os.environ.get("LYRICS_ENABLED", "true").lower() == "true"
-# When true, look up lyrics from user-configured external APIs before falling back to Whisper-small ASR.
+# When true, look up lyrics from user-configured external APIs before falling back to the audio.
 LYRICS_API_ENABLE = os.environ.get("LYRICS_API_ENABLE", "true").lower() == "true"
+# When true, a song without written lyrics is listened to: the lyrics student hears
+# the lyrics embedding in the audio.
 LYRICS_ASR_ENABLE = os.environ.get("LYRICS_ASR_ENABLE", "true").lower() == "true"
+# How sure the lyrics student must be that somebody sings (0 to 1). Below this the
+# song is treated as instrumental and gets the instrumental sentinel. At 0.7 about
+# 99% of the songs with lyrics are kept and 95% of the instrumental ones recognised.
+LYRICS_STUDENT_MIN_SINGING = float(os.environ.get("LYRICS_STUDENT_MIN_SINGING", "0.7"))
+# From this value on the lyrics student is trusted alone. Between the two values the
+# voice detection (VAD_VOICE_RECOGNITION) decides if the song is instrumental.
+LYRICS_STUDENT_SURE_SINGING = float(os.environ.get("LYRICS_STUDENT_SURE_SINGING", "0.9"))
+# Free memory (GB) needed to load the lyrics student. With less it is not loaded and the
+# song is stored as instrumental, so it is not analyzed again at every run.
+LYRICS_STUDENT_MIN_FREE_RAM_GB = float(os.environ.get("LYRICS_STUDENT_MIN_FREE_RAM_GB", "1.5"))
 LYRICS_MUSICNN_SKIP = os.environ.get("LYRICS_MUSICNN_SKIP", "true").lower() == "true"
 # Timeout (seconds) for fetching embedded lyrics from the configured media server
 # (Jellyfin / Emby / Navidrome / Lyrion). Increase if your server fetches lyrics
@@ -1059,32 +1071,26 @@ LYRICS_API_2_LYRICS_FIELD  = os.environ.get("LYRICS_API_2_LYRICS_FIELD",  "lyric
 LYRICS_API_2_APIKEY_PARAM  = os.environ.get("LYRICS_API_2_APIKEY_PARAM",  "")
 LYRICS_API_2_APIKEY_VALUE  = os.environ.get("LYRICS_API_2_APIKEY_VALUE",  "")
 LYRICS_API_2_TIMEOUT       = float(os.environ.get("LYRICS_API_2_TIMEOUT",   "5.0"))
-# Beam search width for the Whisper-small ASR decoder. 1 = pure greedy
-# (fastest, most error-prone), 2 = sweet spot (catches stuck-loop
-# attractors at ~2x greedy cost), 5 = Whisper-upstream default (max
-# quality, ~5x cost). Each extra beam adds one decoder.run per generated
-# token plus its own KV cache (~30-80 MB at a full 30 s chunk).
-LYRICS_ASR_BEAM_SIZE = int(os.environ.get("LYRICS_ASR_BEAM_SIZE", "5"))
 LYRICS_ASR_MIN_AVG_LOGPROB = float(os.environ.get("LYRICS_ASR_MIN_AVG_LOGPROB", "-1.0"))
 LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB = float(os.environ.get("LYRICS_ASR_NON_ENGLISH_MIN_LOGPROB", "-0.85"))
 # Root the image unpacks its model bundles under. Every model directory below
 # defaults inside it, so the path is written here once and referenced after.
 LYRICS_MODEL_DIR = os.environ.get("LYRICS_MODEL_DIR", "/app/model")
-# Where the Whisper-small ONNX bundle (encoder + merged decoder +
-# tokenizer files) is extracted. Pre-bundled in the official Docker
-# image from lyrics_model_whisper.tar.gz (project release).
-LYRICS_WHISPER_MODEL_DIR = os.environ.get(
-    "LYRICS_WHISPER_MODEL_DIR",
-    os.path.join(LYRICS_MODEL_DIR, "whisper-small-onnx"),
+# Where the lyrics student (Whisper-small encoder + the student that turns what it
+# hears into a lyrics embedding) is extracted. Pre-bundled in the official Docker
+# image and the native apps from lyrics_model_student_v2.tar.gz (project release).
+LYRICS_STUDENT_MODEL_DIR = os.environ.get(
+    "LYRICS_STUDENT_MODEL_DIR",
+    os.path.join(LYRICS_MODEL_DIR, "lyrics-student-onnx"),
 )
 LYRICS_MAX_SONGS_TO_ANALYZE = 1000
 LYRICS_SUPPORTED_AUDIO_EXTENSIONS = {
     '.wav', '.mp3', '.m4a', '.flac', '.ogg', '.opus', '.aac', '.aiff', '.aif', '.mp4'
 }
-# Minimum seconds of voiced audio Silero VAD must detect for a track to be
-# sent to Whisper. Below this, the song is treated as instrumental and the
-# instrumental embedding sentinel is used instead. Setting this very high
-# effectively disables Whisper transcription for most tracks.
+# Minimum seconds of voiced audio Silero VAD must detect in a song. Below this, the
+# song is treated as instrumental and the instrumental embedding sentinel is used
+# instead. It decides when the lyrics student is unsure, and always before the ASR
+# backend of a plugin.
 VAD_VOICE_RECOGNITION = int(os.environ.get("VAD_VOICE_RECOGNITION", "25"))
 
 LYRICS_DEFAULT_SAMPLE_RATE = 16000
@@ -1132,7 +1138,7 @@ LYRICS_CJK_SCRIPT_MIN_RATIO = float(os.environ.get("LYRICS_CJK_SCRIPT_MIN_RATIO"
 # tables) afterwards for consistency.
 LYRICS_GTE_MAX_TOKENS = int(os.environ.get("LYRICS_GTE_MAX_TOKENS", "512"))
 
-# Silero VAD tuning for the lyrics ASR pre-pass (16 kHz only). The retry floor is
+# Silero VAD tuning for the voice check of the lyrics (16 kHz only). The retry floor is
 # a second, more permissive threshold tried only when the primary pass finds no
 # speech. Durations are in milliseconds.
 LYRICS_VAD_THRESHOLD = float(os.environ.get("LYRICS_VAD_THRESHOLD", "0.2"))

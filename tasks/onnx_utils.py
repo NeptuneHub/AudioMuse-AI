@@ -112,7 +112,7 @@ MODEL_LABELS = frozenset({
     'clap',
     'clap_text',
     'whisper_encoder',
-    'whisper_decoder',
+    'lyrics_student',
     'gte',
     'silero_vad',
     'smart_fade_beats',

@@ -6,18 +6,17 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Export openai/whisper-small to ONNX for lyrics transcription.
+"""Export openai/whisper-small to ONNX for the lyrics student.
 
 Offline build tool (torch + optimum) that exports ``openai/whisper-small`` to
 an ``encoder_model.onnx`` + ``decoder_model.onnx`` pair plus its config and
-tokenizer files, which ``lyrics/whisper_onnx.py`` then runs at inference time
-via raw onnxruntime and a numpy greedy decoder, so no torch is needed at
-runtime. Companion to ``export_gte_to_onnx.py``.
+tokenizer files. Only the encoder is used: it is released together with the
+lyrics student, and ``lyrics/student_onnx.py`` runs both via raw onnxruntime, so
+no torch is needed at runtime. Companion to ``export_gte_to_onnx.py``.
 
 Main Features:
 * Drives ``optimum.exporters.onnx`` to produce the encoder/decoder ONNX pair.
-* Emits the config, generation/preprocessor config and tokenizer files the
-  runtime decoder and mel-filterbank preprocessing require.
+* Emits the config and tokenizer files of the checkpoint beside it.
 """
 
 from __future__ import annotations

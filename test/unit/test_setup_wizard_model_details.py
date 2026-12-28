@@ -15,17 +15,17 @@ row simply grows. There is no javascript runner in this repo, so setup.html
 and setup.js are read as sources.
 
 Main Features:
-* Every model, MusiCNN and Whisper included, has a toggle wired to a list that
-  ships collapsed
+* Every model, MusiCNN and Lyrics from Audio included, has a toggle wired to a
+  list that ships collapsed
 * Every list is one bullet list, two to seven bullets, each opening with a
   bold feature name and a colon, with no heading, diagram, cost line or boxed
-  panel; DCLAP adds one plain sentence after the list, and Whisper is that one
-  sentence alone (it is a fallback, not a page of its own)
+  panel; DCLAP adds one plain sentence after the list, and Lyrics from Audio is
+  that one sentence alone (it is a fallback, not a page of its own)
 * The lists are plain ASCII and every sentence stays short for a B2 reader
 * The DCLAP list names Text Search as the main use, the mood pills, Clustering,
   the Dashboard and Instant Playlist, and the sentence after it suggests
   keeping the model on
-* The lyrics, Whisper and neural lists name what the code actually does
+* The lyrics, Lyrics from Audio and neural lists name what the code actually does
 * Opening one list closes every other one (one open at a time), the toggle
   flips aria-expanded and the list's hidden flag in setup.js, and the subtitle
   points at the list instead of a hover
@@ -109,7 +109,7 @@ def test_every_list_is_one_bullet_list_of_two_to_seven_bold_feature_lines_and_no
         panel = _panel(section, model)
         bullets = _bullets(panel)
         if model == 'whisper':
-            assert panel.count('<ul>') == 0 and not bullets, 'Whisper is one sentence, not a list'
+            assert panel.count('<ul>') == 0 and not bullets, 'Lyrics from Audio is one sentence, not a list'
         else:
             assert panel.count('<ul>') == 1, model
             assert 2 <= len(bullets) <= 7, '%s has %d bullets' % (model, len(bullets))
@@ -172,11 +172,11 @@ def test_the_lyrics_list_names_the_three_search_tabs_semgrove_and_song_path():
     assert 'Instrumental songs' not in text
 
 
-def test_the_whisper_sentence_says_it_is_a_fallback_after_the_music_server_and_the_lyrics_api():
+def test_the_lyrics_from_audio_sentence_says_it_is_a_fallback_after_the_music_server_and_the_lyrics_api():
     text = _text(_panel(_section(_template()), 'whisper'))
-    for phrase in ('fallback', 'music server', 'Lyrics API', 'Whisper transcribes', 'Lyrics Search'):
+    for phrase in ('fallback', 'music server', 'Lyrics API', 'listens to the song', 'Lyrics Search'):
         assert phrase in text, phrase
-    for gone in ('Cost', 'Voice check', 'instrumental'):
+    for gone in ('Cost', 'Voice check', 'instrumental', 'Whisper', 'transcribe'):
         assert gone not in text, gone
     assert len(_sentences(text)) <= 2
 

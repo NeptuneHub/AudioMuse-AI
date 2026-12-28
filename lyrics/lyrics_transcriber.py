@@ -6,22 +6,26 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Multi-source lyrics acquisition, transcription and text embedding pipeline.
+"""Multi-source lyrics acquisition and embedding pipeline.
 
 Orchestrates the full analyze_lyrics flow that feeds the lyrics embedding
-column, delegating heavy lifting to the sibling ONNX modules: silero_onnx for
-voice activity detection, whisper_onnx for speech recognition and gte_onnx for
-multilingual text embeddings. Also derives a fixed set of 5-axis lyrical
-descriptors used for semantic scoring.
+column, delegating heavy lifting to the sibling ONNX modules: gte_onnx embeds
+written lyrics, student_onnx hears the same embedding in the audio when there
+are none. Also derives a fixed set of 5-axis lyrical descriptors used for
+semantic scoring.
 
 Main Features:
 * Layered source resolution (musicnn instrumental short-circuit, media-server
-  lyrics, configurable external lyrics APIs, then Whisper ASR as last resort),
-  with VAD gating that can be bypassed when a vocalist mood prior is present.
+  lyrics, configurable external lyrics APIs, then the audio as last resort).
+* The audio goes to the lyrics student, which writes no text and also tells an
+  instrumental song. When it is unsure, silero_onnx decides: too little voice is
+  an instrumental song, a gate that a vocalist mood prior can bypass.
+* With another ASR backend (see _asr_backend) silero_onnx cuts the voice out
+  first, that is transcribed and the text is embedded as written lyrics.
 * Aggressive text quality gates: sanitizer stripping LRC timestamps, section
   headers and emoji, zlib compression-ratio and language-confidence rejects,
   and a CJK-script override for mislabeled non-Latin transcripts.
-* Runs Whisper under a 300s SIGALRM watchdog guarded by hasattr(signal,
+* Runs a transcription under a 300s SIGALRM watchdog guarded by hasattr(signal,
   'SIGALRM') so it degrades to no timeout on platforms without the signal.
 """
 
@@ -68,6 +72,7 @@ MAX_AUDIO_SECONDS = float(os.environ.get('LYRICS_MAX_AUDIO_SECONDS', '240'))
 
 from cpu_budget import usable_cpu_count
 
+from ._asr_backend import get_asr_backend
 from .text_quality import compression_ratio as _compression_ratio
 
 from config import LYRICS_MIN_CHARS_FOR_EMBEDDING as MIN_CHARS_FOR_EMBEDDING
@@ -605,7 +610,7 @@ def _vad_apply_voice_gate(
         logger.info(
             'VAD: only %.2fs voiced (<%ss threshold, max_prob=%.3f) but '
             'musicnn flagged vocalist mood - bypassing gate, sending full '
-            '%.2fs clip to Whisper',
+            '%.2fs clip to the ASR backend',
             voiced_seconds,
             VAD_VOICE_RECOGNITION,
             max_prob,
@@ -621,9 +626,9 @@ def _vad_apply_voice_gate(
     return np.zeros(0, dtype=audio.dtype)
 
 
-def _apply_vad(audio: np.ndarray, sr: int, vocal_prior: bool = False) -> np.ndarray:
+def _find_voice(audio: np.ndarray, sr: int) -> Optional[Tuple[list, float, int]]:
     if sr != 16000 or get_speech_timestamps is None:
-        return audio
+        return None
 
     primary_threshold = LYRICS_VAD_THRESHOLD
     neg_threshold = LYRICS_VAD_NEG_THRESHOLD
@@ -644,9 +649,9 @@ def _apply_vad(audio: np.ndarray, sr: int, vocal_prior: bool = False) -> np.ndar
             min_silence_duration_ms=min_silence_ms,
             speech_pad_ms=speech_pad_ms,
         )
-    except Exception as exc:
-        logger.warning('VAD failed: %s; using raw audio', exc)
-        return audio
+    except Exception:
+        logger.exception('VAD failed')
+        return None
 
     ts = result.get('segments') or []
     max_prob = float(result.get('max_prob', 0.0))
@@ -672,28 +677,35 @@ def _apply_vad(audio: np.ndarray, sr: int, vocal_prior: bool = False) -> np.ndar
     if not ts:
         logger.info(
             'VAD: no timestamps detected (max_prob=%.3f mean_prob=%.3f '
-            'over %d windows, threshold=%.2f, retry_floor=%.2f) - '
-            'falling back to full audio',
+            'over %d windows, threshold=%.2f, retry_floor=%.2f)',
             max_prob,
             mean_prob,
             n_windows,
             primary_threshold,
             retry_floor,
         )
-        return audio
+    return ts, max_prob, n_windows
 
+
+def _apply_vad(audio: np.ndarray, sr: int, vocal_prior: bool = False) -> np.ndarray:
+    ts, max_prob, n_windows = _find_voice(audio, sr) or ([], 0.0, 0)
+    if not ts:
+        logger.info('VAD: transcribing the full audio')
+        return audio
     voiced = np.concatenate([audio[t['start'] : t['end']] for t in ts])
     return _vad_apply_voice_gate(audio, voiced, sr, vocal_prior, max_prob, n_windows)
 
 
-def _transcribe(
-    audio: np.ndarray, sr: int, language: Optional[str] = None
-) -> Dict[str, object]:
-    if audio is None or len(audio) == 0:
-        return {'text': '', 'language': language or '', 'duration': 0.0}
-    from ._asr_backend import get_asr_backend
+def _voice_confirms_singing(audio: np.ndarray, sr: int, vocal_prior: bool) -> bool:
+    from config import VAD_VOICE_RECOGNITION
 
-    return get_asr_backend().transcribe(audio, sr, language=language)
+    found = None if vocal_prior else _find_voice(audio, sr)
+    if found is None:
+        logger.info('STEP 5: vocalist mood or no voice detection - the student is trusted')
+        return True
+    seconds = sum(t['end'] - t['start'] for t in found[0]) / sr
+    logger.info('STEP 5: %.2fs of voice found, %ss needed', seconds, VAD_VOICE_RECOGNITION)
+    return seconds >= VAD_VOICE_RECOGNITION
 
 
 def _embed_text(text: str, tokenizer, model) -> Optional[np.ndarray]:
@@ -895,7 +907,7 @@ def _fetch_api_lyrics(
         logger.info('STEP 3 end: API HIT (%s chars) - skipping STEPS 4, 5', len(api_text))
         logger.info('STEP 3 raw API output: %s', api_text)
         return api_text
-    logger.info('STEP 3 end: API MISS - falling back to Whisper-small ASR')
+    logger.info('STEP 3 end: API MISS - falling back to the audio')
     return raw_text
 
 
@@ -904,7 +916,6 @@ def _prepare_audio_clip(
     sr: Optional[int],
     source_path: Optional[Union[str, Path]],
     audio_loader,
-    vocal_prior: bool,
 ) -> Tuple[np.ndarray, int, float]:
     logger.info('STEP 4 start: prepare audio (max %.1fs)', MAX_AUDIO_SECONDS)
     if audio is None or sr is None:
@@ -913,11 +924,11 @@ def _prepare_audio_clip(
                 raise FileNotFoundError(f'Audio source not found: {source_path}')
             audio, sr = _load_audio_from_path(str(source_path), sr=DEFAULT_SAMPLE_RATE)
         elif audio_loader is not None:
-            logger.info('STEP 4: ASR needed - downloading audio now')
+            logger.info('STEP 4: audio needed - downloading it now')
             audio, sr, _loaded_path = audio_loader()
         else:
             raise ValueError(
-                'analyze_lyrics requires audio+sr, source_path, or audio_loader for ASR when lyrics are not found upstream'
+                'analyze_lyrics requires audio+sr, source_path, or audio_loader when lyrics are not found upstream'
             )
     audio_clip, used_seconds = _clip_audio(audio, sr)
     logger.info(
@@ -926,18 +937,51 @@ def _prepare_audio_clip(
         len(audio_clip),
         sr,
     )
-
-    pre_vad_samples = len(audio_clip)
-    audio_clip = _apply_vad(audio_clip, sr, vocal_prior=vocal_prior)
-    if len(audio_clip) != pre_vad_samples:
-        logger.info('VAD: %.2fs -> %.2fs voiced', pre_vad_samples / sr, len(audio_clip) / sr)
     return audio_clip, sr, used_seconds
 
 
-def _run_asr_transcription(audio_clip: np.ndarray, sr: int, threads: int) -> Dict[str, object]:
+def _hear_lyrics(
+    audio_clip: np.ndarray,
+    sr: int,
+    track: Optional[str],
+    used_seconds: float,
+    vocal_prior: bool,
+) -> Dict[str, object]:
+    from config import LYRICS_STUDENT_MIN_SINGING, LYRICS_STUDENT_SURE_SINGING
+    from .student_onnx import LoadRefused, hear_lyrics
+
+    logger.info('STEP 5 start: lyrics student')
+    embedding, singing = None, 0.0
+    if len(audio_clip):
+        try:
+            embedding, singing = hear_lyrics(audio_clip, sr, track)
+        except LoadRefused:
+            logger.exception('STEP 5: lyrics student not loaded - the song is stored as instrumental')
+    has_singing = singing >= LYRICS_STUDENT_MIN_SINGING
+    if has_singing and singing < LYRICS_STUDENT_SURE_SINGING:
+        logger.info('STEP 5: singing %.2f is not sure - asking the voice detection', singing)
+        has_singing = _voice_confirms_singing(audio_clip, sr, vocal_prior)
+    if not has_singing:
+        logger.info('STEP 5 end: nobody sings (%.2f) - applying instrumental sentinel', singing)
+        embedding, axis_vector = _make_instrumental_sentinel()
+    else:
+        axis_vector = _score_axes(embedding)
+        logger.info('STEP 5 end: lyrics heard (singing %.2f)', singing)
+    return _lyrics_result('', '', '', used_seconds, embedding, axis_vector)
+
+
+def _run_asr_transcription(
+    backend, audio_clip: np.ndarray, sr: int, threads: int, vocal_prior: bool
+) -> Dict[str, object]:
     _ASR_TIMEOUT_S = 300
+    full_samples = len(audio_clip)
+    audio_clip = _apply_vad(audio_clip, sr, vocal_prior=vocal_prior)
+    if len(audio_clip) != full_samples:
+        logger.info('VAD: %.2fs -> %.2fs voiced', full_samples / sr, len(audio_clip) / sr)
+    if len(audio_clip) == 0:
+        return {'text': '', 'language': '', 'duration': 0.0}
     logger.info(
-        'STEP 5 start: whisper_small transcription (threads=%s, timeout=%ss)',
+        'STEP 5 start: transcription (threads=%s, timeout=%ss)',
         threads,
         _ASR_TIMEOUT_S,
     )
@@ -953,10 +997,10 @@ def _run_asr_transcription(audio_clip: np.ndarray, sr: int, threads: int) -> Dic
         _old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
         signal.alarm(_ASR_TIMEOUT_S)
     try:
-        return _transcribe(audio_clip, sr)
+        return backend.transcribe(audio_clip, sr, language=None)
     except _AsrTimeout:
         logger.warning(
-            'STEP 5 timeout: Whisper-small ASR exceeded %ss - returning empty transcript',
+            'STEP 5 timeout: ASR exceeded %ss - returning empty transcript',
             _ASR_TIMEOUT_S,
         )
         return {'text': '', 'language': '', 'duration': len(audio_clip) / sr}
@@ -1153,10 +1197,11 @@ def analyze_lyrics(
         )
 
     if not raw_text and asr_enable:
-        audio_clip, sr, used_seconds = _prepare_audio_clip(
-            audio, sr, source_path, audio_loader, vocal_prior
-        )
-        transcription = _run_asr_transcription(audio_clip, sr, threads)
+        audio_clip, sr, used_seconds = _prepare_audio_clip(audio, sr, source_path, audio_loader)
+        backend = get_asr_backend()
+        if backend is None:
+            return _hear_lyrics(audio_clip, sr, track, used_seconds, vocal_prior)
+        transcription = _run_asr_transcription(backend, audio_clip, sr, threads, vocal_prior)
         raw_text, whisper_raw_len, asr_lang, asr_avg_logprob, detected_lang = _postprocess_asr(
             transcription
         )
