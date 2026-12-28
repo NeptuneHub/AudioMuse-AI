@@ -9,8 +9,7 @@
 # Outputs:
 #   model/gte-multilingual-base-int8.onnx  (~325 MB) - lyrics embedding (INT8 ONNX)
 #   model/gte-multilingual-base/           (~5 MB)   - gte tokenizer files (no weights)
-#   model/whisper-small-onnx/              (~1.1 GB) - only its encoder is used, it feeds
-#                                                      the lyrics student
+#   model/lyrics-student-onnx/             (~507 MB) - not made here, see step 3
 #   model/neural_fingerprint.onnx          (~71 MB)  - Search by Recording encoder (step 4,
 #                                                      needs a python3.11 for TensorFlow 2.13)
 #   model/neural_fingerprint_pq.npz        (~130 KB) - its 32-byte codebook (step 5, needs
@@ -50,10 +49,8 @@ fi
 echo "Using venv: ${VIRTUAL_ENV}"
 
 GTE_SRC=/tmp/gte-multilingual-base
-WHISPER_SRC=openai/whisper-small
 GTE_OUT=model/gte-multilingual-base-int8.onnx
 GTE_TOK_OUT=model/gte-multilingual-base
-WHISPER_OUT=model/whisper-small-onnx
 
 mkdir -p model
 
@@ -96,17 +93,10 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 3) openai/whisper-small -> ONNX (encoder + decoder, no past KV cache)
-#    Only the encoder is used, beside the lyrics student (lyrics/student_onnx.py).
+# 3) Lyrics student and its faster Whisper-small encoder: not made here.
+#    scripts/lyrics_student/run_training.sh trains it and makes both files, with
+#    newer libraries than the ones above.
 # ---------------------------------------------------------------------------
-if [ ! -f "${WHISPER_OUT}/encoder_model.onnx" ] || [ ! -f "${WHISPER_OUT}/decoder_model.onnx" ]; then
-    echo "==> Exporting ${WHISPER_SRC} -> ${WHISPER_OUT}..."
-    python scripts/onnx_export/export_whisper_to_onnx.py \
-        --model "${WHISPER_SRC}" \
-        --output "${WHISPER_OUT}"
-else
-    echo "==> ${WHISPER_OUT} already exists, skipping whisper export."
-fi
 
 # ---------------------------------------------------------------------------
 # 4) raraz15/neural-music-fp triplet checkpoint -> model/neural_fingerprint.onnx
@@ -188,9 +178,7 @@ fi
 echo
 echo "==> Done. Artifacts:"
 ls -lh "${GTE_OUT}" "${NFP_OUT}" "${NFP_PQ_OUT}" 2>/dev/null || true
-for d in "${GTE_TOK_OUT}" "${WHISPER_OUT}"; do
-    if [ -d "${d}" ]; then
-        du -sh "${d}"
-        ls -lh "${d}"
-    fi
-done
+if [ -d "${GTE_TOK_OUT}" ]; then
+    du -sh "${GTE_TOK_OUT}"
+    ls -lh "${GTE_TOK_OUT}"
+fi
