@@ -16,11 +16,13 @@ I started this project in May 2025, when there was no other free and open-source
 
 Since then, I've spent countless hours developing it, maintaining it, keeping the open bug count close to zero and fixing new issues in days, not weeks or months.
 
-But the reality is that I do this out of passion. And when I put passion into something, I don't settle for making it simply work. I want it to work exceptionally well. I research, experiment and benchmark, always looking for that WOW effect. I want to keep innovating.
+But the reality is that I do this out of passion. And when I put passion into something, I don't settle for making it simply work. I want it to work exceptionally well. I research, experiment and benchmark, always looking for that WOW effect.
 
-To do that, I need your support. **My goal is to raise 6000€** to invest in a compact GPU machine that will help me continue researching, experimenting and bringing new ideas to AudioMuse-AI.
+Donations help me develop and train my own models, making AudioMuse-AI faster, more efficient and genuinely self-hostable for everyone, even on inexpensive CPU-based homelabs. In December 2025, I introduced a new DCLAP text search model that 5-6x times faster. In December 2026, I improved lyrics analysis, making it 2.5-3.5x times faster. This is where I want to keep investing: adding new functionality and making existing features accessible to everyone.
 
-If you enjoy AudioMuse-AI and want to see where this project can go, please consider making a donation. 10€, 20€, or whatever feels right for you. **Every contribution makes a difference**.
+My goal is to raise **6000€** to invest in a compact GPU machine that will give me the resources to train, experiment and push AudioMuse-AI further than I could with my current hardware.
+
+If you enjoy AudioMuse-AI and want to see where this project can go, please consider making a donation. 10€, 20€, or whatever feels right for you. Every contribution makes a difference.
 
 Thank you for being part of this journey.
 
