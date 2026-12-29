@@ -400,6 +400,7 @@ RUN set -ux; \
             liblapack3=3.12.0-3build1.1 \
             libgomp1 \
             libpq5 \
+            libvulkan1 mesa-vulkan-drivers \
             ffmpeg libchromaprint-tools wget curl \
             supervisor procps \
             git vim strace iputils-ping \
