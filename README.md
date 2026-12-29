@@ -8,23 +8,24 @@
 </p>
 
 <details open>
-<summary>💛 <a href="https://liberapay.com/NeptuneHub/donate">Donate to AudioMuse-AI this Christmas</a></summary>
+<summary>💛 <a href="https://liberapay.com/NeptuneHub/donate">Support AudioMuse-AI with donation</a></summary>
+  
+I can tell you that AudioMuse-AI has over **3200 users**, based on [Navidrome's anonymous usage statistics](https://www.navidrome.org/docs/usage/admin/insights/), without even counting Jellyfin, Emby, Plex, LMS and Lyrion users.
 
-**Over 2,854 Navidrome users rely on AudioMuse-AI today** ([based on Navidrome anonymous usage statistics](https://www.navidrome.org/docs/usage/admin/insights/)), and that's before counting all our Jellyfin, Emby, Plex, LMS and Lyrion users.
+I started this project in May 2025, when there was no other free and open-source solution ready to offer what AudioMuse-AI does today.
 
-What started as a personal project now powers music libraries all over the world. AudioMuse-AI will always remain free and open source because I believe sonic analysis should be accessible to everyone, regardless of their budget. No ads, no paywalls, no subscriptions. Your music library is analyzed on your own server, keeping your data completely under your control.
+Since then, I've spent countless hours developing it, maintaining it, keeping the open bug count close to zero and fixing new issues in days, not weeks or months.
 
-However, keeping the project alive and moving forward takes ongoing resources: AI licenses, homelab infrastructure, research, and countless hours spent on releases and user support.
+But the reality is that I do this out of passion. And when I put passion into something, I don't settle for making it simply work. I want it to work exceptionally well. I research, experiment and benchmark, always looking for that WOW effect. I want to keep innovating.
 
-**If you choose to donate €10, or whatever feels right for you, you will help keep AudioMuse-AI alive and growing throughout 2027.**
+To do that, I need your support. **My goal is to raise 6000€** to invest in a compact GPU machine that will help me continue researching, experimenting and bringing new ideas to AudioMuse-AI.
 
-Every single contribution makes a difference.
+If you enjoy AudioMuse-AI and want to see where this project can go, please consider making a donation. 10€, 20€, or whatever feels right for you. **Every contribution makes a difference**.
 
-Thank you,
+Thank you for being part of this journey.
 
-NeptuneHub
-
-Maintainer of AudioMuse-AI
+**NeptuneHub**  
+Solo Maintainer of AudioMuse-AI
 </details>
 
 # **AudioMuse-AI - Where Music Takes Shape** 
