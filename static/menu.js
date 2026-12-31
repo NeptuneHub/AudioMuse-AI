@@ -11,7 +11,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const phoneQuery = window.matchMedia ? window.matchMedia('(max-width: 768px)') : null;
     const isPhone = () => !!(phoneQuery && phoneQuery.matches);
     const calmQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
-    const isCalm = () => !!(calmQuery && calmQuery.matches);
+    const isCalm = () => !!calmQuery?.matches;
 
     const catcher = document.createElement('div');
     catcher.className = 'sidebar-catcher';
@@ -24,7 +24,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     const currentEntry = () => {
         const active = sidebar.querySelector('a.active');
-        const closedGroup = active && active.closest('.has-submenu:not(.open)');
+        const closedGroup = active?.closest('.has-submenu:not(.open)');
         return closedGroup ? closedGroup.querySelector('.submenu-toggle') : active;
     };
 
@@ -33,8 +33,8 @@ document.addEventListener('DOMContentLoaded', function() {
         const style = getComputedStyle(sidebar);
         const box = sidebar.getBoundingClientRect();
         const target = element.getBoundingClientRect();
-        const above = target.top - box.top - parseFloat(style.scrollPaddingTop);
-        const below = target.bottom - box.bottom + parseFloat(style.scrollPaddingBottom);
+        const above = target.top - box.top - Number.parseFloat(style.scrollPaddingTop);
+        const below = target.bottom - box.bottom + Number.parseFloat(style.scrollPaddingBottom);
         const distance = below > 0 ? Math.min(below, above) : Math.min(above, 0);
         if (distance) sidebar.scrollBy({ top: distance, behavior: smooth && !isCalm() ? 'smooth' : 'auto' });
     };
@@ -46,7 +46,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     let contentSlide = null;
     const slideContent = (isOpening, applyState) => {
-        if (!content || !content.animate || isPhone() || isCalm()) {
+        if (!content?.animate || isPhone() || isCalm()) {
             applyState();
             return;
         }

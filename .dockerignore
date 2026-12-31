@@ -80,6 +80,5 @@ model/
 
 # Lyrics student training code and checkpoints (*.pt and *.tar.gz are above)
 scripts/lyrics_student/
-test/unit/test_train_lyrics_student.py
 student_*.json
 lyrics_student_*.json
