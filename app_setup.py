@@ -1611,7 +1611,7 @@ def setup_lyrics_api_analyze():
         import time as _time
 
         _t0 = _time.monotonic()
-        with urllib.request.urlopen(req, timeout=60, context=outbound_tls_context()) as resp:
+        with urllib.request.urlopen(req, timeout=60, context=outbound_tls_context()) as resp:  # nosec B310 - validate_outbound_url allows only http and https
             raw_bytes = resp.read(512 * 1024)
         elapsed_ms = (_time.monotonic() - _t0) * 1000
         raw_text = raw_bytes.decode('utf-8', errors='replace')

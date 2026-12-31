@@ -446,7 +446,7 @@ def _fetch_from_configured_api(
             url,
             headers={'Accept': 'application/json'},
         )
-        with urllib.request.urlopen(req, timeout=timeout, context=outbound_tls_context()) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=outbound_tls_context()) as resp:  # nosec B310 - only http and https pass the scheme check above
             raw = resp.read(512 * 1024).decode(
                 resp.info().get_content_charset('utf-8'), errors='replace'
             )
