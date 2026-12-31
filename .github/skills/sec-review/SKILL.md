@@ -77,7 +77,7 @@ Trace from **source** to **sink** across files. Do not stop at the file where th
 The sources in this codebase:
 
 - HTTP request data on the Flask routes in `app.py` and `app_*.py` - query params, JSON bodies, form fields, headers, path segments.
-- **Arguments produced by the AI tool-calling layer** (`tasks/ai/tools.py`, `tasks/ai/tool_impl.py`, `tasks/ai/planner.py`). A model's output is untrusted input, and a plan that reaches a SQL builder or a filesystem path is an injection source like any other.
+- **The form the AI fills in for a chat request, and the search arguments made from it** (`tasks/ai/request_form.py`, `tasks/ai/planner.py`, `tasks/ai/tools.py`, `tasks/ai/tool_impl.py`). A model's output is untrusted input, and a plan that reaches a SQL builder or a filesystem path is an injection source like any other.
 - Responses from media servers - a track title, an artist name, or a path from Jellyfin, Navidrome, Emby, Plex, or Lyrion is attacker-influenced data if the server is not yours.
 - Plugin code loaded under `plugin/`, cron parameters, uploaded or scanned file paths, and anything read back out of the database that arrived from any of the above (second-order injection).
 

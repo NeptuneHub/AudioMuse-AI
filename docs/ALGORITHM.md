@@ -74,9 +74,9 @@ The main flows are:
 - **Clustering**: UI -> `POST /api/clustering/start` -> an evolutionary search
   spread over batch jobs -> the best result is post-processed and the playlists
   are created on the media server.
-- **Instant Playlist**: UI -> `POST /chat/api/chatPlaylist` -> one tool-calling
-  LLM request -> the returned tool calls run as real, grounded library queries
-  -> the resulting songs can be saved as a playlist.
+- **Instant Playlist**: UI -> `POST /chat/api/chatPlaylist` -> one LLM request
+  fills in a form about the sentence -> the code checks the form and runs it as
+  real, grounded library queries -> the resulting songs can be saved as a playlist.
 
 ### 0.2. Technical Analysis (Algorithm-Level)
 
@@ -2239,116 +2239,191 @@ uses a language model at request time.
 
 1. The user opens the **Instant Playlist** page, which offers the AI provider and
    model controls plus one text box.
-2. They describe what they want, for example "upbeat workout with electronic
-   funk", "sad songs about leaving home" or "no rap, something for studying", and
-   click the button.
+2. They describe what they want, in any language the model knows, for example
+   "upbeat workout with electronic funk", "sad songs about leaving home" or "no rap,
+   something for studying", and click the button.
 3. The page shows the progress step by step, then the resulting playlist.
-4. A collapsible section shows what the AI actually decided, for transparency.
+4. A collapsible section shows how the request was understood, so a request that
+   was read wrong can be written in another way.
 5. The playlist can be saved to the selected media server.
 
-**What the AI does and does not do.** The model does **not** write database
-queries and it does **not** invent song titles. It chooses which of the available
-search tools to use and with which arguments. Everything after that is
-deterministic code running real queries against the analyzed library. That is
-what keeps the results grounded in music the user actually owns.
+**What the AI does and does not do.** The model only fills in a **form** about the
+request: which names it mentions and what to do with them, the styles, the sound,
+the years and the other limits. It does **not** choose search tools, it does
+**not** write database queries and it does **not** invent song titles. Everything
+after the form is deterministic code running real queries against the analyzed
+library. That is what keeps the results grounded in music the user actually owns.
 
 ### 14.2. Technical Analysis (Algorithm-Level)
 
-#### One call, four tools
+#### One call, one form
 
-There is a single tool-calling request per user prompt. There is no separate
-classifier step. The model sees the full tool surface and emits one or more tool
-calls:
+One AI call reads the request. This feature is designed for a small
+self-hosted model, and a small model understands a sentence much better than it
+operates tools. So it gets a short prompt that explains each box of the form, with
+four examples, and answers with one JSON object. The server forces the shape of
+the answer, so a box or a choice that does not exist cannot be written. A server
+that cannot force a shape gets the same prompt without it, and boxes that are
+missing count as empty. The form and its checks are in `tasks/ai/request_form.py`,
+the prompt in `tasks/ai/prompts.py`.
 
-- `seed_search`: find songs similar to a named song or artist. Its blend modes
-  merge the seeds (union), blend them into one flavour (alchemy), remove one
-  flavour (subtract), or build a **journey** that starts at the first seed and
-  walks to the second through the song-path finder, keeping that order.
-- `text_match`: match a description against the audio (DCLAP) or the lyrics.
-  Modes are only exposed when the matching feature is enabled.
-- `knowledge_lookup`: the brainstorm tool, for requests that need outside
-  knowledge rather than a library lookup.
-- `search_database`: metadata and feature filtering (genre, mood, tempo, energy,
-  key, scale, year, rating, track length, recently added, exclusions).
+| Box | What the model writes | What the code does with it |
+|---|---|---|
+| `english` | The request as one English sentence | Shows it on the page and uses it to fill empty boxes |
+| `journey` | The song or artist to start from and the one to arrive at | Song path between the two, alone and in its order |
+| `names` | Every other song, artist or album, each with one role | `play`: their own songs. `similar`: songs similar to them. `blend`: a mix of their sounds. `skip`: never in the playlist. `unlike`: that sound is taken away and the artist is skipped |
+| `only_others` | Whether only other artists are wanted | Keeps the named artists out of the playlist |
+| `styles`, `no_styles` | Wanted and refused styles | Genre filter and genre exclusion. A style the library has no tag for goes to the sound search |
+| `origin`, `famous` | A country, a language or a scene; hits or classics | Brainstorm |
+| `sound`, `lyrics` | How the music sounds; what the words are about | Text search on the audio or on the lyrics. Next to a name it brings no songs of its own: it puts the similar songs in order. The style (or the mood when no style is named) and the voice go into the audio search too |
+| `moods`, `singer`, `years` | As the names say | Filter |
+| `no_versions` | Refused recordings: live, remix, cover, demo, acoustic, karaoke | Removes them by title |
+| `limits` | One entry for each BPM, pace, energy, key, song length, time since added, rating, number of songs, total length or songs per artist | Filter, playlist length and artist cap |
 
-Energy is spoken as 0.0 (calm) to 1.0 (intense), and that scale is a **library
-percentile**: 0.35 means the calmest 35% of the analyzed songs. The percentiles
-are read from the library itself, so the energy filters keep working even when
-the stored `ENERGY_MIN`/`ENERGY_MAX` range no longer matches the analyzed values.
+#### Checking the form
 
-The tool descriptions carry the routing rules, so the choice of tool is driven by
-the schemas rather than by a long prompt. The prompt text and the structured
-output grammar are both **derived from those same schemas**, which means adding
-or changing a tool updates every provider at once and nothing can drift. Enum
-values for genres, moods and voice types come from the canonical vocabulary, and
-array arguments carry maximum-item caps so a small model cannot loop a value
-forever.
+A small model sometimes writes something the request does not say. The checks do
+not look for particular words, so they work for every wording and every language:
 
-#### Making small local models reliable
+- **It must be in the request.** Names, years, origin and limits carry the words
+  copied from the request, and an entry whose words are not there is dropped. A
+  name with a wrong quote still counts when the name itself is in the request. For
+  years, origin and limits the model's own English sentence counts too. A refused
+  kind of recording (live, remix...) must be named in one of the two.
+- **One phrase has one meaning.** Years that quote the words of another limit are
+  dropped, and so are an origin that is really the topic of the lyrics, a sound
+  that only repeats a limit and a playlist length that is really the number of
+  songs per artist.
+- **A topic is not cut short.** When the request asks for nothing else, the words
+  after the topic in the English sentence belong to it.
+- **A journey needs two different ends.** One end next to one other liked name
+  makes a journey between them. One end alone means "similar to".
+- **No contradictions.** A refused style is not a wanted one. A style, an
+  instrument or a word such as "female singer" is not a name. The same name counts
+  once. An album is not played itself when the model's own sentence says "like" it.
+- **It must be possible.** A song length of 150 minutes or a tempo of 1 BPM is
+  dropped.
 
-This feature is designed to work with a small self-hosted model, so the
-intelligence lives in the schemas and in deterministic code rather than in prompt
-prose:
+After that, plain regular expressions read the model's English sentence: years and
+decades, BPM, energy and activity words, key, track length, number of songs, songs
+per artist, excluded versions, genres and refused genres. They only fill boxes the
+model left **empty** and never overrule it, and the page shows what they filled in.
+The names are taken out of the sentence first, so an artist called like a genre
+does not add a filter.
 
-- **Hint pre-extraction.** Plain regular expressions read the request before the
-  call:
-  - years, decades (including "early/late 90s" and a few other languages' decade
-    words) and relative eras ("last 5 years", "recent");
-  - BPM values and bounds, tempo, energy and activity words;
-  - key and scale;
-  - track length ("under 3 minutes", "long songs") and a playlist time budget
-    ("an hour of");
-  - song count, a per-artist cap ("one song per artist") and excluded versions
-    ("no live versions");
-  - "recently added";
-  - genres and negated genres, with negation words in several languages.
+#### Finding the names
 
-  Anything the model then leaves out is merged back into the filter afterwards.
-  Relative eras and explicit instrumental wording override the model, since a
-  model cannot know today's date.
-- **Sound words.** Genres outside the vocabulary (for example techno or
-  post-rock) and atmosphere words (dark, dreamy, cinematic) have no metadata
-  field. When the plan is filter-only, an audio `text_match` on those words is
-  added so the filter re-ranks a sound-matched pool.
-- **Instruments.** A single DCLAP text vector lets the loudest facets of a
-  request win, so "pop viola with a female voice" comes back as pop with a
-  female voice and no viola. Instrument words (viola, sax, rhodes, tabla...) are
-  mapped to the validated concepts of the DCLAP sparse autoencoder (section on
+Every name is looked up in the library once, and all searches use the library's
+own spelling. A name matches when it is equal, then equal without accents,
+punctuation, "the" and extras such as "(live)", then when it is part of a longer
+name as whole words, then when it is spelled almost the same, which repairs typos.
+A title typed with a word too much is still found when its artist is known.
+A title filed as an artist, or the other way round, is tried as the other kinds.
+
+- **The song comes before the album.** Many albums have a song of the same name.
+  That song is used, unless the request says "album".
+- **A title right beside its artist is that song.** People leave out the "by", and
+  then the model often reads only the artist. The words next to the artist are
+  compared with the titles of that artist. The words of a title found this way are
+  not read as a mood, a style or a limit too, and a name that is only a piece of it
+  is dropped.
+- **A title and an artist given apart** are one song only when the library has that
+  song by that artist. Otherwise both names count, as in "mix this song with that
+  artist".
+- **"Songs about love" is a topic, not a title.** A title without an artist that only
+  repeats the topic is dropped, even when the library has a song of that name. A
+  "song" that is not in the library and that the model's own sentence calls "about
+  love" becomes the topic.
+- An artist the request does not name is a guess of the model. When the library has
+  no such song by that artist, the title is looked up by itself.
+- A song that is missing is replaced by its artist, when the artist is there.
+- A journey with one missing end becomes music similar to the other end.
+- A name that fits nothing is never replaced by one that only looks like it. When
+  no wanted name is left, the brainstorm searches for music that fits the request.
+
+The page says every time a name was read differently, replaced or not found.
+
+#### The searches
+
+The form becomes a plan made of these searches:
+
+- `seed_search`: songs similar to a named song or artist. It merges the seeds
+  (union), blends them into one flavour (alchemy), takes one flavour away
+  (subtract), or builds the **journey** through the song-path finder. An album is
+  searched by five of its songs, which together count as one name.
+- `text_match`: matches a description against the audio (DCLAP) or the lyrics,
+  when the matching feature is enabled.
+- `knowledge_lookup`: the brainstorm, for requests that need outside knowledge: a
+  country, a scene, famous songs, a name that is not in the library, or a form
+  with no box to search by. It is a second AI call.
+- `search_database`: the metadata and feature filter (genre, mood, tempo, energy,
+  key, scale, year, rating, track length, recently added, artist, album,
+  exclusions). Next to another search it does not search by itself, it re-ranks
+  what the other one found.
+
+#### Several wishes in one request
+
+"Like this song, but about love" is two wishes. Searching both and adding up the
+results would give a playlist where half of the songs are similar and the other half
+are about love. So the wishes work one after the other, and each one narrows what
+the one before found:
+
+1. **The named music gives the candidates**: up to 10,000 songs similar to it. For
+   an artist they come from the 25 most similar artists instead of the usual 15,
+   because the next step has to choose among them.
+2. **Every text puts the candidates in order.** The sound or the lyrics text is
+   compared with each candidate, which gives its place among them, from 0 (last) to
+   1 (first). The places for all texts are multiplied, for a named song or a mix
+   also with the place in the list of similar songs. A song comes first only when it
+   fits every wish. This step adds no songs.
+3. **The filter** (genre, years, tempo...) ranks the matching songs first, see
+   "Composing the result".
+
+Without a name, a sound and a topic ("acoustic guitar songs about fathers") are
+both searched, and then both texts put all the candidates in order. A single text
+without a name is a plain search. A song without stored lyrics cannot be compared
+with a topic, so it goes after those that can.
+
+#### Boxes that need more than a translation
+
+- **Energy** is spoken as 0.0 (calm) to 1.0 (intense), and that scale is a
+  **library percentile**: 0.35 means the calmest 35% of the analyzed songs. The
+  percentiles are read from the library itself, so the energy filters keep working
+  even when the stored `ENERGY_MIN`/`ENERGY_MAX` range no longer matches the
+  analyzed values.
+- **Calmer, livelier, slower, faster** are measured against the average energy and
+  tempo of the named music, not against a fixed threshold.
+- **One BPM value** means a window of 10 BPM on both sides.
+- **"play" with a sound or lyrics wish** keeps to the songs of that artist or
+  album and puts the best matches first.
+- **Instruments.** A single DCLAP text vector lets the loudest facets of a request
+  win, so "pop viola with a female voice" comes back as pop with a female voice
+  and no viola. Instrument words in the sound box (viola, sax, rhodes, tabla...)
+  are mapped to the validated concepts of the DCLAP sparse autoencoder (section on
   concept steering), and then:
-  - the sound search always runs, even when the model planned a metadata-only
-    search, and its query is steered mildly (x3) toward the instrument, which
-    enriches the pool without losing the genre and the voice (a strong x10 steer
-    returns instrumental covers);
+  - a sound search is steered mildly (x3) toward the instrument, which enriches
+    the pool without losing the genre and the voice (a strong x10 steer returns
+    instrumental covers);
   - every candidate is read by the same SAE, and a song counts as "has the
-    instrument" when the concept fires in the library's top 5% (the threshold is
-    a sampled percentile of the library, cached for an hour);
-  - the genre and the instrument form the first ranking tier, so songs with
-    both come first; when too few candidates carry every requested value, an
-    instrument-led search (x10) tops the pool up.
-- **Copied examples and negations.** When the model's `text_match` query repeats
-  the prompt's own example (three or more of its words that the request does not
-  contain), the request's own words are used instead. A `text_match` query that
-  is only a negation ("nothing explicit", "no vocals") is dropped: an embedding
-  match reads it as its opposite.
-- **Hallucination stripping.** Year, instrumental and exclusion arguments that do
-  not appear in the request are removed. An exclusion only survives if the
-  request actually contains a negation, and an excluded genre only if the
-  request names it (directly or by an alias such as "rap").
-- **Plan repairs.** A single-point tempo or energy range is widened to a window.
-  An album named in the request is looked up in the library and added to the
-  filter. `min_rating` is dropped when no song has a rating. "From X to Y" with
-  two seeds becomes a journey. "Like X but calmer / more upbeat / faster" is measured
-  against the seeds' own average energy and tempo instead of a fixed threshold.
-  Track-length and recently-added arguments the request never mentions are
-  stripped, like hallucinated years.
-- **Deduplication and caps.** Duplicate tool calls are dropped and a plan is
-  capped at four calls.
-- **One replan.** If the plan returns nothing at all, exactly one replan runs with
-  the failure as feedback.
+    instrument" when the concept fires in the library's top 5% (the threshold is a
+    sampled percentile of the library, cached for an hour);
+  - the genre and the instrument form the first ranking tier, so songs with both
+    come first; when too few candidates carry every requested value, an
+    instrument-led search (x10) tops the pool up. Not when music is named: then
+    the playlist stays with the songs similar to it.
+- **Ratings.** The rating limit is dropped when no song in the library has a rating.
+
+#### When the AI does not answer or nothing is found
+
+- If the AI cannot be reached, or its answer is not a form, the words of the
+  request go straight to the sound search, and the regular expressions read the
+  filter from the request as typed. The page says why the AI did not answer.
+- If a plan returns no song, the named artist or album is played without the other
+  wishes. If there is none, the words of the request are searched as above.
 
 #### Composing the result
 
-When several tools return candidates, the results are merged and re-ranked:
+When a search is combined with a filter, its songs are re-ranked:
 
 - Songs matching the requested categorical values are ranked above songs that do
   not. These are genre, voice type, scale and instrumental, plus the **explicit
@@ -2359,8 +2434,8 @@ When several tools return candidates, the results are merged and re-ranked:
   hard gate.
 - A filter-only genre request puts the songs whose main style is that genre
   first, keeping the database's relevance order inside each group.
-- Songs returned by more than one tool get an intersection boost.
-- The primary tool's own similarity rank is blended in as an extra dimension.
+- The order the songs had before (how similar they are, how well they fit the
+  texts) is blended in as an extra dimension.
 - When the filter names a genre and the finder's pool holds fewer songs matching
   every requested value than the playlist needs, library songs that do match are
   added to the pool. They rank after the similar songs.
@@ -2369,9 +2444,8 @@ When several tools return candidates, the results are merged and re-ranked:
   and a song outside it scores by its distance to the range.
 - Titles that look like intros, skits or interludes, and tracks under a minute,
   are pushed down.
-- `exclude_artists` and `exclude_genres` are the one **hard** cut. Excluded
-  versions (live, remix, cover...) are removed by title, unless that would leave
-  nothing.
+- `exclude_artists` and `exclude_genres` are the one **hard** cut. Refused songs
+  and albums, and excluded versions (live, remix, cover...), are removed by title.
 - If a filtered pool comes up short, a relax loop lowers the score threshold to
   backfill. A filter-only query that still underfills re-runs without its soft
   dimensions (tempo, energy, moods, key, scale, rating, track length, recently
@@ -2380,8 +2454,9 @@ When several tools return candidates, the results are merged and re-ranked:
 `knowledge_lookup` is the one exception: its results are returned as they are. It
 already grounds itself, because the model emits a *recipe* (filters, sound
 descriptions and seed artists) which is then run against the real library and
-fused, rather than recalling song titles that may not exist. Applying the normal
-re-rank on top of that would fight the brainstorm.
+fused, rather than recalling song titles that may not exist. The filter of the
+request goes into that recipe. Applying the normal re-rank on top of it would
+fight the brainstorm.
 
 #### Streaming and playlist creation
 
@@ -2389,7 +2464,7 @@ The playlist length comes from the request's `n` (the chat page's "Number of
 songs" box), defaulting to `INSTANT_PLAYLIST_DEFAULT_N_RESULTS`. A count written
 in the request ("15 songs") wins over the box. A time budget ("an hour of")
 sizes the list and then trims it by the tracks' real durations. The pool the
-tools fill is ten times the length, with a floor of 1000, so dedup and the artist
+searches fill is ten times the length, with a floor of 1000, so dedup and the artist
 diversity cap still leave enough to select from. A per-artist cap written in the
 request replaces the default cap and is kept even when the list comes out
 shorter. A journey keeps its path order and is never reordered.
@@ -2404,6 +2479,22 @@ then wind down) for playlists of ten tracks or more.
 
 `POST /chat/api/create_playlist` creates the playlist on the selected server,
 translating the ids and reporting anything unavailable.
+
+#### Checking that it still understands
+
+A change that helps one request can break another one, so the understanding is
+tested as a whole. `test/live/chat_requests.json` holds requests in several
+languages, grouped by kind, each with the facts a right plan must have. The names
+are placeholders, filled from the connected library.
+
+- `test/live/test_chat_understanding.py` sends them to real models and fails when a
+  kind of request is understood worse than before.
+- `test/live/chat_answers.json` holds the answers real models gave. The unit tests
+  turn them into plans again without any AI, so a broken check or conversion shows
+  up on every push.
+
+A request that is understood wrong becomes a new line in that file, not a new rule
+in the code.
 
 #### Safety
 
@@ -2433,9 +2524,9 @@ failures return a generic message; the real error only reaches the container log
 - `GEMINI_API_KEY`, `GEMINI_MODEL_NAME`, `GEMINI_API_CALL_DELAY_SECONDS`.
 - `MISTRAL_API_KEY`, `MISTRAL_MODEL_NAME`, `MISTRAL_API_CALL_DELAY_SECONDS`.
 - `AI_REQUEST_TIMEOUT_SECONDS`: hard timeout on a provider call.
-- `AI_TOOLCALL_TEMPERATURE`: sampling temperature for the tool-calling request.
-  Do not set it to 0 with Qwen-family models, greedy decoding degrades their tool
-  calls.
+- `AI_TOOLCALL_TEMPERATURE`: sampling temperature for the request that fills in the
+  form (Ollama). Do not set it to 0 with Qwen-family models, their vendor warns
+  against greedy decoding.
 - `INSTANT_PLAYLIST_DEFAULT_N_RESULTS`, `INSTANT_PLAYLIST_MAX_N_RESULTS`: how
   many songs the playlist aims for when the caller sends no `n`, and the ceiling
   the chat page puts on its own "Number of songs" box. The maximum is

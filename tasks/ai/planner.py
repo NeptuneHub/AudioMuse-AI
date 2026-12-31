@@ -6,27 +6,30 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Single-call plan builder and executor for AI playlist requests.
+"""Turns a chat request into songs: reads it, plans the search, runs it.
 
-Orchestrates the pipeline between ``api``/``prompts`` (LLM calls), ``vocab``
-(label normalization) and ``tools`` (execution): one tool-calling request over
-the full tool surface emits the plan, which is then validated, deduplicated,
-merged, run and composed.
+One AI call fills in the form of ``request_form``. This module checks the form,
+finds its names in the library and decides which searches of ``tools`` to run:
+the AI never sees or picks a tool.
 
 Main Features:
-* Regex hints (multilingual negation and decades): years, relative eras, BPM bounds, tempo/energy/activity words, key/scale, track length, time budget, song count, per-artist cap, excluded versions, recently added, genres, sound words. Missing hints are merged back (backstop); relative eras and instrumental wording override the model; hallucinated year/instrumental/exclusion args are stripped (exclusions need a negation cue).
-* Deterministic repair of what small models get wrong: repeated array values collapsed (Ollama ignores uniqueItems); contradicting exclusions dropped (seed/filter artist, a requested genre, a name absent from the request); point ranges widened; a named album looked up; min_rating dropped in an unrated library; a journey cue fixes blend_mode; "like X but calmer/faster" is relative to the seeds; sound words add an audio text_match to a filter-only plan; a genre-filtered pool short of full matches is backfilled; filter-only genre results lead with songs whose main style is that genre.
-* Soft categorical-priority re-rank (rerank.py); exclude_artists/exclude_genres are the one HARD cut (reverted only if they empty the pool); excluded versions go by title; multi-finder songs get an intersection boost; a journey runs alone, in order.
-* Named instruments (DCLAP SAE concepts) always get a sound search steered x3 toward them; each candidate is SAE-checked, and a pool short of songs that carry them is topped up by an x10 instrument-led search. A text_match query copying a prompt example becomes the request; a negation-only one is dropped.
-* knowledge_lookup output is never post-filtered: the parsed filter is injected INTO the tool call (grounded recipe, gated channels) and the planner filter is cleared.
-* A request always yields a plan that finds songs: an empty plan or a zero-result run replans ONCE with feedback, then falls back to a direct match of the user's words (also when the provider is unreachable); a short filter pool relaxes score_threshold, then re-runs without its soft dims and re-ranks by them.
+* read_request: the AI call and the wishes, one dict with every filter value and the playlist shape. The word rules (extract_hints) read only the model's English sentence, without the names, and only fill boxes the form left empty.
+* run_request: names get the library's own spelling once; one that is missing is replaced or reported, never guessed. A song wins over its album of the same name unless the request says album; a title right beside its artist is that song. A title and an artist given apart are one song only when the library has it, and a title that only repeats the topic is the topic. A journey is a song path, "similar" a union, "blend" an alchemy, "unlike" is subtracted, "play" a filter on the artist or album, "skip" a hard cut; a country, a scene or fame go to knowledge_lookup.
+* Wishes are combined, never added up: the named music gives the candidates and each sound or lyrics text (plan.refine) only puts them in order. Two texts without a name both search, then both order.
+* The sound text is the style (or the mood), the sound and the voice as one phrase. Lower, higher, slower and faster are relative to the named music.
+* Soft categorical-priority re-rank (rerank.py); exclude_artists/exclude_genres are the one HARD cut (reverted only if they empty the pool); excluded versions and refused titles go by title; a journey runs alone, in order.
+* Named instruments (DCLAP SAE concepts) are checked in each candidate. Without named music they steer the sound search x3, and an x10 search tops up a pool short of them. A genre-filtered pool short of full matches is backfilled; filter-only genre results lead with songs whose main style is that genre.
+* knowledge_lookup output is never post-filtered: the filter goes INTO the search (grounded recipe, gated channels).
+* No answer from the AI, or no song found, still gives a playlist: first the named artist or album alone, then a direct match of the user's words. A short filter pool relaxes score_threshold, then re-runs without its soft dims and re-ranks by them.
 """
 
+import contextlib
 import datetime
 import json
 import logging
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
@@ -40,15 +43,25 @@ from tasks.ai.vocab import (
     GENRE_VOCAB,
     INSTRUMENT_WORDS,
     MOOD_WORDS,
-    OUT_OF_VOCAB_GENRES,
-    SOUND_DESCRIPTORS,
     normalize_genre_list,
     normalize_mood_list,
     normalize_scale,
     normalize_voices_list,
 )
 
-from .prompts import EXAMPLE_TEXT_QUERIES
+from .prompts import build_request_form_prompt
+from .request_form import (
+    FORM,
+    REFUSED_ROLES,
+    WANTED_ROLES,
+    blank_form,
+    check_form,
+    form_lines,
+    full_label,
+    label,
+    read_form,
+    wish_lines,
+)
 from .rerank import (
     EXACT_TEMPO_KEY,
     INSTRUMENT_HIT,
@@ -63,20 +76,11 @@ from .rerank import (
 logger = logging.getLogger(__name__)
 
 
-PRIMARY_NAMES = {
-    'seed_search',
-    'text_match',
-    'knowledge_lookup',
-}
-FILTER_NAME = 'search_database'
-
 RELAX_THRESHOLD_STEPS = (0.5, 0.4, 0.3, 0.2)
 SCORED_FILTER_KEYS = ('genres', 'voices', 'moods', 'other_features')
 
-_ENERGY_BUCKET_RANGE = {'low': (0.0, 0.33), 'medium': (0.33, 0.66), 'high': (0.66, 1.0)}
-_TEMPO_BUCKET_RANGE = {'slow': (None, 90), 'medium': (90, 140), 'fast': (140, None)}
-
 COMPOSITION_POOL_TARGET = 10000
+REFINE_SIMILAR_ARTISTS = 25
 
 
 FILTER_LIST_KEYS = (
@@ -151,6 +155,7 @@ def _apply_exclusions(
 @dataclass
 class ToolPlan:
     primaries: List[Dict] = field(default_factory=list)
+    refine: List[Dict] = field(default_factory=list)
     filter: Optional[Dict] = None
     notes: List[str] = field(default_factory=list)
 
@@ -320,10 +325,8 @@ _SLOWER_RE = re.compile(r"\b(?:slower|lower\s+tempo|less\s+fast)\b", re.IGNORECA
 RELATIVE_ENERGY_STEP = 0.15
 RELATIVE_TEMPO_STEP = 10.0
 RECENTLY_ADDED_DAYS = 30
-_JOURNEY_WORD_RE = re.compile(r"\b(?:journey|transition(?:s|ing)?)\b", re.IGNORECASE)
-_FROM_TO_RE = re.compile(r"\bfrom\b(.+?)\bto\b(.+)", re.IGNORECASE)
 _NEGATION_WORDS = (
-    r"no|not|without|except|excluding|exclude|avoid|nothing|never|zero|skip|hates?|dislikes?|"
+    r"no|not|none|without|except|excluding|exclude|avoid|nothing|never|zero|skip|hates?|dislikes?|"
     r"niente|nessun[oa]?|senza|non(?!-)|tranne|evita(?:re)?|sin|nada|ning[u\u00fa]n[oa]?|"
     r"excepto|sans|aucune?|ohne|keine?[nrs]?|nicht|au(?:ss|\u00df)er|sem|nenhuma?|geen|zonder"
 )
@@ -331,29 +334,16 @@ _NEGATION_TAIL_RE = re.compile(
     rf"(?:\b(?:{_NEGATION_WORDS})\b|\bpas\s+de\b)[^,.;!?]*$",
     re.IGNORECASE,
 )
-_NEGATION_CUE_RE = re.compile(
-    rf"\b(?:{_NEGATION_WORDS})\b|anything but|\bpas\s+de\b",
-    re.IGNORECASE,
-)
 _NEGATION_NEAR_RE = re.compile(rf"(?:\b(?:{_NEGATION_WORDS})\b|\bpas\s+de\b)\W*(?:\w+\W+)?$", re.IGNORECASE)
-_YEARISH_RE = re.compile(
-    r'\b(?:recent|latest|new(?:est)?|modern|current|today|old(?:er)?|oldies|classic|'
-    r'vintage|early|late|decades?|years?|era)\b',
+_REFUSED_CLAUSE_RE = re.compile(rf"(?:\b(?:{_NEGATION_WORDS})\b|\bpas\s+de\b)[^,.;!?]*", re.IGNORECASE)
+NEAR_LENGTH = 25
+_NOT_BEYOND_RE = re.compile(rf"\b(?:{_NEGATION_WORDS})\s+(?:(?:songs?|tracks?|tunes?|ones?)\s+)?$", re.IGNORECASE)
+_YEAR_SIDE_RE = re.compile(
+    r"\b(?:(before|earlier\s+than|older\s+than|prior\s+to|pre)|(until|till|up\s+to)|"
+    r"(after|later\s+than|newer\s+than)|(since|starting\s+(?:from|in)))[\s-]+(?:the\s+)?(?:year\s+)?"
+    r"(?=(?:early|mid|late)?[\s-]*'?(?:\d{2}|" + "|".join(_DECADE_WORDS) + r"))",
     re.IGNORECASE,
 )
-_VOCALNESS_RE = re.compile(
-    r'\b(?:instrumentals?|vocals?|vocalists?|voices?|singing|singers?|sung|lyrics|words|'
-    r'karaoke|acapella|a\s+cappella|instrumentale[ns]?|instrumentales|strumental[ei]|'
-    r'voce|voci|voz|voces|voix|paroles?|letras?|testo|testi|gesang|stimme|cantad[oa]s?|'
-    r'cantat[oa]|chant[\u00e9e]e?s?|gesungen)\b',
-    re.IGNORECASE,
-)
-_LENGTHISH_RE = re.compile(
-    r'\b(?:minutes?|mins?|seconds?|secs?|hours?|long|longer|short|shorter|length|lengthy|'
-    r'duration|quick|brief|extended|epic)\b',
-    re.IGNORECASE,
-)
-_ADDED_WORDING_RE = re.compile(r'\b(?:added|additions?|arrivals?|imported)\b', re.IGNORECASE)
 _GENRE_HINT_SKIP = {'house', 'dance'}
 _MUSIC_NOUN_SUFFIX = r"(?:musik|\s+(?:music|songs?|tracks?|hits?|pop|party|anthems?|floor|beats?|mix))?"
 
@@ -418,6 +408,14 @@ def _word_number(raw: str) -> Optional[float]:
         return None
 
 
+def _is_refused(text: str, start: int) -> bool:
+    return _NEGATION_NEAR_RE.search(text[max(0, start - NEAR_LENGTH):start]) is not None
+
+
+def _asks_for(pattern, text: str) -> bool:
+    return any(not _is_refused(text, m.start()) for m in re.finditer(pattern, text))
+
+
 def _decade_ranges(text: str) -> List[tuple]:
     ranges: List[tuple] = []
     masked = text
@@ -454,70 +452,65 @@ def _relative_year_range(text: str, today_year: int, library_year_max: Optional[
     return None
 
 
-def _year_hints(text: str, hints: Dict, notes: List[str], library_year_max: Optional[int]) -> None:
-    years = [int(y) for y in _YEAR_RE.findall(text)]
-    if years:
-        hints['years'] = years
-        hints['year_min'] = min(years)
-        hints['year_max'] = max(years)
-        notes.append(f"years detected: {years}")
-
-    decades = _decade_ranges(text)
-    if decades:
-        hints['year_min'] = min([lo for lo, _hi in decades] + ([hints['year_min']] if years else []))
-        hints['year_max'] = max([hi for _lo, hi in decades] + ([hints['year_max']] if years else []))
-        notes.append(f"decade(s) detected: {[f'{lo}-{hi}' for lo, hi in decades]}")
-
-    if years or decades:
-        return
-    relative = _relative_year_range(text, datetime.date.today().year, library_year_max)
-    if relative:
-        hints['year_min'], hints['year_max'] = relative
-        hints['year_relative'] = True
-        notes.append(f"relative era detected: {relative[0]}-{relative[1]}")
+def _year_hints(text: str, hints: Dict, library_year_max: Optional[int]) -> None:
+    periods = [(int(year), int(year)) for year in _YEAR_RE.findall(text)] + _decade_ranges(text)
+    if not periods:
+        relative = _relative_year_range(text, datetime.date.today().year, library_year_max)
+        if not relative:
+            return
+        periods = [relative]
+    low, high = min(lo for lo, _hi in periods), max(hi for _lo, hi in periods)
+    side = _YEAR_SIDE_RE.search(text) if len(periods) == 1 else None
+    if side:
+        before, until, after, _since = side.groups()
+        if before or until:
+            low, high = None, high if until else low - 1
+        else:
+            low, high = high + 1 if after else low, None
+    hints.update({key: year for key, year in (('year_min', low), ('year_max', high)) if year})
 
 
 _SOFT_TEMPO_PHRASES = {'upbeat', 'uptempo'}
 
 
-def _tempo_hints(text: str, hints: Dict, notes: List[str]) -> None:
+def _bounds(text: str, lowest, highest, read) -> Dict:
+    found: Dict = {}
+    for side, match in enumerate((lowest.search(text), highest.search(text))):
+        value = match and read(match)
+        if value:
+            found[side ^ bool(_NOT_BEYOND_RE.search(text[:match.start()]))] = value
+    return found
+
+
+def _tempo_hints(text: str, hints: Dict) -> None:
     m = _BPM_RANGE_RE.search(text)
     if m:
         lo, hi = sorted((int(m.group(1)), int(m.group(2))))
         hints['tempo_min'], hints['tempo_max'] = float(lo), float(hi)
         hints['tempo_explicit'] = True
-        notes.append(f"BPM range detected: {lo}-{hi}")
         return
-    m_min = _BPM_MIN_RE.search(text)
-    m_max = _BPM_MAX_RE.search(text)
-    if m_min or m_max:
-        if m_min:
-            hints['tempo_min'] = float(next(g for g in m_min.groups() if g))
-        if m_max:
-            hints['tempo_max'] = float(next(g for g in m_max.groups() if g))
+    bounds = _bounds(text, _BPM_MIN_RE, _BPM_MAX_RE, lambda found: float(next(g for g in found.groups() if g)))
+    if bounds:
+        hints.update({('tempo_min', 'tempo_max')[side]: bpm for side, bpm in bounds.items()})
         hints['tempo_explicit'] = True
-        notes.append(f"BPM bound detected: {hints.get('tempo_min', '?')}..{hints.get('tempo_max', '?')}")
         return
     bpm_match = _BPM_RE.search(text)
     if bpm_match:
-        bpm = int(bpm_match.group(1))
-        hints['bpm'] = bpm
+        hints['bpm'] = int(bpm_match.group(1))
         hints['tempo_explicit'] = True
-        notes.append(f"BPM detected: {bpm}")
         return
 
     low = text.lower()
     for table in (ACTIVITY_TEMPO, ALIAS_TEMPO):
         for phrase, (tmin, tmax) in table.items():
-            if re.search(rf"\b{re.escape(phrase)}\b", low):
+            if _asks_for(rf"\b{re.escape(phrase)}\b", low):
                 hints['tempo_min'], hints['tempo_max'] = tmin, tmax
                 if table is ALIAS_TEMPO and phrase not in _SOFT_TEMPO_PHRASES:
                     hints['tempo_explicit'] = True
-                notes.append(f"tempo phrase '{phrase}' -> {tmin}-{tmax} BPM")
                 return
 
 
-def _key_hints(text: str, hints: Dict, notes: List[str]) -> None:
+def _key_hints(text: str, hints: Dict) -> None:
     for m in _KEY_SCALE_RE.finditer(text):
         note, accidental, mode = m.group(1), (m.group(2) or '').strip().lower(), m.group(3).lower()
         preceding = text[max(0, m.start() - 40):m.start()].rstrip().lower()
@@ -526,7 +519,6 @@ def _key_hints(text: str, hints: Dict, notes: List[str]) -> None:
         accidental = {'sharp': '#', '\u266f': '#', 'flat': 'b', '\u266d': 'b'}.get(accidental, accidental)
         hints['key'] = note + accidental
         hints['scale'] = 'major' if mode.startswith('maj') else 'minor'
-        notes.append(f"key detected: {hints['key']} {hints['scale']}")
         return
     m = _KEY_OF_RE.search(text)
     if m:
@@ -535,28 +527,19 @@ def _key_hints(text: str, hints: Dict, notes: List[str]) -> None:
         hints['key'] = m.group(1).upper() + accidental
         if m.group(3):
             hints['scale'] = m.group(3).lower()
-        notes.append(f"key detected: {hints['key']} {hints.get('scale', '')}".rstrip())
         return
     m = _SCALE_WORD_RE.search(text)
     if m:
         hints['scale'] = (m.group(1) or m.group(2)).lower()
-        notes.append(f"scale detected: {hints['scale']}")
 
 
-def _instrumental_hint(text: str, hints: Dict, notes: List[str]) -> None:
+def _instrumental_hint(text: str, hints: Dict) -> None:
     if _NO_VOCALS_RE.search(text):
         hints['instrumental'] = True
-        notes.append("instrumental requested")
         return
     m = _INSTRUMENTAL_WORD_RE.search(text)
-    if not m:
-        return
-    if _NEGATION_NEAR_RE.search(text[max(0, m.start() - 25):m.start()]):
-        hints['instrumental'] = False
-        notes.append("instrumental EXCLUDED (vocal tracks only)")
-    else:
-        hints['instrumental'] = True
-        notes.append("instrumental requested")
+    if m:
+        hints['instrumental'] = not _is_refused(text, m.start())
 
 
 def _minutes_to_seconds(value: str, unit: str) -> Optional[float]:
@@ -576,22 +559,16 @@ SHORT_TRACK_SECONDS = 180.0
 LONG_TRACK_SECONDS = 360.0
 
 
-def _duration_hints(text: str, hints: Dict, notes: List[str]) -> None:
-    for regex, key in ((_DURATION_MAX_RE, 'duration_max'), (_DURATION_MIN_RE, 'duration_min')):
-        m = regex.search(text)
-        if m:
-            seconds = _minutes_to_seconds(m.group(1), m.group(2))
-            if seconds and seconds < TRACK_DURATION_LIMIT_SECONDS:
-                hints[key] = seconds
+def _duration_hints(text: str, hints: Dict) -> None:
+    bounds = _bounds(text, _DURATION_MIN_RE, _DURATION_MAX_RE, lambda found: _minutes_to_seconds(*found.groups()))
+    for side, seconds in bounds.items():
+        if seconds < TRACK_DURATION_LIMIT_SECONDS:
+            hints[('duration_min', 'duration_max')[side]] = seconds
     if hints.get('duration_max') is None and hints.get('duration_min') is None:
-        if _SHORT_TRACKS_RE.search(text):
+        if _asks_for(_SHORT_TRACKS_RE, text):
             hints['duration_max'] = SHORT_TRACK_SECONDS
-        elif _LONG_TRACKS_RE.search(text):
+        elif _asks_for(_LONG_TRACKS_RE, text):
             hints['duration_min'] = LONG_TRACK_SECONDS
-    if hints.get('duration_min') is not None or hints.get('duration_max') is not None:
-        notes.append(
-            f"track length detected: {hints.get('duration_min', '?')}..{hints.get('duration_max', '?')} s"
-        )
 
     for m in _TOTAL_LENGTH_RE.finditer(text):
         if _TOTAL_LENGTH_GUARD_RE.search(text[max(0, m.start() - 40):m.start()]):
@@ -602,11 +579,10 @@ def _duration_hints(text: str, hints: Dict, notes: List[str]) -> None:
         seconds = number * (3600.0 if m.group(2).lower().startswith('h') else 60.0)
         if seconds >= 10 * 60:
             hints['total_seconds'] = seconds
-            notes.append(f"playlist length detected: {int(seconds // 60)} minutes")
             return
 
 
-def _playlist_shape_hints(text: str, hints: Dict, notes: List[str]) -> None:
+def _playlist_shape_hints(text: str, hints: Dict) -> None:
     m = _MAX_PER_ARTIST_RE.search(text)
     if m:
         n = _word_number(m.group(1).replace('a single', 'one'))
@@ -614,14 +590,11 @@ def _playlist_shape_hints(text: str, hints: Dict, notes: List[str]) -> None:
             hints['max_per_artist'] = int(n)
     elif _DISTINCT_ARTISTS_RE.search(text):
         hints['max_per_artist'] = 1
-    if hints.get('max_per_artist'):
-        notes.append(f"at most {hints['max_per_artist']} song(s) per artist")
 
     for m in _SONG_COUNT_RE.finditer(text):
         n = int(m.group(1) or m.group(2))
         if 1 <= n <= config.INSTANT_PLAYLIST_MAX_N_RESULTS:
             hints['song_count'] = n
-            notes.append(f"song count detected: {n}")
             break
 
     added = _ADDED_RE.search(text)
@@ -631,7 +604,6 @@ def _playlist_shape_hints(text: str, hints: Dict, notes: List[str]) -> None:
         hints['added_within_days'] = (
             int(digits.group(1)) if digits else _ADDED_PERIOD_DAYS.get(period, RECENTLY_ADDED_DAYS)
         )
-        notes.append(f"recently added: last {hints['added_within_days']} days")
 
     versions: List[str] = []
     for m in _VERSION_EXCLUDE_RE.finditer(text):
@@ -643,33 +615,23 @@ def _playlist_shape_hints(text: str, hints: Dict, notes: List[str]) -> None:
             versions.extend(['cover', 'remix', 'live', 'karaoke'])
     if versions:
         hints['exclude_versions'] = list(dict.fromkeys(versions))
-        notes.append(f"excluded versions: {hints['exclude_versions']}")
 
 
 def _fold_accents(text: str) -> str:
     return unicodedata.normalize('NFKD', text).encode('ascii', 'ignore').decode('ascii')
 
 
-def _instrument_hints(text: str, hints: Dict, notes: List[str]) -> None:
+def _instruments_in(text: str) -> List[str]:
     masked = ' ' + re.sub(r"[^a-z0-9 ]+", ' ', _fold_accents(text).lower()) + ' '
-    canonical: List[str] = []
-    surface: List[str] = []
+    found: List[str] = []
     for word in sorted(INSTRUMENT_WORDS, key=len, reverse=True):
         m = re.search(rf"(?<=\s){re.escape(word)}(?=\s)", masked)
         if not m:
             continue
-        if not _NEGATION_NEAR_RE.search(masked[max(0, m.start() - 25):m.start()]):
-            if INSTRUMENT_WORDS[word]:
-                canonical.append(INSTRUMENT_WORDS[word])
-            surface.append(word)
+        if INSTRUMENT_WORDS[word] and not _is_refused(masked, m.start()):
+            found.append(INSTRUMENT_WORDS[word])
         masked = masked[:m.start()] + ' ' * (m.end() - m.start()) + masked[m.end():]
-    if surface:
-        order = {w: text.lower().find(w) for w in surface}
-        surface.sort(key=lambda w: order[w])
-        hints['instrument_words'] = surface
-        notes.append(f"instrument(s) detected: {surface}")
-    if canonical:
-        hints['instruments'] = list(dict.fromkeys(canonical))
+    return list(dict.fromkeys(found))
 
 
 def _mood_hints(text: str) -> List[str]:
@@ -677,25 +639,10 @@ def _mood_hints(text: str) -> List[str]:
     moods: List[str] = []
     for mood, words in MOOD_WORDS.items():
         for word in words:
-            m = re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", folded)
-            if m and not _NEGATION_NEAR_RE.search(folded[max(0, m.start() - 25):m.start()]):
+            if _asks_for(rf"(?<![\w-]){re.escape(word)}(?![\w-])", folded):
                 moods.append(mood)
                 break
     return moods
-
-
-def _sound_words(text: str) -> List[str]:
-    text = _fold_accents(text)
-    masked = text.lower()
-    found: List[str] = []
-    for phrase in sorted(OUT_OF_VOCAB_GENRES + SOUND_DESCRIPTORS, key=len, reverse=True):
-        m = re.search(rf"(?<![\w-]){re.escape(phrase)}(?![\w-])", masked)
-        if m:
-            if not _NEGATION_TAIL_RE.search(masked[max(0, m.start() - 40):m.start()]):
-                found.append(phrase)
-            masked = masked[:m.start()] + ' ' * (m.end() - m.start()) + masked[m.end():]
-    order = {w: text.lower().find(w) for w in found}
-    return sorted(found, key=lambda w: order[w])
 
 
 def extract_hints(text: str, library_year_max: Optional[int] = None) -> Dict:
@@ -703,21 +650,19 @@ def extract_hints(text: str, library_year_max: Optional[int] = None) -> Dict:
         return {}
 
     hints: Dict = {}
-    notes: List[str] = []
 
-    _year_hints(text, hints, notes, library_year_max)
-    _tempo_hints(text, hints, notes)
+    _year_hints(text, hints, library_year_max)
+    _tempo_hints(text, hints)
 
     low = text.lower()
     for phrase, (emin, emax) in ALIAS_ENERGY.items():
-        if re.search(rf"\b{re.escape(phrase)}\b", low):
+        if _asks_for(rf"\b{re.escape(phrase)}\b", low):
             hints['energy_min'] = (
                 emin if hints.get('energy_min') is None else min(hints['energy_min'], emin)
             )
             hints['energy_max'] = (
                 emax if hints.get('energy_max') is None else max(hints['energy_max'], emax)
             )
-            notes.append(f"energy phrase '{phrase}' -> {emin}-{emax}")
             break
 
     energy_num = _ENERGY_NUM_RE.search(text)
@@ -728,267 +673,619 @@ def extract_hints(text: str, library_year_max: Optional[int] = None) -> Dict:
                 hints['energy_min'] = (
                     v if hints.get('energy_min') is None else min(hints['energy_min'], v)
                 )
-                notes.append(f"explicit energy floor: {v}")
         except ValueError:
             pass
 
-    _instrumental_hint(text, hints, notes)
-    _key_hints(text, hints, notes)
-    _duration_hints(text, hints, notes)
-    _playlist_shape_hints(text, hints, notes)
+    _instrumental_hint(text, hints)
+    _key_hints(text, hints)
+    _duration_hints(text, hints)
+    _playlist_shape_hints(text, hints)
 
     genre_text = _NO_VOCALS_RE.sub(',', _VERSION_EXCLUDE_RE.sub(',', text))
     genre_hints = _extract_genre_hints(genre_text)
     if genre_hints['genres']:
         hints['genres'] = genre_hints['genres']
-        notes.append(f"genre word(s) detected: {genre_hints['genres']}")
     if genre_hints['exclude_genres']:
         hints['exclude_genres'] = genre_hints['exclude_genres']
-        notes.append(f"NEGATED genre word(s) detected: {genre_hints['exclude_genres']}")
 
     moods = _mood_hints(genre_text)
     if moods:
         hints['moods'] = moods
-        notes.append(f"mood word(s) detected: {moods}")
 
-    _instrument_hints(genre_text, hints, notes)
-    if _is_holiday(text):
+    if _is_holiday(_REFUSED_CLAUSE_RE.sub(' ', text)):
         hints['holiday'] = True
 
-    sound = _sound_words(genre_text)
-    if sound:
-        hints['sound_words'] = sound
-        notes.append(f"sound word(s) detected: {sound}")
-
-    if notes:
-        hints['notes'] = notes
     return hints
 
 
-def format_hints_block(hints: Optional[Dict]) -> str:
-    if not hints:
-        return ""
-    lines: List[str] = []
-    if hints.get('year_min') is not None or hints.get('year_max') is not None:
-        lines.append(f"  year: {hints.get('year_min', '?')}..{hints.get('year_max', '?')}")
-    if hints.get('bpm') is not None:
-        lines.append(f"  bpm: {hints['bpm']}")
-    if hints.get('tempo_min') is not None or hints.get('tempo_max') is not None:
-        lines.append(f"  tempo: {hints.get('tempo_min', '?')}..{hints.get('tempo_max', '?')}")
-    if hints.get('energy_min') is not None or hints.get('energy_max') is not None:
-        lines.append(f"  energy: {hints.get('energy_min', '?')}..{hints.get('energy_max', '?')}")
-    if hints.get('duration_min') is not None or hints.get('duration_max') is not None:
-        lines.append(
-            f"  track length seconds: {hints.get('duration_min', '?')}..{hints.get('duration_max', '?')}"
-        )
-    if hints.get('added_within_days'):
-        lines.append(f"  added_within_days: {hints['added_within_days']}")
-    if hints.get('key'):
-        lines.append(f"  key: {hints['key']}")
-    if hints.get('scale'):
-        lines.append(f"  scale: {hints['scale']}")
-    if hints.get('instrumental') is True:
-        lines.append("  instrumental: true (use instrumental=true in search_database)")
-    elif hints.get('instrumental') is False:
-        lines.append("  instrumental: false (only songs with vocals)")
-    if hints.get('genres'):
-        lines.append(f"  genres: {hints['genres']}")
-    if hints.get('exclude_genres'):
-        lines.append(
-            f"  exclude_genres: {hints['exclude_genres']} "
-            "(the user does NOT want these; use exclude_genres, never genres)"
-        )
-    for u in hints.get('unsupported', []):
-        lines.append(f"  unsupported: {u}; do not fake it with other filters")
-    if not lines:
-        return ""
-    return (
-        "EXTRACTED_HINTS (use these values directly in search_database if relevant):\n"
-        + "\n".join(lines)
-    )
-
-
-def _strip_unrequested_filter_args(
-    plan: 'ToolPlan',
-    hints: Dict,
-    original_message: str,
-    log_messages: List[str],
-) -> None:
-    if plan.filter is None:
-        return
-    filt = plan.filter
-    has_year_args = filt.get('year_min') is not None or filt.get('year_max') is not None
-    if (
-        has_year_args
-        and hints.get('year_min') is None
-        and hints.get('year_max') is None
-        and not _YEARISH_RE.search(original_message)
-    ):
-        log_messages.append(
-            f"   strip hallucinated year range {filt.get('year_min')}..{filt.get('year_max')} "
-            "(no year in the request)"
-        )
-        filt.pop('year_min', None)
-        filt.pop('year_max', None)
-    for keys, hint_keys, wording_re, label in (
-        (('duration_min', 'duration_max'), ('duration_min', 'duration_max'), _LENGTHISH_RE, 'track length'),
-        (('added_within_days',), ('added_within_days',), _ADDED_WORDING_RE, 'recently added'),
-    ):
-        present = {k: filt[k] for k in keys if filt.get(k) is not None}
-        if present and not any(hints.get(k) for k in hint_keys) and not wording_re.search(original_message):
-            log_messages.append(
-                f"   strip hallucinated {label} {present} (the request says nothing about it)"
-            )
-            for k in keys:
-                filt.pop(k, None)
-    if (
-        filt.get('instrumental') is not None
-        and hints.get('instrumental') is not True
-        and not _VOCALNESS_RE.search(original_message)
-    ):
-        log_messages.append(
-            f"   strip hallucinated instrumental={filt['instrumental']} "
-            "(no vocal/instrumental wording in the request)"
-        )
-        filt.pop('instrumental', None)
-    if (
-        (filt.get('exclude_genres') or filt.get('exclude_artists'))
-        and not hints.get('exclude_genres')
-        and not _NEGATION_CUE_RE.search(original_message)
-    ):
-        dropped_ex = {
-            k: filt[k] for k in ('exclude_genres', 'exclude_artists') if filt.get(k)
-        }
-        log_messages.append(
-            f"   strip hallucinated exclusions {dropped_ex} "
-            "(nothing is excluded in the request)"
-        )
-        filt.pop('exclude_genres', None)
-        filt.pop('exclude_artists', None)
-    if not _has_filter_content(filt):
-        plan.notes.append('filter emptied after stripping hallucinated args')
-        plan.filter = None
-
-
 _BPM_HINT_HALF_WINDOW = 10.0
+_MINUTES_HALF_WINDOW = 0.5
+MOST_STARS = 5
+
+_LEVELS = {
+    'energy': {
+        'low': {'energy_max': 0.35},
+        'medium': {'energy_min': 0.35, 'energy_max': 0.6},
+        'high': {'energy_min': 0.6},
+    },
+    'pace': {
+        'slow': {'tempo_max': 90.0, 'tempo_explicit': True},
+        'medium': {'tempo_min': 90.0, 'tempo_max': 120.0, 'tempo_explicit': True},
+        'fast': {'tempo_min': 120.0, 'tempo_explicit': True},
+    },
+}
+_LEVEL_OF_CHANGE = {'lower': 'low', 'higher': 'high', 'slower': 'slow', 'faster': 'fast'}
+_SINGING = {'nobody': True, 'somebody': False}
+_VOICE_SOUNDS = {'female': 'female vocals', 'male': 'male vocals', 'nobody': 'instrumental', 'somebody': 'vocals'}
+
+_WISH_BOXES = (
+    ('year_min', 'year_max'),
+    ('tempo_min', 'tempo_max', 'tempo_explicit', 'pace_change'),
+    ('energy_min', 'energy_max', 'energy_change'),
+    ('duration_min', 'duration_max'),
+    ('key', 'scale'),
+    ('genres',),
+    ('exclude_genres',),
+    ('moods',),
+    ('instrumental',),
+    ('added_within_days',),
+    ('song_count',),
+    ('total_seconds',),
+    ('max_per_artist',),
+    ('exclude_versions',),
+)
+
+_LIBRARY_STYLES = {**{genre.lower(): genre for genre in GENRE_VOCAB}, **ALIAS_GENRE}
 
 
-def _backstop_min_max(backstop: Dict, filt: Dict, hints: Dict, min_key: str, max_key: str) -> None:
-    if filt.get(min_key) is not None or filt.get(max_key) is not None:
-        return
-    if hints.get(min_key) is not None:
-        backstop[min_key] = hints[min_key]
-    if hints.get(max_key) is not None:
-        backstop[max_key] = hints[max_key]
+def _library_style(style: str) -> Optional[str]:
+    inside = [
+        name for name in _LIBRARY_STYLES
+        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", style.lower())
+    ]
+    return _LIBRARY_STYLES[max(inside, key=len)] if inside else None
 
 
-def _backstop_tempo(backstop: Dict, filt: Dict, hints: Dict) -> None:
-    if filt.get('tempo_min') is not None or filt.get('tempo_max') is not None:
-        return
-    if hints.get('bpm') is not None:
-        backstop['tempo_min'] = float(hints['bpm']) - _BPM_HINT_HALF_WINDOW
-        backstop['tempo_max'] = float(hints['bpm']) + _BPM_HINT_HALF_WINDOW
-    else:
-        _backstop_min_max(backstop, filt, hints, 'tempo_min', 'tempo_max')
+def _refused_genre(style: str, wanted: List[str]) -> Optional[str]:
+    genre = _library_style(style)
+    if genre and style.lower() not in _LIBRARY_STYLES and any(genre.lower() in w.lower() for w in wanted):
+        return None
+    return genre
 
 
-def _backstop_missing_list(backstop: Dict, filt: Dict, hints: Dict, key: str) -> None:
-    if not hints.get(key):
-        return
-    existing = {g.lower() for g in (filt.get(key) or [])}
-    missing = [g for g in hints[key] if g.lower() not in existing]
-    if missing:
-        backstop[key] = missing
+def _wishes_of_limit(limit: Dict) -> Dict:
+    kind, value = limit['field'], limit.get('value')
+    low, high = limit.get('from'), limit.get('to')
+    if kind in _LEVELS:
+        return _LEVELS[kind].get(value) or {f'{kind}_change': value}
+    if kind == 'bpm':
+        if low == high:
+            low, high = low - _BPM_HINT_HALF_WINDOW, high + _BPM_HINT_HALF_WINDOW
+        return {
+            'tempo_min': float(low) or None, 'tempo_max': float(high) or None,
+            'tempo_explicit': True, 'pace_change': None,
+        }
+    if kind == 'minutes':
+        if low == high:
+            low, high = max(0, low - _MINUTES_HALF_WINDOW), high + _MINUTES_HALF_WINDOW
+        return {'duration_min': low * 60.0 or None, 'duration_max': high * 60.0 or None}
+    if kind == 'key':
+        found: Dict = {}
+        _key_hints(f"in {value}, key of {value}, {limit['words']}", found)
+        return found
+    return {
+        'added_days': {'added_within_days': value},
+        'stars': {'min_rating': min(value, MOST_STARS)},
+        'songs': {'song_count': min(value, config.INSTANT_PLAYLIST_MAX_N_RESULTS)},
+        'total_minutes': {'total_seconds': value * 60.0},
+        'per_artist': {'max_per_artist': value or None},
+    }[kind]
 
 
-def _override_from_hints(plan: 'ToolPlan', hints: Dict, log_messages: List[str]) -> None:
-    filt = plan.filter
-    if filt is None:
-        return
-    if hints.get('year_relative') and (
-        filt.get('year_min') != hints['year_min'] or filt.get('year_max') != hints['year_max']
-    ):
-        log_messages.append(
-            f"   relative era: year {filt.get('year_min')}..{filt.get('year_max')} -> "
-            f"{hints['year_min']}..{hints['year_max']} (resolved against today's date)"
-        )
-        filt['year_min'], filt['year_max'] = hints['year_min'], hints['year_max']
-    want = hints.get('instrumental')
-    if want is not None and filt.get('instrumental') is not None and bool(filt['instrumental']) != want:
-        log_messages.append(
-            f"   instrumental {filt['instrumental']} -> {want} (the request wording says so)"
-        )
-        filt['instrumental'] = want
+def _wishes_of_words(text: str, library_year_max: Optional[int]) -> Dict:
+    wishes = extract_hints(text, library_year_max)
+    if wishes.get('bpm'):
+        wishes['tempo_min'] = float(wishes['bpm']) - _BPM_HINT_HALF_WINDOW
+        wishes['tempo_max'] = float(wishes['bpm']) + _BPM_HINT_HALF_WINDOW
+    for side, everything in (('energy_min', 0.0), ('energy_max', 1.0)):
+        if wishes.get(side) == everything:
+            wishes.pop(side)
+    return wishes
 
 
-def _apply_hint_backstop(plan: 'ToolPlan', hints: Dict, log_messages: List[str]) -> None:
-    _override_from_hints(plan, hints, log_messages)
-    filt = plan.filter or {}
-    backstop: Dict = {}
+def _without_names(form: Dict) -> str:
+    text, said = form['english'], set()
+    for name in (*form['names'], *form['journey']):
+        is_told = name['kind'] == 'artist' and name['artist'].lower() in text.lower()
+        said.update((name['title'], name['artist'], '' if is_told else name['words']))
+    for part in sorted(filter(None, said), key=len, reverse=True):
+        text = re.sub(re.escape(part), ' , ', text, flags=re.IGNORECASE)
+    return text
 
-    _backstop_tempo(backstop, filt, hints)
-    _backstop_min_max(backstop, filt, hints, 'energy_min', 'energy_max')
-    _backstop_min_max(backstop, filt, hints, 'year_min', 'year_max')
-    _backstop_min_max(backstop, filt, hints, 'duration_min', 'duration_max')
 
-    if filt.get('instrumental') is None and hints.get('instrumental') is not None:
-        backstop['instrumental'] = hints['instrumental']
-    for key in ('key', 'scale', 'added_within_days'):
-        if not filt.get(key) and hints.get(key):
-            backstop[key] = hints[key]
+def _one_of_two(text: str, first, second, names: tuple) -> Optional[str]:
+    is_first, is_second = bool(first.search(text)), bool(second.search(text))
+    return names[is_second] if is_first != is_second else None
 
-    _backstop_missing_list(backstop, filt, hints, 'genres')
-    _backstop_missing_list(backstop, filt, hints, 'exclude_genres')
-    if not plan.primaries and not filt.get('moods') and hints.get('moods'):
-        backstop['moods'] = list(hints['moods'])
-    excluded = {
-        g.lower() for g in (filt.get('exclude_genres') or []) + (backstop.get('exclude_genres') or [])
+
+def _said_in_english(form: Dict, wishes: Dict, library_year_max: Optional[int]) -> Dict:
+    text = _without_names(form)
+    said = _wishes_of_words(text, library_year_max)
+    if not said.get('tempo_explicit'):
+        said.pop('tempo_min', None)
+        said.pop('tempo_max', None)
+    if any(name['role'] in WANTED_ROLES for name in form['names']):
+        said['energy_change'] = _one_of_two(text, _LESS_ENERGY_RE, _MORE_ENERGY_RE, ('lower', 'higher'))
+        said['pace_change'] = _one_of_two(text, _SLOWER_RE, _FASTER_RE, ('slower', 'faster'))
+    limits = (str(limit.get('value')) for limit in form['limits'])
+    told = ' '.join((*form['styles'], *form['no_styles'], *limits)).lower()
+    said['genres'] = [genre for genre in said.get('genres') or [] if genre.lower() not in told]
+    if form['no_styles']:
+        said.pop('exclude_genres', None)
+    said['exclude_genres'] = [
+        genre for genre in said.get('exclude_genres') or [] if genre not in wishes['genres']
+    ]
+    return said
+
+
+def _wishes_of_form(form: Dict, library_year_max: Optional[int]) -> Dict:
+    wishes: Dict = {
+        key: form['years'][side] for side, key in (('from', 'year_min'), ('to', 'year_max')) if side in form['years']
     }
-    if backstop.get('genres') and excluded:
-        backstop['genres'] = [g for g in backstop['genres'] if g.lower() not in excluded]
-        if not backstop['genres']:
-            backstop.pop('genres')
+    for limit in sorted(form['limits'], key=lambda limit: limit['field'] == 'bpm'):
+        wishes.update(_wishes_of_limit(limit))
+    genres = [genre for genre in map(_library_style, form['styles']) if genre]
+    refused = {style: _refused_genre(style, genres) for style in form['no_styles']}
+    excluded = {genre for genre in refused.values() if genre}
+    wishes.update({
+        'genres': [genre for genre in dict.fromkeys(genres) if genre not in excluded],
+        'exclude_genres': sorted(excluded),
+        'unknown_refusals': [style for style, genre in refused.items() if not genre],
+        'moods': form['moods'],
+        'voices': [form['singer']] if form['singer'] in ('female', 'male') else [],
+        'instrumental': _SINGING.get(form['singer']),
+        'exclude_versions': form['no_versions'],
+    })
+    said = _said_in_english(form, wishes, library_year_max)
+    if not wishes.get('max_per_artist') and wishes.get('song_count') == said.get('max_per_artist'):
+        wishes.pop('song_count', None)
+    filled = {
+        key: said[key] for box in _WISH_BOXES if all(wishes.get(key) in (None, []) for key in box)
+        for key in box if said.get(key) not in (None, [])
+    }
+    wishes.update(filled, filled=filled)
+    wanted = (name['title'] for name in (*form['names'], *form['journey']) if name['role'] in WANTED_ROLES)
+    wishes['holiday'] = said.get('holiday') or _is_holiday(*form['styles'], form['sound'], form['lyrics'], *wanted)
+    return wishes
 
-    if backstop:
-        plan.filter = _merge_filter(plan.filter, backstop)
+
+def read_request(
+    request: str, ai_config: Dict, log_messages: List[str], library_context: Optional[Dict] = None
+) -> Dict:
+    from tasks.ai.api import fill_form
+
+    log_messages.append("\n--- AI Decision ---")
+    library_year_max = (library_context or {}).get('year_max')
+    reply = fill_form(build_request_form_prompt(request, blank_form()), FORM, ai_config, log_messages)
+    form = read_form(reply.get('answer') or '')
+    if form is None:
+        problem = reply.get('error') or "Its answer was not a filled in form."
         log_messages.append(
-            f"   hint backstop: merged {backstop} into the filter "
-            "(detected in the request but missing from the plan)"
+            f"AI reasoning: The AI could not read your request, so your words are matched directly. {problem}"
         )
-        if backstop.get('genres'):
-            dropped: List[str] = []
-            _drop_broader_genres(plan.filter, dropped)
-            log_messages.extend(f"   {d}" for d in dropped)
-    if hints.get('tempo_explicit') and plan.filter is not None and (
-        plan.filter.get('tempo_min') is not None or plan.filter.get('tempo_max') is not None
-    ):
-        plan.filter[EXACT_TEMPO_KEY] = True
+        wishes = _wishes_of_words(request, library_year_max)
+    else:
+        empty = blank_form()
+        filled = {box: value for box, value in form.items() if value != empty[box]}
+        log_messages.append(f"   form: {json.dumps(filled, ensure_ascii=False)}")
+        form = check_form(form, request)
+        if form['english']:
+            log_messages.append(f"AI reasoning: {form['english']}")
+        wishes = _wishes_of_form(form, library_year_max)
+    return {'request': request, 'form': form, 'wishes': wishes}
 
 
-def _add_sound_primary(
-    plan: 'ToolPlan', hints: Dict, tool_names: set, log_messages: List[str]
-) -> None:
-    if plan.primaries or plan.filter is None or 'text_match' not in tool_names:
-        return
-    if not config.CLAP_ENABLED:
-        return
-    filt = plan.filter
-    if filt.get('artist') or filt.get('album'):
-        return
-    words = list(hints.get('instrument_words') or []) + list(hints.get('sound_words') or [])
-    if not words:
-        return
-    genres = [g for g in (filt.get('genres') or []) if g.lower() not in words]
-    voices = {str(v).lower() for v in filt.get('voices') or []}
-    voice = ['female vocals'] if any(v.startswith('female') for v in voices) else (
-        ['male vocals'] if voices else []
+def _filter_of(wishes: Dict, notes: List[str]) -> Dict:
+    filt = {
+        key: wishes[key] for key in FILTER_ALL_KEYS
+        if key != 'instruments' and wishes.get(key) not in (None, '', [])
+    }
+    if wishes.get('tempo_explicit') and not {'tempo_min', 'tempo_max'}.isdisjoint(filt):
+        filt[EXACT_TEMPO_KEY] = True
+    return _normalize_filter_inplace(filt, notes)
+
+
+ALBUM_SEED_SONGS = 5
+JOINING_WORD_LENGTH = 4
+_ABOUT_RE = re.compile(r'\babout\s+(?!\d)([^,.;:!?]+)', re.IGNORECASE)
+
+
+def _look_up(db_conn, kind: str, title: str, artist: str, lines: List[str]) -> Optional[Dict]:
+    from tasks.ai.tool_impl import _find_album, _find_artist, _resolve_song_row
+
+    if kind == 'song':
+        row = _resolve_song_row(db_conn, title, artist, lines)
+        return {'kind': kind, 'title': row['title'], 'artist': row['author']} if row else None
+    name = _find_artist(db_conn, artist, lines) if artist else None
+    if kind == 'artist':
+        return {'kind': kind, 'title': '', 'artist': name} if name else None
+    found = _find_album(db_conn, title, name, lines)
+    if not found or (artist and not name and not found['artist']):
+        return None
+    return {'kind': kind, 'title': found['album'], 'artist': found['artist'], 'shared': found['shared']}
+
+
+def _title_and_artist(db_conn, text: str, lines: List[str]) -> Optional[Dict]:
+    from tasks.ai.tool_impl import _artists_named, _find_artist
+
+    words = text.split()
+    halves = [(' '.join(words[:place]), ' '.join(words[place:])) for place in range(1, len(words))]
+    halves += [(title, artist) for artist, title in halves]
+    named = dict(halves)
+    tries = [(named[typed], artist) for typed, artist in _artists_named(db_conn, list(named))]
+    tries += [
+        (' '.join(words[:place]), ' '.join(words[place + 1:])) for place in range(1, len(words) - 1)
+        if len(words[place]) <= JOINING_WORD_LENGTH
+    ]
+    for title, typed in tries:
+        said: List[str] = []
+        artist = _find_artist(db_conn, typed, [])
+        found = _look_up(db_conn, 'song', title, artist, said) if artist else None
+        if found and found['artist'] == artist:
+            lines.extend(said)
+            return found
+    return None
+
+
+def _title_song(db_conn, album: Dict) -> Optional[Dict]:
+    from tasks.ai.tool_impl import _name_key, _without_extra
+
+    song = _look_up(db_conn, 'song', album['title'], album['artist'], [])
+    title, name = (_name_key(_without_extra(found['title'])) if found else '' for found in (song, album))
+    return song if title == name else None
+
+
+def _in_library(db_conn, name: Dict, lines: List[str]) -> Dict:
+    from tasks.ai.tool_impl import _album_songs, _name_key
+
+    wanted, title, artist = label(name), name['title'], name['artist']
+    said: List[str] = []
+    tried: List[str] = []
+    found = _look_up(db_conn, name['kind'], title, artist, said)
+    if not found and name.get('guess'):
+        by_title = _in_library(db_conn, {**name, 'artist': '', 'guess': False}, tried)
+        if by_title['found']:
+            lines.extend(tried)
+            return by_title
+    for kind in ('artist', 'album', 'song'):
+        if found or kind == name['kind'] or (kind == 'artist' and title and artist):
+            continue
+        tried = []
+        other = ('', wanted) if kind == 'artist' else (wanted, artist if title else '')
+        other = _look_up(db_conn, kind, *other, tried)
+        if other and _name_key(label(other)) == _name_key(wanted):
+            found, said = other, tried
+    if found and found['kind'] == 'album' and not name.get('says_album'):
+        found = _title_song(db_conn, found) or found
+    if not found and title and artist and name['role'] in WANTED_ROLES:
+        found = _look_up(db_conn, 'artist', '', artist, [])
+        if found:
+            said.append(f"{found['artist']} is used instead of it")
+    if not found and not (title and artist):
+        tried = []
+        found = _title_and_artist(db_conn, wanted, tried)
+        said = tried if found else said
+    lines.extend(said)
+    if not found:
+        return {**name, 'found': False}
+    name = {**name, **found, 'found': True}
+    if name['kind'] == 'song' and name['role'] == 'play':
+        name['role'] = 'similar'
+    if name['kind'] == 'album' and name['role'] != 'skip':
+        songs = _album_songs(db_conn, name['title'], name['artist'], ALBUM_SEED_SONGS)
+        name['songs'] = [{'title': song['title'], 'artist': song['author']} for song in songs]
+    return name
+
+
+def _told_words(form: Dict) -> set:
+    from tasks.ai.tool_impl import _name_words
+
+    told = (
+        *form['styles'], *form['no_styles'], *form['moods'], *form['no_versions'], form['sound'], form['lyrics'],
+        form['origin'], *(str(value) for limit in form['limits'] for box, value in limit.items() if box != 'words'),
     )
-    query = ' '.join(words[:6] + genres[:2]) + ' music' + (' with ' + voice[0] if voice else '')
-    plan.primaries.append({'name': 'text_match', 'arguments': {'query': query, 'mode': 'audio'}})
-    log_messages.append(
-        f"   sound match: {words} has no exact metadata field -> added "
-        f"text_match(audio, '{query}'); the filter re-ranks that sound-matched pool"
-    )
+    return {word for text in told if text for word in _name_words(text)}
+
+
+def _title_beside(db_conn, name: Dict, artist: str, form: Dict, request: str) -> Optional[str]:
+    from tasks.ai.tool_impl import _artist_titles, _name_words
+
+    text = ' '.join(_name_words(request))
+    for typed in (artist, name['artist'], name['words']):
+        sides = re.split(rf"(?<!\S){re.escape(' '.join(_name_words(typed)))}(?!\S)", text, maxsplit=1)
+        if len(sides) == 2:
+            break
+    else:
+        return None
+    before, after = f' {sides[0].strip()}', f'{sides[1].strip()} '
+    told = _told_words(form)
+    wanted = [
+        set(_name_words(label(other))) for other in (*form['journey'], *form['names'])
+        if other is not name and other['role'] in WANTED_ROLES
+    ]
+    beside = []
+    for title in _artist_titles(db_conn, artist):
+        words = _name_words(title)
+        said, is_long = ' '.join(words), len(title.split()) > 2
+        if len(words) < 2 or not (after.startswith(f'{said} ') or before.endswith(f' {said}')):
+            continue
+        if (is_long or len(set(words) - told) > 1) and not any(set(words) <= other for other in wanted):
+            beside.append((len(words), title))
+    return max(beside)[1] if beside else None
+
+
+def _with_titles(form: Dict, journey: List[Dict], names: List[Dict], request: str) -> Dict:
+    from tasks.ai.tool_impl import _name_words
+
+    found = {'journey': journey, 'names': names}
+    titles = [
+        _name_words(name['title']) for name in (*journey, *names)
+        if name['kind'] == 'song' and _name_words(name['title']) != _name_words(name['typed']['title'])
+    ]
+    rest = Counter(_name_words(request))
+    for words in (*titles, *(_name_words(name['typed']['artist']) for name in (*journey, *names))):
+        rest -= Counter(words)
+
+    def is_free(text):
+        words = set(_name_words(text))
+        return not titles or words <= rest.keys() or (
+            len(rest) > 1 and not any(words <= set(title) for title in titles)
+        )
+
+    about = _ABOUT_RE.search(form['english'])
+    is_translated = len(rest.keys() - set(_name_words(form['english']))) > 1
+    says_topic = is_translated and about and set(_name_words(form['lyrics'])) <= set(_name_words(about[0]))
+    return {
+        **form,
+        **{box: [
+            {**name['typed'], 'title': name['typed']['title'] or name['title']} for name in names_of
+        ] for box, names_of in found.items()},
+        **{box: form[box] if is_free(form[box]) else '' for box in ('sound', 'origin')},
+        'lyrics': form['lyrics'] if says_topic or is_free(form['lyrics']) else '',
+        **{box: [value for value in form[box] if is_free(value)] for box in ('styles', 'no_styles', 'moods')},
+        'limits': [limit for limit in form['limits'] if is_free(limit['words'])],
+    }
+
+
+def _refused_as_artists(db_conn, styles: List[str], lines: List[str]) -> List[Dict]:
+    from tasks.ai.tool_impl import _find_artist, _name_key
+
+    names = []
+    for style in styles:
+        artist = _find_artist(db_conn, style, [])
+        if artist and _name_key(artist) == _name_key(style):
+            names.append({'words': style, 'kind': 'artist', 'title': '', 'artist': artist, 'role': 'skip', 'found': True})
+        else:
+            lines.append(f"your library has no style '{style}', so nothing was left out for it")
+    return names
+
+
+def _is_description(name: Dict, form: Dict, request: str) -> bool:
+    from tasks.ai.tool_impl import _name_key, _name_words
+
+    typed = name['typed']
+    if name['found']:
+        about = None if typed['artist'] or name['role'] not in WANTED_ROLES else _ABOUT_RE.search(typed['title'])
+        return bool(about) and name['kind'] == 'song' and set(_name_words(about[1])) <= set(_name_words(form['lyrics']))
+    if (form['sound'] or form['lyrics']) and _name_key(label(typed)) == _name_key(request):
+        return True
+    keys = (limit['value'] for limit in form['limits'] if limit['field'] == 'key')
+    told = (form['sound'], form['lyrics'], *form['styles'], *keys)
+    return any(re.search(rf"(?<!\w){re.escape(part)}(?!\w)", label(typed), re.IGNORECASE) for part in told if part)
+
+
+def _read_name(db_conn, name: Dict, form: Dict, request: str) -> List[Dict]:
+    said: List[str] = []
+    found = {**_in_library(db_conn, name, said), 'typed': name, 'said': said, 'beside': False}
+    is_artist = found['found'] and found['kind'] == 'artist'
+    if name.get('apart'):
+        is_theirs = found['found'] and not is_artist and _look_up(db_conn, 'artist', '', name['artist'], [])
+        if not is_theirs:
+            parts = ({**name, 'artist': '', 'apart': None}, name['apart'])
+            return [one for part in parts for one in _read_name(db_conn, part, form, request)]
+    title = _title_beside(db_conn, name, found['artist'], form, request) if is_artist else None
+    if not title:
+        return [found]
+    role = 'similar' if found['role'] == 'play' else found['role']
+    said = [f"'{title}' beside {found['artist']} is one of their songs, so the song is used"]
+    return [{**found, 'kind': 'song', 'title': title, 'role': role, 'said': said, 'beside': True}]
+
+
+def _is_a_piece(name: Dict, titles: List[str], request: str) -> bool:
+    from tasks.ai.tool_impl import _name_words
+
+    typed, rest = set(_name_words(label(name))), Counter(_name_words(request))
+    for title in titles:
+        rest -= Counter(_name_words(title))
+    return any(typed < set(_name_words(title)) for title in titles) and not typed <= rest.keys()
+
+
+def _topic_in(form: Dict, names: List[Dict]) -> tuple:
+    from tasks.ai.tool_impl import _name_words
+
+    known = [{**name, 'words': ''} for name in names if name['found']]
+    about = None if form['lyrics'] or not known else _ABOUT_RE.search(_without_names({**form, 'names': known}))
+    if not about:
+        return form['lyrics'], names
+    told = {word for text in (about.group(), *(name['title'] for name in known)) for word in _name_words(text)}
+    topics = [
+        name for name in names
+        if not name['found'] and name['role'] in WANTED_ROLES and set(_name_words(label(name))) <= told
+    ]
+    typed = label(topics[0]) if topics else ''
+    after = _ABOUT_RE.search(typed)
+    topic = after[1] if after else typed
+    in_english = re.search(re.escape(topic), form['english'], re.IGNORECASE)
+    return in_english[0] if in_english else topic, [name for name in names if name not in topics]
+
+
+def _once_each(names: List[Dict]) -> List[Dict]:
+    roles = (*WANTED_ROLES, *REFUSED_ROLES)
+    kept: Dict = {}
+    for name in sorted(names, key=lambda name: roles.index(name['role'])):
+        key = (name['kind'], name['title'], name['artist'], name['role'] in WANTED_ROLES)
+        kept.setdefault(key if name['found'] else id(name), name)
+    return [name for name in names if any(name is one for one in kept.values())]
+
+
+def _in_one_role(names: List[Dict]) -> List[Dict]:
+    roles = [name['role'] for name in names if name['role'] in WANTED_ROLES]
+    role = 'play' if set(roles) == {'play'} else 'blend' if 'blend' in roles and len(roles) > 1 else 'similar'
+    return [{**name, 'role': role} if name['role'] in WANTED_ROLES else name for name in names]
+
+
+def _look_up_names(
+    form: Dict, wishes: Dict, request: str, lines: List[str], library_year_max: Optional[int] = None
+) -> Dict:
+    from tasks.mcp_helper import get_db_connection
+
+    refusals = wishes.get('unknown_refusals') or []
+    if not (form['journey'] or form['names'] or refusals):
+        return form
+    try:
+        with contextlib.closing(get_db_connection()) as db_conn:
+            journey, names = (
+                [found for name in form[box] for found in _read_name(db_conn, name, form, request)]
+                for box in ('journey', 'names')
+            )
+            also_refused = _refused_as_artists(db_conn, refusals, lines)
+        titles = [name['title'] for name in (*journey, *names) if name['beside']]
+        names = [
+            name for name in names if name['beside'] or not (
+                _is_a_piece(name['typed'], titles, request) or _is_description(name, form, request)
+            )
+        ]
+        form = _with_titles(form, journey, names, request)
+        topic, names = _topic_in(form, names)
+        form = {**form, 'lyrics': topic}
+        fresh = _wishes_of_form(form, library_year_max)
+        wishes.clear()
+        wishes.update(fresh)
+        lines.extend(dict.fromkeys(line for name in (*journey, *names) for line in name['said']))
+        artists = [name['words'] for name in also_refused]
+        looked_up = {
+            'journey': journey, 'names': _in_one_role(_once_each(names)) + also_refused,
+            'no_styles': [style for style in form['no_styles'] if style not in artists],
+        }
+    except Exception:
+        logger.exception("Looking up the names of a chat request failed")
+        looked_up = {box: [{**name, 'found': True} for name in form[box]] for box in ('journey', 'names')}
+    return {**form, **looked_up}
+
+
+def _seeds_of(name: Dict) -> List[Dict]:
+    if name['kind'] == 'artist':
+        return [{'type': 'artist', 'name': name['artist']}]
+    if name['kind'] == 'album':
+        return [{'type': 'song', **song, 'album': full_label(name)} for song in name.get('songs') or []]
+    return [{'type': 'song', 'title': name['title'], 'artist': name['artist']}]
+
+
+def _seed_search(wanted: List[Dict], refused: List[Dict], is_journey: bool) -> Dict:
+    if is_journey:
+        args = {'seeds': [_seeds_of(name)[0] for name in wanted], 'blend_mode': 'journey'}
+        return {'name': 'seed_search', 'arguments': args}
+    unlike = [name for name in refused if name['role'] == 'unlike' and name['found']]
+    minus = [seed for name in unlike for seed in _seeds_of(name)]
+    is_mix = len(wanted) > 1 and any(name['role'] == 'blend' for name in wanted)
+    seeds = [_seeds_of(name) for name in wanted]
+    if len(wanted) > 1 and (is_mix or minus):
+        seeds = [[of_name[len(of_name) // 2]] for of_name in seeds]
+    args = {
+        'seeds': [seed for of_name in seeds for seed in of_name],
+        'blend_mode': 'alchemy' if is_mix else 'subtract' if minus else 'union',
+    }
+    if minus:
+        args['subtract'] = minus
+    return {'name': 'seed_search', 'arguments': args}
+
+
+def _own_music(names: List[Dict], notes: List[str]) -> Dict:
+    album = next((name for name in names if name['kind'] == 'album'), None)
+    if album is None:
+        artists = list(dict.fromkeys(name['artist'] for name in names))
+        return {'artist': artists[0] if len(artists) == 1 else artists}
+    if any(name is not album and name['artist'] != album['artist'] for name in names):
+        notes.append(f"an album is played on its own, so this is only {full_label(album)}")
+    return {'album': album['title'], **({'artist': album['artist']} if album.get('shared') else {})}
+
+
+def _text_searches(form: Dict, with_origin: bool) -> List[Dict]:
+    asked = (form['sound'], form['origin'] if with_origin else '')
+    sound = ''
+    if any(asked) or any(style.lower() not in _LIBRARY_STYLES for style in form['styles']):
+        parts = (*(form['styles'] or form['moods']), *asked, _VOICE_SOUNDS.get(form['singer']))
+        sound = ', '.join(dict.fromkeys(filter(None, parts)))
+    queries = (('audio', sound), ('lyrics', form['lyrics']))
+    return [
+        {'name': 'text_match', 'arguments': {'query': query, 'mode': mode}} for mode, query in queries if query
+    ]
+
+
+def _tell(lines: List[str], log_messages: List[str]) -> None:
+    log_messages.extend(f"   pre-extract: {line}" for line in lines)
+
+
+def _plan_from_form(form: Dict, wishes: Dict, request: str, log_messages: List[str]) -> 'ToolPlan':
+    plan, notes = ToolPlan(), []
+    wanted = form['journey'] or [name for name in form['names'] if name['role'] in WANTED_ROLES]
+    refused = [name for name in form['names'] if name['role'] in REFUSED_ROLES]
+    usable = {
+        (name['kind'], name['title'], name['artist']): name for name in wanted if name['found'] and _seeds_of(name)
+    }
+    found = list(usable.values())
+    is_journey = bool(form['journey']) and len(found) == 2
+    is_own = bool(found) and all(name['role'] == 'play' for name in wanted)
+    if wanted and not found:
+        notes.append("the AI describes music that fits the request, and your library is searched for it")
+    elif not all(name['found'] for name in wanted):
+        notes.append(f"only {' and '.join(full_label(name) for name in found)} could be used")
+
+    others = found if form['only_others'] else []
+    left_out = (name['artist'] for name in (*refused, *others) if name in others or name['kind'] == 'artist')
+    wishes['exclude_artists'] = list(dict.fromkeys(filter(None, left_out)))
+    wishes['refused_titles'] = [name for name in refused if name['kind'] != 'artist']
+    filt = _filter_of(wishes, plan.notes)
+    if is_own:
+        filt.update(_own_music(found, notes))
+    elif found:
+        plan.primaries.append(_seed_search(found, refused, is_journey))
+    if found and form['famous'] and not is_journey:
+        notes.append("your library does not say which songs are famous, so all of them count the same")
+
+    ask_ai = not found and bool(wanted or form['origin'] or form['famous'])
+    texts = [] if is_journey or ask_ai else _text_searches(form, bool(found) and not is_own)
+    is_on = {'audio': config.CLAP_ENABLED, 'lyrics': config.LYRICS_ENABLED}
+    usable_texts = [call for call in texts if is_on[call['arguments']['mode']]]
+    notes += [
+        f"the search for '{call['arguments']['query']}' is switched off in the settings"
+        for call in texts if call not in usable_texts
+    ]
+    if not found:
+        plan.primaries += usable_texts
+    if found or len(usable_texts) > 1:
+        plan.refine += usable_texts
+    if plan.refine and found and not is_own:
+        plan.primaries[0]['arguments']['similar_artists'] = REFINE_SIMILAR_ARTISTS
+    if ask_ai or not (plan.primaries or is_own or (filt and not texts)):
+        plan.primaries.append({'name': 'knowledge_lookup', 'arguments': {'user_request': request}})
+
+    plan.filter = filt or None
+    _apply_changes(plan, wishes, found, log_messages)
+    log_messages.extend(f"   plan: {note}" for note in plan.notes)
+    _tell(notes, log_messages)
+    plan.notes += notes
+    return plan
 
 
 INSTRUMENT_STEER_WEIGHT = 3.0
@@ -996,11 +1293,10 @@ INSTRUMENT_BACKFILL_WEIGHT = 10.0
 INSTRUMENT_BACKFILL_SONGS = 2000
 
 
-def _apply_instruments(plan: 'ToolPlan', hints: Dict, tool_names: set, log_messages: List[str]) -> None:
-    wanted = list(hints.get('instruments') or [])
-    if not wanted or not config.CLAP_ENABLED or 'text_match' not in tool_names:
-        return
-    if plan.filter is not None and (plan.filter.get('artist') or plan.filter.get('album')):
+def _apply_instruments(plan: 'ToolPlan', log_messages: List[str]) -> None:
+    calls = [call['arguments'] for call in (*plan.primaries, *plan.refine) if call['name'] == 'text_match']
+    wanted = _instruments_in(' '.join(args['query'] for args in calls if args['mode'] == 'audio'))
+    if not wanted or not config.CLAP_ENABLED:
         return
     from tasks.clap_steering import concept_terms
 
@@ -1022,92 +1318,56 @@ def _steering_for(filt: Optional[Dict], weight: float) -> List[Dict]:
     ]
 
 
-def _relative_change(request: str, hints: Dict, profile: Dict) -> Dict:
+def _changed_values(wishes: Dict, profile: Optional[Dict]) -> Dict:
     from tasks.ai.calibration import energy_to_norm
 
     change: Dict = {}
-    up, down = _MORE_ENERGY_RE.search(request), _LESS_ENERGY_RE.search(request)
-    if bool(up) != bool(down):
-        pct = energy_to_norm(profile['energy'])
-        if up:
-            change['energy_min'] = round(min(0.95, pct + RELATIVE_ENERGY_STEP), 2)
+    energy, pace = wishes.get('energy_change'), wishes.get('pace_change')
+    if energy and profile:
+        percentile = energy_to_norm(profile['energy'])
+        if energy == 'higher':
+            change['energy_min'] = round(min(0.95, percentile + RELATIVE_ENERGY_STEP), 2)
         else:
-            change['energy_max'] = round(max(0.05, pct - RELATIVE_ENERGY_STEP), 2)
-    tempo = profile.get('tempo')
-    if tempo and not hints.get('tempo_explicit'):
-        faster, slower = _FASTER_RE.search(request), _SLOWER_RE.search(request)
-        if faster and not slower:
-            change['tempo_min'] = round(tempo + RELATIVE_TEMPO_STEP)
-        elif slower and not faster:
-            change['tempo_max'] = round(tempo - RELATIVE_TEMPO_STEP)
+            change['energy_max'] = round(max(0.05, percentile - RELATIVE_ENERGY_STEP), 2)
+    elif energy:
+        change.update(_LEVELS['energy'][_LEVEL_OF_CHANGE[energy]])
+    if pace and profile and profile.get('tempo'):
+        if pace == 'faster':
+            change['tempo_min'] = round(profile['tempo'] + RELATIVE_TEMPO_STEP)
+        else:
+            change['tempo_max'] = round(profile['tempo'] - RELATIVE_TEMPO_STEP)
+    elif pace:
+        change.update(_LEVELS['pace'][_LEVEL_OF_CHANGE[pace]])
+        change.pop('tempo_explicit')
     return change
 
 
-def _apply_seed_relative(plan: 'ToolPlan', request: str, hints: Dict, log_messages: List[str]) -> None:
-    if not request:
+def _apply_changes(plan: 'ToolPlan', wishes: Dict, named: List[Dict], log_messages: List[str]) -> None:
+    if not wishes.get('energy_change') and not wishes.get('pace_change'):
         return
-    seeds = [
-        s
-        for p in plan.primaries
-        if isinstance(p, dict) and p.get('name') == 'seed_search'
-        for s in (p.get('arguments') or {}).get('seeds') or []
-        if isinstance(s, dict)
-    ]
-    if not seeds or not any(
-        r.search(request) for r in (_MORE_ENERGY_RE, _LESS_ENERGY_RE, _FASTER_RE, _SLOWER_RE)
-    ):
-        return
-    from tasks.ai.tool_impl import _seed_profile
+    profile = None
+    if named:
+        from tasks.ai.tool_impl import _seed_profile
 
-    try:
-        profile = _seed_profile(seeds)
-    except Exception:
-        logger.exception("Reading the seed energy for a relative request failed")
-        return
-    if not profile:
-        return
-    change = _relative_change(request, hints, profile)
-    if not change:
-        return
+        try:
+            profile = _seed_profile([seed for name in named for seed in _seeds_of(name)])
+        except Exception:
+            logger.exception("Reading the energy and tempo of the named music failed")
+    change = _changed_values(wishes, profile)
     filt = plan.filter or {}
-    for prefix in {k.split('_')[0] for k in change}:
+    changed = {key.split('_')[0] for key in change}
+    for prefix in changed:
         filt.pop(f'{prefix}_min', None)
         filt.pop(f'{prefix}_max', None)
     filt.update(change)
-    filt.pop(EXACT_TEMPO_KEY, None)
+    if 'tempo' in changed:
+        filt.pop(EXACT_TEMPO_KEY, None)
     plan.filter = filt
-    log_messages.append(
-        f"   relative to the seeds (energy {profile['energy']:.3f}, tempo "
-        f"{(profile.get('tempo') or 0):.0f}): {change}"
-    )
-
-
-_ALBUM_WORD_RE = re.compile(r"\b(?:albums?|[\u00e1a]lbum|lp)\b", re.IGNORECASE)
-
-
-def _backstop_album(plan: 'ToolPlan', request: str, log_messages: List[str]) -> None:
-    if plan.primaries or not request or not _ALBUM_WORD_RE.search(request):
-        return
-    filt = plan.filter or {}
-    if filt.get('album'):
-        return
-    from tasks.ai.tool_impl import _album_named_in_request
-
-    try:
-        hit = _album_named_in_request(request, filt.get('artist'))
-    except Exception:
-        logger.exception("Album lookup for the chat request failed")
-        return
-    if not hit:
-        return
-    backstop = {'album': hit['album']}
-    if not filt.get('artist') and hit.get('artist_named'):
-        backstop['artist'] = hit['author']
-    plan.filter = _merge_filter(plan.filter, backstop)
-    log_messages.append(
-        f"   album backstop: the request names the album '{hit['album']}' -> merged {backstop} "
-        "into the filter"
-    )
+    if profile:
+        log_messages.append(
+            f"   compared with the named music (energy {profile['energy']:.3f}, tempo "
+            f"{(profile.get('tempo') or 0):.0f}): {change}"
+        )
 
 
 def _strip_unrated_filter(
@@ -1145,6 +1405,25 @@ def _drop_versions(songs: List[Dict], versions: List[str], log_messages: List[st
     return songs
 
 
+def _drop_refused_titles(songs: List[Dict], refused: List[Dict], log_messages: List[str]) -> List[Dict]:
+    from tasks.ai.tool_impl import _name_key, _without_extra
+
+    titles = {(name['kind'], _name_key(_without_extra(name['title'])), _name_key(name['artist'])) for name in refused}
+
+    def _is_refused(song):
+        artist = _name_key(song.get('artist'))
+        for kind, value in (('song', song.get('title')), ('album', song.get('album'))):
+            title = _name_key(_without_extra(value or ''))
+            if (kind, title, artist) in titles or (kind, title, '') in titles:
+                return True
+        return False
+
+    kept = [song for song in songs if not _is_refused(song)]
+    if len(kept) < len(songs):
+        log_messages.append(f"   refused titles: removed {len(songs) - len(kept)} of {len(songs)} songs")
+    return kept
+
+
 def _is_holiday(*texts) -> bool:
     from tasks.album_creation_manager import is_holiday_text
 
@@ -1162,34 +1441,27 @@ def _demote_holidays(songs: List[Dict], log_messages: List[str]) -> List[Dict]:
     return [s for s in songs if id(s) not in moved] + seasonal
 
 
-def _shape_result(result: Dict, hints: Dict, log_messages: List[str], plan: 'ToolPlan') -> Dict:
-    if hints.get('exclude_versions') and result.get('songs'):
-        result['songs'] = _drop_versions(result['songs'], hints['exclude_versions'], log_messages)
-    if not hints.get('holiday') and result.get('songs') and _journey_call(plan) is None:
+def _shape_result(result: Dict, wishes: Dict, log_messages: List[str], plan: 'ToolPlan') -> Dict:
+    if wishes.get('exclude_versions') and result.get('songs'):
+        result['songs'] = _drop_versions(result['songs'], wishes['exclude_versions'], log_messages)
+    if wishes.get('refused_titles') and result.get('songs'):
+        result['songs'] = _drop_refused_titles(result['songs'], wishes['refused_titles'], log_messages)
+    if not wishes.get('holiday') and result.get('songs') and _journey_call(plan) is None:
         result['songs'] = _demote_holidays(result['songs'], log_messages)
-    result['max_per_artist'] = hints.get('max_per_artist')
+    result['max_per_artist'] = wishes.get('max_per_artist')
     result['keep_order'] = _journey_call(plan) is not None
     return result
 
 
-def requested_playlist_shape(text: str) -> Dict:
-    hints: Dict = {}
-    notes: List[str] = []
-    if text and isinstance(text, str):
-        _duration_hints(text, hints, notes)
-        _playlist_shape_hints(text, hints, notes)
-    return {k: hints[k] for k in ('song_count', 'total_seconds', 'max_per_artist') if hints.get(k)}
-
-
 def _synthesize_rescue_plan(
     raw_request: str,
-    hints: Dict,
+    wishes: Dict,
     log_messages: List[str],
 ) -> 'ToolPlan':
     from tasks.ai.tools import _YEAR_ONLY_RE
 
     plan = ToolPlan()
-    _apply_hint_backstop(plan, hints, log_messages)
+    plan.filter = _filter_of(wishes, plan.notes) or None
 
     query = (raw_request or '').strip()
     year_only = bool(query) and bool(_YEAR_ONLY_RE.match(query))
@@ -1418,232 +1690,6 @@ def _sanitize_duration(filt: Dict, notes: List[str]) -> None:
         filt['duration_min'], filt['duration_max'] = hi, lo
 
 
-def _seed_identity(seed: Dict) -> tuple:
-    if seed.get('type') == 'artist':
-        return ('artist', (seed.get('name') or '').strip().lower(), '')
-    return (
-        'song',
-        (seed.get('title') or '').strip().lower(),
-        (seed.get('artist') or '').strip().lower(),
-    )
-
-
-_DEDUPE_LIST_KEYS = ('genres', 'voices', 'moods', 'exclude_artists', 'exclude_genres')
-
-
-def _dedupe_by_key(values, wanted_type, identity) -> tuple:
-    out: List = []
-    seen: set = set()
-    for value in values or []:
-        if not isinstance(value, wanted_type):
-            continue
-        key = identity(value)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append(value)
-    return out, len(out) != len(values or [])
-
-
-def _dedupe_strings(values) -> tuple:
-    return _dedupe_by_key(values, str, lambda v: v.strip().lower())
-
-
-def _dedupe_seed_list(values) -> tuple:
-    return _dedupe_by_key(values, dict, _seed_identity)
-
-
-def _dedupe_call_lists(
-    tool_calls: List[Dict],
-    log_messages: Optional[List[str]] = None,
-) -> List[Dict]:
-    if log_messages is None:
-        log_messages = []
-    for tc in tool_calls or []:
-        if not isinstance(tc, dict):
-            continue
-        name = tc.get('name')
-        args = tc.get('arguments')
-        if not isinstance(args, dict):
-            continue
-        if name == FILTER_NAME:
-            for key in _DEDUPE_LIST_KEYS:
-                if not isinstance(args.get(key), list):
-                    continue
-                before = len(args[key])
-                cleaned, changed = _dedupe_strings(args[key])
-                if changed:
-                    args[key] = cleaned
-                    log_messages.append(
-                        f"   dedupe: {name}.{key} {before} -> {len(cleaned)} value(s) "
-                        "(the model repeated a value to fill the array)"
-                    )
-        elif name == 'seed_search':
-            for key in ('seeds', 'subtract'):
-                if not isinstance(args.get(key), list):
-                    continue
-                before = len(args[key])
-                cleaned, changed = _dedupe_seed_list(args[key])
-                if changed:
-                    args[key] = cleaned
-                    log_messages.append(
-                        f"   dedupe: {name}.{key} {before} -> {len(cleaned)} item(s) "
-                        "(the model repeated a seed)"
-                    )
-    return tool_calls or []
-
-
-def _positive_subjects(plan: 'ToolPlan') -> set:
-    from tasks.ai.tool_impl import _normalize_for_match
-
-    subjects: set = set()
-    filt = plan.filter or {}
-    for key in ('artist', 'album'):
-        v = filt.get(key)
-        if isinstance(v, str) and v.strip():
-            subjects.add(_normalize_for_match(v))
-    for p in plan.primaries:
-        if not isinstance(p, dict) or p.get('name') != 'seed_search':
-            continue
-        for s in (p.get('arguments') or {}).get('seeds') or []:
-            if not isinstance(s, dict):
-                continue
-            for key in ('name', 'artist'):
-                v = s.get(key)
-                if isinstance(v, str) and v.strip():
-                    subjects.add(_normalize_for_match(v))
-    return {s for s in subjects if s}
-
-
-def _named_in_request(value: str, message: str) -> bool:
-    from rapidfuzz import fuzz
-
-    v = (value or '').strip().lower()
-    if not v:
-        return False
-    if v in (message or '').lower():
-        return True
-    return fuzz.partial_ratio(v, (message or '').lower()) >= 85
-
-
-def _genre_named(genre: str, message: str) -> bool:
-    text = _fold_accents(message or '').lower()
-    names = {genre.lower()} | {alias for alias, target in ALIAS_GENRE.items() if target == genre}
-    names |= {n.replace('-', ' ') for n in names}
-    return any(re.search(rf"(?<![\w-]){re.escape(n)}(?:s|es|p?ers?)?(?![\w-])", text) for n in names)
-
-
-def _strip_contradictory_exclusions(
-    plan: 'ToolPlan',
-    hints: Dict,
-    original_message: str,
-    log_messages: List[str],
-) -> None:
-    from tasks.ai.tool_impl import _normalize_for_match
-
-    if plan.filter is None:
-        return
-    filt = plan.filter
-
-    subjects = _positive_subjects(plan)
-    hint_genres = {g.lower() for g in (hints.get('genres') or [])}
-    hint_excluded = {g.lower() for g in (hints.get('exclude_genres') or [])}
-
-    if filt.get('exclude_artists'):
-        kept = []
-        for a in filt['exclude_artists']:
-            if not isinstance(a, str):
-                continue
-            if _normalize_for_match(a) in subjects:
-                log_messages.append(
-                    f"   contradiction: dropped exclude_artists '{a}' "
-                    "(the request asks for that same artist)"
-                )
-                plan.notes.append(
-                    f"'{a}' was both requested and excluded; kept it as the subject"
-                )
-                continue
-            if not _named_in_request(a, original_message):
-                log_messages.append(
-                    f"   contradiction: dropped exclude_artists '{a}' "
-                    "(not named anywhere in the request)"
-                )
-                plan.notes.append(f"invented exclusion of '{a}' was dropped")
-                continue
-            kept.append(a)
-        if kept:
-            filt['exclude_artists'] = kept
-        else:
-            filt.pop('exclude_artists', None)
-
-    if filt.get('exclude_genres'):
-        kept = []
-        for g in filt['exclude_genres']:
-            if not isinstance(g, str):
-                continue
-            low = g.lower()
-            if low in hint_genres and low not in hint_excluded:
-                log_messages.append(
-                    f"   contradiction: dropped exclude_genres '{g}' "
-                    "(the request asks for that same genre)"
-                )
-                plan.notes.append(
-                    f"'{g}' was both requested and excluded; kept it as a positive filter"
-                )
-                continue
-            if low not in hint_excluded and not _genre_named(g, original_message):
-                log_messages.append(
-                    f"   contradiction: dropped exclude_genres '{g}' "
-                    "(the request does not name that genre)"
-                )
-                plan.notes.append(f"invented exclusion of '{g}' was dropped")
-                continue
-            kept.append(g)
-        if kept:
-            filt['exclude_genres'] = kept
-        else:
-            filt.pop('exclude_genres', None)
-
-    if not _has_filter_content(filt):
-        plan.notes.append('filter emptied after dropping contradictory exclusions')
-        plan.filter = None
-
-
-COPIED_EXAMPLE_MIN_WORDS = 3
-_NEGATED_QUERY_RE = re.compile(r"^\W*(?:no|not|nothing|without|never|zero|avoid|excluding)\b", re.IGNORECASE)
-
-
-def _content_words(text: str) -> set:
-    return {w for w in re.findall(r"[a-z]+", (text or '').lower()) if len(w) > 2}
-
-
-def _copied_example_words(query: str, request: str) -> List[str]:
-    if not request or not request.strip():
-        return []
-    asked = _content_words(request)
-    said = _content_words(query)
-    for example in EXAMPLE_TEXT_QUERIES:
-        borrowed = sorted((_content_words(example) & said) - asked)
-        if len(borrowed) >= COPIED_EXAMPLE_MIN_WORDS:
-            return borrowed
-    return []
-
-
-def _seed_label(seed: Dict) -> str:
-    return (seed.get('title') if seed.get('type') == 'song' else seed.get('name')) or ''
-
-
-def _is_journey_request(seeds: List[Dict], text: str) -> bool:
-    if len(seeds) != 2 or not text:
-        return False
-    if _JOURNEY_WORD_RE.search(text):
-        return True
-    m = _FROM_TO_RE.search(text)
-    return bool(m) and _named_in_request(_seed_label(seeds[0]), m.group(1)) and _named_in_request(
-        _seed_label(seeds[1]), m.group(2)
-    )
-
-
 def _journey_call(plan: 'ToolPlan') -> Optional[Dict]:
     for p in plan.primaries:
         if (
@@ -1671,232 +1717,6 @@ def _prepare_journey(plan: 'ToolPlan', target_song_count: Optional[int], log_mes
         plan.notes.append("a journey keeps its path order, so the other constraints were not applied")
     plan.primaries = [journey]
     plan.filter = None
-
-
-def validate_plan_args(
-    tool_calls: List[Dict],
-    *,
-    user_wants_rating: bool,
-    log_messages: Optional[List[str]] = None,
-    request_text: str = '',
-) -> List[Dict]:
-    if log_messages is None:
-        log_messages = []
-
-    out: List[Dict] = []
-    for tc in tool_calls or []:
-        if not isinstance(tc, dict):
-            continue
-        name = tc.get('name', '')
-        args = tc.get('arguments', {}) or {}
-
-        if name == 'seed_search':
-            seeds_raw = args.get('seeds') or []
-            cleaned_seeds: List[Dict] = []
-            for s in seeds_raw:
-                if not isinstance(s, dict):
-                    continue
-                stype = (s.get('type') or '').lower()
-                if stype == 'song':
-                    title = (s.get('title') or s.get('song_title') or '').strip()
-                    artist = (s.get('artist') or s.get('song_artist') or '').strip()
-                    if not title or not artist:
-                        log_messages.append(f"   skip malformed song seed {s}")
-                        continue
-                    cleaned_seeds.append({'type': 'song', 'title': title, 'artist': artist})
-                elif stype == 'artist':
-                    nm = (s.get('name') or s.get('artist') or s.get('id') or '').strip()
-                    if not nm:
-                        log_messages.append(f"   skip malformed artist seed {s}")
-                        continue
-                    cleaned_seeds.append({'type': 'artist', 'name': nm})
-                else:
-                    log_messages.append(f"   skip unknown seed type '{stype}'")
-            if not cleaned_seeds:
-                log_messages.append(f"   skip {name}: no usable seeds")
-                continue
-            args['seeds'] = cleaned_seeds
-
-            blend = (args.get('blend_mode') or 'union').lower()
-            journey_ok = blend != 'subtract' or not args.get('subtract')
-            if blend != 'journey' and journey_ok and _is_journey_request(cleaned_seeds, request_text):
-                log_messages.append(
-                    f"   coerce blend_mode '{blend}' -> 'journey' (the request goes from one seed to the other)"
-                )
-                blend = 'journey'
-                args.pop('subtract', None)
-            if blend == 'journey' and len(cleaned_seeds) != 2:
-                log_messages.append("   coerce blend_mode 'journey' -> 'union' (a journey needs exactly 2 seeds)")
-                blend = 'union'
-            if blend == 'alchemy' and len(cleaned_seeds) < 2:
-                log_messages.append("   coerce blend_mode 'alchemy' -> 'union' (need 2+ seeds)")
-                blend = 'union'
-            if blend == 'subtract':
-                sub_raw = args.get('subtract') or []
-                cleaned_sub: List[Dict] = []
-                for s in sub_raw:
-                    if not isinstance(s, dict):
-                        continue
-                    stype = (s.get('type') or '').lower()
-                    if stype == 'artist':
-                        nm = (s.get('name') or s.get('artist') or s.get('id') or '').strip()
-                        if nm:
-                            cleaned_sub.append({'type': 'artist', 'name': nm})
-                    elif stype == 'song':
-                        title = (s.get('title') or '').strip()
-                        artist = (s.get('artist') or '').strip()
-                        if title and artist:
-                            cleaned_sub.append({'type': 'song', 'title': title, 'artist': artist})
-                seed_keys = {_seed_identity(s) for s in cleaned_seeds}
-                self_subtracted = [
-                    s for s in cleaned_sub if _seed_identity(s) in seed_keys
-                ]
-                if self_subtracted:
-                    cleaned_sub = [
-                        s for s in cleaned_sub if _seed_identity(s) not in seed_keys
-                    ]
-                    log_messages.append(
-                        f"   drop self-subtraction: {len(self_subtracted)} subtract "
-                        "item(s) duplicate the seeds"
-                    )
-                if not cleaned_sub:
-                    log_messages.append(
-                        "   coerce blend_mode 'subtract' -> 'union' (empty 'subtract' list)"
-                    )
-                    args.pop('subtract', None)
-                    blend = 'union'
-                else:
-                    args['subtract'] = cleaned_sub
-            args['blend_mode'] = blend
-
-        if name == 'text_match':
-            query = (args.get('query') or '').strip()
-            if not query:
-                log_messages.append(f"   skip {name}: empty query")
-                continue
-            if _NEGATED_QUERY_RE.match(query):
-                log_messages.append(
-                    f"   skip {name}: '{query}' is a negation, which a sound or lyric match reads as its opposite"
-                )
-                continue
-            copied = _copied_example_words(query, request_text)
-            if copied:
-                log_messages.append(
-                    f"   text_match query '{query}' repeats the prompt example ({', '.join(copied)}); "
-                    f"using the request's own words '{request_text.strip()}'"
-                )
-                query = request_text.strip()
-            args['query'] = query
-            mode = (args.get('mode') or '').lower()
-            if mode in ('audio', 'lyrics'):
-                args['mode'] = mode
-            else:
-                if mode:
-                    log_messages.append(
-                        f"   drop invalid text_match mode '{args.get('mode')}' (dispatch default applies)"
-                    )
-                args.pop('mode', None)
-
-        if name == 'knowledge_lookup':
-            req = (args.get('user_request') or args.get('query') or '').strip()
-            if not req:
-                log_messages.append(f"   skip {name}: empty user_request")
-                continue
-            args['user_request'] = req
-
-        if name == FILTER_NAME:
-            y_min = args.get('year_min')
-            y_max = args.get('year_max')
-            try:
-                if y_min is not None and int(y_min) < 1900:
-                    log_messages.append(f"   strip nonsensical year_min={y_min}")
-                    args.pop('year_min', None)
-            except (TypeError, ValueError):
-                args.pop('year_min', None)
-            try:
-                if y_max is not None and int(y_max) < 1900:
-                    log_messages.append(f"   strip nonsensical year_max={y_max}")
-                    args.pop('year_max', None)
-            except (TypeError, ValueError):
-                args.pop('year_max', None)
-
-            if not user_wants_rating and args.get('min_rating'):
-                log_messages.append(
-                    f"   strip hallucinated min_rating={args['min_rating']} (user didn't ask for ratings)"
-                )
-                args.pop('min_rating', None)
-
-            if (
-                not _has_filter_content(args)
-                and not args.get('min_rating')
-                and args.get('year_min') is None
-                and args.get('year_max') is None
-            ):
-                log_messages.append(f"   skip {name}: no filters specified")
-                continue
-
-        out.append(tc)
-    return out
-
-
-def validate_and_normalize_plan(tool_calls: List[Dict]) -> ToolPlan:
-    plan = ToolPlan()
-    if not tool_calls:
-        return plan
-
-    merged_filter: Optional[Dict] = None
-    for tc in tool_calls:
-        if not isinstance(tc, dict):
-            continue
-        name = tc.get('name')
-        args = tc.get('arguments') or {}
-        if name == FILTER_NAME:
-            if _has_filter_content(args):
-                clean = {k: v for k, v in args.items() if k in FILTER_ALL_KEYS}
-                merged_filter = _merge_filter(merged_filter, clean)
-            else:
-                plan.notes.append('search_database call with no filter content was dropped')
-        elif name in PRIMARY_NAMES:
-            plan.primaries.append(tc)
-        elif name:
-            plan.notes.append(f"unknown tool '{name}' was dropped")
-
-    if merged_filter is not None:
-        plan.filter = _normalize_filter_inplace(merged_filter, plan.notes)
-        if not _has_filter_content(plan.filter):
-            plan.notes.append('filter was emptied after vocab normalization')
-            plan.filter = None
-
-    return plan
-
-
-MAX_TOOL_CALLS = config.AI_MAX_TOOL_CALLS
-
-
-def dedupe_and_cap_calls(
-    tool_calls: List[Dict],
-    log_messages: Optional[List[str]] = None,
-) -> List[Dict]:
-    if log_messages is None:
-        log_messages = []
-    out: List[Dict] = []
-    seen: set = set()
-    for tc in tool_calls or []:
-        if not isinstance(tc, dict):
-            continue
-        try:
-            key = (tc.get('name'), json.dumps(tc.get('arguments') or {}, sort_keys=True, default=str))
-        except (TypeError, ValueError):
-            key = (tc.get('name'), str(tc.get('arguments')))
-        if key in seen:
-            log_messages.append(f"   dropped duplicate {tc.get('name')} call")
-            continue
-        seen.add(key)
-        out.append(tc)
-    if len(out) > MAX_TOOL_CALLS:
-        log_messages.append(f"   capping {len(out)} tool calls to {MAX_TOOL_CALLS}")
-        out = out[:MAX_TOOL_CALLS]
-    return out
 
 
 SOFT_SQL_KEYS = (
@@ -1989,24 +1809,6 @@ def _run_search_database_with_relax(
     )
 
 
-def call_ai_for_plan(
-    user_message: str,
-    tools: List[Dict],
-    ai_config: Dict,
-    log_messages: List[str],
-    library_context: Optional[Dict] = None,
-) -> Dict:
-    from tasks.ai.api import call_with_tools as _call_with_tools
-
-    return _call_with_tools(
-        user_message=user_message,
-        tools=tools,
-        ai_config=ai_config,
-        log_messages=log_messages,
-        library_context=library_context,
-    )
-
-
 _GROUNDING_FILTER_KEYS = (
     'genres', 'moods', 'voices',
     'year_min', 'year_max',
@@ -2058,19 +1860,18 @@ def _ground_knowledge_lookup(plan: 'ToolPlan', log_messages: List[str]) -> None:
     plan.filter = None
 
 
-_EMPTY_PLAN_FEEDBACK = (
-    "PREVIOUS ATTEMPT FAILED: the plan was empty. search_database was emitted with no "
-    "arguments, or every call was dropped in validation.\n"
-    "Emit at least one finder tool (seed_search for a named artist or song, text_match "
-    "for a described sound or lyric topic, knowledge_lookup for a popularity or cultural "
-    "ask), or fill search_database with the constraints the request actually states. "
-    "Never emit search_database with no fields."
-)
+def _named_only_plan(plan: 'ToolPlan', log_messages: List[str]) -> Optional['ToolPlan']:
+    named = {key: plan.filter[key] for key in ('artist', 'album') if (plan.filter or {}).get(key)}
+    if not named or (plan.filter == named and not plan.primaries):
+        return None
+    note = "no song of theirs has everything the request asks for, so all their songs are used"
+    _tell([note], log_messages)
+    return ToolPlan(filter=named, notes=[note])
 
 
 def _finish_plan(
     plan: 'ToolPlan',
-    hints: Dict,
+    wishes: Dict,
     ai_config: Dict,
     log_messages: List[str],
     *,
@@ -2080,13 +1881,9 @@ def _finish_plan(
     raw_request: str = '',
     allow_rescue: bool = True,
 ):
-    for u in hints.get('unsupported', []):
-        if u not in plan.notes:
-            plan.notes.append(u)
-
-    has_knowledge = any(
-        isinstance(p, dict) and p.get('name') == 'knowledge_lookup' for p in plan.primaries
-    )
+    has_knowledge = any(p.get('name') == 'knowledge_lookup' for p in plan.primaries)
+    if plan.filter is not None and has_knowledge:
+        _ground_knowledge_lookup(plan, log_messages)
 
     exec_result = yield from _execute_plan(
         plan,
@@ -2095,21 +1892,21 @@ def _finish_plan(
         library_context=library_context,
         collection_cap=collection_cap,
         target_song_count=target_song_count,
-        has_knowledge=has_knowledge,
     )
 
     if not exec_result['songs'] and allow_rescue:
-        rescue = _synthesize_rescue_plan(raw_request, hints, log_messages)
-        if rescue.primaries or rescue.filter is not None:
-            rescue.notes = list(plan.notes) + rescue.notes
+        named_only = _named_only_plan(plan, log_messages)
+        second = named_only or _synthesize_rescue_plan(raw_request, wishes, log_messages)
+        if second.primaries or second.filter is not None:
+            second.notes = plan.notes + second.notes
             return (
                 yield from _finish_plan(
-                    rescue, hints, ai_config, log_messages,
+                    second, wishes, ai_config, log_messages,
                     library_context=library_context,
                     collection_cap=collection_cap,
                     target_song_count=target_song_count,
                     raw_request=raw_request,
-                    allow_rescue=False,
+                    allow_rescue=named_only is not None,
                 )
             )
 
@@ -2122,235 +1919,50 @@ def _finish_plan(
         "tool_execution_summary": summary,
         "detected_min_rating": exec_result['detected_min_rating'],
         "plan_notes": plan.notes,
-        "executed_query_str": f"MCP single-pass ({len(history)} tools): {' -> '.join(summary)}",
+        "executed_query_str": f"{len(history)} searches: {' -> '.join(summary)}",
         "filter_applied": plan.filter is not None,
-    }, hints, log_messages, plan)
+    }, wishes, log_messages, plan)
 
 
-def plan_and_execute_once(
-    user_message: str,
-    tools: List[Dict],
+def run_request(
+    asked: Dict,
     ai_config: Dict,
     log_messages: List[str],
     *,
     library_context: Optional[Dict] = None,
-    user_wants_rating: bool = False,
     collection_cap: int = 1000,
     target_song_count: Optional[int] = None,
-    replan_feedback: Optional[str] = None,
-    raw_user_request: Optional[str] = None,
 ):
-    log_messages.append("\n--- AI Decision ---")
-
-    original_user_message = user_message
-    raw_request = raw_user_request or original_user_message
-    log_messages.append(
-        f"   tools offered: {', '.join(t.get('name', '') for t in tools)}"
-    )
-
-    hints = extract_hints(
-        raw_request, (library_context or {}).get('year_max') if library_context else None
-    )
-    hints_block = format_hints_block(hints)
-    if hints_block:
-        for n in hints.get('notes', []):
-            log_messages.append(f"   pre-extract: {n}")
-        user_message = f"{user_message}\n\n{hints_block}"
-    if replan_feedback:
-        user_message = f"{user_message}\n\n{replan_feedback}"
-
-    yield
-
-    raw = call_ai_for_plan(user_message, tools, ai_config, log_messages, library_context)
-    if 'error' in raw:
-        log_messages.append(
-            "   the AI planner did not answer; matching your words directly instead"
-        )
-        plan = _synthesize_rescue_plan(raw_request, hints, log_messages)
+    request, form, wishes = asked['request'], asked['form'], dict(asked['wishes'])
+    if form is None:
+        _tell(wish_lines(wishes), log_messages)
+        plan = _synthesize_rescue_plan(request, wishes, log_messages)
         plan.notes.append(
-            "the AI planner was unreachable, so this playlist comes from a direct "
-            "match of your request instead of a tool plan"
+            "the AI could not read your request, so this playlist comes from a direct "
+            "match of its words"
         )
-        return (
-            yield from _finish_plan(
-                plan, hints, ai_config, log_messages,
-                library_context=library_context,
-                collection_cap=collection_cap,
-                target_song_count=target_song_count,
-                raw_request=raw_request,
-                allow_rescue=False,
-            )
-        )
-
-    reasoning = raw.get('reasoning')
-    if isinstance(reasoning, str) and reasoning.strip():
-        log_messages.append(f"AI reasoning: {reasoning.strip()}")
-
-    raw_calls = raw.get('tool_calls', []) or []
-    log_messages.append(f"AI emitted {len(raw_calls)} tool call(s)")
-
+    else:
+        remarks: List[str] = []
+        form = _look_up_names(form, wishes, request, remarks, (library_context or {}).get('year_max'))
+        _tell([*form_lines(form), *wish_lines(wishes['filled']), *remarks], log_messages)
+        plan = _plan_from_form(form, wishes, request, log_messages)
+        _strip_unrated_filter(plan, library_context, log_messages)
+        _apply_instruments(plan, log_messages)
+        _prepare_journey(plan, target_song_count, log_messages)
+    refinements = [call for call in plan.refine if call not in plan.primaries]
+    n_calls = len(plan.primaries) + len(refinements) + (plan.filter is not None)
+    log_messages.append(f"AI emitted {n_calls} tool call(s)")
     yield
-
-    raw_calls = _dedupe_call_lists(raw_calls, log_messages=log_messages)
-    raw_calls = dedupe_and_cap_calls(raw_calls, log_messages=log_messages)
-    raw_calls = validate_plan_args(
-        raw_calls,
-        user_wants_rating=user_wants_rating,
-        log_messages=log_messages,
-        request_text=raw_request,
-    )
-
-    plan = validate_and_normalize_plan(raw_calls)
-    for note in plan.notes:
-        log_messages.append(f"   plan: {note}")
-
-    if not plan.primaries and plan.filter is None:
-        if replan_feedback is None:
-            log_messages.append("\nEMPTY PLAN -> replanning once with feedback")
-            replan = yield from plan_and_execute_once(
-                original_user_message,
-                tools,
-                ai_config,
-                log_messages,
-                library_context=library_context,
-                user_wants_rating=user_wants_rating,
-                collection_cap=collection_cap,
-                target_song_count=target_song_count,
-                replan_feedback=_EMPTY_PLAN_FEEDBACK,
-                raw_user_request=raw_request,
-            )
-            if isinstance(replan, dict) and replan.get('songs'):
-                return replan
-            log_messages.append(
-                "   replan produced no usable plan either; matching your words directly"
-            )
-        plan = _synthesize_rescue_plan(raw_request, hints, log_messages)
-        return (
-            yield from _finish_plan(
-                plan, hints, ai_config, log_messages,
-                library_context=library_context,
-                collection_cap=collection_cap,
-                target_song_count=target_song_count,
-                raw_request=raw_request,
-                allow_rescue=False,
-            )
-        )
-
-    for p in plan.primaries:
-        if not isinstance(p, dict) or p.get('name') != 'text_match':
-            continue
-        pargs = p.get('arguments') or {}
-        derived: Dict = {}
-        ef = pargs.pop('energy_filter', None)
-        if isinstance(ef, str) and ef.lower() in _ENERGY_BUCKET_RANGE:
-            lo, hi = _ENERGY_BUCKET_RANGE[ef.lower()]
-            if lo is not None:
-                derived['energy_min'] = lo
-            if hi is not None:
-                derived['energy_max'] = hi
-        tf = pargs.pop('tempo_filter', None)
-        if isinstance(tf, str) and tf.lower() in _TEMPO_BUCKET_RANGE:
-            lo, hi = _TEMPO_BUCKET_RANGE[tf.lower()]
-            if lo is not None:
-                derived['tempo_min'] = lo
-            if hi is not None:
-                derived['tempo_max'] = hi
-        if derived:
-            plan.filter = _merge_filter(plan.filter, derived)
-            log_messages.append(
-                f"   text_match audio buckets -> filter {derived} (handled by the shared soft re-rank)"
-            )
-
-    has_knowledge = any(
-        isinstance(p, dict) and p.get('name') == 'knowledge_lookup' for p in plan.primaries
-    )
-
-    _strip_unrequested_filter_args(plan, hints, raw_request, log_messages)
-    _strip_contradictory_exclusions(plan, hints, raw_request, log_messages)
-    _strip_unrated_filter(plan, library_context, log_messages)
-    _apply_hint_backstop(plan, hints, log_messages)
-    _apply_seed_relative(plan, raw_request, hints, log_messages)
-    _backstop_album(plan, raw_request, log_messages)
-    _add_sound_primary(plan, hints, {t.get('name') for t in tools}, log_messages)
-    _apply_instruments(plan, hints, {t.get('name') for t in tools}, log_messages)
-    _prepare_journey(plan, target_song_count, log_messages)
-
-    for u in hints.get('unsupported', []):
-        plan.notes.append(u)
-
-    if plan.filter is not None and has_knowledge:
-        _ground_knowledge_lookup(plan, log_messages)
-
-    exec_result = yield from _execute_plan(
-        plan,
-        ai_config,
-        log_messages,
-        library_context=library_context,
-        collection_cap=collection_cap,
-        target_song_count=target_song_count,
-        has_knowledge=has_knowledge,
-    )
-    all_songs = exec_result['songs']
-    tools_used_history = exec_result['tools_used_history']
-    tool_execution_summary = exec_result['tool_execution_summary']
-
-    if not all_songs and replan_feedback is None:
-        detail_lines: List[str] = []
-        for h in tools_used_history[-4:]:
-            msg_lines = [ln for ln in (h.get('result_message') or '').splitlines() if ln.strip()]
-            if msg_lines:
-                detail_lines.append(f"- {h.get('name')}: {msg_lines[-1][:160]}")
-        feedback = (
-            "PREVIOUS ATTEMPT FAILED: every tool call returned 0 songs.\n"
-            f"Calls tried: {' -> '.join(tool_execution_summary) or 'none'}\n"
-            + ("\n".join(detail_lines) + "\n" if detail_lines else "")
-            + "Make a DIFFERENT plan for the same request: relax or drop the least "
-            "essential constraint, fix likely misspellings, or switch tool "
-            "(seed_search for similar-artist requests, text_match for sound "
-            "descriptions). Do not repeat the same calls."
-        )
-        log_messages.append("\nZERO RESULTS -> replanning once with failure feedback")
-        replan = yield from plan_and_execute_once(
-            original_user_message,
-            tools,
-            ai_config,
-            log_messages,
+    return (
+        yield from _finish_plan(
+            plan, wishes, ai_config, log_messages,
             library_context=library_context,
-            user_wants_rating=user_wants_rating,
             collection_cap=collection_cap,
             target_song_count=target_song_count,
-            replan_feedback=feedback,
-            raw_user_request=raw_request,
+            raw_request=request,
+            allow_rescue=form is not None,
         )
-        if isinstance(replan, dict) and replan.get('songs'):
-            return replan
-        log_messages.append("   replan attempt failed; matching your words directly")
-
-    if not all_songs:
-        rescue = _synthesize_rescue_plan(raw_request, hints, log_messages)
-        if rescue.primaries or rescue.filter is not None:
-            rescue.notes = list(plan.notes) + rescue.notes
-            return (
-                yield from _finish_plan(
-                    rescue, hints, ai_config, log_messages,
-                    library_context=library_context,
-                    collection_cap=collection_cap,
-                    target_song_count=target_song_count,
-                    raw_request=raw_request,
-                    allow_rescue=False,
-                )
-            )
-
-    return _shape_result({
-        "songs": all_songs,
-        "song_sources": exec_result['song_sources'],
-        "tools_used_history": tools_used_history,
-        "tool_execution_summary": tool_execution_summary,
-        "detected_min_rating": exec_result['detected_min_rating'],
-        "plan_notes": plan.notes,
-        "executed_query_str": f"MCP single-pass ({len(tools_used_history)} tools): {' -> '.join(tool_execution_summary)}",
-        "filter_applied": plan.filter is not None,
-    }, hints, log_messages, plan)
+    )
 
 
 BACKFILL_POOL_FACTOR = 4
@@ -2386,6 +1998,26 @@ def _backfill_genre_matches(
         "ranked after the similar ones"
     )
     return pool_songs + extra
+
+
+def _keep_named(
+    filt: Dict, pool_songs: List[Dict], feats: Dict, ai_config: Dict, log_messages: List[str]
+) -> List[Dict]:
+    from tasks.ai.tools import execute_mcp_tool
+    from tasks.ai.tool_impl import _fetch_pool_features
+
+    named = {key: filt[key] for key in ('artist', 'album') if filt.get(key)}
+    found = execute_mcp_tool('search_database', {**named, 'get_songs': COMPOSITION_POOL_TARGET}, ai_config)
+    own = {song['item_id']: song for song in found.get('songs') or [] if song.get('item_id')}
+    kept = [song for song in pool_songs if song.get('item_id') in own]
+    seen = {song['item_id'] for song in kept}
+    others = [song for item_id, song in own.items() if item_id not in seen]
+    feats.update(_fetch_pool_features([song['item_id'] for song in others]))
+    log_messages.append(
+        f"   only the named music: {len(kept)} of {len(pool_songs)} pooled songs are theirs; "
+        f"{len(others)} more of their songs rank after those"
+    )
+    return kept + others
 
 
 def _attach_instruments(filt: Dict, songs: List[Dict], feats: Dict, log_messages: List[str]) -> None:
@@ -2501,6 +2133,36 @@ def _demote_non_songs(songs: List[Dict], log_messages: List[str], short_floor: O
     )
 
 
+def _has_places(calls: List[Dict]) -> bool:
+    args = calls[0]['arguments'] if calls and all(call['name'] == 'seed_search' for call in calls) else {}
+    seeds = args.get('seeds') or []
+    return bool(seeds) and (args.get('blend_mode') != 'union' or any(seed.get('type') == 'song' for seed in seeds))
+
+
+def _refined(plan: 'ToolPlan', songs: List[Dict], near: Dict[str, float], log_messages: List[str]) -> Dict[str, float]:
+    from tasks.ai.calibration import text_ranks
+
+    ids = [song['item_id'] for song in songs]
+    fit = {item_id: near.get(item_id, 0.0) if _has_places(plan.primaries) else 1.0 for item_id in ids}
+    for call in plan.refine:
+        query, mode = call['arguments']['query'], call['arguments']['mode']
+        what = 'words' if mode == 'lyrics' else 'sound'
+        log_messages.append(f"\nREFINE: {call['name']}")
+        try:
+            ranks = text_ranks(ids, query, mode)
+        except Exception:
+            logger.exception("Comparing the candidates with a text failed")
+            ranks = {}
+        if ranks:
+            fit = {item_id: value * ranks.get(item_id, 0.0) for item_id, value in fit.items()}
+            log_messages.append(f"   refined by {what} '{query}': {len(ranks)} of {len(ids)} candidates compared")
+        else:
+            plan.notes.append(f"the {what} of the songs could not be compared with '{query}'")
+            log_messages.append(f"   {plan.notes[-1]}")
+    best_first = sorted(ids, key=lambda item_id: -fit[item_id])
+    return {item_id: 1.0 - place / len(ids) for place, item_id in enumerate(best_first)}
+
+
 def _execute_plan(
     plan: 'ToolPlan',
     ai_config: Dict,
@@ -2509,7 +2171,6 @@ def _execute_plan(
     library_context: Optional[Dict] = None,
     collection_cap: int = 1000,
     target_song_count: Optional[int] = None,
-    has_knowledge: bool = False,
 ):
     from tasks.ai.tools import execute_mcp_tool
     from tasks.ai.tool_impl import _fetch_pool_features
@@ -2556,7 +2217,7 @@ def _execute_plan(
             for k in ('artist', 'album'):
                 v = args.get(k)
                 if v:
-                    parts.append(f"{k}='{v}'")
+                    parts.append(f"{k}='{v if isinstance(v, str) else ' or '.join(v)}'")
             for k in ('genres', 'voices', 'moods', 'exclude_artists', 'exclude_genres'):
                 v = args.get(k)
                 if v:
@@ -2602,14 +2263,16 @@ def _execute_plan(
         body = ", ".join(parts) if parts else ""
         return f"{name}({body}, +{n_added})" if body else f"{name}(+{n_added})"
 
-    if plan.primaries and plan.filter:
+    filt = plan.filter or {}
+    if plan.refine or (plan.primaries and filt):
         pool_target = COMPOSITION_POOL_TARGET
         db_total = library_context.get('total_songs', 0) if library_context else 0
         if db_total and db_total < pool_target:
             pool_target = db_total
         log_messages.append(
-            f"\n--- Composition: {len(plan.primaries)} primary call(s) + 1 filter "
-            f"(re-rank pool target {pool_target}) ---"
+            f"\n--- Composition: {len(plan.primaries)} primary call(s)"
+            + (f" + {len(plan.refine)} refinement(s)" if plan.refine else '') + (" + 1 filter" if filt else '')
+            + f" (pool target {pool_target}) ---"
         )
         pool_songs: List[Dict] = []
         pool_ids: set = set()
@@ -2619,8 +2282,8 @@ def _execute_plan(
             tn = tc.get('name')
             ta = dict(tc.get('arguments', {}) or {})
             ta['get_songs'] = pool_target
-            if tn == 'text_match' and ta.get('mode', 'audio') == 'audio' and plan.filter.get('instruments'):
-                ta['steering'] = _steering_for(plan.filter, INSTRUMENT_STEER_WEIGHT)
+            if tn == 'text_match' and ta.get('mode', 'audio') == 'audio' and filt.get('instruments'):
+                ta['steering'] = _steering_for(filt, INSTRUMENT_STEER_WEIGHT)
             pretty = {k: v for k, v in ta.items() if k != 'get_songs'}
             log_messages.append(f"\nPRIMARY: {tn}")
             try:
@@ -2654,22 +2317,28 @@ def _execute_plan(
             primary_logs.append((tn, ta, added_to_pool, False, res.get('message', '')))
             yield
 
-        feats = _fetch_pool_features([s['item_id'] for s in pool_songs])
-        pool_songs = _apply_exclusions(
-            pool_songs, plan.filter, feats, log_messages, notes=plan.notes
-        )
-        instruments = bool(plan.filter.get('instruments'))
+        feats = _fetch_pool_features([s['item_id'] for s in pool_songs]) if filt else {}
+        is_own = bool(filt.get('artist') or filt.get('album'))
+        if is_own:
+            pool_songs = _keep_named(filt, pool_songs, feats, ai_config, log_messages)
+        pool_songs = _apply_exclusions(pool_songs, filt, feats, log_messages, notes=plan.notes)
+        if plan.refine and pool_songs:
+            sim_by_id = _refined(plan, pool_songs, sim_by_id, log_messages)
+            pool_songs.sort(key=lambda s: -sim_by_id[s['item_id']])
+            yield
+        instruments = bool(filt.get('instruments'))
         if pool_songs and instruments:
-            _attach_instruments(plan.filter, pool_songs, feats, log_messages)
+            _attach_instruments(filt, pool_songs, feats, log_messages)
         if pool_songs:
             pool_songs = _backfill_genre_matches(
-                plan.filter, pool_songs, feats, ai_config, target_song_count, log_messages
+                filt, pool_songs, feats, ai_config, target_song_count, log_messages
             )
         if pool_songs and instruments:
-            _attach_instruments(plan.filter, pool_songs, feats, log_messages)
-            pool_songs = _backfill_instrument_matches(
-                plan, pool_songs, feats, ai_config, target_song_count, log_messages
-            )
+            _attach_instruments(filt, pool_songs, feats, log_messages)
+            if not is_own and not any(call.get('name') == 'seed_search' for call in plan.primaries):
+                pool_songs = _backfill_instrument_matches(
+                    plan, pool_songs, feats, ai_config, target_song_count, log_messages
+                )
         yield
 
         for tn, ta, pooled, errored, msg in primary_logs:
@@ -2687,27 +2356,24 @@ def _execute_plan(
             tool_execution_summary.append(_summary(tn, ta, pooled if pool_songs else 0))
             tool_call_counter += 1
 
+        steps = [('refine', call['name'], call['arguments']) for call in plan.refine]
+        if filt:
+            steps.append(('rerank', 'search_database', filt))
         if pool_songs:
-            N = len(pool_songs)
-            final, matched, _moved = rerank(
-                pool_songs, plan.filter, feats, log_messages, sim_by_id=sim_by_id
-            )
+            final = pool_songs
+            if filt:
+                final, _matched, _moved = rerank(pool_songs, filt, feats, log_messages, sim_by_id=sim_by_id)
+            else:
+                _demote_non_songs(final, log_messages, _short_track_floor(filt))
             yield
 
-            filter_call_index = tool_call_counter
-            added = _add_songs(final, filter_call_index)
-            tools_used_history.append(
-                {
-                    'name': 'search_database',
-                    'args': dict(plan.filter),
-                    'songs': added,
-                    'call_index': filter_call_index,
-                    'result_message': f"priority re-rank: {matched}/{N} matched filter",
-                    'role': 'rerank',
-                }
-            )
-            tool_execution_summary.append(_summary('search_database', plan.filter, added))
-            tool_call_counter += 1
+            added = _add_songs(final, tool_call_counter + len(steps) - 1)
+            for role, tn, args in steps:
+                tools_used_history.append(
+                    {'name': tn, 'args': dict(args), 'songs': added, 'call_index': tool_call_counter, 'role': role}
+                )
+                tool_execution_summary.append(_summary(tn, args, added))
+                tool_call_counter += 1
         else:
             log_messages.append("   composition pool empty (no songs, or all excluded)")
 
@@ -2715,9 +2381,6 @@ def _execute_plan(
         all_calls: List[Dict] = list(plan.primaries)
         if plan.filter is not None:
             all_calls.append({'name': 'search_database', 'arguments': dict(plan.filter)})
-        primary_hits: Dict[str, int] = {}
-        primary_rank: Dict[str, float] = {}
-        n_primaries_with_songs = 0
         for tc in all_calls:
             tn = tc.get('name')
             ta = dict(tc.get('arguments', {}) or {})
@@ -2762,15 +2425,6 @@ def _execute_plan(
                 for line in res['message'].split('\n'):
                     if line.strip():
                         log_messages.append(f"   {line}")
-            if tn != 'search_database' and songs:
-                n_primaries_with_songs += 1
-                n_songs = len(songs)
-                for idx, s in enumerate(songs):
-                    iid = s.get('item_id')
-                    if not iid:
-                        continue
-                    primary_hits[iid] = primary_hits.get(iid, 0) + 1
-                    primary_rank[iid] = primary_rank.get(iid, 0.0) + (1.0 - idx / n_songs)
             added = _add_songs(songs, tool_call_counter)
             log_messages.append(f"   retrieved {len(songs)} songs, added {added} new")
             tools_used_history.append(
@@ -2789,19 +2443,6 @@ def _execute_plan(
                 log_messages.append(f"collection cap {collection_cap} reached, stopping")
                 break
 
-        if n_primaries_with_songs >= 2 and not has_knowledge:
-            boosted = sum(1 for c in primary_hits.values() if c > 1)
-            if boosted:
-                all_songs.sort(
-                    key=lambda s: (
-                        -primary_hits.get(s['item_id'], 0),
-                        -primary_rank.get(s['item_id'], 0.0),
-                    )
-                )
-                log_messages.append(
-                    f"   intersection boost: {boosted} songs returned by MULTIPLE finder "
-                    "tools moved to the front (likely what the user meant by combining them)"
-                )
         if not (plan.filter and plan.filter.get('album')) and _journey_call(plan) is None:
             _demote_non_songs(all_songs, log_messages, _short_track_floor(plan.filter or {}))
 

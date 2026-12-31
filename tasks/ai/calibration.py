@@ -19,6 +19,7 @@ Main Features:
 * energy_to_raw / energy_to_norm: 0..1 is a library PERCENTILE (0.35 = the calmest 35% of songs), interpolated over 21 quantiles read with one percentile_cont query.
 * Independent of ENERGY_MIN/ENERGY_MAX: an install whose stored range no longer matches the analyzed values still gets working energy filters; the configured linear scale is only the fallback when the library query fails or the library is empty.
 * concept_percentiles scores candidate songs on the SAE concepts a request names (clap_steering.concept_scores over their stored CLAP embeddings) against a sampled library distribution, so "viola" means "among the songs where viola fires most in THIS library".
+* text_ranks compares candidate songs with a sound or lyrics text by their stored embeddings and gives each its place among them, 1.0 for the best fit; a song without an embedding gets none.
 * Both scales are cached in process for an hour (a failed read is retried after a minute); the concept one keeps only sorted per-concept samples, so there is nothing to unload.
 """
 
@@ -96,11 +97,11 @@ EMBEDDING_FETCH_CHUNK = 5000
 _concept_cache = {'at': None, 'values': None, 'ttl': 0.0}
 
 
-def _vectors(rows) -> Dict[str, np.ndarray]:
+def _vectors(rows, size: int) -> Dict[str, np.ndarray]:
     out = {}
     for item_id, raw in rows:
         vec = np.frombuffer(bytes(raw), dtype=np.float32)
-        if vec.shape[0] == config.CLAP_EMBEDDING_DIMENSION:
+        if vec.shape[0] == size:
             out[str(item_id)] = vec
     return out
 
@@ -121,7 +122,7 @@ def _read_clap_sample(size: int) -> Optional[np.ndarray]:
             rows = cur.fetchall()
     finally:
         db_conn.close()
-    vectors = list(_vectors(rows).values())
+    vectors = list(_vectors(rows, config.CLAP_EMBEDDING_DIMENSION).values())
     return np.vstack(vectors) if vectors else None
 
 
@@ -155,20 +156,40 @@ def concept_distributions() -> Optional[Dict[str, np.ndarray]]:
     return values
 
 
-def _read_clap_embeddings(item_ids: List[str]) -> Dict[str, np.ndarray]:
+_VECTORS_SQL = {
+    'audio': "SELECT item_id, embedding FROM public.clap_embedding WHERE item_id = ANY(%s)",
+    'lyrics': "SELECT item_id, embedding FROM public.lyrics_embedding "
+              "WHERE item_id = ANY(%s) AND embedding IS NOT NULL",
+}
+
+
+def _read_embeddings(item_ids: List[str], mode: str) -> Dict[str, np.ndarray]:
+    size = config.LYRICS_EMBEDDING_DIMENSION if mode == 'lyrics' else config.CLAP_EMBEDDING_DIMENSION
     out: Dict[str, np.ndarray] = {}
     db_conn = get_db_connection()
     try:
         with db_conn.cursor() as cur:
             for start in range(0, len(item_ids), EMBEDDING_FETCH_CHUNK):
-                cur.execute(
-                    "SELECT item_id, embedding FROM public.clap_embedding WHERE item_id = ANY(%s)",
-                    (list(item_ids[start:start + EMBEDDING_FETCH_CHUNK]),),
-                )
-                out.update(_vectors(cur.fetchall()))
+                cur.execute(_VECTORS_SQL[mode], (list(item_ids[start:start + EMBEDDING_FETCH_CHUNK]),))
+                out.update(_vectors(cur.fetchall(), size))
     finally:
         db_conn.close()
     return out
+
+
+def text_ranks(item_ids: List[str], query: str, mode: str) -> Dict[str, float]:
+    from tasks import clap_text_search, lyrics_manager
+
+    embed = lyrics_manager.embed_text_query if mode == 'lyrics' else clap_text_search.embed_text_query
+    text = embed(query) if item_ids else None
+    vectors = {} if text is None else _read_embeddings([str(i) for i in item_ids], mode)
+    if not vectors:
+        return {}
+    ids = list(vectors)
+    matrix = np.vstack([vectors[i] for i in ids])
+    lengths = np.maximum(np.linalg.norm(matrix, axis=1), 1e-9)
+    scores = matrix @ np.asarray(text, dtype=np.float32).reshape(-1) / lengths
+    return {ids[place]: (rank + 1) / len(ids) for rank, place in enumerate(np.argsort(scores).tolist())}
 
 
 def concept_percentiles(item_ids: List[str], terms: List[str]) -> Dict[str, Dict[str, float]]:
@@ -182,7 +203,7 @@ def concept_percentiles(item_ids: List[str], terms: List[str]) -> Dict[str, Dict
     wanted = [term for term in terms if term in distributions and len(distributions[term])]
     if not wanted:
         return {}
-    vectors = _read_clap_embeddings([str(i) for i in item_ids])
+    vectors = _read_embeddings([str(i) for i in item_ids], 'audio')
     if not vectors:
         return {}
     ids = list(vectors)

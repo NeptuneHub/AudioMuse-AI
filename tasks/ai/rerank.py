@@ -258,8 +258,9 @@ def _filter_dim_scores(filt: Dict, feats: Dict) -> Dict[str, float]:
         out['min_rating'] = max(0.0, min(1.0, float(r) / 5.0)) if r is not None else 0.0
 
     if filt.get('artist'):
+        wanted = [filt['artist']] if isinstance(filt['artist'], str) else filt['artist']
         a = (feats.get('author') or '').strip().lower()
-        out['artist'] = 1.0 if a == str(filt['artist']).strip().lower() else 0.0
+        out['artist'] = 1.0 if a in {str(name).strip().lower() for name in wanted} else 0.0
 
     if filt.get('album'):
         alb = (feats.get('album') or '').strip().lower()
@@ -366,8 +367,9 @@ def _filter_dimension_report(filt: Dict, feats_map: Dict, pool_songs: List[Dict]
         lines.append(f"   key {filt['key']} -> chromatic-distance gradient")
         machine['key'] = filt['key']
     if filt.get('artist'):
-        lines.append(f"   artist {filt['artist']} -> identity match")
-        machine['artist'] = filt['artist']
+        named = filt['artist'] if isinstance(filt['artist'], str) else ' or '.join(filt['artist'])
+        lines.append(f"   artist {named} -> identity match")
+        machine['artist'] = named
     if filt.get('album'):
         lines.append(f"   album {filt['album']} -> identity substring")
         machine['album'] = filt['album']

@@ -19,6 +19,7 @@ Main Features:
 * Non-admins see the configured AI server URLs masked as *****.
 """
 
+import importlib
 import sys
 import types
 import logging
@@ -74,31 +75,24 @@ def client(app_chat_mod):
 
 
 def _install_fakes(planner_calls):
-    fake_tools = types.ModuleType('tasks.ai.tools')
-    fake_tools.get_mcp_tools = lambda: [{'name': 'search_database'}]
+    importlib.import_module('tasks.ai.providers.openai')
 
-    def _planner(*a, **k):
-        planner_calls.append((a, k))
-        if False:
-            yield
-        return {'error': 'stub'}
+    def _read(request, ai_config, _log_messages, _library_context):
+        planner_calls.append(ai_config)
+        return {'request': request, 'form': None, 'wishes': {}}
+
+    def _run(*_args, **_options):
+        yield
+        return {'songs': [], 'song_sources': {}, 'tools_used_history': [], 'executed_query_str': 'stub'}
 
     fake_planner = types.ModuleType('tasks.ai.planner')
-    fake_planner.plan_and_execute_once = _planner
-    fake_planner.requested_playlist_shape = lambda text: {}
+    fake_planner.read_request = _read
+    fake_planner.run_request = _run
 
     fake_mcp = types.ModuleType('tasks.mcp_helper')
     fake_mcp.get_library_context = lambda: {'total_songs': 0}
 
-    stubs = {
-        'tasks.ai.tools': fake_tools,
-        'tasks.ai.planner': fake_planner,
-        'tasks.mcp_helper': fake_mcp,
-    }
-    for parent in ('tasks', 'tasks.ai'):
-        if parent not in sys.modules:
-            stubs[parent] = types.ModuleType(parent)
-    return stubs
+    return {'tasks.ai.planner': fake_planner, 'tasks.mcp_helper': fake_mcp}
 
 
 class TestChatEndpointUrlAcceptance:
@@ -165,7 +159,7 @@ class TestOpenAiKeyBoundToConfiguredUrl:
                 '/api/chatPlaylist', json={'userInput': 'songs', **payload}
             )
         assert len(planner_calls) == 1
-        return planner_calls[0][1]['ai_config']
+        return planner_calls[0]
 
     def test_non_admin_without_overrides_uses_the_configured_url_and_key(
         self, app_chat_mod, monkeypatch

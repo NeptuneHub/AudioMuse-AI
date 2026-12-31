@@ -35,14 +35,14 @@ The following table details the most important paths in the repository, their pu
 | app.py, app_*.py | The main entry point for the Flask web application. It handles the initialization of the Flask app, database connections, and the registration of API routes and blueprints. |
 | tasks/ | **The Core Logic Hub.** This is where the most intensive computations occur. Each API or async task then point to an specific implementation in this directory|
 | tasks/mediaserver/ | In this package the generic methods to interact with the mediaservers (`__init__.py`) dispatch to the specific backend (`navidrome.py`, `jellyfin.py`, `emby.py`, `lyrion.py`) |
-| tasks/ai/ | All AI / MCP code. `tasks/ai/api.py` is the provider dispatcher (called via `tasks.ai.api.call_with_tools()`), with backends in `tasks/ai/providers/{openai,gemini,mistral}.py` (openai.py also drives Ollama). Prompts and the derived tool-call grammar are in `tasks/ai/prompts.py`. MCP tool schemas + dispatcher in `tasks/ai/tools.py`; tool bodies in `tasks/ai/tool_impl.py`. Single-call planner (plan validation + execution) in `tasks/ai/planner.py`. Vocabulary normalization helpers in `tasks/ai/vocab.py`. |
+| tasks/ai/ | All AI code. The Instant Playlist asks the AI once, to fill in a form about the request: the form and its checks are in `tasks/ai/request_form.py`, the prompts in `tasks/ai/prompts.py`. `tasks/ai/planner.py` turns the form into searches and runs them. The searches are listed in `tasks/ai/tools.py` and written in `tasks/ai/tool_impl.py`. `tasks/ai/api.py` is the provider dispatcher (`fill_form()`), with backends in `tasks/ai/providers/{openai,gemini,mistral}.py` (openai.py also drives Ollama). Vocabulary normalization helpers in `tasks/ai/vocab.py`. |
 | config.py | Contains the application's default, non-sensitive configuration parameters. These values serve as fallbacks and can be easily overridden by environment variables, providing a flexible and secure configuration system. |
 | Authentication | Configured in `config.py` by `AUTH_ENABLED`, `AUDIOMUSE_USER`, `AUDIOMUSE_PASSWORD`, `API_TOKEN`, and `JWT_SECRET`. Enforcement happens in `app.py` and `app_helepr.py` functionality |
 | static/ & templates/ | These directories contain all frontend assets. |
 | deployment/ | This contains deployment example but also the supervisord configuration |
 | Dockerfile| These files contain the instructions for building the OCI-compatible container images for the application. |
 | .github/ | This directory holds GitHub-specific configuration files, such as issue templates, pull request templates, and potentially continuous integration/continuous deployment (CI/CD) workflows.1 |
-| test/ | This directory holds unit and integration test|
+| test/ | This directory holds unit and integration test. A sentence that the Instant Playlist understands wrong becomes a new line in `test/live/chat_requests.json`, not a new rule; how to run it is written in `test/live/test_chat_understanding.py` |
 | native-build/ | This directory holds all the scripts and file needed for the macOS, Windows and Linux native build|
 
 ## **Prerequisites**

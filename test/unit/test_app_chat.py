@@ -6,15 +6,15 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Unit tests for chat request pre-validation and result shaping.
+"""Unit tests for the searches of the chat and the shaping of its result.
 
-Covers the input guards and artist-diversity enforcement used by the chat
-pipeline.
+Covers the input guards of the search dispatcher and what the chat pipeline
+does with the songs it gets back.
 
 Main Features:
-* Seed-search song-seed validation and search_database filter detection.
+* Seed-search song-seed validation; an artist search that finds nothing is repeated once by whole word.
 * Artist-diversity capping and progressive cap relaxation from the overflow.
-* Playlist-length resolution from the request `n`, with no API upper bound.
+* Playlist length: the number of songs or minutes in the request, else `n` with no API upper bound, else the default.
 * Multi-seed search interleaves the seeds rank by rank and drops shared songs.
 * The logged AI target never shows a login written in the server URL.
 """
@@ -28,40 +28,18 @@ import config
 from tasks.ai import tools
 
 
-TRUTHY_SEARCH_FILTERS = {
-    'genres': ['rock'],
-    'moods': ['sad'],
-    'tempo_min': 90,
-    'tempo_max': 140,
-    'energy_min': 0.2,
-    'energy_max': 0.9,
-    'key': 'C',
-    'scale': 'minor',
-    'year_min': 1990,
-    'year_max': 1999,
-    'min_rating': 4,
-    'album': 'Album X',
-    'other_features': ['party'],
-    'candidate_item_ids': ['abc123'],
-    'voices': ['female vocalists'],
-    'instrumental': True,
-    'exclude_artists': ['Artist B'],
-    'exclude_genres': ['Hip-Hop'],
-    'duration_min': 360,
-    'duration_max': 180,
-    'added_within_days': 30,
-}
-
-
 def _song(item_id, artist):
     return {'item_id': item_id, 'artist': artist, 'title': f'{artist} {item_id}'}
 
 
-def _run_pipeline_with_pool(monkeypatch, songs, payload_extra=None):
+def _run_pipeline_with_pool(monkeypatch, songs, payload_extra=None, wishes=None):
     import tasks.ai.planner as planner
     import tasks.mcp_helper as mcp_helper
 
-    def _fake_plan(**kwargs):
+    def _fake_read(request, _ai_config, _log_messages, _library_context):
+        return {'request': request, 'form': None, 'wishes': wishes or {}}
+
+    def _fake_run(_asked, _ai_config, _log_messages, **_options):
         yield from ()
         return {
             'songs': list(songs),
@@ -72,7 +50,8 @@ def _run_pipeline_with_pool(monkeypatch, songs, payload_extra=None):
             'filter_applied': True,
         }
 
-    monkeypatch.setattr(planner, 'plan_and_execute_once', _fake_plan)
+    monkeypatch.setattr(planner, 'read_request', _fake_read)
+    monkeypatch.setattr(planner, 'run_request', _fake_run)
     monkeypatch.setattr(mcp_helper, 'get_library_context', lambda: {'total_songs': 0})
     monkeypatch.setattr(
         app_chat.app_server_context,
@@ -194,26 +173,7 @@ class TestSeedSearchMultiSeedInterleave:
         assert sum(1 for i in head if i.startswith('Song 2-')) == 5
 
 
-class TestSearchDatabaseFilterDetection:
-    def test_other_filter_key_set_is_exactly_the_one_this_module_pins(self):
-        assert set(TRUTHY_SEARCH_FILTERS) == set(tools._SEARCH_OTHER_FILTER_KEYS)
-
-    @pytest.mark.parametrize('key', sorted(TRUTHY_SEARCH_FILTERS))
-    def test_each_other_filter_key_alone_counts_as_a_filter(self, key):
-        assert tools._has_other_search_filters({key: TRUTHY_SEARCH_FILTERS[key]}) is True
-
-    @pytest.mark.parametrize(
-        'tool_args',
-        [
-            {},
-            {'artist': 'Artist A'},
-            {'get_songs': 200},
-            {'genres': [], 'moods': None, 'album': ''},
-        ],
-    )
-    def test_artist_only_and_empty_values_do_not_count_as_a_filter(self, tool_args):
-        assert tools._has_other_search_filters(tool_args) is False
-
+class TestSearchDatabaseDispatch:
     def test_search_database_with_zero_filters_still_runs_the_query_once(self, monkeypatch):
         calls = []
         monkeypatch.setattr(
@@ -228,44 +188,34 @@ class TestSearchDatabaseFilterDetection:
         assert calls == [False]
         assert result == {'songs': [], 'message': 'no-op'}
 
-    @pytest.mark.parametrize(
-        'extra_filter,expected_fuzzy_calls',
-        [
-            ({}, ['Artist A']),
-            ({'genres': ['rock']}, []),
-            ({'voices': ['female vocalists']}, []),
-            ({'exclude_genres': ['Hip-Hop']}, []),
-        ],
-    )
-    def test_fuzzy_artist_fallback_runs_only_when_no_other_filter_narrows_the_search(
-        self, monkeypatch, extra_filter, expected_fuzzy_calls
-    ):
-        query_calls = []
-        fuzzy_calls = []
-
-        class _FakeConn:
-            def close(self):
-                pass
-
+    @pytest.mark.parametrize('extra_filter', [{}, {'genres': ['rock']}, {'exclude_genres': ['Hip-Hop']}])
+    def test_an_artist_search_that_finds_nothing_is_repeated_once_by_whole_word(self, monkeypatch, extra_filter):
+        calls = []
         monkeypatch.setattr(
             tools,
             '_database_genre_query_sync',
-            lambda *args, **kwargs: query_calls.append(kwargs.get('fuzzy_match'))
+            lambda *args, **kwargs: calls.append((args[0], kwargs.get('fuzzy_match')))
             or {'songs': [], 'message': 'empty'},
         )
-        monkeypatch.setattr(tools, '_get_db_connection', _FakeConn)
-        monkeypatch.setattr(
-            tools,
-            '_fuzzy_match_author_title',
-            lambda conn, name: fuzzy_calls.append(name) or None,
-        )
 
-        tool_args = {'artist': 'Artist A'}
-        tool_args.update(extra_filter)
-        tools._dispatch_search_database(tool_args)
+        tools._dispatch_search_database({'artist': 'Artist A', **extra_filter})
 
-        assert query_calls == [False, True]
-        assert fuzzy_calls == expected_fuzzy_calls
+        genres = extra_filter.get('genres')
+        assert calls == [(genres, False), (genres, True)]
+
+    def test_several_artists_are_one_query_and_named_in_the_message(self, monkeypatch):
+        names = []
+
+        def _fake_query(*args, fuzzy_match, **_kwargs):
+            names.append(args[13])
+            return {'songs': [{'item_id': 'a'}] if fuzzy_match else [], 'message': 'done'}
+
+        monkeypatch.setattr(tools, '_database_genre_query_sync', _fake_query)
+
+        result = tools._dispatch_search_database({'artist': ['Artist A', 'Artist B']})
+
+        assert names == [['Artist A', 'Artist B']] * 2
+        assert "'Artist A' or 'Artist B'" in result['message']
 
 
 class TestArtistDiversityEnforcement:
@@ -396,6 +346,25 @@ class TestPlaylistLength:
         response = _run_pipeline_with_pool(monkeypatch, songs, {'n': bad_value})
 
         assert len(response['query_results']) == 1
+
+    def test_the_number_of_songs_in_the_request_wins_over_n(self, monkeypatch):
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 50}, {'song_count': 15, 'total_seconds': 7200})
+
+        assert len(response['query_results']) == 15
+        assert 'The request asks for 15 songs' in response['message']
+
+    def test_the_minutes_in_the_request_set_the_length_of_the_playlist(self, monkeypatch):
+        from tasks.ai import tool_impl
+
+        monkeypatch.setattr(tool_impl, '_fetch_pool_features', lambda ids: {i: {'duration': 240.0} for i in ids})
+        songs = [_song(f'u{i}', f'Solo{i}') for i in range(300)]
+
+        response = _run_pipeline_with_pool(monkeypatch, songs, {'n': 50}, {'total_seconds': 3600})
+
+        assert len(response['query_results']) == 15
+        assert 'The request asks for about 60 minutes of music' in response['message']
 
 
 class TestLoggedAiTarget:

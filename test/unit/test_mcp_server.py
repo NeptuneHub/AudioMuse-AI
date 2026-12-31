@@ -16,7 +16,10 @@ Main Features:
   in the database query; recipe clamping to the vocabulary and JSON extraction;
   LIMIT applies to the relevance order itself, and a male-only voice filter
   excludes the female tags while female stays a positive filter
-* Song, artist, and alchemy similarity lookups with fuzzy and reverse-map fallbacks
+* A typed name becomes the library's own spelling: accents, punctuation, '(live)', a surname
+  alone, a typo; other numbers and short names never match. test_ai_name_lookup_integration
+  runs the same lookups on a real database
+* Song, artist, and alchemy similarity with the reverse-map fallback
 * AI brainstorm fuses per-channel results, dedups, caps, and applies the year gate;
   text search gates on CLAP being enabled and surfaces errors safely
 * With a server selected, the database search and the artist-seed songs keep only
@@ -614,43 +617,7 @@ class TestExecuteMcpToolEnergyConversion:
         assert "error" in result
 
 
-class TestToolSurface:
-    def test_tool_schemas_cap_arrays_with_max_items_and_carry_no_unique_items(self):
-        ai_mod = _import_ai_mcp_client()
-
-        def array_schemas(value):
-            if isinstance(value, dict):
-                if value.get('type') == 'array':
-                    yield value
-                for child in value.values():
-                    yield from array_schemas(child)
-            elif isinstance(value, list):
-                for child in value:
-                    yield from array_schemas(child)
-
-        seen = 0
-        for tool in ai_mod.get_mcp_tools():
-            for array_schema in array_schemas(tool['inputSchema']):
-                seen += 1
-                assert 'uniqueItems' not in array_schema
-                assert 'maxItems' in array_schema
-        assert seen
-
-    def test_no_llm_facing_get_songs_or_dead_params(self):
-        ai_mod = _import_ai_mcp_client()
-        for tool in ai_mod.get_mcp_tools():
-            props = tool['inputSchema']['properties']
-            assert 'get_songs' not in props
-            if tool['name'] == 'text_match':
-                assert 'tempo_filter' not in props
-                assert 'energy_filter' not in props
-
-    def test_voices_enum_is_single_spelling(self):
-        ai_mod = _import_ai_mcp_client()
-        tools = {t['name']: t for t in ai_mod.get_mcp_tools()}
-        enum = tools['search_database']['inputSchema']['properties']['voices']['items']['enum']
-        assert enum == ['female vocalists', 'male vocalists']
-
+class TestSearchArguments:
     def test_expand_voice_spellings_adds_catalog_variant(self):
         ai_mod = _import_ai_mcp_client()
         out = ai_mod._expand_voice_spellings(['female vocalists'])
@@ -680,6 +647,48 @@ class TestToolSurface:
         assert calls == [False, True]
         assert result['songs']
         assert 'whole-word' in result['message']
+
+
+class TestClosestName:
+    @pytest.mark.parametrize('wanted, names, expected', [
+        ('band zyxw', ['Band Zyxw', 'Band Zyxv'], 'Band Zyxw'),
+        ('Zyxwe Qrst', ['Zyxw\u00e9 Qrst'], 'Zyxw\u00e9 Qrst'),
+        ('Zyxws Song', ["Zyxw's Song", 'Zyxws Songbook'], "Zyxw's Song"),
+        ('Zyxw & Qrst', ['Zyxw and Qrst'], 'Zyxw and Qrst'),
+        ('The Zyxw', ['Zyxw', 'The Zyxv'], 'Zyxw'),
+        ('Long Zyxw Title', ['Long Zyxw Title Two', 'Long Zyxw Title (Live)'], 'Long Zyxw Title (Live)'),
+        ('Long Zywx Title', ['Long Zyxw Title'], 'Long Zyxw Title'),
+        ('Zyxw Title 2', ['Zyxw Title 3'], None),
+        ('Zyxw', ['Zyxv', 'Azyxw'], None),
+        ('The Zyxw', ['The'], None),
+        ('Zyxw', ['Abcd Zyxw'], None),
+        ('', ['Zyxw'], None),
+    ])
+    def test_a_title(self, wanted, names, expected):
+        assert _import_mcp_impl()._closest_name(wanted, dict.fromkeys(names, 1)) == expected
+
+    @pytest.mark.parametrize('wanted, names, expected', [
+        ('Zyxw', {'Abcd Zyxw': 5, 'Efgh Zyxw': 9}, 'Efgh Zyxw'),
+        ('Zyxw', {'Abcd Zyxw feat. Qrst': 5}, 'Abcd Zyxw feat. Qrst'),
+        ('Abcd', {'Abcd Zyxw': 5}, None),
+        ('The Zyxw', {'Abcd Zyxw': 5}, None),
+        ('Abcd Zyxw feat. Qrst', {'Abcd Zyxw': 5}, 'Abcd Zyxw'),
+    ])
+    def test_an_artist_may_be_named_by_the_surname(self, wanted, names, expected):
+        assert _import_mcp_impl()._closest_name(wanted, names, by_surname=True) == expected
+
+    @pytest.mark.parametrize('typed, found', [
+        ('first Zyxw Title', 'Zyxw Title'),
+        ('Zyxw Title song', 'Zyxw Title'),
+        ('first Zyxw Title Two', 'Zyxw Title Two'),
+        ('my Zyxw Title again', None),
+        ('something very different Zyxw', None),
+        ('', None),
+    ])
+    def test_a_title_typed_with_a_word_too_much(self, typed, found):
+        rows = [{'title': title} for title in ('Zyxw', 'Zyxw Title', 'Title Two', 'Zyxw Title Two', None)]
+        row = _import_mcp_impl()._song_named_in(typed, rows)
+        assert (row and row['title']) == found
 
 
 @pytest.mark.unit
@@ -733,6 +742,37 @@ class TestSongSimilarityLookup:
 
 
 @pytest.mark.unit
+class TestNoInternalIdInTheMessages:
+    SONG = {'type': 'song', 'title': 'Song 1', 'artist': 'Artist A'}
+
+    @pytest.mark.parametrize('seeds, mode', [
+        ([SONG], 'union'), ([SONG, {'type': 'artist', 'name': 'Artist B'}], 'alchemy'), ([SONG, SONG], 'journey'),
+    ])
+    def test_the_named_songs_are_told_by_title_and_artist_only(self, seeds, mode):
+        from tasks.ai import tools
+
+        mod = _import_mcp_impl()
+        near = [{'item_id': f'fp_{n}', 'title': f'Near {n}', 'author': 'Artist A', 'album': ''} for n in range(3)]
+        cur = MagicMock()
+        cur.__enter__ = Mock(return_value=cur)
+        cur.__exit__ = Mock(return_value=False)
+        cur.fetchall = Mock(return_value=[_make_dict_row(row) for row in near])
+        conn = _make_connection(cur)
+        conn.cursor = Mock(return_value=cur)
+        row = {'item_id': 'fp_seed', 'title': 'Song 1', 'author': 'Artist A'}
+        searches = {
+            'tasks.ivf_manager': Mock(find_nearest_neighbors_by_id=Mock(return_value=near)),
+            'tasks.song_alchemy': Mock(song_alchemy=Mock(return_value={'results': near})),
+            'tasks.path_manager': Mock(find_path_between_songs=Mock(return_value=(near, 1.0))),
+        }
+        with patch.dict(sys.modules, searches), patch.object(mod, 'get_db_connection', return_value=conn), \
+                patch.object(mod, '_resolve_song_row', return_value=row):
+            result = tools.execute_mcp_tool('seed_search', {'seeds': seeds, 'blend_mode': mode}, {})
+        assert [song['item_id'] for song in result['songs']] == ['fp_0', 'fp_1', 'fp_2']
+        assert 'Song 1' in result['message'] and 'fp_' not in result['message']
+
+
+@pytest.mark.unit
 class TestArtistSimilarityApiSync:
     def _setup_cursor(self):
         cur = MagicMock()
@@ -776,21 +816,11 @@ class TestArtistSimilarityApiSync:
         assert "songs" in result
         assert len(result["songs"]) > 0
 
-    def test_fuzzy_match_fallback(self):
+    def test_an_artist_spelled_differently_is_found_among_all_artists(self):
         mod = _import_mcp_impl()
         cur = self._setup_cursor()
-
-        cur.fetchone = Mock(
-            side_effect=[
-                None,
-                _make_dict_row({"author": "A/B Band", "len": 5}),
-            ]
-        )
-        cur.fetchall = Mock(
-            return_value=[
-                _make_dict_row({"item_id": "10", "title": "Song F", "author": "A/B Band"}),
-            ]
-        )
+        cur.fetchone = Mock(return_value=None)
+        cur.fetchall = Mock(return_value=[_make_dict_row({"author": "A/B Band", "songs": 5})])
         conn = _make_connection(cur)
         conn.cursor = Mock(return_value=cur)
 
@@ -802,8 +832,8 @@ class TestArtistSimilarityApiSync:
         ):
             result = mod._artist_similarity_api_sync("A B Band", count=5, get_songs=10)
 
-        assert "songs" in result
-        assert cur.fetchone.call_count == 2
+        assert result["songs"]
+        assert gmm_mod.find_similar_artists.call_args_list[0].args[0] == "A/B Band"
 
     def test_no_match_returns_empty(self):
         mod = _import_mcp_impl()
@@ -847,21 +877,6 @@ class TestArtistSimilarityApiSync:
         called = [c.args[0] for c in gmm_mod.find_similar_artists.call_args_list]
         assert "Grabcd Band & Artist X" not in called
         assert "grabcd band & artist x" not in called
-
-    def _fuzzy_tier(self, mod, requested, candidate_author):
-        cur = self._setup_cursor()
-        cur.fetchall = Mock(return_value=[
-            _make_dict_row({"item_id": "1", "title": "Song 1", "author": candidate_author, "album": "Album X"})
-        ])
-        conn = _make_connection(cur)
-        conn.cursor = Mock(return_value=cur)
-        return mod._fuzzy_match_author_title(conn, requested)
-
-    def test_fuzzy_tier_never_matches_on_the_word_the_alone(self):
-        mod = _import_mcp_impl()
-        assert self._fuzzy_tier(mod, "The Zyxw", "The") is None
-        hit = self._fuzzy_tier(mod, "The Band Qrstu", "The Band Qrstv")
-        assert hit is not None and hit["author"] == "The Band Qrstv"
 
     def test_exact_tier_also_accepts_the_seed_without_a_leading_the(self):
         mod = _import_mcp_impl()
@@ -1338,6 +1353,14 @@ class TestAiBrainstormSync:
             ),
         )
 
+    def test_the_example_shows_no_artist_a_model_could_copy(self):
+        _import_mcp_impl()
+        from tasks.ai.prompts import build_ai_brainstorm_prompt
+
+        example = build_ai_brainstorm_prompt('best of the 90s').split('EXAMPLE')[1]
+        shown = json.loads(example[example.index('{'):example.rindex('}') + 1])['seed_artists']
+        assert shown and all(name.startswith('<') and name.endswith('>') for name in shown)
+
     def test_ai_error_returns_empty(self):
         mod = _import_mcp_impl()
         ai_mod = self._make_ai_module("Error: API rate limit exceeded")
@@ -1778,13 +1801,6 @@ class TestClampRecipeGrounding:
 
 
 class TestKnowledgeLookupDispatch:
-    def test_grounding_and_gate_filters_are_absent_from_the_llm_facing_schema(self):
-        ai_mod = _import_ai_mcp_client()
-        tool = next(t for t in ai_mod.get_mcp_tools() if t['name'] == 'knowledge_lookup')
-        props = tool['inputSchema']['properties']
-        assert 'grounding_filter' not in props
-        assert 'gate_filter' not in props
-
     def test_execute_mcp_tool_forwards_grounding_and_gate_to_the_brainstorm(self):
         ai_mod = _import_ai_mcp_client()
         captured = {}

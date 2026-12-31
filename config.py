@@ -580,30 +580,23 @@ MISTRAL_MODEL_NAME = os.environ.get("MISTRAL_MODEL_NAME", "ministral-3b-latest")
 # AI Request Timeout Configuration
 # Timeout in seconds for AI API requests. Increase this value if using slower hardware or larger models.
 # For CPU-only Ollama instances or large models that take longer to generate responses, consider setting to 300-600 seconds.
-# Default: 120 seconds for Ollama (tool calling/instant playlist), 60 seconds for OpenAI/Mistral
+# Default: 120 seconds for Ollama (instant playlist), 60 seconds for OpenAI/Mistral
 AI_REQUEST_TIMEOUT_SECONDS = int(os.environ.get("AI_REQUEST_TIMEOUT_SECONDS", "300"))
 
-# Sampling temperature for the tool-calling (playlist planning) LLM request.
+# Sampling temperature for the request that fills in the Instant Playlist form (Ollama).
 # Qwen3-family models officially warn against greedy decoding, so this stays above 0.
-# It is well below the vendor's general-chat 0.7 because tool selection has to be
-# reproducible: measured on qwen3.5:9b over a 40-query benchmark, the same prompt run
-# twice picked a different tool set 7 times out of 40 at 0.7 and once out of 40 at 0.2,
-# with the same plan quality and no repetition loops (the structured-output grammar
-# bounds every array, so a loop cannot run away).
+# It is well below the vendor's general-chat 0.7 because the same request has to be
+# understood the same way every time: measured on qwen3.5:9b over a 40-query benchmark,
+# the same request run twice gave a different plan 7 times out of 40 at 0.7 and once at
+# 0.2, with no repetition loops (the shape of the form bounds every list).
 AI_TOOLCALL_TEMPERATURE = float(os.environ.get("AI_TOOLCALL_TEMPERATURE", "0.2"))
 
-# Remaining sampling knobs for the tool-calling request, shared by both Ollama paths
-# (native /api/chat and structured format=schema) so a plan does not depend on which
-# path served it.
+# Remaining sampling knobs for that request. AI_TOOLCALL_NUM_PREDICT is also the longest
+# answer the OpenAI-compatible and Mistral servers may give.
 AI_TOOLCALL_TOP_P = float(os.environ.get("AI_TOOLCALL_TOP_P", "0.8"))
 AI_TOOLCALL_TOP_K = int(os.environ.get("AI_TOOLCALL_TOP_K", "20"))
 AI_TOOLCALL_MIN_P = float(os.environ.get("AI_TOOLCALL_MIN_P", "0.0"))
 AI_TOOLCALL_NUM_PREDICT = int(os.environ.get("AI_TOOLCALL_NUM_PREDICT", "1536"))
-
-# Maximum tool calls kept from one plan. Bounds both the planner cap and the
-# structured-output grammar, which must agree or the grammar allows a call the
-# planner would silently drop.
-AI_MAX_TOOL_CALLS = int(os.environ.get("AI_MAX_TOOL_CALLS", "4"))
 
 # Playlist naming asks the model for several one-word candidates in a single call and
 # keeps the first one that passes validation. Resolving a rejected concept inside one
@@ -1626,14 +1619,8 @@ TEMPO_MIN_BPM = float(os.getenv("TEMPO_MIN_BPM", "40.0"))
 TEMPO_MAX_BPM = float(os.getenv("TEMPO_MAX_BPM", "200.0"))
 OTHER_FEATURE_LABELS = ['danceable', 'aggressive', 'happy', 'party', 'relaxed', 'sad']
 
-# Voice vocabulary used in MCP system prompts
+# Voice vocabulary of the AI prompts and the voice filter
 VOICE_VOCAB = ["female vocalists", "female vocalist", "male vocalists"]
-
-# Fallback genre list used when library context has no top genres
-AI_FALLBACK_GENRES = (
-    "rock, pop, metal, jazz, electronic, dance, alternative, indie, punk, blues, "
-    "hard rock, heavy metal, hip-hop, funk, country, soul"
-)
 
 # The fixed CLAP label set is encoded once per container and cached beside the
 # models - NOT in TEMP_DIR, which every analysis run empties at its start, so the

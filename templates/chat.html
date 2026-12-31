@@ -901,7 +901,7 @@
                     request: null, provider: null,
                     reasoning: null, hints: [],
                     emitted: null,
-                    composition: false, compositionHasFilter: false, primaries: [], seqTools: [], poolSize: null,
+                    composition: false, compositionHasFilter: false, primaries: [], refined: [], seqTools: [], poolSize: null,
                     seqRetrieved: 0, seqAdded: 0,
                     filterRan: false, filterDims: [], relaxSteps: [],
                     matched: null, total: null, moved: null, filterUnchanged: false, categoricalPriority: false,
@@ -922,6 +922,8 @@
                     else if ((m = t.match(/AI emitted (\d+) tool call/i))) model.emitted = Number.parseInt(m[1], 10);
                     else if (/^---\s*Composition:/i.test(t)) { model.composition = true; if (/\+\s*1 filter/i.test(t)) model.compositionHasFilter = true; }
                     else if ((m = t.match(/^PRIMARY:\s*(\w+)/))) model.primaries.push(m[1]);
+                    else if ((m = t.match(/^REFINE:\s*(\w+)/))) { if (model.primaries.indexOf(m[1]) === -1) model.primaries.push(m[1]); }
+                    else if ((m = t.match(/^refined by (sound|words) '(.*)': \d+ of \d+/i))) model.refined.push({ by: m[1], text: m[2] });
                     else if ((m = t.match(/^TOOL:\s*(\w+)/))) model.seqTools.push(m[1]);
                     else if ((m = t.match(/pooled\s+\d+\/\d+\s+unique\s*\(pool=(\d+)\)/i))) model.poolSize = Number.parseInt(m[1], 10);
                     else if ((m = t.match(/FILTER \(priority re-rank\):\s*(\d+)\s*songs/i))) { model.filterRan = true; model.total = Number.parseInt(m[1], 10); }
@@ -1002,6 +1004,11 @@
                         step3.sub = 'Loosened the match threshold to ' + last.th + ' to reach enough songs.';
                     }
                     steps.push(step3);
+                }
+
+                if (model.refined.length) {
+                    const fits = model.refined.map(r => (r.by === 'words' ? 'whose words fit "' : 'whose sound fits "') + r.text + '"');
+                    steps.push({ icon: '🎯', title: 'Refined them', headline: 'Put first the songs ' + fits.join(' and ') + '.' });
                 }
 
                 // 4. Applied your filters (composition re-rank only)

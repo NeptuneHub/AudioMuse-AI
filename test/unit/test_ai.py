@@ -15,11 +15,13 @@ Main Features:
 * Playlist-name sanitizing, unicode normalization, and think-tag stripping.
 * Streaming chunk assembly, rate-limit backoff, and parameter fallbacks.
 * URL-based OpenAI-vs-Ollama format detection and API-error handling.
-* An Ollama /api/chat URL is sent to /api/generate for plain text generation.
-* OpenAI tool-calling 400 retry ladder: request count, forced tool_choice, newer-GPT params.
+* Every Ollama request goes to /api/generate, whichever URL is saved.
+* The request form of the chat: the shape each provider gets, asking again without it when a server refuses
+  it, the 400 retry ladder of the OpenAI protocol, and what Gemini and Mistral really send.
 * A login written in the server URL never reaches the log, and the request still uses it.
 """
 
+import contextlib
 import os
 import sys
 import types
@@ -100,10 +102,7 @@ def _ensure_google_genai_stub():
     genai_mod = types.ModuleType('google.genai')
     genai_mod.Client = _mock
     genai_types = types.ModuleType('google.genai.types')
-    genai_types.Tool = _mock
     genai_types.GenerateContentConfig = _mock
-    genai_types.ToolConfig = _mock
-    genai_types.FunctionCallingConfig = _mock
     genai_mod.types = genai_types
     sys.modules['google.genai'] = genai_mod
     sys.modules['google.genai.types'] = genai_types
@@ -145,8 +144,9 @@ import requests
 import json
 import httpx
 import tasks.ai.providers.openai as ai_openai
-from tasks.ai.api import call_with_tools as call_ai_with_tools
-from tasks.ai.api import clean_playlist_name, get_ai_playlist_name, get_ai_playlist_title
+import tasks.ai.providers.gemini as ai_gemini
+import tasks.ai.providers.mistral as ai_mistral
+from tasks.ai.api import clean_playlist_name, fill_form, get_ai_playlist_name, get_ai_playlist_title
 from tasks.ai.providers.openai import generate_text as get_openai_compatible_playlist_name
 from tasks.ai.providers.gemini import EMPTY_RESPONSE_RETRIES
 from tasks.ai.providers.gemini import generate_text as get_gemini_playlist_name
@@ -157,12 +157,14 @@ from tasks.ai.prompts import playlist_concept_prompt_template
 @pytest.fixture(autouse=True)
 def _reset_reasoning_cache():
     ai_openai._MODELS_REJECTING_REASONING.clear()
+    ai_openai._MODELS_REJECTING_SHAPE.clear()
     ai_openai._MODEL_ENTRIES.clear()
     with patch.object(
         ai_openai.requests, 'get', side_effect=requests.exceptions.ConnectionError('blocked')
     ):
         yield
     ai_openai._MODELS_REJECTING_REASONING.clear()
+    ai_openai._MODELS_REJECTING_SHAPE.clear()
     ai_openai._MODEL_ENTRIES.clear()
 
 
@@ -787,55 +789,161 @@ class TestGetOpenAICompatiblePlaylistName:
         assert second_call_data.get('max_tokens') == 8000
 
 
-_TOOL_REPLY = {'choices': [{'message': {'tool_calls': [
-    {'type': 'function', 'function': {'name': 'search_database', 'arguments': '{}'}}]}}]}
+_SHAPE = {'type': 'object', 'properties': {'english': {'type': 'string', 'maxLength': 200}}}
+_FILLED = '{"english": "calm songs"}'
+_FORM_REPLY = {'choices': [{'message': {'content': _FILLED}}]}
+_SHAPE_REFUSED = {'error': {'message': 'This response_format type is unavailable now'}}
 
 
-def _call_tools_against(
-    status_for, reply=_TOOL_REPLY, url='http://x/v1/chat/completions', model='some-model', log=None
-):
+@contextlib.contextmanager
+def _ai_server(status_for, reply, refusal=None):
     sent = []
 
-    def handler(request):
-        sent.append(json.loads(request.content))
+    def handle(_transport, request):
+        sent.append(json.loads(request.read()))
         status = status_for(sent[-1])
-        return httpx.Response(status, json=reply if status == 200 else {'error': {}})
+        body = reply if status == 200 else refusal or {'error': {}}
+        return httpx.Response(status, json=body, request=request)
 
-    real_client = httpx.Client
-    transport = httpx.MockTransport(handler)
-    with patch.object(httpx, 'Client', lambda **kw: real_client(transport=transport, **kw)):
-        result = ai_openai.call_with_tools(
-            url, model, 'k', 'sys', 'user',
-            [{'name': 'search_database', 'description': 'd', 'inputSchema': {'type': 'object'}}],
-            [] if log is None else log,
+    with patch.object(httpx.HTTPTransport, 'handle_request', handle):
+        yield sent
+
+
+def _fill_form_against(status_for, model='some-model', refusal=None, log=None):
+    with _ai_server(status_for, _FORM_REPLY, refusal) as sent:
+        result = ai_openai.fill_form(
+            'http://x/v1/chat/completions', model, 'k', 'prompt', _SHAPE, [] if log is None else log
         )
     return result, sent
 
 
-@pytest.mark.skipif(not hasattr(httpx, 'MockTransport'), reason='needs the real httpx')
-class TestOpenAICallWithToolsRetries:
+@pytest.mark.skipif(not hasattr(httpx, 'HTTPTransport'), reason='needs the real httpx')
+class TestOpenAIFormRequests:
     @pytest.mark.parametrize('status_for, ok, requests_sent', [
         (lambda b: 200, True, 1),
         (lambda b: 400 if 'reasoning_effort' in b else 200, True, 2),
         (lambda b: 400 if 'max_tokens' in b or 'temperature' in b else 200, True, 3),
         (lambda b: 400 if 'max_tokens' in b or 'max_completion_tokens' in b else 200, True, 4),
         (lambda b: 400 if {'max_tokens', 'temperature', 'reasoning_effort'} & set(b) else 200, True, 5),
-        (lambda b: 400, False, 5),
+        (lambda b: 400 if 'response_format' in b else 200, True, 6),
+        (lambda b: 400, False, 6),
         (lambda b: 500, False, 1),
-    ], ids=['accepted', 'no-reasoning-effort', 'newer-gpt', 'no-token-limit',
-            'newer-gpt-that-must-reason', 'always-400', 'server-error-not-retried'])
+    ], ids=['accepted', 'no-reasoning-effort', 'newer-gpt', 'no-token-limit', 'newer-gpt-that-must-reason',
+            'silent-about-the-shape', 'always-400', 'server-error-not-retried'])
     def test_retry_ladder(self, status_for, ok, requests_sent):
-        result, sent = _call_tools_against(status_for)
-        assert ('tool_calls' in result) is ok
+        result, sent = _fill_form_against(status_for)
+        assert result == ({'answer': _FILLED} if ok else {'error': 'AI service is currently unavailable.'})
         assert len(sent) == requests_sent
-        assert all(body['tool_choice'] == 'required' for body in sent)
+        assert all('response_format' in body for body in sent[:5])
+
+    def test_the_shape_goes_out_as_a_strict_json_schema(self):
+        _, sent = _fill_form_against(lambda b: 200)
+        assert sent[0]['response_format'] == {
+            'type': 'json_schema', 'json_schema': {'name': 'request_form', 'strict': True, 'schema': _SHAPE},
+        }
+        assert sent[0]['messages'] == [{'role': 'user', 'content': 'prompt'}]
+        assert 'tools' not in sent[0] and sent[0]['max_tokens'] == 1536
 
     def test_newer_gpt_gets_max_completion_tokens_without_temperature(self):
-        _, sent = _call_tools_against(
-            lambda b: 400 if 'max_tokens' in b or 'temperature' in b else 200
-        )
-        assert sent[-1]['max_completion_tokens'] == 1024 and sent[-1]['reasoning_effort'] == 'none'
+        _, sent = _fill_form_against(lambda b: 400 if 'max_tokens' in b or 'temperature' in b else 200)
+        assert sent[-1]['max_completion_tokens'] == 1536 and sent[-1]['reasoning_effort'] == 'none'
         assert 'temperature' not in sent[-1] and 'max_tokens' not in sent[-1]
+
+    @pytest.mark.parametrize('status', [400, 422, 500, 501])
+    def test_a_refused_shape_is_left_out_and_remembered(self, status):
+        log = []
+        for requests_sent in (2, 1):
+            result, sent = _fill_form_against(
+                lambda b: status if 'response_format' in b else 200, refusal=_SHAPE_REFUSED, log=log
+            )
+            assert result == {'answer': _FILLED}
+            assert len(sent) == requests_sent and 'response_format' not in sent[-1]
+        assert sum('asking without it' in line for line in log) == 1
+
+    @pytest.mark.parametrize('accepted', [{'type': 'disabled'}, 'none', None])
+    def test_deepseek_is_asked_not_to_think_in_each_known_way(self, accepted):
+        _, sent = _fill_form_against(
+            lambda b: 200 if b.get('thinking') == accepted and 'thinking_mode' not in b else 400, model='deepseek-x'
+        )
+        assert [body.get('thinking') for body in sent][:2] == [{'type': 'disabled'}, 'none'][:len(sent)]
+        assert not any('reasoning_effort' in body for body in sent)
+
+
+@pytest.mark.skipif(not hasattr(httpx, 'HTTPTransport'), reason='needs the real httpx')
+class TestOtherProvidersFormRequests:
+    def test_ollama_gets_the_shape_as_format(self):
+        with _ai_server(lambda b: 200, {'response': _FILLED}) as sent:
+            result = ai_openai.fill_form_ollama('http://h:11434/api/chat', 'm', 'prompt', _SHAPE, [])
+        assert result == {'answer': _FILLED}
+        assert sent[0]['format'] == _SHAPE and sent[0]['prompt'] == 'prompt'
+        assert sent[0]['think'] is False and sent[0]['stream'] is False and 'tools' not in sent[0]
+        assert sent[0]['options']['temperature'] == 0.2 and sent[0]['options']['num_predict'] == 1536
+
+    @pytest.mark.parametrize('status', [400, 500])
+    def test_ollama_is_asked_again_without_a_refused_shape(self, status):
+        with _ai_server(lambda b: status if 'format' in b else 200, {'response': _FILLED}) as sent:
+            result = ai_openai.fill_form_ollama('http://h:11434', 'm', 'prompt', _SHAPE, [])
+        assert result == {'answer': _FILLED} and len(sent) == 2
+
+    def test_a_slow_server_is_told_with_the_setting_to_change(self):
+        with patch.object(httpx.HTTPTransport, 'handle_request', side_effect=httpx.ReadTimeout('slow')):
+            result = ai_openai.fill_form_ollama('http://h:11434', 'm', 'prompt', _SHAPE, [])
+        assert 'AI_REQUEST_TIMEOUT_SECONDS' in result['error']
+
+    def test_a_model_the_server_does_not_have_is_named(self):
+        with _ai_server(lambda b: 404, {}) as sent:
+            by_ollama = ai_openai.fill_form_ollama('http://h:11434', 'some-typo:9b', 'prompt', _SHAPE, [])
+        by_openai, sent_to_openai = _fill_form_against(lambda b: 404, model='some-typo:9b')
+        assert by_ollama == by_openai and len(sent) == len(sent_to_openai) == 1
+        assert "model name 'some-typo:9b'" in by_ollama['error'] and '404' in by_ollama['error']
+
+    @pytest.mark.skipif(not hasattr(ai_gemini, 'fill_form') or not hasattr(sys.modules.get('google.genai'), '__file__'),
+                        reason='needs the real google-genai')
+    @pytest.mark.parametrize('refused', [False, True])
+    def test_gemini_sends_the_shape_and_asks_again_when_it_is_refused(self, refused):
+        reply = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': _FILLED}]}}]}
+        refusal = {'error': {'code': 400, 'message': 'too many states', 'status': 'INVALID_ARGUMENT'}}
+
+        def status_for(body):
+            return 400 if refused and 'responseJsonSchema' in body['generationConfig'] else 200
+
+        with _ai_server(status_for, reply, refusal) as sent:
+            result = ai_gemini.fill_form('key', 'gemini-x', 'prompt', _SHAPE, [])
+        assert result == {'answer': _FILLED} and len(sent) == 1 + refused
+        assert sent[0]['generationConfig']['responseJsonSchema'] == _SHAPE
+        assert sent[-1]['generationConfig']['responseMimeType'] == 'application/json'
+
+    @pytest.mark.skipif(not hasattr(sys.modules['mistralai'], '__file__'), reason='needs the real mistralai')
+    @pytest.mark.parametrize('refused', [False, True])
+    def test_mistral_sends_the_shape_and_asks_again_when_it_is_refused(self, refused):
+        reply = {
+            'id': 'x', 'object': 'chat.completion', 'model': 'm', 'created': 1,
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': _FILLED}}],
+        }
+        with _ai_server(lambda b: 400 if refused and 'response_format' in b else 200, reply) as sent:
+            result = ai_mistral.fill_form('key', 'ministral-x', 'prompt', _SHAPE, [])
+        assert result == {'answer': _FILLED} and len(sent) == 1 + refused
+        forced = sent[0]['response_format']
+        assert forced['type'] == 'json_schema' and forced['json_schema']['strict'] is True
+        assert forced['json_schema']['schema'] == _SHAPE
+
+    @pytest.mark.parametrize('module, name', [(ai_gemini, 'Gemini'), (ai_mistral, 'Mistral')])
+    def test_a_missing_key_is_told_before_any_request(self, module, name):
+        assert module.fill_form('', 'm', 'prompt', _SHAPE, []) == {'error': f'Valid {name} API key required'}
+
+    def test_only_ollama_gets_the_text_lengths(self):
+        settings = {
+            'provider': 'OLLAMA', 'ollama_url': 'http://h:11434/api/generate', 'ollama_model': 'm',
+            'openai_url': 'http://x/v1/chat/completions', 'openai_model': 'm', 'openai_key': 'k',
+        }
+        with _ai_server(lambda b: 200, {'response': _FILLED, **_FORM_REPLY}) as sent:
+            assert fill_form('prompt', _SHAPE, settings) == {'answer': _FILLED}
+            assert fill_form('prompt', _SHAPE, {**settings, 'provider': 'OPENAI'}) == {'answer': _FILLED}
+        assert sent[0]['format'] == _SHAPE
+        assert sent[1]['response_format']['json_schema']['schema'] == {
+            'type': 'object', 'properties': {'english': {'type': 'string'}},
+        }
 
 
 _CHAT_URL = 'https://provider.example/api/v1/chat/completions'
@@ -988,51 +1096,29 @@ class TestProviderModelList:
 
 
 @pytest.mark.skipif(not hasattr(httpx, 'MockTransport'), reason='needs the real httpx')
-class TestProviderModelListForTools:
-    _NO_CALLS = {'choices': [{'message': {'content': None}}]}
-
+class TestProviderModelListForForms:
     def test_mandatory_reasoning_is_right_at_the_first_request(self):
         with _model_list(_MUST_REASON):
-            result, sent = _call_tools_against(lambda b: 200, model='m/must-reason')
-        assert 'tool_calls' in result and len(sent) == 1
+            result, sent = _fill_form_against(lambda b: 200, model='m/must-reason')
+        assert result == {'answer': _FILLED} and len(sent) == 1
         assert sent[0]['reasoning_effort'] == 'low' and sent[0]['max_tokens'] == 8000
 
     def test_retries_keep_the_effort_and_limit_of_the_model(self):
         with _model_list(_MUST_REASON):
-            _, sent = _call_tools_against(
-                lambda b: 400 if 'max_tokens' in b else 200, model='m/must-reason'
-            )
+            _, sent = _fill_form_against(lambda b: 400 if 'max_tokens' in b else 200, model='m/must-reason')
         assert sent[-1]['reasoning_effort'] == 'low' and sent[-1]['max_completion_tokens'] == 8000
 
     def test_no_information_keeps_the_default_request(self):
-        _, sent = _call_tools_against(lambda b: 200)
-        assert sent[0]['reasoning_effort'] == 'none' and sent[0]['max_tokens'] == 1024
-
-    @pytest.mark.parametrize('supported, status, reply, told', [
-        (['temperature'], 200, _NO_CALLS, True),
-        (['temperature'], 500, _TOOL_REPLY, True),
-        (['temperature'], 200, _TOOL_REPLY, False),
-        (['tools'], 200, _NO_CALLS, False),
-        ([], 200, _NO_CALLS, False),
-        (None, 200, _NO_CALLS, False),
-        ({'temperature': True}, 200, _NO_CALLS, False),
-    ], ids=['no-calls', 'error', 'worked-anyway', 'listed', 'empty-list', 'no-list', 'wrong-type'])
-    def test_missing_tool_support_is_told_only_after_a_failure(self, supported, status, reply, told):
-        log = []
-        with _model_list({'id': 'm/plain', 'supported_parameters': supported}):
-            result, _ = _call_tools_against(lambda b: status, reply=reply, model='m/plain', log=log)
-        assert any('does not support tool calling' in line for line in log) is told
-        assert ('error' in result) is (status != 200 or reply is self._NO_CALLS)
+        _, sent = _fill_form_against(lambda b: 200)
+        assert sent[0]['reasoning_effort'] == 'none' and sent[0]['max_tokens'] == 1536
 
 
 @pytest.mark.skipif(not hasattr(httpx, 'MockTransport'), reason='needs the real httpx')
 class TestUrlPasswordStaysOutOfTheLog:
-    _TOOLS = [{'name': 'search_database', 'description': 'd', 'inputSchema': {'type': 'object'}}]
-
     @pytest.mark.parametrize('password', ['hidden-word', 'hidden-word@2', 'hidden-word%2F2'])
     @pytest.mark.parametrize('kind, path', [
         ('name', '/v1/chat/completions'), ('name', '/api/generate'),
-        ('tools', '/v1/chat/completions'), ('tools', '/api/chat'), ('tools', '/api/generate'),
+        ('form', '/v1/chat/completions'), ('form', '/api/chat'), ('form', '/api/generate'),
     ])
     @pytest.mark.parametrize('status', [401, 200])
     def test_every_call_hides_it_and_still_sends_it(self, caplog, kind, path, password, status):
@@ -1057,9 +1143,9 @@ class TestUrlPasswordStaysOutOfTheLog:
             if kind == 'name':
                 ai_openai.generate_text(url, 'm/plain', 'prompt', 'k', skip_delay=True)
             elif path.startswith('/v1'):
-                ai_openai.call_with_tools(url, 'm/plain', 'k', 'sys', 'user', self._TOOLS, [])
+                ai_openai.fill_form(url, 'm/plain', 'k', 'prompt', _SHAPE, [])
             else:
-                ai_openai.call_with_tools_ollama(url, 'm/plain', 'user', self._TOOLS, [])
+                ai_openai.fill_form_ollama(url, 'm/plain', 'prompt', _SHAPE, [])
         assert sent and all('hidden-word' in target for target in sent)
         assert 'http://***@ai.example' in caplog.text
         assert 'hidden-word' not in caplog.text
@@ -1075,7 +1161,7 @@ class TestUrlPasswordStaysOutOfTheLog:
         }
         with caplog.at_level('INFO'):
             assert get_ai_playlist_title('Name it.', [], settings) is None
-        error = call_ai_with_tools('user', self._TOOLS, settings)['error']
+        error = fill_form('prompt', _SHAPE, settings)['error']
         for text in (caplog.text, error):
             assert f"'http://***@ai.example{path}'" in text
             assert password not in text
@@ -1126,19 +1212,9 @@ class TestGetOllamaPlaylistName:
         assert mock_post.call_args[0][0] == "http://localhost:11434/api/generate"
         assert json.loads(mock_post.call_args[1]['data'])['prompt'] == "test prompt"
 
-    def test_ollama_endpoints_derive_both_paths_from_any_form(self):
-        assert ai_openai._ollama_endpoints("http://h:11434/api/chat") == (
-            "http://h:11434/api/chat",
-            "http://h:11434/api/generate",
-        )
-        assert ai_openai._ollama_endpoints("http://h:11434/api/generate") == (
-            "http://h:11434/api/chat",
-            "http://h:11434/api/generate",
-        )
-        assert ai_openai._ollama_endpoints("http://h:11434/") == (
-            "http://h:11434/api/chat",
-            "http://h:11434/api/generate",
-        )
+    @pytest.mark.parametrize('saved', ['http://h:11434/api/chat', 'http://h:11434/api/generate', 'http://h:11434/'])
+    def test_every_saved_url_becomes_the_generate_endpoint(self, saved):
+        assert ai_openai._ollama_generate_url(saved) == 'http://h:11434/api/generate'
 
 
 class TestGetGeminiPlaylistName:

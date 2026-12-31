@@ -9,15 +9,15 @@
 """Mistral client for the playlist AI.
 
 One of the per-provider backends dispatched from ``tasks.ai.api``, using the
-mistralai SDK. Exposes generate_text and single-turn call_with_tools with
-tool_choice="any", returning the shared {"name","arguments"} tool-call shape.
+mistralai SDK. Exposes generate_text and fill_form, which asks for one JSON
+answer held to a schema and returns its text.
 
 Main Features:
+* fill_form asks once more without the schema when Mistral refuses it.
 * Probes for the mistralai SDK at import (is_available) since the package has been quarantined on PyPI; when missing, every call returns a clear "pick another provider" message instead of raising.
 * Honors a pre-call delay (env MISTRAL_API_CALL_DELAY_SECONDS, default 7s) and config.AI_REQUEST_TIMEOUT_SECONDS; errors collapse to a generic unavailable message, never a traceback.
 """
 
-import json
 import logging
 import os
 import time
@@ -101,71 +101,40 @@ def generate_text(
         return "Error: AI service is currently unavailable."
 
 
-def call_with_tools(
-    api_key: str,
-    model_name: str,
-    system_prompt: str,
-    user_message: str,
-    tools: List[Dict],
-    log_messages: List[str],
+def fill_form(
+    api_key: str, model_name: str, prompt: str, shape: Dict, log_messages: List[str]
 ) -> Dict:
     if not _MISTRAL_AVAILABLE:
         logger.error(
             "Mistral provider selected but SDK is not installed: %s", _MISTRAL_IMPORT_ERROR
         )
         return {"error": _MISTRAL_UNAVAILABLE_MSG}
+    if not api_key or api_key == "YOUR-MISTRAL-API-KEY-HERE":
+        return {"error": "Valid Mistral API key required"}
+    request = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": config.AI_TOOLCALL_NUM_PREDICT,
+        "timeout_ms": config.AI_REQUEST_TIMEOUT_SECONDS * 1000,
+    }
+    forced = {
+        "type": "json_schema",
+        "json_schema": {"name": "request_form", "schema_definition": shape, "strict": True},
+    }
     try:
         from mistralai import Mistral
 
-        if not api_key or api_key == "YOUR-MISTRAL-API-KEY-HERE":
-            return {"error": "Valid Mistral API key required"}
-
         client = Mistral(api_key=api_key)
-
-        mistral_tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool["name"],
-                    "description": tool["description"],
-                    "parameters": tool["inputSchema"],
-                },
-            }
-            for tool in tools
-        ]
-
-        response = client.chat.complete(
-            model=model_name,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message},
-            ],
-            tools=mistral_tools,
-            tool_choice="any",
-            temperature=0,
-            max_tokens=1024,
-        )
-
-        tool_calls = []
-        if hasattr(response, "choices") and response.choices:
-            message = response.choices[0].message
-            if hasattr(message, "tool_calls") and message.tool_calls:
-                for tc in message.tool_calls:
-                    tool_calls.append(
-                        {
-                            "name": tc.function.name,
-                            "arguments": json.loads(tc.function.arguments),
-                        }
-                    )
-
-        if not tool_calls:
-            text_response = response.choices[0].message.content if response.choices else ""
-            log_messages.append(f"Mistral did not call tools. Response: {text_response[:200]}")
-            return {"error": "AI did not call any tools", "ai_response": text_response}
-
-        log_messages.append(f"Mistral called {len(tool_calls)} tools")
-        return {"tool_calls": tool_calls}
-
+        try:
+            response = client.chat.complete(**request, response_format=forced)
+        except Exception as refused:
+            if getattr(refused, "status_code", None) not in (400, 422):
+                raise
+            logger.warning("Mistral refused the shape of the form; asking without it", exc_info=True)
+            log_messages.append("Mistral refused the shape of the form; asking without it")
+            response = client.chat.complete(**request)
+        return {"answer": response.choices[0].message.content or ""}
     except Exception:
-        logger.exception("Error calling Mistral with tools")
+        logger.exception("Error asking Mistral to fill in the form")
         return {"error": "Mistral service is currently unavailable."}

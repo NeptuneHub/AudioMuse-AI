@@ -252,6 +252,7 @@ INSTRUMENT_WORDS = {
     'viola': 'viola', 'violas': 'viola', 'violin': 'violin', 'violins': 'violin', 'fiddle': 'violin',
     'fiddles': 'violin', 'cello': 'cello', 'cellos': 'cello', 'violoncello': 'cello',
     'double bass': 'double bass', 'upright bass': 'double bass', 'contrabass': 'double bass',
+    'double bass drum': None, 'double bass drums': None,
     'strings': 'strings section', 'string section': 'strings section', 'strings section': 'strings section',
     'string quartet': 'strings section', 'harp': 'harp', 'harps': 'harp', 'mandolin': 'mandolin',
     'ukulele': 'ukulele', 'uke': 'ukulele', 'banjo': 'banjo', 'sitar': 'sitar',

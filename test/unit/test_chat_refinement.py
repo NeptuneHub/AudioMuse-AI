@@ -6,19 +6,19 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Chat request parsing, library-calibrated energy and the in-range re-rank tiers.
+"""Word hints of a chat request, calibrated energy and the in-range re-rank tiers.
 
-Covers the deterministic layer that lets a small planner model build faithful
-playlists: request-wording hints, plan repairs, the calibrated energy scale,
-and the re-rank dimensions added for explicit ranges.
+Covers the deterministic layer around the AI form: the hints that fill its empty
+boxes and serve the rescue path, small repairs of a plan, the calibrated energy
+scale and the re-rank dimensions added for explicit ranges.
 
 Main Features:
-* Hints: BPM bounds, multilingual negation, decade modifiers and foreign decades, relative eras, key/scale, negated instrumentals, track length and playlist time budget, per-artist caps, song counts, excluded versions, sound words and hyphenated compounds
-* Plan repairs: point ranges widened, excluded and broader genres dropped, relative eras and instrumental wording override the model, sound words add an audio finder, unrated libraries drop min_rating, a journey cue fixes blend_mode and runs alone, seed-relative energy/tempo, genre backfill
+* Hints: BPM bounds, multilingual negation, decade modifiers and foreign decades, relative eras, open sides such as before 1976, key/scale, negated instrumentals, track length and playlist time budget, per-artist caps, song counts, excluded versions and hyphenated compounds
+* Plan repairs: point ranges widened, broader genres dropped, unrated libraries drop min_rating, a journey runs alone, genre backfill, excluded versions and holiday songs
 * Energy 0..1 maps to library percentiles, with the configured linear scale as fallback
 * Re-rank: explicit year, BPM, track length and recently-added ranges rank in-range songs first, the genre leads the other tiers, a mid range never scores flat, very short tracks sink; filter-only genre results lead with main-style songs
-* Album lookup ignores the artist's own name, and search_database adds the duration and recently-added SQL bounds
-* Instruments: words map to SAE concepts, a metadata-only plan gets a steered sound search, genre plus instrument rank first, concept percentiles come from the library sample, a copied prompt example is replaced
+* search_database adds the duration and recently-added SQL bounds
+* Instruments: words map to SAE concepts, only a sound search gets the check, genre plus instrument rank first, concept percentiles come from the library sample
 """
 
 import datetime
@@ -32,10 +32,7 @@ from tasks.ai import calibration, planner, rerank, tool_impl
 from tasks.ai.planner import ToolPlan, extract_hints
 
 
-def _hints(text, **kwargs):
-    h = extract_hints(text, **kwargs)
-    h.pop('notes', None)
-    return h
+_hints = extract_hints
 
 
 class TestTempoAndKeyHints:
@@ -93,7 +90,7 @@ class TestHintScanIsBounded:
             return real_search(pattern, string, *args, **kwargs)
 
         monkeypatch.setattr(planner.re, 'search', spy)
-        planner._key_hints('A major ' * 2000, {}, [])
+        planner._key_hints('A major ' * 2000, {})
         assert len(lengths) == 2000 and max(lengths) <= 40
 
     def test_length_guard_reads_a_short_window(self, monkeypatch):
@@ -106,7 +103,7 @@ class TestHintScanIsBounded:
                 return guard.search(string, *args)
 
         monkeypatch.setattr(planner, '_TOTAL_LENGTH_GUARD_RE', Spy())
-        planner._duration_hints('under 1 hour playlist ' * 2000, {}, [])
+        planner._duration_hints('under 1 hour playlist ' * 2000, {})
         assert len(lengths) == 2000 and max(lengths) <= 40
 
     def test_phrases_deep_in_a_long_request_still_parse(self):
@@ -137,7 +134,6 @@ class TestNegationAndGenreHints:
     def test_a_hyphenated_compound_does_not_leak_its_parent_genre(self):
         h = _hints('instrumental post-rock')
         assert 'rock' not in h.get('genres', [])
-        assert 'post-rock' in h['sound_words']
 
     def test_a_version_exclusion_does_not_negate_the_genre_after_it(self):
         h = _hints('no live versions of classic rock')
@@ -146,12 +142,6 @@ class TestNegationAndGenreHints:
 
     def test_adjective_genres(self):
         assert set(_hints('soulful funky grooves')['genres']) == {'soul', 'funk'}
-
-    def test_negated_sound_words_are_skipped(self):
-        assert 'reggaeton' not in _hints('rock sin reggaeton').get('sound_words', [])
-
-    def test_accents_are_folded_for_sound_words(self):
-        assert 'reggaeton' in _hints('musica para bailar reggaet\u00f3n')['sound_words']
 
 
 class TestEraHints:
@@ -174,7 +164,21 @@ class TestEraHints:
         year = datetime.date.today().year
         h = _hints('hits from the last 5 years')
         assert (h['year_min'], h['year_max']) == (year - 4, year)
-        assert h['year_relative'] is True
+
+    @pytest.mark.parametrize(
+        'text, years',
+        [
+            ('songs before 1976', {'year_max': 1975}),
+            ('songs until 1976', {'year_max': 1976}),
+            ('songs after 1976', {'year_min': 1977}),
+            ('songs since 1976', {'year_min': 1976}),
+            ('songs from before the 80s', {'year_max': 1979}),
+            ('songs since the nineties', {'year_min': 1990}),
+            ('songs from 1976 until 1980', {'year_min': 1976, 'year_max': 1980}),
+        ],
+    )
+    def test_a_year_with_one_side_is_open_on_the_other(self, text, years):
+        assert {key: value for key, value in _hints(text).items() if key.startswith('year')} == years
 
     def test_recent_uses_the_newest_library_year(self):
         h = _hints('recent songs', library_year_max=2020)
@@ -197,6 +201,10 @@ class TestShapeHints:
     )
     def test_track_length(self, text, key, seconds):
         assert _hints(text)[key] == seconds
+
+    @pytest.mark.parametrize('text', ['no slow songs', 'nothing too energetic', 'no long songs', 'without short tracks'])
+    def test_a_refused_phrase_is_not_a_wish(self, text):
+        assert _hints(text) == {}
 
     def test_a_per_track_bound_is_not_a_time_budget(self):
         h = _hints('songs under 5 minutes long')
@@ -227,9 +235,8 @@ class TestShapeHints:
         assert _hints('songs added recently')['added_within_days'] == planner.RECENTLY_ADDED_DAYS
         assert _hints('songs added this week')['added_within_days'] == 7
 
-    def test_requested_playlist_shape(self):
-        shape = planner.requested_playlist_shape('give me 20 songs, one per artist')
-        assert shape == {'song_count': 20, 'max_per_artist': 1}
+    def test_a_count_and_a_cap_together(self):
+        assert _hints('give me 20 songs, one per artist') == {'song_count': 20, 'max_per_artist': 1}
 
 
 class TestPlanRepairs:
@@ -243,16 +250,6 @@ class TestPlanRepairs:
         filt = planner._normalize_filter_inplace({'tempo_min': 120, 'tempo_max': 130}, [])
         assert (filt['tempo_min'], filt['tempo_max']) == (120.0, 130.0)
 
-    def test_unrequested_duration_and_recency_are_stripped(self):
-        plan = ToolPlan(filter={'genres': ['rock'], 'duration_max': 300, 'added_within_days': 30})
-        planner._strip_unrequested_filter_args(plan, {}, '90s rock with a female singer', [])
-        assert plan.filter == {'genres': ['rock']}
-
-    def test_requested_duration_survives(self):
-        plan = ToolPlan(filter={'duration_max': 180})
-        planner._strip_unrequested_filter_args(plan, {'duration_max': 180}, 'songs under 3 minutes', [])
-        assert plan.filter == {'duration_max': 180}
-
     def test_between_bpm_is_a_range(self):
         h = _hints('tracks between 120 and 130 bpm')
         assert (h['tempo_min'], h['tempo_max']) == (120.0, 130.0)
@@ -265,46 +262,11 @@ class TestPlanRepairs:
         notes = []
         filt = planner._normalize_filter_inplace({'genres': ['rock', 'Progressive rock', 'jazz']}, notes)
         assert filt['genres'] == ['Progressive rock', 'jazz'] and notes
-        plan = ToolPlan(filter={'genres': ['rock']})
-        planner._apply_hint_backstop(plan, {'genres': ['Progressive rock']}, [])
-        assert plan.filter['genres'] == ['Progressive rock']
-
-    def test_excluded_genres_the_request_never_names_are_dropped(self):
-        plan = ToolPlan(filter={'instrumental': True, 'exclude_genres': ['pop', 'rock', 'Hip-Hop']})
-        planner._strip_contradictory_exclusions(plan, {}, 'calm songs to sleep, sans paroles, no rappers', [])
-        assert plan.filter == {'instrumental': True, 'exclude_genres': ['Hip-Hop']}
-
-    def test_the_backstop_never_adds_an_excluded_genre(self):
-        plan = ToolPlan(filter={'exclude_genres': ['Hip-Hop']})
-        planner._apply_hint_backstop(plan, {'genres': ['Hip-Hop', 'rock']}, [])
-        assert plan.filter['genres'] == ['rock']
-
-    def test_relative_era_and_instrumental_wording_win(self):
-        plan = ToolPlan(filter={'year_min': 2019, 'year_max': 2020, 'instrumental': True})
-        hints = {'year_min': 2024, 'year_max': 2026, 'year_relative': True, 'instrumental': False}
-        planner._apply_hint_backstop(plan, hints, [])
-        assert (plan.filter['year_min'], plan.filter['year_max']) == (2024, 2026)
-        assert plan.filter['instrumental'] is False
 
     def test_an_explicit_bpm_marks_the_tempo_exact(self):
-        plan = ToolPlan(filter={'genres': ['rock']})
-        planner._apply_hint_backstop(plan, {'bpm': 170, 'tempo_explicit': True}, [])
-        assert plan.filter[rerank.EXACT_TEMPO_KEY] is True
-        assert (plan.filter['tempo_min'], plan.filter['tempo_max']) == (160.0, 180.0)
-
-    def test_sound_words_add_an_audio_finder(self, monkeypatch):
-        monkeypatch.setattr(config, 'CLAP_ENABLED', True)
-        plan = ToolPlan(filter={'genres': ['electronic']})
-        planner._add_sound_primary(plan, {'sound_words': ['dark', 'moody']}, {'text_match'}, [])
-        assert plan.primaries == [
-            {'name': 'text_match', 'arguments': {'query': 'dark moody electronic music', 'mode': 'audio'}}
-        ]
-
-    def test_a_mood_only_filter_stays_a_metadata_search(self, monkeypatch):
-        monkeypatch.setattr(config, 'CLAP_ENABLED', True)
-        plan = ToolPlan(filter={'moods': ['sad'], 'energy_max': 0.3})
-        planner._add_sound_primary(plan, {}, {'text_match'}, [])
-        assert plan.primaries == []
+        filt = planner._filter_of(planner._wishes_of_words('rock at 170 bpm', None), [])
+        assert filt[rerank.EXACT_TEMPO_KEY] is True
+        assert (filt['tempo_min'], filt['tempo_max']) == (160.0, 180.0)
 
     def test_a_pool_short_of_genre_matches_is_backfilled_from_the_library(self, monkeypatch):
         import tasks.ai.tools as tools_mod
@@ -344,12 +306,6 @@ class TestPlanRepairs:
         pool = [{'item_id': 'p1'}]
         assert planner._backfill_genre_matches({'year_min': 1990}, pool, {}, {}, 5, []) == pool
 
-    def test_an_artist_filter_keeps_its_own_songs(self, monkeypatch):
-        monkeypatch.setattr(config, 'CLAP_ENABLED', True)
-        plan = ToolPlan(filter={'artist': 'Artist A'})
-        planner._add_sound_primary(plan, {'sound_words': ['dark']}, {'text_match'}, [])
-        assert plan.primaries == []
-
     def test_an_unrated_library_drops_min_rating(self):
         plan = ToolPlan(filter={'min_rating': 4, 'genres': ['rock']})
         planner._strip_unrated_filter(plan, {'has_ratings': False}, [])
@@ -365,41 +321,11 @@ class TestPlanRepairs:
         assert planner._drop_versions(songs[:1], ['live'], []) == songs[:1]
 
 
-class TestSeedRelative:
-    def _plan(self):
-        return ToolPlan(
-            primaries=[{'name': 'seed_search', 'arguments': {'seeds': [{'type': 'artist', 'name': 'Artist A'}]}}],
-            filter={'energy_min': 0.0, 'energy_max': 0.35},
-        )
-
-    def test_more_chill_is_below_the_seed_energy(self, monkeypatch):
-        monkeypatch.setattr(tool_impl, '_seed_profile', lambda seeds: {'energy': 0.7, 'tempo': 120.0})
-        monkeypatch.setattr(calibration, 'energy_to_norm', lambda raw: 0.6)
-        plan = self._plan()
-        planner._apply_seed_relative(plan, 'like Artist A but more chill and slower', {}, [])
-        assert plan.filter == {'energy_max': 0.45, 'tempo_max': 110}
-
-    def test_more_upbeat_is_above_the_seed_energy(self, monkeypatch):
-        monkeypatch.setattr(tool_impl, '_seed_profile', lambda seeds: {'energy': 0.7, 'tempo': 120.0})
-        monkeypatch.setattr(calibration, 'energy_to_norm', lambda raw: 0.6)
-        plan = self._plan()
-        planner._apply_seed_relative(plan, 'like Artist A but more upbeat', {}, [])
-        assert plan.filter == {'energy_min': 0.75}
-
-    def test_without_seeds_nothing_changes(self):
-        plan = ToolPlan(filter={'energy_max': 0.35})
-        planner._apply_seed_relative(plan, 'more chill songs', {}, [])
-        assert plan.filter == {'energy_max': 0.35}
-
+class TestMoodAndDanceWords:
     def test_mood_words_in_several_languages(self):
         assert _hints('chill songs I added this month')['moods'] == ['relaxed']
         assert _hints('canzoni tristi anni 90')['moods'] == ['sad']
         assert 'moods' not in _hints('songs that are not sad')
-
-    def test_a_filter_only_plan_gets_the_missing_mood(self):
-        plan = ToolPlan(filter={'energy_max': 0.35})
-        planner._apply_hint_backstop(plan, {'moods': ['relaxed']}, [])
-        assert plan.filter['moods'] == ['relaxed']
 
     def test_dance_needs_a_music_noun(self):
         assert 'dance' not in _hints('slow songs for our first dance').get('genres', [])
@@ -419,16 +345,16 @@ class TestInstruments:
         ],
     )
     def test_instrument_words_map_to_the_concept_catalogue(self, text, instruments):
-        assert _hints(text)['instruments'] == instruments
+        assert planner._instruments_in(text) == instruments
 
     @pytest.mark.parametrize(
-        'text, word',
-        [('warm rhodes keys, mellow downtempo groove', 'rhodes'), ('dark heavy synth bass', 'synth bass'),
-         ('gospel choir steelpan', 'choir')],
+        'text', [
+            'warm rhodes keys, mellow downtempo groove', 'dark heavy synth bass', 'gospel choir steelpan',
+            'metal, double bass drums',
+        ]
     )
-    def test_timbres_the_concept_model_confuses_are_matched_by_sound_only(self, text, word):
-        h = _hints(text)
-        assert word in h['instrument_words'] and 'instruments' not in h
+    def test_timbres_the_concept_model_confuses_are_matched_by_sound_only(self, text):
+        assert planner._instruments_in(text) == []
 
     def test_holiday_songs_go_last_unless_the_request_is_about_the_holidays(self):
         songs = [
@@ -436,13 +362,15 @@ class TestInstruments:
             {'item_id': '2', 'title': 'Song 2', 'album': 'Album X'},
         ]
         plan = ToolPlan()
-        out = planner._shape_result({'songs': list(songs)}, _hints('pop viola with female voice'), [], plan)
-        assert [s['item_id'] for s in out['songs']] == ['2', '1']
-        out = planner._shape_result({'songs': list(songs)}, _hints('christmas pop with viola'), [], plan)
-        assert [s['item_id'] for s in out['songs']] == ['1', '2']
+        for request, order in (
+            ('pop viola with female voice', ['2', '1']), ('christmas pop with viola', ['1', '2']),
+            ('no more christmas songs, just soul', ['2', '1']),
+        ):
+            out = planner._shape_result({'songs': list(songs)}, _hints(request), [], plan)
+            assert [s['item_id'] for s in out['songs']] == order
 
     def test_a_negated_instrument_is_not_requested(self):
-        assert 'instruments' not in _hints('chill songs with no drums')
+        assert planner._instruments_in('chill songs with no drums') == []
 
     def _catalogue(self, monkeypatch, terms=('viola', 'piano')):
         import tasks.clap_steering as steering
@@ -450,40 +378,24 @@ class TestInstruments:
         monkeypatch.setattr(config, 'CLAP_ENABLED', True)
         monkeypatch.setattr(steering, 'concept_terms', lambda: list(terms))
 
-    def test_a_metadata_only_plan_gets_a_sound_search_and_the_instrument_check(self, monkeypatch):
+    def _sound_plan(self, query, mode='audio', filt=None):
+        plan = ToolPlan(primaries=[{'name': 'text_match', 'arguments': {'query': query, 'mode': mode}}], filter=filt)
+        planner._apply_instruments(plan, [])
+        return plan
+
+    def test_a_sound_search_for_an_instrument_gets_the_instrument_check(self, monkeypatch):
         self._catalogue(monkeypatch)
-        hints = _hints('POP viola with female voice')
-        plan = ToolPlan(filter={'genres': ['pop'], 'voices': ['female vocalists']})
-        planner._add_sound_primary(plan, hints, {'text_match'}, [])
-        planner._apply_instruments(plan, hints, {'text_match'}, [])
-        assert plan.primaries[0]['arguments']['query'] == 'viola pop music with female vocals'
-        assert plan.filter['instruments'] == ['viola']
+        plan = self._sound_plan('viola', filt={'genres': ['pop']})
+        assert plan.filter == {'genres': ['pop'], 'instruments': ['viola']}
         assert planner._steering_for(plan.filter, 3.0) == [{'term': 'viola', 'weight': 3.0, 'direction': 'more'}]
 
     def test_an_instrument_outside_the_catalogue_is_left_to_the_sound_search(self, monkeypatch):
         self._catalogue(monkeypatch, terms=('piano',))
-        plan = ToolPlan(primaries=[{'name': 'text_match', 'arguments': {'query': 'x'}}])
-        planner._apply_instruments(plan, _hints('pop viola'), {'text_match'}, [])
-        assert plan.filter is None
+        assert self._sound_plan('pop viola').filter is None
 
-    def test_a_copied_prompt_example_is_replaced_by_the_request(self):
-        calls = [{'name': 'text_match', 'arguments': {
-            'query': 'dreamy rhodes keys, mellow downtempo groove', 'mode': 'audio'}}]
-        out = planner.validate_plan_args(calls, user_wants_rating=False, request_text='dreamy rhodes metal')
-        assert out[0]['arguments']['query'] == 'dreamy rhodes metal'
-
-    def test_a_negation_only_sound_query_is_dropped(self):
-        calls = [
-            {'name': 'text_match', 'arguments': {'query': 'happy kids party', 'mode': 'audio'}},
-            {'name': 'text_match', 'arguments': {'query': 'nothing explicit', 'mode': 'audio'}},
-        ]
-        out = planner.validate_plan_args(calls, user_wants_rating=False, request_text='happy songs, nothing explicit')
-        assert [c['arguments']['query'] for c in out] == ['happy kids party']
-
-    def test_a_translated_query_is_kept(self):
-        calls = [{'name': 'text_match', 'arguments': {'query': 'energetic gym music', 'mode': 'audio'}}]
-        out = planner.validate_plan_args(calls, user_wants_rating=False, request_text='musica energica per la palestra')
-        assert out[0]['arguments']['query'] == 'energetic gym music'
+    def test_an_instrument_in_the_words_of_a_song_is_not_a_sound(self, monkeypatch):
+        self._catalogue(monkeypatch)
+        assert self._sound_plan('a lonely piano', mode='lyrics').filter is None
 
     def test_genre_and_instrument_matches_rank_first(self):
         feats = {
@@ -537,10 +449,32 @@ class TestInstruments:
         import tasks.clap_steering as steering
 
         monkeypatch.setattr(calibration, 'concept_distributions', lambda: {'viola': np.array([0.1, 0.2, 0.3, 0.4])})
-        monkeypatch.setattr(calibration, '_read_clap_embeddings', lambda ids: {i: np.zeros(512, np.float32) for i in ids})
+        monkeypatch.setattr(calibration, '_read_embeddings', lambda ids, _mode: {i: np.zeros(512, np.float32) for i in ids})
         monkeypatch.setattr(steering, 'concept_scores', lambda m, terms: {'viola': np.array([0.35, 0.05])})
         out = calibration.concept_percentiles(['a', 'b'], ['viola', 'harp'])
         assert out == {'a': {'viola': 0.75}, 'b': {'viola': 0.0}}
+
+
+class TestTextRanks:
+    @pytest.mark.parametrize('mode, module', [('audio', 'clap_text_search'), ('lyrics', 'lyrics_manager')])
+    def test_each_song_gets_its_place_among_the_candidates(self, monkeypatch, mode, module):
+        from tasks import clap_text_search, lyrics_manager
+
+        vectors = {'near': [9.0, 1.0], 'far': [-1.0, 0.0], 'side': [0.1, 1.0], 'none': [0.0, 0.0]}
+        asked = []
+
+        def read(ids, wanted_mode):
+            asked.append(wanted_mode)
+            return {i: np.array(vectors[i], np.float32) for i in ids if i in vectors}
+
+        embed = {'clap_text_search': clap_text_search, 'lyrics_manager': lyrics_manager}[module]
+        monkeypatch.setattr(embed, 'embed_text_query', lambda _query: np.array([1.0, 0.0], np.float32))
+        monkeypatch.setattr(calibration, '_read_embeddings', read)
+        ranks = calibration.text_ranks(['side', 'far', 'gone', 'near', 'none'], 'love', mode)
+        assert ranks == {'near': 1.0, 'side': 0.75, 'none': 0.5, 'far': 0.25} and asked == [mode]
+        assert calibration.text_ranks([], 'love', mode) == {} == calibration.text_ranks(['gone'], 'love', mode)
+        monkeypatch.setattr(embed, 'embed_text_query', lambda _query: None)
+        assert calibration.text_ranks(['near'], 'love', mode) == {}
 
 
 class TestInstrumentalWording:
@@ -548,55 +482,11 @@ class TestInstrumentalWording:
         assert 'instrumental' not in _hints('progressive rock with long instrumental passages')
         assert _hints('instrumental progressive rock')['instrumental'] is True
 
-    def test_other_language_no_lyrics_keeps_the_instrumental_flag(self):
-        plan = ToolPlan(filter={'instrumental': True})
-        planner._strip_unrequested_filter_args(plan, {}, "Des chansons calmes, sans paroles", [])
-        assert plan.filter == {'instrumental': True}
+    def test_no_lyrics_in_another_language_means_instrumental(self):
         assert _hints("Des chansons calmes pour m'endormir, sans paroles")['instrumental'] is True
 
 
-class TestSeedModes:
-    def _seed_call(self, seeds, blend='union'):
-        return [{'name': 'seed_search', 'arguments': {'seeds': seeds, 'blend_mode': blend}}]
-
-    def test_the_model_blend_choice_is_kept_for_two_seeds(self):
-        seeds = [{'type': 'artist', 'name': 'Artist A'}, {'type': 'artist', 'name': 'Artist B'}]
-        out = planner.validate_plan_args(
-            self._seed_call(seeds), user_wants_rating=False,
-            request_text='Artist A meets Artist B',
-        )
-        assert out[0]['arguments']['blend_mode'] == 'union'
-
-    def test_from_one_seed_to_the_other_is_a_journey(self):
-        seeds = [
-            {'type': 'song', 'title': 'Song 1', 'artist': 'Artist A'},
-            {'type': 'song', 'title': 'Song 2', 'artist': 'Artist B'},
-        ]
-        out = planner.validate_plan_args(
-            self._seed_call(seeds), user_wants_rating=False,
-            request_text='from Song 1 by Artist A to Song 2 by Artist B',
-        )
-        assert out[0]['arguments']['blend_mode'] == 'journey'
-
-    def test_an_empty_subtract_does_not_hide_a_journey(self):
-        seeds = [
-            {'type': 'song', 'title': 'Song 1', 'artist': 'Artist A'},
-            {'type': 'song', 'title': 'Song 2', 'artist': 'Artist B'},
-        ]
-        calls = [{'name': 'seed_search', 'arguments': {'seeds': seeds, 'blend_mode': 'subtract', 'subtract': []}}]
-        out = planner.validate_plan_args(
-            calls, user_wants_rating=False, request_text='A journey from Song 1 to Song 2',
-        )
-        assert out[0]['arguments']['blend_mode'] == 'journey'
-        assert 'subtract' not in out[0]['arguments']
-
-    def test_a_journey_needs_two_seeds(self):
-        seeds = [{'type': 'artist', 'name': 'Artist A'}]
-        out = planner.validate_plan_args(
-            self._seed_call(seeds, 'journey'), user_wants_rating=False, request_text='a journey',
-        )
-        assert out[0]['arguments']['blend_mode'] == 'union'
-
+class TestJourney:
     def test_a_journey_runs_alone_with_the_playlist_length(self):
         journey = {'name': 'seed_search', 'arguments': {'seeds': [], 'blend_mode': 'journey'}}
         plan = ToolPlan(primaries=[journey, {'name': 'text_match', 'arguments': {}}], filter={'genres': ['rock']})
@@ -691,15 +581,7 @@ def _cursor(rows):
     return cur
 
 
-class TestAlbumAndSql:
-    def test_the_artist_name_is_not_taken_for_a_self_titled_album(self):
-        cur = _cursor([('Artist A', 'Artist A', 10), ('Album Seventeen', 'Artist A', 12)])
-        conn = MagicMock()
-        conn.cursor = Mock(return_value=cur)
-        with patch.object(tool_impl, 'get_db_connection', return_value=conn):
-            hit = tool_impl._album_named_in_request('play the album Album Seventeen by Artist A', 'Artist A')
-        assert hit['album'] == 'Album Seventeen'
-
+class TestSearchBounds:
     def test_duration_and_recently_added_bounds_reach_the_sql(self):
         cur = _cursor([])
         conn = MagicMock()

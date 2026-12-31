@@ -340,7 +340,7 @@ def search_by_axes(targets: Dict[str, str], limit: Optional[int] = None) -> List
     return results
 
 
-def _embed_text_query(query_text: str):
+def embed_text_query(query_text: str):
     from lyrics.lyrics_transcriber import embed_query_text
     from tasks.gte_warm_cache import warm_lock, warmup_gte_model
 
@@ -373,7 +373,7 @@ def search_by_text(
         return []
 
     try:
-        query_vec = _embed_text_query(text)
+        query_vec = embed_text_query(text)
         if query_vec is None or query_vec.size == 0:
             logger.error(f"Failed to embed lyrics query: {query_text!r}")
             return []

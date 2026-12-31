@@ -11,7 +11,7 @@
 Collects the concrete transport clients that ``tasks.ai.api`` dispatches to:
 ``gemini`` (google-genai), ``mistral`` (mistralai SDK), and ``openai`` (the
 OpenAI-compatible HTTP path shared by OpenAI, OpenRouter, and Ollama). Each
-module exposes ``generate_text`` and ``call_with_tools`` with a uniform shape.
+module exposes ``generate_text`` and ``fill_form`` with a uniform shape.
 
 Main Features:
 * Namespace package only - callers import ``gemini``/``mistral``/``openai`` directly; nothing is re-exported here.

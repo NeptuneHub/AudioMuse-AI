@@ -242,10 +242,18 @@ def _capped_neighbours(
     return results, len(neighbor_ids) < num_to_query or num_to_query >= len(ivf_index)
 
 
+def embed_text_query(query_text: str):
+    from .clap_analyzer import get_text_embedding
+
+    with _TIMER.lock():
+        warmup_text_search_model()
+
+        return get_text_embedding(query_text)
+
+
 def search_by_text(
     query_text: str, limit: Optional[int] = None, steering: Optional[List[Dict]] = None
 ) -> List[Dict]:
-    from .clap_analyzer import get_text_embedding
     from config import CLAP_ENABLED, CLAP_SEARCH_DEFAULT_LIMIT
 
     if limit is None:
@@ -260,10 +268,7 @@ def search_by_text(
         return []
 
     try:
-        with _TIMER.lock():
-            warmup_text_search_model()
-
-            text_embedding = get_text_embedding(query_text)
+        text_embedding = embed_text_query(query_text)
         if text_embedding is None:
             logger.error("Failed to generate the text embedding for a %d-character query", len(query_text))
             return []

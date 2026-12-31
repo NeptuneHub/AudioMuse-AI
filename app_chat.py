@@ -9,9 +9,9 @@
 """Flask blueprint for the AI chat playlist generator.
 
 Serves the chat UI (mounted at `/chat`) and turns a natural-language request
-into a playlist by calling `tasks.ai.planner.plan_and_execute_once` with the
-MCP tools from `tasks.ai.tools`, then materializes the result via
-`app_server_context.create_instant_playlist_for_server`.
+into a playlist: `tasks.ai.planner.read_request` has the AI fill in a form about
+the request, `run_request` finds the songs, and
+`app_server_context.create_instant_playlist_for_server` materializes the result.
 
 Main Features:
 * Routes: `/` chat page, `/api/config_defaults`, `/api/chatPlaylist`,
@@ -30,7 +30,6 @@ from flasgger import swag_from  # Import swag_from
 import json  # For JSON serialization of tool arguments
 import logging
 import math
-import re
 import time
 
 import app_server_context
@@ -357,16 +356,12 @@ def _missing_cloud_api_key(ai_provider, ai_secrets):
 )
 def chat_playlist_api():
     """
-    Process user chat input to generate a playlist using AI with MCP tools.
+    Turn a chat request into a playlist.
 
-    MCP TOOLS (4 CORE):
-    1. seed_search - Songs similar to named seed songs/artists (union/alchemy/subtract)
-    2. text_match - Semantic match on sound (CLAP) or lyric topics
-    3. search_database - Filter by artist, album, genre, voice, mood, year, tempo, energy, key (ALL filters in ONE call)
-    4. knowledge_lookup - Popularity/cultural requests turned into a grounded library recipe
-
-    AI analyzes request -> calls tools -> combines results -> returns the
-    requested number of songs (`n`, default INSTANT_PLAYLIST_DEFAULT_N_RESULTS)
+    The AI fills in one form about the request; the code checks it, finds the
+    names in the library and runs the searches (seed_search, text_match,
+    search_database, knowledge_lookup). Returns the requested number of songs
+    (`n`, default INSTANT_PLAYLIST_DEFAULT_N_RESULTS).
 
     Non-streaming variant: runs the whole pipeline then returns the full JSON.
     """
@@ -527,23 +522,14 @@ def _run_chat_pipeline(data, log_messages):
         data_for_log['openai_api_key'] = 'API-KEY'
     logger.debug("chat_playlist_api called. Raw request data: %s", data_for_log)
 
-    from tasks.ai.tools import get_mcp_tools
-    from tasks.ai.planner import plan_and_execute_once, requested_playlist_shape
+    from tasks.ai.planner import read_request, run_request
     from tasks.ai.providers.openai import hide_url_password
 
     original_user_input = data.get('userInput')
-    # Detect if user's request mentions ratings (guard against AI hallucinating rating filters)
-    _user_wants_rating = bool(
-        re.search(
-            r'\b(rat(ed|ing|ings)|stars?|⭐|favorit|best[\s-]?rated|top[\s-]?rated|highly[\s-]?rated)\b',
-            original_user_input,
-            re.IGNORECASE,
-        )
-    )
     ai_provider = data.get('ai_provider', config.AI_MODEL_PROVIDER).upper()
     ai_model_from_request = data.get('ai_model')
 
-    log_messages.append("NEW MCP-BASED PLAYLIST GENERATION")
+    log_messages.append("PLAYLIST GENERATION")
     log_messages.append(f"Request: '{original_user_input}'")
     log_messages.append(f"AI Provider: {ai_provider}")
 
@@ -630,31 +616,6 @@ def _run_chat_pipeline(data, log_messages):
             400,
         )
 
-    # ====================
-    # MCP AGENTIC WORKFLOW
-    # ====================
-
-    log_messages.append("\nUsing MCP Agentic Workflow for playlist generation")
-    target_song_count = _resolve_target_song_count(data)
-    shape = requested_playlist_shape(original_user_input)
-    if shape.get('song_count'):
-        target_song_count = shape['song_count']
-        log_messages.append(f"The request asks for {target_song_count} songs")
-    elif shape.get('total_seconds'):
-        target_song_count = min(
-            config.INSTANT_PLAYLIST_MAX_N_RESULTS,
-            max(1, math.ceil(shape['total_seconds'] / _BUDGET_SECONDS_PER_SONG)),
-        )
-        log_messages.append(
-            f"The request asks for about {int(shape['total_seconds'] // 60)} minutes of music"
-        )
-    log_messages.append(f"Target: {target_song_count} songs")
-
-    # Get MCP tools and library context
-    mcp_tools = get_mcp_tools()
-    log_messages.append(f"Available tools: {', '.join([t['name'] for t in mcp_tools])}")
-
-    # Fetch library context for smarter AI prompting
     from tasks.mcp_helper import get_library_context
 
     library_context = get_library_context()
@@ -665,38 +626,37 @@ def _run_chat_pipeline(data, log_messages):
 
     yield
 
+    asked = read_request(original_user_input, ai_config_with_secrets, log_messages, library_context)
+    wishes = asked['wishes']
+
+    target_song_count = _resolve_target_song_count(data)
+    if wishes.get('song_count'):
+        target_song_count = wishes['song_count']
+        log_messages.append(f"The request asks for {target_song_count} songs")
+    elif wishes.get('total_seconds'):
+        target_song_count = min(
+            config.INSTANT_PLAYLIST_MAX_N_RESULTS,
+            max(1, math.ceil(wishes['total_seconds'] / _BUDGET_SECONDS_PER_SONG)),
+        )
+        log_messages.append(
+            f"The request asks for about {int(wishes['total_seconds'] // 60)} minutes of music"
+        )
+    log_messages.append(f"Target: {target_song_count} songs")
+
+    yield
+
     from config import MAX_SONGS_PER_ARTIST_PLAYLIST
 
     collection_cap = max(1000, target_song_count * 10)
 
-    plan_result = yield from plan_and_execute_once(
-        user_message=f'Build a {target_song_count}-song playlist for: "{original_user_input}"',
-        tools=mcp_tools,
-        ai_config=ai_config_with_secrets,
-        log_messages=log_messages,
+    plan_result = yield from run_request(
+        asked,
+        ai_config_with_secrets,
+        log_messages,
         library_context=library_context,
-        user_wants_rating=_user_wants_rating,
         collection_cap=collection_cap,
         target_song_count=target_song_count,
-        raw_user_request=original_user_input,
     )
-
-    if 'error' in plan_result:
-        # No fallback: do NOT invent an unrelated genre playlist. Return no
-        # results so the user sees that the AI couldn't build a plan for this
-        # request, rather than a made-up playlist.
-        log_messages.append(f"AI planning failed: {plan_result['error']}")
-        return (
-            {
-                "message": "\n".join(log_messages),
-                "original_request": original_user_input,
-                "ai_provider_used": ai_provider,
-                "ai_model_selected": ai_config.get(f'{ai_provider.lower()}_model'),
-                "executed_query": None,
-                "query_results": None,
-            },
-            200,
-        )
 
     all_songs = plan_result['songs']
     song_sources = plan_result['song_sources']
@@ -816,9 +776,9 @@ def _run_chat_pipeline(data, log_messages):
 
             final_query_results_list = final_query_results_list[:target_song_count]
 
-        if shape.get('total_seconds') and not shape.get('song_count'):
+        if wishes.get('total_seconds') and not wishes.get('song_count'):
             final_query_results_list = _trim_to_duration(
-                final_query_results_list, shape['total_seconds'], log_messages
+                final_query_results_list, wishes['total_seconds'], log_messages
             )
 
         log_messages.append(
@@ -886,12 +846,9 @@ def _run_chat_pipeline(data, log_messages):
             song_count = tool_info.get('songs', 0)
             args = tool_info.get('args', {})
             args_preview = []
-            if 'artist' in args:
-                args_preview.append(f"artist='{args['artist']}'")
-            elif 'artist_name' in args:
-                args_preview.append(f"artist='{args['artist_name']}'")
-            if 'song_title' in args:
-                args_preview.append(f"title='{args['song_title']}'")
+            if args.get('artist'):
+                artists = [args['artist']] if isinstance(args['artist'], str) else args['artist']
+                args_preview.append(f"artist='{' or '.join(artists)}'")
             if 'genres' in args and args['genres']:
                 args_preview.append(f"genres={args['genres'][:2]}")
             if 'moods' in args and args['moods']:
@@ -928,7 +885,11 @@ def _run_chat_pipeline(data, log_messages):
             final_count = final_by_call.get(call_index, 0)
             if tool_info.get('role') == 'pool':
                 log_messages.append(
-                    f"   - {tool_name}({args_str}): found {song_count} candidates, re-ranked by the filter below"
+                    f"   - {tool_name}({args_str}): found {song_count} candidates for the next step"
+                )
+            elif tool_info.get('role') == 'refine':
+                log_messages.append(
+                    f"   - {tool_name}({args_str}): put those candidates in order, best fit first"
                 )
             elif tool_info.get('role') == 'rerank':
                 log_messages.append(
@@ -948,11 +909,11 @@ def _run_chat_pipeline(data, log_messages):
                 log_messages.append(f"   {n}")
         log_messages.append(
             "\nNo matching songs were found in your library for this request "
-            "(a corrective retry was already attempted). Try naming an artist, album or "
+            "(a wider search was already tried). Try naming an artist, album or "
             "genre that exists in your library, or loosen the constraints."
         )
         final_query_results_list = None
-        final_executed_query_str = executed_query_str or "MCP single-pass: No results"
+        final_executed_query_str = executed_query_str or "No results"
 
     actual_model_used = ai_config.get(f'{ai_provider.lower()}_model')
 

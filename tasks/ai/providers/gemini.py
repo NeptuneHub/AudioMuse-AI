@@ -10,11 +10,10 @@
 
 One of the per-provider backends dispatched from ``tasks.ai.api``, using the
 google-genai SDK. Exposes generate_text for plain naming/brainstorm calls and
-call_with_tools for single-turn function-calling that returns a normalized
-list of tool calls.
+fill_form for one JSON answer held to a schema, returned as text.
 
 Main Features:
-* call_with_tools forces function_calling_config mode ANY and flattens the SDK function_call parts into the shared {"name","arguments"} shape.
+* fill_form asks once more without the schema when Gemini refuses it as too large.
 * generate_text strips the returned text and retries an empty response, which thinking models produce when the token budget goes to thought parts.
 * Applies an optional pre-call delay (env GEMINI_API_CALL_DELAY_SECONDS, default 7s) for rate limits; on any SDK error returns a generic "AI service unavailable" string, never a traceback.
 """
@@ -87,81 +86,33 @@ def generate_text(
         return "Error: AI service is currently unavailable."
 
 
-def call_with_tools(
-    api_key: str,
-    model_name: str,
-    system_prompt: str,
-    user_message: str,
-    tools: List[Dict],
-    log_messages: List[str],
+def fill_form(
+    api_key: str, model_name: str, prompt: str, shape: Dict, log_messages: List[str]
 ) -> Dict:
+    if not api_key or api_key == "YOUR-GEMINI-API-KEY-HERE":
+        return {"error": "Valid Gemini API key required"}
+    settings = {"response_mime_type": "application/json", "temperature": 0}
     try:
         import google.genai as genai
 
-        if not api_key or api_key == "YOUR-GEMINI-API-KEY-HERE":
-            return {"error": "Valid Gemini API key required"}
-
         client = genai.Client(api_key=api_key)
 
-        function_declarations = [
-            {
-                "name": tool["name"],
-                "description": tool["description"],
-                "parameters": tool["inputSchema"],
-            }
-            for tool in tools
-        ]
+        def ask(**shaped):
+            return client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=genai.types.GenerateContentConfig(**settings, **shaped),
+            )
 
-        tools_list = [genai.types.Tool(function_declarations=function_declarations)]
-
-        response = client.models.generate_content(
-            model=model_name,
-            contents=user_message,
-            config=genai.types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                tools=tools_list,
-                tool_config=genai.types.ToolConfig(
-                    function_calling_config=genai.types.FunctionCallingConfig(mode="ANY")
-                ),
-                temperature=0,
-            ),
-        )
-
-        log_messages.append(f"Gemini response type: {type(response)}")
-
-        def convert_to_dict(obj):
-            if hasattr(obj, "__iter__") and not isinstance(obj, (str, bytes, dict)):
-                if hasattr(obj, "items"):
-                    return {k: convert_to_dict(v) for k, v in obj.items()}
-                return [convert_to_dict(item) for item in obj]
-            elif isinstance(obj, dict):
-                return {k: convert_to_dict(v) for k, v in obj.items()}
-            return obj
-
-        tool_calls = []
-        if hasattr(response, "candidates") and response.candidates:
-            candidate = response.candidates[0]
-            if hasattr(candidate, "content") and hasattr(candidate.content, "parts"):
-                for part in candidate.content.parts:
-                    if hasattr(part, "function_call") and part.function_call:
-                        fc = part.function_call
-                        args_dict = {}
-                        if hasattr(fc, "args"):
-                            args_dict = dict(fc.args) if fc.args else {}
-                        elif hasattr(fc, "arguments"):
-                            args_dict = fc.arguments if isinstance(fc.arguments, dict) else {}
-                        tool_calls.append(
-                            {"name": fc.name, "arguments": convert_to_dict(args_dict)}
-                        )
-
-        if not tool_calls:
-            text_response = response.text if hasattr(response, "text") else str(response)
-            log_messages.append(f"Gemini did not call tools. Response: {text_response[:200]}")
-            return {"error": "AI did not call any tools", "ai_response": text_response}
-
-        log_messages.append(f"Gemini called {len(tool_calls)} tools")
-        return {"tool_calls": tool_calls}
-
+        try:
+            response = ask(response_json_schema=shape)
+        except Exception as refused:
+            if getattr(refused, "code", None) != 400:
+                raise
+            logger.warning("Gemini refused the shape of the form; asking without it", exc_info=True)
+            log_messages.append("Gemini refused the shape of the form; asking without it")
+            response = ask()
+        return {"answer": getattr(response, "text", None) or ""}
     except Exception:
-        logger.exception("Error calling Gemini with tools")
+        logger.exception("Error asking Gemini to fill in the form")
         return {"error": "Gemini service is currently unavailable."}

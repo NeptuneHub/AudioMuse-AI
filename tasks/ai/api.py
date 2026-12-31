@@ -9,7 +9,7 @@
 """Provider-agnostic AI entry point and text cleanup for the playlist AI.
 
 Facade over the ``providers`` subpackage: validates the AI config, then
-routes ``generate_text`` and ``call_with_tools`` to the selected vendor
+routes ``generate_text`` and ``fill_form`` to the selected vendor
 (Ollama/OpenAI/Gemini/Mistral). Also owns playlist-name generation and the
 Unicode text hygiene that sibling modules rely on.
 
@@ -42,7 +42,6 @@ from tasks.ai.providers import (
 from tasks.ai.playlist_namer import GENRE_DISPLAY
 from tasks.ai.prompts import (
     TITLE_PROMPT_RECENT_TITLES,
-    build_mcp_system_prompt,
     build_title_naming_prompt,
     playlist_concept_prompt_template,
 )
@@ -260,69 +259,46 @@ def generate_text(
     return f"Error: Unsupported provider {provider!r}"
 
 
-def call_with_tools(
-    user_message: str,
-    tools: List[Dict],
-    ai_config: Dict,
-    *,
-    system_prompt: Optional[str] = None,
-    library_context: Optional[Dict] = None,
-    log_messages: Optional[List[str]] = None,
-) -> Dict:
-    if log_messages is None:
-        log_messages = []
+def _without_text_lengths(shape):
+    if isinstance(shape, dict):
+        return {key: _without_text_lengths(value) for key, value in shape.items() if key != "maxLength"}
+    if isinstance(shape, list):
+        return [_without_text_lengths(value) for value in shape]
+    return shape
 
+
+def fill_form(
+    prompt: str, shape: Dict, ai_config: Dict, log_messages: Optional[List[str]] = None
+) -> Dict:
+    log_messages = [] if log_messages is None else log_messages
     valid, err = validate_ai_config(ai_config)
     if not valid:
         return {"error": err}
 
     provider = (ai_config.get("provider") or "NONE").upper()
-
     if provider == "NONE":
         return {"error": "AI provider is NONE"}
-
-    if system_prompt is None:
-        system_prompt = build_mcp_system_prompt(tools, library_context)
-
     if provider == "OLLAMA":
-        return ai_api_openai.call_with_tools_ollama(
-            ai_config["ollama_url"],
-            ai_config["ollama_model"],
-            user_message,
-            tools,
-            log_messages,
-            library_context,
+        return ai_api_openai.fill_form_ollama(
+            ai_config["ollama_url"], ai_config["ollama_model"], prompt, shape, log_messages
         )
+    shape = _without_text_lengths(shape)
     if provider == "OPENAI":
-        return ai_api_openai.call_with_tools(
+        return ai_api_openai.fill_form(
             ai_config["openai_url"],
             ai_config["openai_model"],
             ai_config["openai_key"],
-            system_prompt,
-            user_message,
-            tools,
+            prompt,
+            shape,
             log_messages,
         )
     if provider == "GEMINI":
-        return ai_api_gemini.call_with_tools(
-            ai_config["gemini_key"],
-            ai_config["gemini_model"],
-            system_prompt,
-            user_message,
-            tools,
-            log_messages,
+        return ai_api_gemini.fill_form(
+            ai_config["gemini_key"], ai_config["gemini_model"], prompt, shape, log_messages
         )
-    if provider == "MISTRAL":
-        return ai_api_mistral.call_with_tools(
-            ai_config["mistral_key"],
-            ai_config["mistral_model"],
-            system_prompt,
-            user_message,
-            tools,
-            log_messages,
-        )
-
-    return {"error": f"Unsupported provider {provider!r}"}
+    return ai_api_mistral.fill_form(
+        ai_config["mistral_key"], ai_config["mistral_model"], prompt, shape, log_messages
+    )
 
 
 def clean_playlist_name(name: str) -> str:
