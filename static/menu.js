@@ -1,7 +1,8 @@
 document.addEventListener('DOMContentLoaded', function() {
     const menuToggle = document.querySelector('.menu-toggle');
     const sidebar = document.querySelector('.sidebar');
-    const mainContent = document.querySelector('.main-content');
+    const pageContainer = document.querySelector('.page-container');
+    const content = document.querySelector('.main-content > .container');
 
     // The menu is now positioned off-screen by default via CSS.
     // This script handles the open/close classes plus focus/ARIA state so the
@@ -9,15 +10,60 @@ document.addEventListener('DOMContentLoaded', function() {
 
     const phoneQuery = window.matchMedia ? window.matchMedia('(max-width: 768px)') : null;
     const isPhone = () => !!(phoneQuery && phoneQuery.matches);
+    const calmQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    const isCalm = () => !!(calmQuery && calmQuery.matches);
 
     const catcher = document.createElement('div');
     catcher.className = 'sidebar-catcher';
     catcher.setAttribute('aria-hidden', 'true');
     document.body.appendChild(catcher);
 
-    const focusFirstInSidebar = () => {
-        const first = sidebar.querySelector('a, button');
-        if (first) first.focus();
+    sidebar.querySelectorAll('.sidebar-nav > li').forEach((row, index) => {
+        row.style.setProperty('--menu-row', index);
+    });
+
+    const currentEntry = () => {
+        const active = sidebar.querySelector('a.active');
+        const closedGroup = active && active.closest('.has-submenu:not(.open)');
+        return closedGroup ? closedGroup.querySelector('.submenu-toggle') : active;
+    };
+
+    const revealInSidebar = (element, { smooth = false } = {}) => {
+        if (!element) return;
+        const style = getComputedStyle(sidebar);
+        const box = sidebar.getBoundingClientRect();
+        const target = element.getBoundingClientRect();
+        const above = target.top - box.top - parseFloat(style.scrollPaddingTop);
+        const below = target.bottom - box.bottom + parseFloat(style.scrollPaddingBottom);
+        const distance = below > 0 ? Math.min(below, above) : Math.min(above, 0);
+        if (distance) sidebar.scrollBy({ top: distance, behavior: smooth && !isCalm() ? 'smooth' : 'auto' });
+    };
+
+    const focusInSidebar = () => {
+        const target = currentEntry() || sidebar.querySelector('a, button');
+        if (target) target.focus({ preventScroll: true });
+    };
+
+    let contentSlide = null;
+    const slideContent = (isOpening, applyState) => {
+        if (!content || !content.animate || isPhone() || isCalm()) {
+            applyState();
+            return;
+        }
+        const before = content.getBoundingClientRect().left;
+        if (contentSlide) contentSlide.cancel();
+        applyState();
+        const shift = before - content.getBoundingClientRect().left;
+        pageContainer.classList.toggle('menu-sliding', shift !== 0);
+        if (!shift) return;
+        contentSlide = content.animate(
+            [{ transform: `translateX(${shift}px)` }, { transform: 'none' }],
+            {
+                duration: isOpening ? 280 : 200,
+                easing: isOpening ? 'cubic-bezier(0.22, 0.8, 0.24, 1)' : 'cubic-bezier(0.4, 0, 0.6, 1)'
+            }
+        );
+        contentSlide.onfinish = () => pageContainer.classList.remove('menu-sliding');
     };
 
     // Keep the toggle's aria-expanded in sync and make the off-screen sidebar
@@ -57,20 +103,23 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // Function to open the menu
     const openMenu = ({ focus = true } = {}) => {
-        sidebar.classList.add('open');
-        mainContent.classList.add('sidebar-open');
-        document.documentElement.classList.add('sidebar-open');
+        slideContent(true, () => {
+            sidebar.classList.add('open', 'entering');
+            document.documentElement.classList.add('sidebar-open');
+        });
         if (!isPhone()) localStorage.setItem('menuOpen', 'true');
         setSidebarA11y(true);
         syncSidebarToVisualViewport();
-        if (focus) focusFirstInSidebar();
+        revealInSidebar(currentEntry());
+        if (focus) focusInSidebar();
     };
 
     // Function to close the menu
     const closeMenu = ({ returnFocus = false } = {}) => {
-        sidebar.classList.remove('open');
-        mainContent.classList.remove('sidebar-open');
-        document.documentElement.classList.remove('sidebar-open');
+        slideContent(false, () => {
+            sidebar.classList.remove('open', 'entering');
+            document.documentElement.classList.remove('sidebar-open');
+        });
         localStorage.setItem('menuOpen', 'false');
         setSidebarA11y(false);
         syncSidebarToVisualViewport();
@@ -84,9 +133,9 @@ document.addEventListener('DOMContentLoaded', function() {
         setSidebarA11y(false);
     } else if (document.documentElement.classList.contains('sidebar-open')) {
         sidebar.classList.add('open');
-        mainContent.classList.add('sidebar-open');
         setSidebarA11y(true);
         syncSidebarToVisualViewport();
+        revealInSidebar(currentEntry());
     } else {
         setSidebarA11y(false);
     }
@@ -181,17 +230,23 @@ document.addEventListener('DOMContentLoaded', function() {
             const parent = toggle.closest('.has-submenu');
             const isOpen = parent.classList.toggle('open');
             toggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+            if (isOpen && isCalm()) revealInSidebar(parent);
         });
+    });
+
+    sidebar.addEventListener('transitionend', (e) => {
+        if (e.propertyName !== 'grid-template-rows') return;
+        const group = e.target.closest('.has-submenu.open');
+        if (group) revealInSidebar(group, { smooth: true });
     });
 
     /* --- Dark Mode Logic --- */
     const darkModeToggle = document.getElementById('dark-mode-toggle');
     const body = document.body;
 
-    // The button is icon only, so the state lives in the glyph and the label
+    // The button is icon only: menu.css picks the glyph, the label says the action
     const updateToggleUI = (isDark) => {
         if (darkModeToggle) {
-            darkModeToggle.textContent = isDark ? '☀️' : '🌙';
             darkModeToggle.setAttribute('aria-pressed', isDark);
             darkModeToggle.setAttribute('aria-label', isDark ? 'Switch to light mode' : 'Switch to dark mode');
             darkModeToggle.setAttribute('title', isDark ? 'Light mode' : 'Dark mode');
