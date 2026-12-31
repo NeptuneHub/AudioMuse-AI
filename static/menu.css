@@ -1,118 +1,391 @@
 /* --- Sidebar Menu Styles --- */
 .page-container {
     display: flex;
+    --menu-width: min(250px, 85vw);
+    --menu-inset: 12px;
+    --menu-row-width: calc(var(--menu-width) - 2 * var(--menu-inset));
+    --menu-row-height: 38px;
+    --menu-header-height: 64px;
+    --menu-button-size: 40px;
+    --menu-radius: 8px;
+    --menu-ease: cubic-bezier(0.22, 0.8, 0.24, 1);
+    --menu-open: 0.28s var(--menu-ease);
+    --menu-close: 0.2s cubic-bezier(0.4, 0, 0.9, 0.5);
+    --menu-bg: #141D33;
+    --menu-bg-end: #0C1222;
+    --menu-line: #25304A;
+    --menu-text: #C3CCDC;
+    --menu-text-strong: #FFFFFF;
+    --menu-text-muted: #8E9BB3;
+    --menu-hover: rgb(148 180 255 / 0.1);
+    --menu-active: rgb(59 130 246 / 0.2);
+    --menu-active-text: #A9CCFF;
+    --menu-active-mark: #60A5FA;
+    --menu-guide: #33405E;
+    --menu-donate: rgb(248 113 113 / 0.16);
+    --menu-donate-hover: rgb(248 113 113 / 0.26);
+    --menu-donate-text: #FDA4A4;
+}
+
+html.dark-mode .page-container {
+    --menu-bg: #1B2540;
+    --menu-bg-end: #141C30;
+    --menu-line: #303D5C;
+}
+
+.page-container.menu-sliding {
+    overflow-x: clip;
 }
 
 .sidebar {
-    width: 250px;
-    background-color: #111827;
-    color: white;
-    /* No top padding: the band below is the top of the sidebar, and a sticky
-       element sticks to the padding edge, so any padding here would leave a
-       strip above it for the list to scroll through. Bottom padding is added
-       via ::after so it stays inside the scrollable area. */
-    padding: 0 1.5rem;
-    box-sizing: border-box;
-    height: 100vh;
-    height: 100dvh;
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: contain;
     position: fixed;
     top: 0;
     left: 0;
-    transition: transform 0.3s ease-in-out, background-color 0.3s, color 0.3s;
     z-index: 1000;
-    /* Start off-screen by default */
+    box-sizing: border-box;
+    width: var(--menu-width);
+    height: 100vh;
+    height: 100dvh;
+    padding: 0 0 0 var(--menu-inset);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding: calc(var(--menu-header-height) + 4px) 0 1.5rem;
+    scrollbar-width: thin;
+    scrollbar-color: var(--menu-line) transparent;
+    background: linear-gradient(var(--menu-bg) var(--menu-header-height), var(--menu-bg-end));
+    border-right: 1px solid var(--menu-line);
+    color: var(--menu-text);
+    line-height: 1.25;
+    visibility: hidden;
     transform: translateX(-100%);
+    transition: transform var(--menu-close), visibility 0s 0.2s;
 }
 
-/* Spacer inside the scrollable area so the version line (last child) is never
-   clipped by Chromium/WebKit's known ignored-bottom-padding behavior, and so
-   mobile browser UI (address bar / home indicator) doesn't cover it. */
+html.sidebar-open .sidebar {
+    visibility: visible;
+    transform: none;
+    transition: transform var(--menu-open), visibility 0s;
+}
+
+.sidebar > * {
+    box-sizing: border-box;
+    width: var(--menu-row-width);
+}
+
+/* The band the three buttons sit on. Sticky, so the list scrolls underneath it. */
+.sidebar::before {
+    content: '';
+    display: block;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    width: var(--menu-width);
+    height: var(--menu-header-height);
+    margin-left: calc(-1 * var(--menu-inset));
+    background: linear-gradient(var(--menu-bg) 84%, transparent);
+    box-shadow: 0 -8px 0 var(--menu-bg);
+}
+
+/* Bottom spacer inside the scrollable area: Chromium and WebKit ignore the
+   bottom padding, and the phone home indicator would cover the last line. */
 .sidebar::after {
     content: '';
     display: block;
-    height: calc(1.5rem + env(safe-area-inset-bottom, 0px));
-    flex-shrink: 0;
+    height: calc(1rem + env(safe-area-inset-bottom, 0px));
 }
 
-/* When the .open class is added by JS, slide the menu in */
-.sidebar.open,
-html.sidebar-open .sidebar {
-    transform: translateX(0);
-}
-
-.sidebar-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 2rem;
-}
-
-.sidebar-title {
-    font-size: 1.5rem;
-    font-weight: 600;
-    white-space: nowrap;
-    color: white;
-}
-
-/* The toggle carries its own card background at every width: on a scrolled page
-   the bare glyph used to sit on whatever passed underneath it. */
-.menu-toggle {
-    background-color: var(--bg-card);
-    border: 1px solid var(--border-color);
-    border-radius: 0.5rem;
-    box-shadow: var(--shadow-card);
-    color: var(--text-main);
-    font-size: 1.5rem;
-    cursor: pointer;
-    position: fixed;
-    top: 1.5rem;
-    left: 1.5rem; /* Always on the left */
-    z-index: 1001;
-    width: 40px;
-    height: 40px;
+.sidebar-nav,
+.submenu {
+    list-style: none;
+    margin: 0;
     padding: 0;
+}
+
+.sidebar-nav a,
+.sidebar-nav button {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    height: var(--menu-row-height);
+    margin: 0;
+    padding: 0 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    background: transparent;
+    border: none;
+    border-radius: var(--menu-radius);
+    color: var(--menu-text);
+    font: inherit;
+    line-height: var(--menu-row-height);
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s;
+}
+
+.sidebar-nav a.active,
+.has-submenu:not(.open):has(a.active) > .submenu-toggle {
+    background-color: var(--menu-active);
+    color: var(--menu-active-text);
+    font-weight: 600;
+}
+
+.sidebar a:focus-visible,
+.sidebar button:focus-visible,
+.sidebar-action:focus-visible,
+html.sidebar-open .menu-toggle:focus-visible {
+    outline: 2px solid var(--menu-text-strong);
+    outline-offset: -2px;
+    border-radius: var(--menu-radius);
+}
+
+@keyframes menu-row-in {
+    from {
+        opacity: 0;
+        transform: translateX(-14px);
+    }
+}
+
+.sidebar.entering .sidebar-nav > li {
+    animation: menu-row-in 0.26s var(--menu-ease) backwards;
+    animation-delay: calc(var(--menu-row, 0) * 13ms + 40ms);
+}
+
+/* --- Submenu / Accordion --- */
+.sidebar-nav .submenu-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.submenu-arrow {
+    flex: none;
+    box-sizing: border-box;
+    width: 8px;
+    height: 8px;
+    margin-right: 5px;
+    border: solid var(--menu-text-muted);
+    border-width: 2px 2px 0 0;
+    transform: rotate(45deg);
+    transition: transform 0.22s var(--menu-ease);
+}
+
+.has-submenu.open > .submenu-toggle .submenu-arrow {
+    transform: rotate(135deg);
+}
+
+.submenu-wrap {
+    display: grid;
+    grid-template-rows: 0fr;
+    visibility: hidden;
+    transition: grid-template-rows 0.22s var(--menu-ease), visibility 0s 0.22s;
+}
+
+.has-submenu.open > .submenu-wrap {
+    grid-template-rows: 1fr;
+    visibility: visible;
+    transition: grid-template-rows 0.22s var(--menu-ease), visibility 0s;
+}
+
+.submenu {
+    position: relative;
+    min-height: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity 0.16s;
+}
+
+.has-submenu.open > .submenu-wrap > .submenu {
+    opacity: 1;
+}
+
+.submenu li {
+    position: relative;
+    padding-left: 24px;
+}
+
+.submenu::before,
+.submenu li:has(a.active)::before {
+    content: '';
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    left: 15px;
+    width: 2px;
+    border-radius: 1px;
+    background-color: var(--menu-guide);
+}
+
+.submenu li:has(a.active)::before {
+    top: 7px;
+    bottom: 7px;
+    background-color: var(--menu-active-mark);
+}
+
+/* --- Server picker, donate button and version line --- */
+.server-selector-nav {
+    display: none;
+    padding-top: 8px;
+}
+
+.server-selector-nav.active {
+    display: block;
+}
+
+.server-selector-nav .server-selector {
+    height: var(--menu-row-height);
+    padding: 0 10px;
+    background-color: var(--menu-hover);
+    border: 1px solid var(--menu-line);
+    border-radius: var(--menu-radius);
+    box-shadow: none;
+    color: var(--menu-text-strong);
+}
+
+.server-selector-nav .server-selector:focus {
+    border-color: var(--menu-active-mark);
+}
+
+.server-selector option {
+    background-color: var(--menu-bg);
+    color: var(--menu-text-strong);
+}
+
+.donate-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    height: 34px;
+    margin-top: 12px;
+    background-color: var(--menu-donate);
+    border-radius: var(--menu-radius);
+    color: var(--menu-donate-text);
+    font-size: 0.85rem;
+    font-weight: 600;
+    text-decoration: none;
+    transition: background-color 0.15s;
+}
+
+.app-version {
+    padding-top: 10px;
+    color: var(--menu-text-muted);
+    font-size: 0.8rem;
+    text-align: center;
+    overflow-wrap: break-word;
+}
+
+.app-version .app-version-link {
+    color: inherit;
+    text-decoration: none;
+}
+
+.app-version .app-version-link:hover {
+    text-decoration: underline;
+}
+
+.app-version .github-icon {
+    margin-right: 0.35rem;
+    vertical-align: text-bottom;
+}
+
+/* --- Menu button and the action buttons beside it --- */
+.menu-toggle,
+.sidebar-action {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    line-height: 1;
-    transition: color 0.3s, background-color 0.3s;
+    box-sizing: border-box;
+    width: var(--menu-button-size);
+    height: var(--menu-button-size);
+    padding: 0;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--menu-radius);
+    color: var(--menu-text);
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s;
 }
 
-/* When the sidebar is open, the toggle joins the sidebar's own colours, and the
-   action buttons beside it are always painted exactly the same way. */
-.sidebar.open + .main-content .menu-toggle,
-.sidebar-action {
-    color: white;
-    background-color: #111827;
-    border: 1px solid #374151;
+/* Closed, the button sits on the page itself, so it carries its own card. */
+.menu-toggle {
+    position: fixed;
+    top: calc((var(--menu-header-height) - var(--menu-button-size)) / 2);
+    left: var(--menu-inset);
+    z-index: 1002;
+    background-color: var(--bg-card);
+    border-color: var(--border-color);
+    box-shadow: var(--shadow-card);
+    color: var(--text-main);
+}
+
+html.sidebar-open .menu-toggle {
+    background-color: transparent;
+    border-color: transparent;
     box-shadow: none;
+    color: var(--menu-text);
 }
 
-/* They live beside the toggle, outside the sidebar, so they are fixed to the
-   viewport exactly as it is: scrolling or overscrolling the list never moves
-   them. They exist only while the menu is open, and they slide by the sidebar's
-   own width with its own timing, so they travel as one piece with it, passing
-   under the toggle. */
+.menu-bars {
+    position: relative;
+    width: 18px;
+    height: 14px;
+}
+
+.menu-bars span {
+    position: absolute;
+    top: 6px;
+    left: 0;
+    width: 18px;
+    height: 2px;
+    border-radius: 1px;
+    background-color: currentColor;
+    transition: transform 0.24s var(--menu-ease), opacity 0.12s;
+}
+
+.menu-bars span:first-child {
+    transform: translateY(-6px);
+}
+
+.menu-bars span:last-child {
+    transform: translateY(6px);
+}
+
+html.sidebar-open .menu-bars span:first-child {
+    transform: rotate(45deg);
+}
+
+html.sidebar-open .menu-bars span:nth-child(2) {
+    opacity: 0;
+}
+
+html.sidebar-open .menu-bars span:last-child {
+    transform: rotate(-45deg);
+}
+
+/* Outside the sidebar, fixed like the menu button, so scrolling the list never
+   moves them. They slide with the sidebar, with its own distance and timing. */
 .sidebar-actions {
     position: fixed;
-    top: 1.5rem;
-    left: calc(1.5rem + 48px);
-    z-index: 1000;
+    top: calc((var(--menu-header-height) - var(--menu-button-size)) / 2);
+    left: 0;
+    z-index: 1001;
     display: flex;
-    align-items: center;
-    gap: 0.5rem;
+    justify-content: flex-end;
+    gap: 4px;
+    width: calc(var(--menu-inset) + var(--menu-row-width));
+    pointer-events: none;
     visibility: hidden;
-    transform: translateX(calc(-1 * min(250px, 85vw)));
-    transition: transform 0.3s ease-in-out, visibility 0.3s;
+    transform: translateX(calc(-1 * var(--menu-width)));
+    transition: transform var(--menu-close), visibility 0s 0.2s;
 }
 
-.sidebar.open + .main-content .sidebar-actions,
 html.sidebar-open .sidebar-actions {
     visibility: visible;
-    transform: translateX(0);
+    transform: none;
+    transition: transform var(--menu-open), visibility 0s;
 }
 
 .sidebar-actions form {
@@ -122,100 +395,42 @@ html.sidebar-open .sidebar-actions {
 }
 
 .sidebar-action {
-    width: 40px;
-    height: 40px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 1.25rem;
-    line-height: 1;
-    border-radius: 0.5rem;
-    cursor: pointer;
-    transition: background-color 0.2s, color 0.2s;
+    pointer-events: auto;
 }
 
-.sidebar-action:focus-visible {
-    outline: 2px solid #ffffff;
-    outline-offset: -2px;
+.sidebar-action .icon-sun,
+html.dark-mode .sidebar-action .icon-moon {
+    display: none;
 }
 
-/* The band the three buttons sit on: its own line, above the list, at every
-   width. Sticky so the list scrolls underneath it and never shows through. */
-.sidebar::before {
-    content: '';
+html.dark-mode .sidebar-action .icon-sun {
     display: block;
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    height: 4rem;
-    margin: 0 -1.5rem 0.5rem;
-    background: inherit;
 }
 
-.sidebar-nav {
-    list-style: none;
-    padding: 0;
-    margin: 0;
+@media (hover: hover) {
+    .sidebar-nav a:not(.active):hover,
+    .sidebar-nav button:hover,
+    html.sidebar-open .menu-toggle:hover,
+    .sidebar-action:hover {
+        background-color: var(--menu-hover);
+        color: var(--menu-text-strong);
+    }
+
+    .donate-button:hover {
+        background-color: var(--menu-donate-hover);
+    }
 }
 
-.sidebar-nav li a,
-.sidebar-nav li button {
-    display: block;
-    width: 100%;
-    color: #d1d5db;
-    text-decoration: none;
-    padding: 0.75rem 0;
-    white-space: nowrap;
-    transition: background-color 0.2s, color 0.2s;
-    border-radius: 0.375rem;
-    padding-left: 0.5rem;
-    background: transparent;
-    border: none;
-    text-align: left;
-    font: inherit;
-    cursor: pointer;
-}
-
-.sidebar-nav li button {
-    color: inherit;
-}
-
-.sidebar-nav li a:hover,
-.sidebar-nav li button:hover {
-    color: #ffffff;
-    background-color: #374151;
-}
-
-.sidebar-nav li a.active {
-    color: #FFFFFF;
-    font-weight: 600;
-    background-color: #2563EB;
-}
-
-/* Keyboard focus ring inside the dark sidebar: white reads better than blue,
-   and a negative offset keeps it from being clipped by the sidebar's overflow. */
-.sidebar-nav li a:focus-visible,
-.sidebar-nav li button:focus-visible,
-.submenu li a:focus-visible {
-    outline: 2px solid #ffffff;
-    outline-offset: -2px;
-}
-
-
+/* --- Page content beside the menu --- */
 .main-content {
-    /* Default state: full width */
-    margin-left: 0;
+    box-sizing: border-box;
     width: 100%;
+    margin-left: 0;
     padding: 4rem 1.5rem 1.5rem;
-    transition: margin-left 0.3s ease-in-out;
-    box-sizing: border-box; /* Prevents padding from adding to the width and causing overflow */
 }
 
-/* When the .sidebar-open class is added by JS, push the content over */
-.main-content.sidebar-open,
 html.sidebar-open .main-content {
-    margin-left: 250px;
+    margin-left: var(--menu-width);
 }
 
 .sidebar-catcher {
@@ -223,75 +438,26 @@ html.sidebar-open .main-content {
 }
 
 @media (max-width: 768px) {
-    .sidebar {
-        width: min(250px, 85vw);
-        padding-top: 0;
-        font-size: 1rem;
-        line-height: 1.25;
-    }
-
-    #sidebar .sidebar-nav li a,
-    #sidebar .sidebar-nav li button,
-    #sidebar .submenu li a {
-        font-size: 1rem;
-        line-height: 1.25;
-    }
-
-    #sidebar .submenu-arrow {
-        font-size: 1.1rem;
-    }
-
-    #sidebar .server-selector {
-        font-size: 1rem;
-        line-height: 1.25;
-    }
-
-    #sidebar .donate-button {
-        font-size: 0.85rem;
-        line-height: 1.25;
-    }
-
-    #sidebar .app-version {
-        font-size: 0.8rem;
-        line-height: 1.25;
-    }
-
-    #sidebar .donate-heart,
-    #sidebar .github-icon {
-        width: 14px;
-        height: 14px;
-    }
-
-    .sidebar::before {
-        content: '';
-        display: block;
-        position: sticky;
-        top: 0;
-        z-index: 1;
-        height: 4rem;
-        margin: 0 -1.5rem;
-        background: inherit;
-    }
-
-    .sidebar-nav {
-        margin-top: 0;
+    .page-container {
+        --menu-row-height: 44px;
+        --menu-button-size: 44px;
     }
 
     .main-content {
         padding: 4.25rem 0.75rem 1rem;
     }
 
-    .main-content.sidebar-open,
     html.sidebar-open .main-content {
         margin-left: 0;
     }
 
     .main-content > .container {
-        transition: transform 0.3s ease-in-out;
+        transition: transform var(--menu-close);
     }
 
     html.sidebar-open .main-content > .container {
-        transform: translateX(min(250px, 85vw));
+        transform: translateX(var(--menu-width));
+        transition: transform var(--menu-open);
     }
 
     html.sidebar-open,
@@ -307,30 +473,10 @@ html.sidebar-open .main-content {
     html.sidebar-open .sidebar-catcher {
         display: block;
         position: fixed;
-        top: 0;
-        bottom: 0;
-        left: min(250px, 85vw);
-        right: 0;
+        inset: 0;
         z-index: 999;
-        background-color: rgb(0 0 0 / 0.06);
+        background-color: rgb(15 23 42 / 0.12);
         touch-action: none;
-    }
-
-    .menu-toggle {
-        top: 10px;
-        left: 0.75rem;
-        width: 44px;
-        height: 44px;
-    }
-
-    .sidebar-actions {
-        top: 10px;
-        left: calc(0.75rem + 52px);
-    }
-
-    .sidebar-action {
-        width: 44px;
-        height: 44px;
     }
 }
 
@@ -341,140 +487,16 @@ html.sidebar-open .main-content {
     }
 }
 
-@media (max-width: 768px) and (prefers-reduced-motion: reduce) {
+@media (prefers-reduced-motion: reduce) {
     .sidebar,
+    .sidebar *,
     .sidebar-actions,
-    .main-content > .container {
-        transition: none;
+    .menu-bars span,
+    .main-content > .container,
+    html.sidebar-open .sidebar,
+    html.sidebar-open .sidebar-actions,
+    html.sidebar-open .main-content > .container {
+        animation: none !important;
+        transition: none !important;
     }
-}
-
-/* Dark mode sidebar adjustments */
-body.dark-mode .sidebar,
-html.dark-mode .sidebar {
-    background-color: var(--bg-card);
-    color: var(--text-main);
-    border-right: 1px solid var(--border-color);
-}
-
-body.dark-mode .sidebar-title,
-html.dark-mode .sidebar-title {
-    color: var(--text-title);
-}
-
-body.dark-mode .sidebar-nav li a,
-body.dark-mode .sidebar-nav li button,
-html.dark-mode .sidebar-nav li a,
-html.dark-mode .sidebar-nav li button {
-    color: var(--text-sub);
-}
-
-body.dark-mode .sidebar-nav li a:hover,
-body.dark-mode .sidebar-nav li button:hover,
-html.dark-mode .sidebar-nav li a:hover,
-html.dark-mode .sidebar-nav li button:hover {
-    color: var(--text-title);
-    background-color: var(--bg-body);
-}
-
-body.dark-mode .sidebar-nav li a.active,
-html.dark-mode .sidebar-nav li a.active {
-    color: #FFFFFF;
-    background-color: var(--color-primary);
-}
-
-body.dark-mode .sidebar.open + .main-content .menu-toggle,
-html.dark-mode .sidebar.open + .main-content .menu-toggle {
-    color: var(--text-main);
-    background-color: var(--bg-card);
-    border-color: var(--border-color);
-}
-
-body.dark-mode .sidebar-action,
-html.dark-mode .sidebar-action {
-    color: var(--text-main);
-    background-color: var(--bg-card);
-    border-color: var(--border-color);
-}
-
-/* --- Submenu / Accordion --- */
-.has-submenu > .submenu-toggle {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-}
-
-.submenu-arrow {
-    display: inline-block;
-    transition: transform 0.25s ease;
-    font-size: 1.1rem;
-    margin-left: 0.25rem;
-}
-
-.has-submenu.open > .submenu-toggle .submenu-arrow {
-    transform: rotate(90deg);
-}
-
-.submenu {
-    list-style: none;
-    padding: 0;
-    margin: 0 0 0 0.5rem;
-    max-height: 0;
-    overflow: hidden;
-    transition: max-height 0.3s ease;
-    border-left: 2px solid rgba(209, 213, 219, 0.25);
-}
-
-.has-submenu.open > .submenu {
-    max-height: 400px;
-}
-
-.submenu li {
-    padding-left: 0.5rem;
-}
-
-.submenu li a {
-    display: block;
-    box-sizing: border-box;
-    width: 100%;
-    max-width: 100%;
-    color: #d1d5db;
-    text-decoration: none;
-    padding: 0.55rem 0.5rem 0.55rem 0.5rem;
-    font-size: 1rem;
-    font-weight: 400;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    border-radius: 0.375rem;
-    transition: background-color 0.2s, color 0.2s;
-}
-
-.submenu li a:hover {
-    color: #ffffff;
-    background-color: #374151;
-}
-
-.submenu li a.active {
-    color: #FFFFFF;
-    font-weight: 600;
-    background-color: #2563EB;
-}
-
-/* Submenu - dark mode */
-body.dark-mode .submenu li a,
-html.dark-mode .submenu li a {
-    color: var(--text-sub);
-}
-
-body.dark-mode .submenu li a:hover,
-html.dark-mode .submenu li a:hover {
-    color: var(--text-title);
-    background-color: var(--bg-body);
-}
-
-body.dark-mode .submenu li a.active,
-html.dark-mode .submenu li a.active {
-    color: #FFFFFF;
-    background-color: var(--color-primary);
 }
