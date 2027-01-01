@@ -6,7 +6,7 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""Where the ONNX models and the HuggingFace tokenizer cache come from for the stack.
+"""Where the ONNX models come from for the stack.
 
 The app reads one environment variable per model file (config.py), so the
 harness resolves a single model directory and derives every path from it. That
@@ -17,7 +17,7 @@ be pointed at different models by a stray shell export.
 
 Main Features:
 * resolve() returns {ENV_KEY: absolute path} for every model variable the app
-  reads, plus LYRICS_MODEL_DIR and HF_HOME
+  reads, plus LYRICS_MODEL_DIR
 * every missing file is listed in one StackError, never skipped
 """
 
@@ -31,8 +31,8 @@ MODEL_DIR_ENV = 'AUDIOMUSE_E2E_MODEL_DIR'
 MODEL_FILES = {
     'EMBEDDING_MODEL_PATH': 'musicnn_embedding.onnx',
     'PREDICTION_MODEL_PATH': 'musicnn_prediction.onnx',
-    'CLAP_AUDIO_MODEL_PATH': 'model_epoch_36.onnx',
-    'CLAP_TEXT_MODEL_PATH': 'clap_text_model.onnx',
+    'CLAP_AUDIO_MODEL_PATH': 'dclap2_audio_best.onnx',
+    'CLAP_TEXT_MODEL_PATH': 'dclap2_text_best.onnx',
     'CLAP_SAE_ENCODER_PATH': 'dclap_sae_k20_d1024_best_encoder.onnx',
     'CLAP_SAE_MODEL_PATH': 'dclap_sae_k20_d1024_best_decoder.onnx',
     'NEURAL_FINGERPRINT_MODEL_PATH': 'neural_fingerprint.onnx',
@@ -47,8 +47,6 @@ MODEL_DIRS = {
     'LYRICS_STUDENT_MODEL_DIR': 'lyrics-student-onnx',
 }
 
-COMPANION_FILES = ('model_epoch_36.onnx.data',)
-
 ANCHOR_FILE = 'musicnn_embedding.onnx'
 
 
@@ -60,16 +58,6 @@ def _candidates():
         os.path.join(REPO_ROOT, 'test', 'models'),
         os.path.join(REPO_ROOT, 'model'),
     ]
-
-
-def _hf_home(model_dir):
-    for candidate in (
-        os.path.join(model_dir, 'huggingface'),
-        os.path.join(REPO_ROOT, 'test', '.hf_cache'),
-    ):
-        if os.path.isdir(os.path.join(candidate, 'hub')):
-            return candidate
-    return None
 
 
 def resolve():
@@ -94,14 +82,7 @@ def resolve():
         if not os.path.isdir(path):
             missing.append(name + os.sep)
         env[key] = path
-    for name in COMPANION_FILES:
-        if not os.path.isfile(os.path.join(chosen, name)):
-            missing.append(name)
-    hf_home = _hf_home(chosen)
-    if hf_home is None:
-        missing.append('huggingface/hub (HF_HOME with the roberta-base tokenizer)')
     if missing:
         raise StackError(f'model directory {chosen} is incomplete, missing: {missing}')
     env['LYRICS_MODEL_DIR'] = chosen
-    env['HF_HOME'] = hf_home
     return env

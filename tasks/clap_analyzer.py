@@ -8,8 +8,9 @@
 
 """CLAP audio/text embedding backend used during analysis and text search.
 
-Loads the CLAP ONNX audio and text encoders and produces the shared embedding
-space that links a track's audio to natural-language descriptions. The analysis
+Loads the two DCLAP2 ONNX encoders, audio and text, and produces the shared
+embedding space that links a track's audio to natural-language descriptions. The
+vectors of the first DCLAP live in another space: the two never mix. The analysis
 pipeline calls analyze_audio_file per track; tasks.clap_text_search calls the
 text-encoder side to embed queries against the stored audio embeddings.
 
@@ -18,16 +19,22 @@ Main Features:
   free them independently to keep worker RSS low between jobs.
 * analyze_audio_file: segment audio, build mel spectrograms, and embed each track;
   in the worker the next segment's spectrogram is built while the model runs.
-* get_text_embedding(_batch) plus other-feature label embeddings for CLAP-derived
-  scalar features, cached on disk to avoid re-encoding fixed label sets.
+* get_text_embedding(_batch): GPT-2 tokens from dclap_tokenizer.json, which ships
+  beside this module, at most 256 per text.
+* other-feature label embeddings for the mood scores, cached on disk to avoid
+  re-encoding a fixed label set.
+* _MOODS holds, for each mood, the words the text encoder reads and the slope and
+  offset that turn their cosine with a song into the 0..1 score. Those cosines sit in
+  a very narrow band, so the plain (cosine + 1) / 2 would give every song nearly the
+  same value; measured on 1000 songs, the scale puts the average song at 0.5 and one
+  standard deviation at 0.2, so a score above 0.5 means more of it than usual.
 """
 
 import os
 import logging
 import numpy as np
+from pathlib import Path
 from typing import Tuple, Optional
-
-os.environ['TRANSFORMERS_NO_ADVISORY_WARNINGS'] = '1'
 
 import config
 
@@ -53,6 +60,16 @@ _tokenizer = None
 _label_text_embeddings_cache = None
 
 _SEGMENT_LENGTH_SAMPLES = 480000
+_TOKENIZER_PATH = Path(__file__).with_name('dclap_tokenizer.json')
+_TEXT_MAX_TOKENS = 256
+_MOODS = {
+    'danceable': ('danceable', 7.25, -1.052),
+    'aggressive': ('aggressive', 6.39, -0.705),
+    'happy': ('happy', 10.08, -1.599),
+    'party': ('party', 8.46, -1.360),
+    'relaxed': ('relaxed mood', 9.21, -1.424),
+    'sad': ('sad', 10.09, -1.824),
+}
 
 _PREPARED_MODEL_PROVIDERS = {'CoreMLExecutionProvider'}
 
@@ -79,15 +96,15 @@ def _prepared_model_bytes(model_path):
 
     model = onnx.load(model_path, load_external_data=True)
     symbolic = {
-        d.dim_param
+        d.dim_param: 1 if axis == 0 else frames
         for inp in model.graph.input
-        for d in inp.type.tensor_type.shape.dim
+        for axis, d in enumerate(inp.type.tensor_type.shape.dim)
         if d.HasField('dim_param')
     }
     if not symbolic:
         return None
-    for name in symbolic:
-        make_dim_param_fixed(model.graph, name, frames)
+    for name, size in symbolic.items():
+        make_dim_param_fixed(model.graph, name, size)
     return model.SerializeToString()
 
 
@@ -154,7 +171,7 @@ def _load_audio_model():
             prepared_bytes = _prepared_model_bytes(model_path)
             if prepared_bytes is not None:
                 preferred_model_input = prepared_bytes
-                logger.info("Pinned CLAP audio time axis to a static shape for graph compilation")
+                logger.info("Pinned the CLAP audio input to a static shape for graph compilation")
         except Exception as e:
             logger.warning(f"Could not build static-shape model ({e}); using dynamic model")
 
@@ -228,7 +245,7 @@ def _load_text_model():
             provider_options=[p[1] for p in provider_options],
         )
 
-        logger.info("OK CLAP text model loaded successfully (~478MB)")
+        logger.info("OK CLAP text model loaded successfully (~249MB)")
 
     except Exception as e:
         logger.warning(f"Failed to load with preferred providers: {e}")
@@ -250,13 +267,13 @@ def _load_text_model():
 
 
 def _load_tokenizer():
-    from transformers import AutoTokenizer
+    from tokenizers import Tokenizer
 
-    logger.info("Loading RoBERTa tokenizer...")
-
-    tokenizer = AutoTokenizer.from_pretrained("roberta-base", local_files_only=True)
-
-    logger.info("OK Tokenizer loaded successfully")
+    tokenizer = Tokenizer.from_file(str(_TOKENIZER_PATH))
+    tokenizer.encode_special_tokens = True
+    tokenizer.enable_truncation(max_length=_TEXT_MAX_TOKENS)
+    tokenizer.enable_padding(pad_id=tokenizer.token_to_id('<|pad|>'), pad_token='<|pad|>')
+    logger.info("OK CLAP tokenizer loaded successfully")
     return tokenizer
 
 
@@ -341,7 +358,7 @@ def unload_clap_model():
             freed_mb += 268
         if _text_session is not None:
             _text_session = None
-            freed_mb += 478
+            freed_mb += 249
 
         _tokenizer = None
 
@@ -547,17 +564,10 @@ def get_text_embeddings_batch(query_texts: list) -> Optional[np.ndarray]:
         session = get_clap_text_model()
         tokenizer = get_tokenizer()
 
-        encoded = tokenizer(
-            query_texts, max_length=77, padding='max_length', truncation=True, return_tensors='np'
-        )
+        encoded = tokenizer.encode_batch(list(query_texts))
+        ids = np.array([text.ids for text in encoded], dtype=np.int64)
 
-        input_ids = encoded['input_ids'].astype(np.int64)
-        attention_mask = encoded['attention_mask'].astype(np.int64)
-
-        onnx_inputs = {'input_ids': input_ids, 'attention_mask': attention_mask}
-
-        outputs = session.run(None, onnx_inputs)
-        text_embeddings = outputs[0]
+        text_embeddings = session.run(None, {'ids': ids})[0]
 
         norms = np.linalg.norm(text_embeddings, axis=1, keepdims=True)
         text_embeddings = text_embeddings / norms
@@ -576,6 +586,10 @@ def is_clap_available() -> bool:
     return os.path.exists(config.CLAP_AUDIO_MODEL_PATH) and os.path.exists(
         config.CLAP_TEXT_MODEL_PATH
     )
+
+
+def _mood(label):
+    return _MOODS.get(label, (label, 0.5, 0.5))
 
 
 def _other_feature_cache_path() -> str:
@@ -612,7 +626,9 @@ def get_or_cache_other_feature_text_embeddings() -> Optional[dict]:
         "Computing CLAP text embeddings for %s", config.OTHER_FEATURE_LABELS
     )
     try:
-        embeddings = get_text_embeddings_batch(config.OTHER_FEATURE_LABELS)
+        embeddings = get_text_embeddings_batch(
+            [_mood(label)[0] for label in config.OTHER_FEATURE_LABELS]
+        )
         if embeddings is None:
             logger.error("Failed to compute CLAP text embeddings")
             return None
@@ -646,6 +662,7 @@ def get_or_cache_other_feature_text_embeddings() -> Optional[dict]:
 def compute_other_features_from_clap(audio_embedding: np.ndarray, label_embeddings: dict) -> dict:
     result = {}
     for label, text_emb in label_embeddings.items():
-        similarity = float(np.dot(audio_embedding, text_emb))
-        result[label] = (similarity + 1.0) / 2.0
+        _words, slope, offset = _mood(label)
+        score = slope * float(np.dot(audio_embedding, text_emb)) + offset
+        result[label] = min(max(score, 0.0), 1.0)
     return result

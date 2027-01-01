@@ -44,7 +44,7 @@ RUN set -ux; \
     rm -rf /var/lib/apt/lists/*
 
 # Download musicnn ONNX models with diagnostics and retry logic.
-# Lyrics / CLAP / HuggingFace bundles are downloaded in the RUN steps below,
+# Lyrics / CLAP bundles are downloaded in the RUN steps below,
 # all within this models stage so they are cached independently of the
 # Python requirements and application code.
 RUN set -eux; \
@@ -78,151 +78,38 @@ RUN set -eux; \
         fi; \
     done
 
-# Download the HuggingFace cache tarball from the GitHub release, then trim it.
-# Only the roberta-base *tokenizer* is used at runtime (the CLAP text encoder runs
-# as ONNX); bert/bart and the roberta weights are stripped below to shrink the image.
+# Download the DCLAP2 ONNX models, both from the AudioMuse-AI-DCLAP release
+# - Audio tower (~21 MB): music analysis in the worker containers
+# - Text tower (~249 MB): text search; its tokenizer ships in the repository
 RUN set -eux; \
-    base_url="https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model"; \
-    hf_models="huggingface_models.tar.gz"; \
-    cache_dir="/app/.cache/huggingface"; \
-    echo "Downloading HuggingFace models (~985MB)..."; \
-    \
-    # Download with retry logic \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/tmp/$hf_models" "$base_url/$hf_models"; then \
-            echo "✓ HuggingFace models downloaded"; \
-            break; \
+    dclap_url="https://github.com/NeptuneHub/AudioMuse-AI-DCLAP/releases/download/v2"; \
+    for dclap_model in dclap2_audio_best.onnx:20000000 dclap2_text_best.onnx:240000000; do \
+        dclap_file="/app/model/${dclap_model%%:*}"; \
+        min_size="${dclap_model##*:}"; \
+        n=0; \
+        until [ "$n" -ge 5 ]; do \
+            if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
+                --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
+                -O "$dclap_file" "$dclap_url/${dclap_model%%:*}"; then \
+                echo "✓ DCLAP2 model ${dclap_model%%:*} downloaded"; \
+                break; \
+            fi; \
+            n=$((n+1)); \
+            echo "Download attempt $n for ${dclap_model%%:*} failed - retrying in $((n*n))s"; \
+            sleep $((n*n)); \
+        done; \
+        if [ "$n" -ge 5 ]; then \
+            echo "ERROR: Failed to download ${dclap_model%%:*} after 5 attempts"; \
+            exit 1; \
         fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
-    done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download HuggingFace models after 5 attempts"; \
-        exit 1; \
-    fi; \
-    \
-    # Extract to cache directory \
-    mkdir -p "$cache_dir"; \
-    echo "Extracting HuggingFace models..."; \
-    tar -xzf "/tmp/$hf_models" -C "$cache_dir"; \
-    \
-    # Verify extraction \
-    if [ ! -d "$cache_dir/hub" ]; then \
-        echo "ERROR: HuggingFace models extraction failed"; \
-        exit 1; \
-    fi; \
-    \
-    # Trim the HF cache to just the roberta-base tokenizer (~1.4 GB saved). \
-    # The app's only runtime HF dependency is AutoTokenizer.from_pretrained("roberta-base") \
-    # (tasks/clap_analyzer.py); the CLAP text encoder runs as ONNX (clap_text_model.onnx), \
-    # so bert-base-uncased, bart-base and the roberta model weights are never loaded. \
-    # A tokenizer needs only tokenizer.json/vocab.json/merges.txt/config (all < 2 MB). \
-    # NOTE: Dockerfile-noavx2 is intentionally left unchanged. \
-    hub_dir="$cache_dir/hub"; \
-    rm -rf "$hub_dir/models--bert-base-uncased" "$hub_dir/models--facebook--bart-base"; \
-    rb="$hub_dir/models--roberta-base"; \
-    if [ -d "$rb" ]; then \
-        find "$rb/blobs" -type f -size +10M -delete; \
-        find "$rb/snapshots" \( -name "model.safetensors" -o -name "pytorch_model.bin" \) -delete; \
-    fi; \
-    \
-    # Clean up tarball \
-    rm -f "/tmp/$hf_models"; \
-    \
-    echo "✓ HuggingFace models extracted and trimmed to $cache_dir"; \
-    du -sh "$cache_dir"
-
-# Download CLAP ONNX models
-# - DCLAP audio model (~20MB + external data): Distilled student for music analysis in worker containers
-# - Text model (~478MB): Original LAION CLAP text encoder for text search in Flask containers
-RUN set -eux; \
-    dclap_url="https://github.com/NeptuneHub/AudioMuse-AI-DCLAP/releases/download/v1"; \
-    text_url="https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model"; \
-    arch=$(uname -m); \
-    echo "Architecture detected: $arch - Downloading CLAP ONNX models..."; \
-    \
-    # Download DCLAP audio model (~1.2MB ONNX + ~20MB external data) \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/app/model/model_epoch_36.onnx" "$dclap_url/model_epoch_36.onnx"; then \
-            echo "✓ DCLAP audio model downloaded"; \
-            break; \
+        file_size=$(stat -c%s "$dclap_file" 2>/dev/null || echo "0"); \
+        if [ "$file_size" -lt "$min_size" ]; then \
+            echo "ERROR: ${dclap_model%%:*} is too small ($file_size bytes)"; \
+            exit 1; \
         fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n for DCLAP audio model failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
     done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download DCLAP audio model after 5 attempts"; \
-        exit 1; \
-    fi; \
-    \
-    # Download DCLAP audio model external data file \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/app/model/model_epoch_36.onnx.data" "$dclap_url/model_epoch_36.onnx.data"; then \
-            echo "✓ DCLAP audio model data downloaded"; \
-            break; \
-        fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n for DCLAP audio data failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
-    done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download DCLAP audio model data after 5 attempts"; \
-        exit 1; \
-    fi; \
-    \
-    # Download text model (~478MB) \
-    text_model="clap_text_model.onnx"; \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/app/model/$text_model" "$text_url/$text_model"; then \
-            echo "✓ CLAP text model downloaded"; \
-            break; \
-        fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n for text model failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
-    done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download CLAP text model after 5 attempts"; \
-        exit 1; \
-    fi; \
-    \
-    # Verify DCLAP audio model \
-    if [ ! -f "/app/model/model_epoch_36.onnx" ]; then \
-        echo "ERROR: DCLAP audio model file not created"; \
-        exit 1; \
-    fi; \
-    if [ ! -f "/app/model/model_epoch_36.onnx.data" ]; then \
-        echo "ERROR: DCLAP audio model data file not created"; \
-        exit 1; \
-    fi; \
-    \
-    # Verify text model \
-    if [ ! -f "/app/model/$text_model" ]; then \
-        echo "ERROR: CLAP text model file not created"; \
-        exit 1; \
-    fi; \
-    file_size=$(stat -c%s "/app/model/$text_model" 2>/dev/null || stat -f%z "/app/model/$text_model" 2>/dev/null || echo "0"); \
-    if [ "$file_size" -lt 450000000 ]; then \
-        echo "ERROR: CLAP text model file is too small (expected ~478MB, got $file_size bytes)"; \
-        exit 1; \
-    fi; \
-    \
-    echo "✓ CLAP models downloaded successfully (arch: $arch)"; \
-    ls -lh /app/model/model_epoch_36.onnx /app/model/model_epoch_36.onnx.data "/app/model/$text_model"
+    echo "✓ DCLAP2 models downloaded successfully"; \
+    ls -lh /app/model/dclap2_audio_best.onnx /app/model/dclap2_text_best.onnx
 
 # Download the SAE concept-steering graphs (~2 MB each)
 # The encoder maps a DCLAP embedding to 1024 concept latents, the decoder maps
@@ -521,9 +408,8 @@ ENV LANG=C.UTF-8 \
     HF_XET_DISABLE=1 \
     GUNICORN_CMD_ARGS="--config /app/gunicorn.conf.py"
 
-# Note: bundled HuggingFace models (RoBERTa, ...) load with
-# local_files_only=True per call. The gte/student/silero ONNX bundles are
-# pre-downloaded as release tarballs; HF_HUB_OFFLINE is intentionally NOT set.
+# Note: the gte/student/silero ONNX bundles are pre-downloaded as release
+# tarballs; HF_HUB_OFFLINE is intentionally NOT set.
 
 WORKDIR /app
 
@@ -533,13 +419,6 @@ RUN set -eux; \
 
 # Copy all downloaded/extracted models from the models stage
 COPY --from=models /app/model/ /app/model/
-# Copy HuggingFace cache (text encoders) from the models stage
-COPY --from=models /app/.cache/huggingface/ /app/.cache/huggingface/
-
-# Verify cache was copied correctly
-RUN ls -lah /app/.cache/huggingface/ && \
-    echo "HuggingFace cache contents:" && \
-    du -sh /app/.cache/huggingface/* || echo "Cache directory empty!"
 
 # Copy Python packages from libraries stage
 COPY --from=libraries /app/site-packages/ /tmp/site-packages/

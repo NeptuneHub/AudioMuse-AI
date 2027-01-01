@@ -633,13 +633,15 @@ the following terms:
    - License: ISC
    - Official Project: https://github.com/jordipons/musicnn
 
-2. LAION-CLAP MODEL (only Text Head):
-   - License: CC0 1.0 (Public Domain)
-   - Official Project: https://github.com/LAION-AI/CLAP
-
-3. AudioMuse-AI-DCLAP MODELS (only Audio Head):
+2. AudioMuse-AI-DCLAP MODELS (DCLAP2, Audio Head and Text Head):
    - License: AGPLv3
    - Official Project: https://github.com/NeptuneHub/AudioMuse-AI-DCLAP
+   - Includes a Text Head that was trained starting from CLAP2 Small (see 3 for
+     its license)
+
+3. CLAP2 SMALL (starting weights of the DCLAP2 text head, and its tokenizer):
+   - License: Apache 2.0
+   - Official Project: https://huggingface.co/laion/clap2-small-audioxl-s1B
 
 4. NEURAL MUSIC FINGERPRINT MODEL (Neural Music FP):
    - License: AGPLv3 (code and model weights)
@@ -664,18 +666,14 @@ the following terms:
    - License: Apache 2.0
    - Official Project: https://huggingface.co/Alibaba-NLP/gte-multilingual-base
 
-9. ROBERTA-BASE TOKENIZER (used by the LAION-CLAP text head):
-   - License: MIT
-   - Official Project: https://huggingface.co/FacebookAI/roberta-base
-
-10. BEAT THIS! SMALL MODEL (ONNX export, smart fade beat and downbeat tracking):
+9. BEAT THIS! SMALL MODEL (ONNX export, smart fade beat and downbeat tracking):
    - License: MIT (code and model weights)
    - Official Project: https://github.com/CPJKU/beat_this
    - Includes BS-RoFormer code (adapted in the Beat This! transformer blocks):
      - License: MIT
      - Official Project: https://github.com/lucidrains/BS-RoFormer
 
-11. AudioMuse-AI LYRICS STUDENT MODEL (ONNX export, lyrics embedding heard in the audio):
+10. AudioMuse-AI LYRICS STUDENT MODEL (ONNX export, lyrics embedding heard in the audio):
    - License: AGPLv3
    - Official Project: https://github.com/NeptuneHub/AudioMuse-AI
    - Includes the encoder of the WHISPER SMALL MODEL (same weights) and layers that

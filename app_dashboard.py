@@ -705,14 +705,13 @@ def _collect_charts_metrics(cur):
     #  - mood_dominant_counts: per-song dominant-label counts -> Genres chart.
     #  - other_feature_dominant_counts: per-song dominant EMOTIONAL label counts
     #    (other_features column) -> Moods Coverage pie.
-    # BOTH are per-song argmax counts, never sums of the raw scores. The
-    # other_features values are CLAP audio-vs-text cosine similarities pushed
-    # through (sim+1)/2, and CLAP's modality gap pins every one of them into a
-    # narrow band well above 0, so summing them converged on N*mean(label) and
-    # drew all six slices at 1/6 +- <1% - the bigger the library, the MORE
-    # uniform the pie looked (issue #826). Taking the argmax cancels that shared
-    # offset, and counting each song exactly once makes the pie a real partition
-    # instead of six independent scores posing as parts of a whole.
+    # BOTH are per-song argmax counts, never sums of the raw scores. The average
+    # song scores 0.5 on every other_features label, so summing them converges on
+    # N*mean(label) and draws all six slices at 1/6 +- <1% - the bigger the
+    # library, the MORE uniform the pie looks (issue #826). Taking the argmax
+    # cancels that shared offset, and counting each song exactly once makes the
+    # pie a real partition instead of six independent scores posing as parts of a
+    # whole.
     # Both columns are the plain `key:value,key:value` text produced by
     # save_track_analysis_and_embedding(), parsed directly (never JSON). A NAMED
     # server-side cursor streams the whole table in chunks so the web process

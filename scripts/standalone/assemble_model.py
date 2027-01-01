@@ -17,8 +17,6 @@ Main Features:
 * Fetches and extracts DCLAP/SAE/model release assets by tag.
 * Retries each release download with a backoff: a single connection reset from
   the release CDN (seen on the Windows runner) used to fail the whole build.
-* Trims the HuggingFace cache and materializes symlinks into real files, since
-  PyInstaller and zip archives drop symlinks on Windows.
 """
 
 import argparse
@@ -32,12 +30,12 @@ from pathlib import Path
 
 MODEL = Path("model")
 DCLAP_REPO = "NeptuneHub/AudioMuse-AI-DCLAP"
+DCLAP_ASSETS = ["dclap2_audio_best.onnx", "dclap2_text_best.onnx"]
 SAE_REPO = "NeptuneHub/AudioMuse-AI-SAE"
 SAE_ASSETS = [
     "dclap_sae_k20_d1024_best_encoder.onnx",
     "dclap_sae_k20_d1024_best_decoder.onnx",
 ]
-_TEN_MB = 10 * 1024 * 1024
 _DOWNLOAD_RETRY_DELAYS = (15, 45, 90)
 
 REQUIRED = [
@@ -46,9 +44,8 @@ REQUIRED = [
     "model/neural_fingerprint.onnx",
     "model/neural_fingerprint_pq.npz",
     "model/beat_this_small.onnx",
-    "model/clap_text_model.onnx",
-    "model/model_epoch_36.onnx",
-    "model/model_epoch_36.onnx.data",
+    "model/dclap2_audio_best.onnx",
+    "model/dclap2_text_best.onnx",
     "model/dclap_sae_k20_d1024_best_encoder.onnx",
     "model/dclap_sae_k20_d1024_best_decoder.onnx",
     "model/silero_vad.onnx",
@@ -85,44 +82,6 @@ def _extract(tar_path, dest):
     subprocess.run(["tar", "-xzf", str(tar_path), "-C", str(dest)], check=True)
 
 
-def _trim_hf_cache():
-    print("==> Trim HF cache to just the roberta-base tokenizer (~1.4 GB saved)")
-    hub = MODEL / "huggingface" / "hub"
-    for name in ("models--bert-base-uncased", "models--facebook--bart-base"):
-        shutil.rmtree(hub / name, ignore_errors=True)
-    rb = hub / "models--roberta-base"
-    if not rb.is_dir():
-        return
-    blobs = rb / "blobs"
-    if blobs.is_dir():
-        for f in blobs.rglob("*"):
-            if f.is_file() and not f.is_symlink() and f.stat().st_size > _TEN_MB:
-                f.unlink()
-    snapshots = rb / "snapshots"
-    if snapshots.is_dir():
-        for f in snapshots.rglob("*"):
-            if f.name in ("model.safetensors", "pytorch_model.bin"):
-                f.unlink()
-
-
-def _materialize_hf_symlinks():
-    print(
-        "==> Materialize HF-cache symlinks into real files (PyInstaller/zip drop symlinks on Windows)"
-    )
-    hf = MODEL / "huggingface"
-    if not hf.is_dir():
-        return
-    for path in sorted(hf.rglob("*")):
-        if not path.is_symlink():
-            continue
-        target = path.resolve()
-        if not target.is_file():
-            continue
-        data = target.read_bytes()
-        path.unlink()
-        path.write_bytes(data)
-
-
 def assemble():
     model_release = _env("MODEL_RELEASE")
     dclap_release = _env("DCLAP_RELEASE")
@@ -130,7 +89,7 @@ def assemble():
     repo = _env("GITHUB_REPOSITORY")
     MODEL.mkdir(parents=True, exist_ok=True)
 
-    print(f"==> musicnn + neural fingerprint + beat tracker + CLAP text models (from {model_release})")
+    print(f"==> musicnn + neural fingerprint + beat tracker models (from {model_release})")
     _gh_download(
         model_release,
         repo,
@@ -141,29 +100,14 @@ def assemble():
             "neural_fingerprint.onnx",
             "neural_fingerprint_pq.npz",
             "beat_this_small.onnx",
-            "clap_text_model.onnx",
         ],
     )
 
-    print(f"==> DCLAP audio model (from {dclap_release} in the -DCLAP repo)")
-    _gh_download(
-        dclap_release, DCLAP_REPO, MODEL, ["model_epoch_36.onnx", "model_epoch_36.onnx.data"]
-    )
+    print(f"==> DCLAP2 audio and text models (from {dclap_release} in the -DCLAP repo)")
+    _gh_download(dclap_release, DCLAP_REPO, MODEL, DCLAP_ASSETS)
 
     print(f"==> SAE concept steering (from {sae_release} in the -SAE repo)")
     _gh_download(sae_release, SAE_REPO, MODEL, SAE_ASSETS)
-
-    print("==> HuggingFace cache (roberta/bert/bart) -- HF_HOME points at model/huggingface")
-    tmp_hf = Path(tempfile.mkdtemp())
-    try:
-        _gh_download(model_release, repo, tmp_hf, ["huggingface_models.tar.gz"])
-        (MODEL / "huggingface").mkdir(parents=True, exist_ok=True)
-        _extract(tmp_hf / "huggingface_models.tar.gz", MODEL / "huggingface")
-    finally:
-        shutil.rmtree(tmp_hf, ignore_errors=True)
-
-    _trim_hf_cache()
-    _materialize_hf_symlinks()
 
     print("==> lyrics bundles (student / silero / gte)")
     tmp = Path(tempfile.mkdtemp())
@@ -182,23 +126,6 @@ def verify():
         p = Path(f)
         if not p.exists() or (p.is_file() and p.stat().st_size == 0):
             missing.append(f)
-    roberta = MODEL / "huggingface" / "hub" / "models--roberta-base"
-    snapshots = roberta / "snapshots"
-    if not snapshots.is_dir() or not any(snapshots.iterdir()):
-        missing.append(
-            "roberta-base snapshots/ empty - symlinks not extracted (use tar, not tarfile)"
-        )
-    tokenizer_files = ("tokenizer.json", "vocab.json", "merges.txt", "config.json")
-    for name in tokenizer_files:
-        real = [
-            p
-            for p in roberta.rglob(name)
-            if p.is_file() and not p.is_symlink() and p.stat().st_size > 0
-        ]
-        if not real:
-            missing.append(
-                f"roberta-base {name} must be a real non-symlink file (run _materialize_hf_symlinks)"
-            )
     if missing:
         for f in missing:
             print(f"::error::Missing or empty: {f}")

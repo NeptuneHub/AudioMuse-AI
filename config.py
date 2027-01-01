@@ -1187,27 +1187,22 @@ LYRICS_INSTRUMENTAL_EMBEDDING.flags.writeable = False
 # sqrt() at runtime.
 LYRICS_INSTRUMENTAL_AXIS_FILL = -0.19245009  # = -1 / sqrt(27), precomputed
 
-# Split CLAP models: audio model for analysis, text model for search
-# Default points to the distilled student model (EfficientAT, epoch 36).
-# The companion external-data file (model_epoch_36.onnx.data) must sit next to it.
-# To revert to the original teacher model set CLAP_AUDIO_MODEL_PATH=/app/model/clap_audio_model.onnx
-# and override the mel params (see CLAP_AUDIO_* variables below).
-CLAP_AUDIO_MODEL_PATH = os.environ.get("CLAP_AUDIO_MODEL_PATH", "/app/model/model_epoch_36.onnx")
+# Split CLAP models: audio model for analysis, text model for search. Both are the
+# DCLAP2 towers of the AudioMuse-AI-DCLAP release and share one 512-value space,
+# so they are only ever replaced together (and every song is analyzed again).
+CLAP_AUDIO_MODEL_PATH = os.environ.get("CLAP_AUDIO_MODEL_PATH", "/app/model/dclap2_audio_best.onnx")
 
 # Mel-spectrogram parameters for the CLAP audio model.
-# Defaults match the distilled student model (EfficientAT, model_epoch_36.onnx).
-# For the original teacher model (clap_audio_model.onnx) override to:
-#   CLAP_AUDIO_N_MELS=64  CLAP_AUDIO_N_FFT=1024  CLAP_AUDIO_HOP_LENGTH=480
-#   CLAP_AUDIO_FMIN=50    CLAP_AUDIO_MEL_TRANSPOSE=true
+# Defaults match the DCLAP2 audio tower (dclap2_audio_best.onnx).
 CLAP_AUDIO_N_MELS = int(os.environ.get("CLAP_AUDIO_N_MELS", "128"))
 CLAP_AUDIO_N_FFT = int(os.environ.get("CLAP_AUDIO_N_FFT", "2048"))
 CLAP_AUDIO_HOP_LENGTH = int(os.environ.get("CLAP_AUDIO_HOP_LENGTH", "480"))
 CLAP_AUDIO_FMIN = int(os.environ.get("CLAP_AUDIO_FMIN", "0"))
 CLAP_AUDIO_FMAX = int(os.environ.get("CLAP_AUDIO_FMAX", "14000"))
-# Teacher model (HTSAT) transposes mel to (time, mels); student does not.
+# True feeds the mel as (time, mels); the DCLAP2 audio tower takes (mels, time).
 CLAP_AUDIO_MEL_TRANSPOSE = os.environ.get("CLAP_AUDIO_MEL_TRANSPOSE", "false").lower() == "true"
 
-CLAP_TEXT_MODEL_PATH = os.environ.get("CLAP_TEXT_MODEL_PATH", "/app/model/clap_text_model.onnx")
+CLAP_TEXT_MODEL_PATH = os.environ.get("CLAP_TEXT_MODEL_PATH", "/app/model/dclap2_text_best.onnx")
 CLAP_EMBEDDING_DIMENSION = 512
 
 # Root of the files that ship inside the application: the source directory in a
@@ -1643,7 +1638,7 @@ CLAP_OTHER_FEATURES_CACHE_DIR = os.environ.get(
     "CLAP_OTHER_FEATURES_CACHE_DIR", LYRICS_MODEL_DIR
 )
 CLAP_OTHER_FEATURES_CACHE_FILE = os.environ.get(
-    "CLAP_OTHER_FEATURES_CACHE_FILE", "clap_other_feature_text_embeddings.npz"
+    "CLAP_OTHER_FEATURES_CACHE_FILE", "dclap2_other_feature_text_embeddings.npz"
 )
 
 # --- Sonic Fingerprint Constants ---

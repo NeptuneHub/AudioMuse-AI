@@ -13,12 +13,8 @@
 # The app is ad-hoc signed only (no Apple Developer account); end users clear
 # quarantine with `xattr -dr ...` after download (see docs/DEPLOYMENT.md).
 #
-# The ~5 GB of models are NOT in git. This workflow assembles ./model from the
-# GitHub releases the Dockerfile uses, INCLUDING the HuggingFace cache
-# (huggingface_models.tar.gz) - native-build/macos/env.py points HF_HOME at model/huggingface
-# for the CLAP RoBERTa tokenizer, so the bundle needs it. The HF cache is then
-# trimmed to just that tokenizer (bert/bart and the roberta weights are unused by
-# the app, ~1.4 GB) so the release zip stays under GitHub's 2 GB asset limit.
+# The ~1.2 GB of models are NOT in git. This workflow assembles ./model from the
+# GitHub releases the Dockerfile uses.
 
 name: Build standalone macOS app
 
@@ -46,7 +42,7 @@ permissions:
 env:
   # Releases the models live on. Bump these in lockstep with the Dockerfile.
   MODEL_RELEASE: v5.0.0-model
-  DCLAP_RELEASE: v1
+  DCLAP_RELEASE: v2
 
 jobs:
   build:

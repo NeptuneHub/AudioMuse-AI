@@ -15,10 +15,8 @@
 # modules) are built from source in this workflow (native-build/linux/vendor/*) rather than
 # committed, then baked into the bundle by the shared AudioMuse-AI.spec.
 #
-# The ~5 GB of models are NOT in git. This workflow assembles ./model from the
-# same GitHub releases the Dockerfile/macOS build use, INCLUDING the HuggingFace
-# cache (trimmed to just the roberta-base tokenizer the app actually loads) so
-# the release assets stay under GitHub's 2 GB per-file limit.
+# The ~1.2 GB of models are NOT in git. This workflow assembles ./model from the
+# same GitHub releases the Dockerfile/macOS build use.
 
 name: Build standalone Linux packages
 
@@ -43,7 +41,7 @@ permissions:
 env:
   # Releases the models live on. Bump these in lockstep with the Dockerfile.
   MODEL_RELEASE: v5.0.0-model
-  DCLAP_RELEASE: v1
+  DCLAP_RELEASE: v2
   NFPM_VERSION: '2.41.1'
 
 jobs:

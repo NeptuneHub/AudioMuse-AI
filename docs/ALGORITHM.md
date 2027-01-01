@@ -346,8 +346,11 @@ when the parts run in turn.
    producing a 512-dimension embedding stored in `clap_embedding`.
 6. **Other features.** The six labels `danceable`, `aggressive`, `happy`,
    `party`, `relaxed` and `sad` are not a separate model. Their CLAP *text*
-   embeddings are computed once and cached on disk, and each score is the cosine
-   similarity between the track's CLAP audio embedding and the label embedding.
+   embeddings are computed once and cached on disk, and each score starts from
+   the cosine similarity between the track's CLAP audio embedding and the label
+   embedding. DCLAP cosines move in a very narrow band and the band is different
+   for each label, so each one is spread on the full 0 to 1 range with its own
+   scale: an average song scores 0.5, and one standard deviation is 0.2.
    `score.other_features` starts as zeros and is refreshed once CLAP lands.
 7. **Lyrics.** If `LYRICS_ENABLED` is true the lyrics pipeline runs, see
    [chapter 3](#3-lyrics-analysis).
@@ -1574,11 +1577,11 @@ both no-lyrics markers. DCLAP compares each track with the text prompt
 
 | Evidence | Maximum *singing* cosine |
 | --- | ---: |
-| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.05 |
-| Other tracks | 0.00 |
+| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.24 |
+| Other tracks | 0.23 |
 
 For vocals, the lyrics vectors must indicate actual text and the *singing*
-cosine must be above 0.05. Instrumental tags and instrumental or karaoke titles
+cosine must be above 0.24. Instrumental tags and instrumental or karaoke titles
 veto that mode.
 
 On a library of 214,000 tracks about 9% qualify as instrumental, while only 1%
@@ -2044,15 +2047,18 @@ genre than MusiCNN, whose tag vocabulary has no classical label.
 
 CLAP is used as two separate ONNX models, and that split is deliberate:
 
-- The **audio model** is the distilled DCLAP student model. It is loaded in the
-  **worker** containers during analysis and produces a 512-dimension embedding
-  per track.
-- The **text model** is the original LAION CLAP text encoder. It is much larger
-  and it is loaded in the **web** container only when a search needs it.
+- The **audio model** is the DCLAP2 audio tower, a small model distilled from a
+  larger one. It is loaded in the **worker** containers during analysis and
+  produces a 512-dimension embedding per track.
+- The **text model** is the DCLAP2 text tower. It is much larger and it is
+  loaded in the **web** container only when a search needs it.
 
 So a worker never loads the text model and the web process never loads the audio
 model. Both sides produce L2-normalized vectors, which makes cosine similarity a
 plain dot product.
+
+The two models belong together. Vectors of the first DCLAP and of DCLAP2 cannot
+be compared with each other, neither song with song nor text with song.
 
 #### During analysis
 
@@ -2066,8 +2072,9 @@ stored in the `clap_embedding` table, keyed by the catalogue id.
    countdown of `CLAP_TEXT_SEARCH_WARMUP_DURATION` seconds. Every search resets
    the countdown; when it expires the model is unloaded and the memory is
    returned. `GET /api/clap/warmup/status` reports the remaining time to the UI.
-2. **Embed the query.** The text is tokenized with the RoBERTa tokenizer from the
-   `transformers` library and passed through the text model, then normalized.
+2. **Embed the query.** The text is cut in tokens with the GPT-2 vocabulary in
+   [dclap_tokenizer.json](../tasks/dclap_tokenizer.json), up to 256 tokens, and
+   passed through the text model, then normalized.
 3. **Search.** The query vector is matched against the CLAP IVF index, which is
    built and served exactly like the other indexes (see
    [chapter 4](#4-similarity-indexes-disk-paged-ivf)), and the top results are
@@ -2119,8 +2126,8 @@ serves them as clickable buttons.
 
 - `CLAP_ENABLED`: master switch. With it off, no CLAP embedding is produced
   during analysis and the page is hidden.
-- `CLAP_AUDIO_MODEL_PATH`, `CLAP_TEXT_MODEL_PATH`: the two ONNX models. The audio
-  model needs its companion `.onnx.data` file in the same directory.
+- `CLAP_AUDIO_MODEL_PATH`, `CLAP_TEXT_MODEL_PATH`: the two ONNX models, always of
+  the same DCLAP version.
 - `CLAP_EMBEDDING_DIMENSION`: 512, fixed by the model, used for validation.
 - `CLAP_AUDIO_N_MELS`, `CLAP_AUDIO_N_FFT`, `CLAP_AUDIO_HOP_LENGTH`,
   `CLAP_AUDIO_FMIN`, `CLAP_AUDIO_FMAX`, `CLAP_AUDIO_MEL_TRANSPOSE`: the
@@ -3159,9 +3166,13 @@ only parses the request and scopes the answer to a server.
    of a real album, 26.7% of the album's other tracks are in its top 100 against
    MusiCNN's 17.3%) and it hears a voice far better (0.97 AUC against 0.91 when
    telling sung tracks from instrumental ones), while MusiCNN keeps the genre
-   tighter. Both vectors are therefore scaled by the square root of their share
-   (`ALBUM_CREATION_MUSICNN_SHARE`, half each) and joined into one vector, so a
-   cosine in that space is exactly the weighted average of the two cosines and
+   tighter. All DCLAP2 vectors point partly in the same direction, so two random
+   songs already have a cosine of 0.90. That common part (65% of the average
+   vector, in [dclap_common_part.npy](../tasks/dclap_common_part.npy)) is removed
+   first, which brings random songs back to 0.53, the scale the targets of this
+   feature were measured on. Both vectors are then scaled by the square root of
+   their share (`ALBUM_CREATION_MUSICNN_SHARE`, half each) and joined into one
+   vector, so a cosine in that space is exactly the weighted average of the two cosines and
    every later step runs on one space. A library analysed before DCLAP, or a
    share of 1.0, builds the album on MusiCNN alone.
 3. **A description, word by word.** The words are matched against the 50
