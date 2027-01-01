@@ -6,7 +6,7 @@
 # the terms of the GNU Affero General Public License v3.0. See the LICENSE file
 # in the project root or <https://github.com/NeptuneHub/AudioMuse-AI/blob/main/LICENSE>
 
-"""SSRF guard for validating user-supplied outbound URLs.
+"""SSRF guard and HTTPS trust for user-supplied outbound URLs.
 
 Vets URLs before the application makes outbound HTTP requests on their behalf,
 rejecting non-http(s) schemes and hosts that resolve into blocked special-use
@@ -16,11 +16,23 @@ here; callers needing those blocked must add their own check.
 Main Features:
 * ``validate_outbound_url`` checks scheme, resolves the host, and inspects every IP.
 * Blocks link-local, multicast, reserved, and unspecified resolved addresses.
+* ``outbound_tls_context`` trusts the system certificates plus the certifi bundle:
+  a native build looks for the system ones at a path of the build machine, which
+  may not exist on the user's computer (issue #1093).
 """
 
 import ipaddress
 import socket
+import ssl
 from urllib.parse import urlparse
+
+import certifi
+
+
+def outbound_tls_context():
+    context = ssl.create_default_context()
+    context.load_verify_locations(cafile=certifi.where())
+    return context
 
 
 def validate_outbound_url(url):

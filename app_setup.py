@@ -42,7 +42,7 @@ from app_auth import (
     oidc_auto_backchannel_logout_url,
     provider_certificate_problem,
 )
-from ssrf_guard import validate_outbound_url
+from ssrf_guard import outbound_tls_context, validate_outbound_url
 import restart_manager
 import tasks.mediaserver as mediaserver
 from error import error_manager
@@ -1496,7 +1496,6 @@ def setup_lyrics_api_analyze():
     import urllib.parse
     import urllib.request
     import json as _json
-    import ssl
 
     data = request.get_json(silent=True) or {}
     example_url = str(data.get('example_url') or '').strip()
@@ -1609,14 +1608,10 @@ def setup_lyrics_api_analyze():
     elapsed_ms = None
     try:
         req = urllib.request.Request(example_url, headers={'Accept': 'application/json'})
-        try:
-            ctx = ssl.create_default_context()
-        except Exception:
-            ctx = None
         import time as _time
 
         _t0 = _time.monotonic()
-        with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=60, context=outbound_tls_context()) as resp:  # nosec B310 - validate_outbound_url allows only http and https
             raw_bytes = resp.read(512 * 1024)
         elapsed_ms = (_time.monotonic() - _t0) * 1000
         raw_text = raw_bytes.decode('utf-8', errors='replace')

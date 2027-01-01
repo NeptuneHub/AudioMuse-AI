@@ -71,6 +71,7 @@ DEFAULT_SAMPLE_RATE = 16000
 MAX_AUDIO_SECONDS = float(os.environ.get('LYRICS_MAX_AUDIO_SECONDS', '240'))
 
 from cpu_budget import usable_cpu_count
+from ssrf_guard import outbound_tls_context
 
 from ._asr_backend import get_asr_backend
 from .text_quality import compression_ratio as _compression_ratio
@@ -445,19 +446,14 @@ def _fetch_from_configured_api(
             url,
             headers={'Accept': 'application/json'},
         )
-        ctx = None
-        try:
-            import ssl
-
-            ctx = ssl.create_default_context()
-        except Exception:
-            pass
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=outbound_tls_context()) as resp:  # nosec B310 - only http and https pass the scheme check above
             raw = resp.read(512 * 1024).decode(
                 resp.info().get_content_charset('utf-8'), errors='replace'
             )
     except Exception as exc:
-        logger.debug('Lyrics API slot %s HTTP error: %s', slot, exc)
+        level = logging.DEBUG if getattr(exc, 'code', None) == 404 else logging.WARNING
+        detail = exc if isinstance(exc, OSError) else type(exc).__name__
+        logger.log(level, 'Lyrics API slot %s request failed: %s', slot, detail)
         return None
 
     try:
