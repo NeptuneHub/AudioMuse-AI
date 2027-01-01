@@ -434,12 +434,12 @@
      "oldies": 0.51
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.6,
-     "happy": 0.62,
-     "party": 0.61,
-     "relaxed": 0.57,
-     "sad": 0.53
+     "aggressive": 0.65,
+     "danceable": 0.38,
+     "happy": 0.49,
+     "party": 0.45,
+     "relaxed": 0.07,
+     "sad": 0.13
     },
     "rating": null,
     "scale": "minor",
@@ -685,12 +685,12 @@
      "rock": 0.513
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.61,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.59
+     "aggressive": 0.37,
+     "danceable": 0.27,
+     "happy": 0.44,
+     "party": 0.3,
+     "relaxed": 0.58,
+     "sad": 0.29
     },
     "rating": null,
     "scale": "major",
@@ -717,12 +717,12 @@
      "rock": 0.508
     },
     "other_features": {
-     "aggressive": 0.55,
-     "danceable": 0.54,
-     "happy": 0.57,
-     "party": 0.57,
-     "relaxed": 0.53,
-     "sad": 0.54
+     "aggressive": 0.35,
+     "danceable": 0.35,
+     "happy": 0.56,
+     "party": 0.4,
+     "relaxed": 0.32,
+     "sad": 0.2
     },
     "rating": null,
     "scale": "major",
@@ -749,19 +749,19 @@
      "rock": 0.511
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.59,
-     "sad": 0.6
+     "aggressive": 0.3,
+     "danceable": 0.41,
+     "happy": 0.48,
+     "party": 0.34,
+     "relaxed": 0.49,
+     "sad": 0.13
     },
     "rating": null,
     "scale": "minor",
     "tempo": 125.0,
     "title": "Variatio 2 a 1 Clav.",
     "top_genre": "jazz",
-    "top_mood": "happy",
+    "top_mood": "relaxed",
     "year": 2012
    },
    {
@@ -781,19 +781,19 @@
      "soul": 0.508
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.59,
-     "happy": 0.65,
-     "party": 0.63,
-     "relaxed": 0.57,
-     "sad": 0.54
+     "aggressive": 0.52,
+     "danceable": 0.51,
+     "happy": 0.52,
+     "party": 0.58,
+     "relaxed": 0.23,
+     "sad": 0.33
     },
     "rating": null,
     "scale": "minor",
     "tempo": 104.167,
     "title": "Sheridan Square",
     "top_genre": "jazz",
-    "top_mood": "happy",
+    "top_mood": "party",
     "year": 2019
    }
   ],
@@ -2579,74 +2579,50 @@
   "query": "solo piano",
   "results": [
    {
-    "album": "Seed 26",
+    "album": "Seed 27",
     "author": "Various Artists",
-    "item_id": "track:song 251 | Various Artists",
+    "item_id": "track:song 264 | Various Artists",
     "mood_vector": {
-     "ambient": 0.523,
-     "folk": 0.517,
-     "indie": 0.518,
-     "instrumental": 0.551,
-     "jazz": 0.602
-    },
-    "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.57,
-     "relaxed": 0.64,
-     "sad": 0.65
-    },
-    "similarity": 0.489,
-    "title": "song 251",
-    "top_genre": "jazz",
-    "top_mood": "sad"
-   },
-   {
-    "album": "Seed 18",
-    "author": "Various Artists",
-    "item_id": "track:song 180 | Various Artists",
-    "mood_vector": {
-     "ambient": 0.536,
-     "electronic": 0.52,
-     "indie": 0.517,
+     "female vocalists": 0.516,
+     "folk": 0.523,
      "instrumental": 0.55,
-     "jazz": 0.582
+     "jazz": 0.574,
+     "rock": 0.522
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.67,
-     "sad": 0.67
+     "aggressive": 0.4,
+     "danceable": 0.42,
+     "happy": 0.49,
+     "party": 0.4,
+     "relaxed": 0.55,
+     "sad": 0.46
     },
-    "similarity": 0.448,
-    "title": "song 180",
+    "similarity": 0.275,
+    "title": "song 264",
     "top_genre": "jazz",
     "top_mood": "relaxed"
    },
    {
-    "album": "Seed 11",
+    "album": "Seed 28",
     "author": "Various Artists",
-    "item_id": "track:song 108 | Various Artists",
+    "item_id": "track:song 274 | Various Artists",
     "mood_vector": {
-     "chillout": 0.52,
-     "indie": 0.526,
-     "instrumental": 0.53,
-     "jazz": 0.599,
-     "rock": 0.519
+     "ambient": 0.515,
+     "folk": 0.512,
+     "instrumental": 0.56,
+     "jazz": 0.6,
+     "rock": 0.513
     },
     "other_features": {
-     "aggressive": 0.55,
-     "danceable": 0.56,
-     "happy": 0.62,
-     "party": 0.57,
-     "relaxed": 0.6,
-     "sad": 0.6
+     "aggressive": 0.48,
+     "danceable": 0.45,
+     "happy": 0.49,
+     "party": 0.37,
+     "relaxed": 0.33,
+     "sad": 0.33
     },
-    "similarity": 0.439,
-    "title": "song 108",
+    "similarity": 0.271,
+    "title": "song 274",
     "top_genre": "jazz",
     "top_mood": "happy"
    },
@@ -2662,39 +2638,39 @@
      "rock": 0.517
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.57,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.6,
-     "sad": 0.61
+     "aggressive": 0.38,
+     "danceable": 0.45,
+     "happy": 0.56,
+     "party": 0.41,
+     "relaxed": 0.58,
+     "sad": 0.23
     },
-    "similarity": 0.434,
+    "similarity": 0.269,
     "title": "Variatio 2 a 1 Clav. (Extended)",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "relaxed"
    },
    {
-    "album": "Open Goldberg Variations",
-    "author": "Kimiko Ishizaka",
-    "item_id": "track:Aria da Capo e Fine | Kimiko Ishizaka",
+    "album": "Seed 04",
+    "author": "Various Artists",
+    "item_id": "track:song 33 | Various Artists",
     "mood_vector": {
-     "ambient": 0.514,
-     "female vocalists": 0.513,
-     "instrumental": 0.542,
-     "jazz": 0.627,
-     "rock": 0.515
+     "folk": 0.521,
+     "indie": 0.517,
+     "instrumental": 0.554,
+     "jazz": 0.562,
+     "rock": 0.526
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.63,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.63
+     "aggressive": 0.42,
+     "danceable": 0.42,
+     "happy": 0.45,
+     "party": 0.3,
+     "relaxed": 0.39,
+     "sad": 0.36
     },
-    "similarity": 0.426,
-    "title": "Aria da Capo e Fine",
+    "similarity": 0.268,
+    "title": "song 33",
     "top_genre": "jazz",
     "top_mood": "happy"
    },
@@ -2710,15 +2686,39 @@
      "rock": 0.511
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.59,
-     "sad": 0.6
+     "aggressive": 0.3,
+     "danceable": 0.41,
+     "happy": 0.48,
+     "party": 0.34,
+     "relaxed": 0.49,
+     "sad": 0.13
     },
-    "similarity": 0.422,
+    "similarity": 0.264,
     "title": "Variatio 2 a 1 Clav.",
+    "top_genre": "jazz",
+    "top_mood": "relaxed"
+   },
+   {
+    "album": "Compilation Copies",
+    "author": "Kimiko Ishizaka",
+    "item_id": "track:Variatio 1 a 1 Clav. | Kimiko Ishizaka",
+    "mood_vector": {
+     "blues": 0.531,
+     "folk": 0.52,
+     "guitar": 0.519,
+     "instrumental": 0.555,
+     "jazz": 0.612
+    },
+    "other_features": {
+     "aggressive": 0.44,
+     "danceable": 0.51,
+     "happy": 0.71,
+     "party": 0.47,
+     "relaxed": 0.35,
+     "sad": 0.03
+    },
+    "similarity": 0.264,
+    "title": "Variatio 1 a 1 Clav.",
     "top_genre": "jazz",
     "top_mood": "happy"
    }
@@ -3174,12 +3174,12 @@
    "rock": 0.515
   },
   "other_features": {
-   "aggressive": 0.61,
-   "danceable": 0.58,
-   "happy": 0.63,
-   "party": 0.59,
-   "relaxed": 0.63,
-   "sad": 0.63
+   "aggressive": 0.27,
+   "danceable": 0.25,
+   "happy": 0.07,
+   "party": 0.1,
+   "relaxed": 0.62,
+   "sad": 0.37
   },
   "rating": null,
   "scale": "major",
@@ -3437,12 +3437,12 @@
      "jazz": 0.612
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.6,
-     "relaxed": 0.55,
-     "sad": 0.56
+     "aggressive": 0.44,
+     "danceable": 0.51,
+     "happy": 0.71,
+     "party": 0.47,
+     "relaxed": 0.35,
+     "sad": 0.03
     },
     "rating": null,
     "scale": "minor",
@@ -3669,12 +3669,12 @@
      "rock": 0.513
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.61,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.59
+     "aggressive": 0.37,
+     "danceable": 0.27,
+     "happy": 0.44,
+     "party": 0.3,
+     "relaxed": 0.58,
+     "sad": 0.29
     },
     "rating": null,
     "scale": "major",
@@ -3901,12 +3901,12 @@
      "rock": 0.512
     },
     "other_features": {
-     "aggressive": 0.55,
-     "danceable": 0.58,
-     "happy": 0.62,
-     "party": 0.61,
-     "relaxed": 0.55,
-     "sad": 0.5
+     "aggressive": 0.47,
+     "danceable": 0.51,
+     "happy": 0.53,
+     "party": 0.55,
+     "relaxed": 0.32,
+     "sad": 0.19
     },
     "rating": null,
     "scale": "minor",
@@ -4133,12 +4133,12 @@
      "rock": 0.51
     },
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.59,
-     "happy": 0.64,
-     "party": 0.62,
-     "relaxed": 0.56,
-     "sad": 0.52
+     "aggressive": 0.55,
+     "danceable": 0.45,
+     "happy": 0.48,
+     "party": 0.54,
+     "relaxed": 0.17,
+     "sad": 0.17
     },
     "rating": null,
     "scale": "minor",
@@ -4365,12 +4365,12 @@
      "soul": 0.508
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.59,
-     "happy": 0.65,
-     "party": 0.63,
-     "relaxed": 0.57,
-     "sad": 0.54
+     "aggressive": 0.52,
+     "danceable": 0.51,
+     "happy": 0.52,
+     "party": 0.58,
+     "relaxed": 0.23,
+     "sad": 0.33
     },
     "rating": null,
     "scale": "minor",
@@ -4902,12 +4902,12 @@
      "jazz": 0.612
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.6,
-     "relaxed": 0.55,
-     "sad": 0.56
+     "aggressive": 0.44,
+     "danceable": 0.51,
+     "happy": 0.71,
+     "party": 0.47,
+     "relaxed": 0.35,
+     "sad": 0.03
     },
     "plane_angle": 0.0,
     "region": {
@@ -4937,12 +4937,12 @@
      "rock": 0.513
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.61,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.59
+     "aggressive": 0.37,
+     "danceable": 0.27,
+     "happy": 0.44,
+     "party": 0.3,
+     "relaxed": 0.58,
+     "sad": 0.29
     },
     "plane_angle": 0.206,
     "region": {
@@ -4972,12 +4972,12 @@
      "rock": 0.522
     },
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.59,
-     "happy": 0.64,
-     "party": 0.62,
-     "relaxed": 0.59,
-     "sad": 0.55
+     "aggressive": 0.48,
+     "danceable": 0.44,
+     "happy": 0.61,
+     "party": 0.58,
+     "relaxed": 0.39,
+     "sad": 0.28
     },
     "plane_angle": 0.378,
     "region": {
@@ -5007,12 +5007,12 @@
      "rock": 0.522
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.59,
-     "happy": 0.64,
-     "party": 0.62,
-     "relaxed": 0.55,
-     "sad": 0.51
+     "aggressive": 0.68,
+     "danceable": 0.47,
+     "happy": 0.49,
+     "party": 0.57,
+     "relaxed": 0.17,
+     "sad": 0.29
     },
     "plane_angle": 0.707,
     "region": {
@@ -5024,7 +5024,7 @@
     "t": 0.75,
     "title": "song 74",
     "top_genre": "jazz",
-    "top_mood": "happy",
+    "top_mood": "aggressive",
     "waypoint_radius": 0.526
    },
    {
@@ -5042,12 +5042,12 @@
      "soul": 0.508
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.59,
-     "happy": 0.65,
-     "party": 0.63,
-     "relaxed": 0.57,
-     "sad": 0.54
+     "aggressive": 0.52,
+     "danceable": 0.51,
+     "happy": 0.52,
+     "party": 0.58,
+     "relaxed": 0.23,
+     "sad": 0.33
     },
     "plane_angle": 0.696,
     "region": {
@@ -5059,7 +5059,7 @@
     "t": 1.0,
     "title": "Sheridan Square",
     "top_genre": "jazz",
-    "top_mood": "happy",
+    "top_mood": "party",
     "waypoint_radius": 0.682
    }
   ],
@@ -5085,16 +5085,16 @@
      "rock": 0.507
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.56,
-     "happy": 0.62,
-     "party": 0.58,
-     "relaxed": 0.6,
-     "sad": 0.6
+     "aggressive": 0.32,
+     "danceable": 0.32,
+     "happy": 0.26,
+     "party": 0.19,
+     "relaxed": 0.51,
+     "sad": 0.4
     },
     "title": "song 245",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "relaxed"
    },
    {
     "album": "Seed 26",
@@ -5110,12 +5110,12 @@
      "jazz": 0.615
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.62,
-     "party": 0.58,
-     "relaxed": 0.68,
-     "sad": 0.67
+     "aggressive": 0.37,
+     "danceable": 0.29,
+     "happy": 0.31,
+     "party": 0.16,
+     "relaxed": 0.81,
+     "sad": 0.48
     },
     "title": "song 254",
     "top_genre": "jazz",
@@ -5135,12 +5135,12 @@
      "jazz": 0.597
     },
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.56,
-     "happy": 0.6,
-     "party": 0.54,
-     "relaxed": 0.65,
-     "sad": 0.65
+     "aggressive": 0.21,
+     "danceable": 0.23,
+     "happy": 0.34,
+     "party": 0.16,
+     "relaxed": 0.64,
+     "sad": 0.45
     },
     "title": "song 220",
     "top_genre": "jazz",
@@ -5160,16 +5160,16 @@
      "oldies": 0.51
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.6,
-     "happy": 0.62,
-     "party": 0.61,
-     "relaxed": 0.57,
-     "sad": 0.53
+     "aggressive": 0.65,
+     "danceable": 0.38,
+     "happy": 0.49,
+     "party": 0.45,
+     "relaxed": 0.07,
+     "sad": 0.13
     },
     "title": "On the Campus",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "aggressive"
    },
    {
     "album": "Compilation Copies",
@@ -5185,12 +5185,12 @@
      "jazz": 0.612
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.6,
-     "relaxed": 0.55,
-     "sad": 0.56
+     "aggressive": 0.44,
+     "danceable": 0.51,
+     "happy": 0.71,
+     "party": 0.47,
+     "relaxed": 0.35,
+     "sad": 0.03
     },
     "title": "Variatio 1 a 1 Clav.",
     "top_genre": "jazz",
@@ -5219,16 +5219,16 @@
      "rock": 0.52
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.59,
-     "happy": 0.63,
-     "party": 0.63,
-     "relaxed": 0.58,
-     "sad": 0.58
+     "aggressive": 0.54,
+     "danceable": 0.37,
+     "happy": 0.5,
+     "party": 0.44,
+     "relaxed": 0.49,
+     "sad": 0.41
     },
     "title": "song 79",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "aggressive"
    },
    {
     "album": "Seed 10",
@@ -5244,16 +5244,16 @@
      "rock": 0.538
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.56,
-     "happy": 0.64,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.6
+     "aggressive": 0.5,
+     "danceable": 0.46,
+     "happy": 0.14,
+     "party": 0.46,
+     "relaxed": 0.48,
+     "sad": 0.69
     },
     "title": "song 97",
     "top_genre": "rock",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "Seed 24",
@@ -5269,16 +5269,16 @@
      "rock": 0.54
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.6,
-     "happy": 0.64,
-     "party": 0.6,
-     "relaxed": 0.62,
+     "aggressive": 0.58,
+     "danceable": 0.44,
+     "happy": 0.47,
+     "party": 0.41,
+     "relaxed": 0.52,
      "sad": 0.61
     },
     "title": "song 235",
     "top_genre": "rock",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5294,16 +5294,16 @@
      "rock": 0.542
     },
     "other_features": {
-     "aggressive": 0.54,
-     "danceable": 0.53,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.51,
-     "sad": 0.58
+     "aggressive": 0.59,
+     "danceable": 0.31,
+     "happy": 0.39,
+     "party": 0.34,
+     "relaxed": 0.33,
+     "sad": 0.51
     },
     "title": "Pizza",
     "top_genre": "blues",
-    "top_mood": "happy"
+    "top_mood": "aggressive"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5319,16 +5319,16 @@
      "rock": 0.52
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.61,
-     "happy": 0.6,
-     "party": 0.63,
-     "relaxed": 0.5,
-     "sad": 0.5
+     "aggressive": 0.83,
+     "danceable": 0.49,
+     "happy": 0.38,
+     "party": 0.55,
+     "relaxed": 0.21,
+     "sad": 0.48
     },
     "title": "Un week-end avec papy",
     "top_genre": "Hip-Hop",
-    "top_mood": "party"
+    "top_mood": "aggressive"
    }
   ],
   "seed_item_id": "track:Aria da Capo e Fine | Kimiko Ishizaka",
@@ -5353,16 +5353,16 @@
      "rock": 0.519
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.57,
-     "happy": 0.61,
-     "party": 0.57,
-     "relaxed": 0.61,
-     "sad": 0.62
+     "aggressive": 0.4,
+     "danceable": 0.38,
+     "happy": 0.3,
+     "party": 0.3,
+     "relaxed": 0.52,
+     "sad": 0.4
     },
     "title": "song 269",
     "top_genre": "jazz",
-    "top_mood": "sad"
+    "top_mood": "relaxed"
    },
    {
     "album": "Seed 01",
@@ -5378,12 +5378,12 @@
      "rock": 0.519
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.63,
-     "party": 0.6,
-     "relaxed": 0.64,
-     "sad": 0.63
+     "aggressive": 0.4,
+     "danceable": 0.2,
+     "happy": 0.05,
+     "party": 0.09,
+     "relaxed": 0.52,
+     "sad": 0.51
     },
     "title": "song 9",
     "top_genre": "jazz",
@@ -5403,16 +5403,16 @@
      "rock": 0.517
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.57,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.6,
-     "sad": 0.61
+     "aggressive": 0.38,
+     "danceable": 0.45,
+     "happy": 0.56,
+     "party": 0.41,
+     "relaxed": 0.58,
+     "sad": 0.23
     },
     "title": "Variatio 2 a 1 Clav. (Extended)",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "relaxed"
    },
    {
     "album": "Seed 13",
@@ -5428,12 +5428,12 @@
      "jazz": 0.623
     },
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.56,
-     "happy": 0.6,
-     "party": 0.56,
-     "relaxed": 0.66,
-     "sad": 0.63
+     "aggressive": 0.38,
+     "danceable": 0.03,
+     "happy": 0.17,
+     "party": 0.1,
+     "relaxed": 0.64,
+     "sad": 0.29
     },
     "title": "song 128",
     "top_genre": "jazz",
@@ -5453,16 +5453,16 @@
      "rock": 0.511
     },
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.59,
-     "sad": 0.6
+     "aggressive": 0.3,
+     "danceable": 0.41,
+     "happy": 0.48,
+     "party": 0.34,
+     "relaxed": 0.49,
+     "sad": 0.13
     },
     "title": "Variatio 2 a 1 Clav.",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "relaxed"
    }
   ],
   "seed_item_id": "track:Aria da Capo e Fine | Kimiko Ishizaka",
@@ -5621,17 +5621,17 @@
      "rock": 0.529
     },
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.55,
-     "happy": 0.64,
-     "party": 0.58,
-     "relaxed": 0.59,
-     "sad": 0.58
+     "aggressive": 0.48,
+     "danceable": 0.52,
+     "happy": 0.58,
+     "party": 0.56,
+     "relaxed": 0.77,
+     "sad": 0.83
     },
     "similarity": 0.165,
     "title": "It Came Upon A Midnight Clear",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5645,17 +5645,17 @@
      "electronica": 0.523
     },
     "other_features": {
-     "aggressive": 0.56,
-     "danceable": 0.59,
-     "happy": 0.6,
-     "party": 0.62,
-     "relaxed": 0.56,
-     "sad": 0.48
+     "aggressive": 0.83,
+     "danceable": 0.77,
+     "happy": 0.45,
+     "party": 0.71,
+     "relaxed": 0.18,
+     "sad": 0.32
     },
     "similarity": 0.134,
     "title": "What Im sayin (streetmix)",
     "top_genre": "electronic",
-    "top_mood": "party"
+    "top_mood": "aggressive"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5669,17 +5669,17 @@
      "rock": 0.523
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.63,
-     "party": 0.61,
-     "relaxed": 0.59,
-     "sad": 0.56
+     "aggressive": 0.53,
+     "danceable": 0.54,
+     "happy": 0.53,
+     "party": 0.5,
+     "relaxed": 0.49,
+     "sad": 0.69
     },
     "similarity": 0.133,
     "title": "Missing Person",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "Acoustic Recordings 1908-1911",
@@ -5693,17 +5693,17 @@
      "rock": 0.538
     },
     "other_features": {
-     "aggressive": 0.56,
-     "danceable": 0.56,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.56,
-     "sad": 0.59
+     "aggressive": 0.55,
+     "danceable": 0.4,
+     "happy": 0.13,
+     "party": 0.38,
+     "relaxed": 0.27,
+     "sad": 0.6
     },
     "similarity": 0.118,
     "title": "La donna e mobile",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "Air Force Jazz",
@@ -5717,17 +5717,17 @@
      "pop": 0.535
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.6,
-     "happy": 0.65,
-     "party": 0.63,
-     "relaxed": 0.63,
-     "sad": 0.59
+     "aggressive": 0.36,
+     "danceable": 0.45,
+     "happy": 0.35,
+     "party": 0.35,
+     "relaxed": 0.47,
+     "sad": 0.71
     },
     "similarity": 0.118,
     "title": "Skyscrapers",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    }
   ]
  },
@@ -5755,17 +5755,17 @@
      "rock": 0.523
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.63,
-     "party": 0.61,
-     "relaxed": 0.59,
-     "sad": 0.56
+     "aggressive": 0.53,
+     "danceable": 0.54,
+     "happy": 0.53,
+     "party": 0.5,
+     "relaxed": 0.49,
+     "sad": 0.69
     },
     "similarity": 0.702,
     "title": "Missing Person",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "Air Force Jazz",
@@ -5779,17 +5779,17 @@
      "pop": 0.535
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.6,
-     "happy": 0.65,
-     "party": 0.63,
-     "relaxed": 0.63,
-     "sad": 0.59
+     "aggressive": 0.36,
+     "danceable": 0.45,
+     "happy": 0.35,
+     "party": 0.35,
+     "relaxed": 0.47,
+     "sad": 0.71
     },
     "similarity": 0.587,
     "title": "Skyscrapers",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5803,17 +5803,17 @@
      "rock": 0.52
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.61,
-     "happy": 0.6,
-     "party": 0.63,
-     "relaxed": 0.5,
-     "sad": 0.5
+     "aggressive": 0.83,
+     "danceable": 0.49,
+     "happy": 0.38,
+     "party": 0.55,
+     "relaxed": 0.21,
+     "sad": 0.48
     },
     "similarity": 0.583,
     "title": "Un week-end avec papy",
     "top_genre": "Hip-Hop",
-    "top_mood": "party"
+    "top_mood": "aggressive"
    },
    {
     "album": "Acoustic Recordings 1908-1911",
@@ -5827,17 +5827,17 @@
      "rock": 0.538
     },
     "other_features": {
-     "aggressive": 0.56,
-     "danceable": 0.56,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.56,
-     "sad": 0.59
+     "aggressive": 0.55,
+     "danceable": 0.4,
+     "happy": 0.13,
+     "party": 0.38,
+     "relaxed": 0.27,
+     "sad": 0.6
     },
     "similarity": 0.548,
     "title": "La donna e mobile",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5851,17 +5851,17 @@
      "electronica": 0.523
     },
     "other_features": {
-     "aggressive": 0.56,
-     "danceable": 0.59,
-     "happy": 0.6,
-     "party": 0.62,
-     "relaxed": 0.56,
-     "sad": 0.48
+     "aggressive": 0.83,
+     "danceable": 0.77,
+     "happy": 0.45,
+     "party": 0.71,
+     "relaxed": 0.18,
+     "sad": 0.32
     },
     "similarity": 0.534,
     "title": "What Im sayin (streetmix)",
     "top_genre": "electronic",
-    "top_mood": "party"
+    "top_mood": "aggressive"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -5875,17 +5875,17 @@
      "rock": 0.542
     },
     "other_features": {
-     "aggressive": 0.54,
-     "danceable": 0.53,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.51,
-     "sad": 0.58
+     "aggressive": 0.59,
+     "danceable": 0.31,
+     "happy": 0.39,
+     "party": 0.34,
+     "relaxed": 0.33,
+     "sad": 0.51
     },
     "similarity": 0.517,
     "title": "Pizza",
     "top_genre": "blues",
-    "top_mood": "happy"
+    "top_mood": "aggressive"
    }
   ]
  },
@@ -9486,12 +9486,12 @@
     },
     "offset_seconds": -0.5,
     "other_features": {
-     "aggressive": 0.6,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.6,
-     "relaxed": 0.55,
-     "sad": 0.56
+     "aggressive": 0.44,
+     "danceable": 0.51,
+     "happy": 0.71,
+     "party": 0.47,
+     "relaxed": 0.35,
+     "sad": 0.03
     },
     "score": 0.363,
     "title": "Variatio 1 a 1 Clav.",
@@ -9513,12 +9513,12 @@
     },
     "offset_seconds": 24.5,
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.56,
-     "happy": 0.6,
-     "party": 0.54,
-     "relaxed": 0.65,
-     "sad": 0.65
+     "aggressive": 0.21,
+     "danceable": 0.23,
+     "happy": 0.34,
+     "party": 0.16,
+     "relaxed": 0.64,
+     "sad": 0.45
     },
     "score": 0.222,
     "title": "song 220",
@@ -9540,17 +9540,17 @@
     },
     "offset_seconds": 0.0,
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.63,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.63
+     "aggressive": 0.27,
+     "danceable": 0.25,
+     "happy": 0.07,
+     "party": 0.1,
+     "relaxed": 0.62,
+     "sad": 0.37
     },
     "score": 0.219,
     "title": "Aria da Capo e Fine",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "relaxed"
    },
    {
     "album": "Seed 21",
@@ -9567,17 +9567,17 @@
     },
     "offset_seconds": 3.5,
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.58,
-     "happy": 0.61,
-     "party": 0.6,
-     "relaxed": 0.64,
-     "sad": 0.66
+     "aggressive": 0.35,
+     "danceable": 0.23,
+     "happy": 0.53,
+     "party": 0.29,
+     "relaxed": 0.72,
+     "sad": 0.31
     },
     "score": 0.164,
     "title": "song 205",
     "top_genre": "ambient",
-    "top_mood": "sad"
+    "top_mood": "relaxed"
    },
    {
     "album": "Seed 27",
@@ -9594,12 +9594,12 @@
     },
     "offset_seconds": 0.0,
     "other_features": {
-     "aggressive": 0.54,
-     "danceable": 0.56,
-     "happy": 0.6,
-     "party": 0.58,
-     "relaxed": 0.63,
-     "sad": 0.6
+     "aggressive": 0.34,
+     "danceable": 0.44,
+     "happy": 0.78,
+     "party": 0.46,
+     "relaxed": 0.79,
+     "sad": 0.3
     },
     "score": 0.156,
     "title": "song 266",
@@ -9623,12 +9623,12 @@
     "rock": 0.515
    },
    "other_features": {
-    "aggressive": 0.61,
-    "danceable": 0.58,
-    "happy": 0.63,
-    "party": 0.59,
-    "relaxed": 0.63,
-    "sad": 0.63
+    "aggressive": 0.27,
+    "danceable": 0.25,
+    "happy": 0.07,
+    "party": 0.1,
+    "relaxed": 0.62,
+    "sad": 0.37
    },
    "scale": "major",
    "tempo": 144.231,
@@ -9648,12 +9648,12 @@
     "rock": 0.528
    },
    "other_features": {
-    "aggressive": 0.57,
-    "danceable": 0.57,
-    "happy": 0.62,
-    "party": 0.59,
-    "relaxed": 0.64,
-    "sad": 0.6
+    "aggressive": 0.43,
+    "danceable": 0.23,
+    "happy": 0.07,
+    "party": 0.28,
+    "relaxed": 0.49,
+    "sad": 0.64
    },
    "scale": "major",
    "tempo": 98.684,
@@ -9673,12 +9673,12 @@
     "rock": 0.529
    },
    "other_features": {
-    "aggressive": 0.57,
-    "danceable": 0.55,
-    "happy": 0.64,
-    "party": 0.58,
-    "relaxed": 0.59,
-    "sad": 0.58
+    "aggressive": 0.48,
+    "danceable": 0.52,
+    "happy": 0.58,
+    "party": 0.56,
+    "relaxed": 0.77,
+    "sad": 0.83
    },
    "scale": "minor",
    "tempo": 133.929,
@@ -9698,12 +9698,12 @@
     "rock": 0.538
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.61,
-    "party": 0.58,
-    "relaxed": 0.56,
-    "sad": 0.59
+    "aggressive": 0.55,
+    "danceable": 0.4,
+    "happy": 0.13,
+    "party": 0.38,
+    "relaxed": 0.27,
+    "sad": 0.6
    },
    "scale": "minor",
    "tempo": 156.25,
@@ -9723,12 +9723,12 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.57,
-    "happy": 0.63,
-    "party": 0.61,
-    "relaxed": 0.59,
-    "sad": 0.56
+    "aggressive": 0.53,
+    "danceable": 0.54,
+    "happy": 0.53,
+    "party": 0.5,
+    "relaxed": 0.49,
+    "sad": 0.69
    },
    "scale": "minor",
    "tempo": 117.188,
@@ -9748,12 +9748,12 @@
     "oldies": 0.51
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.6,
-    "happy": 0.62,
-    "party": 0.61,
-    "relaxed": 0.57,
-    "sad": 0.53
+    "aggressive": 0.65,
+    "danceable": 0.38,
+    "happy": 0.49,
+    "party": 0.45,
+    "relaxed": 0.07,
+    "sad": 0.13
    },
    "scale": "minor",
    "tempo": 117.188,
@@ -9773,12 +9773,12 @@
     "rock": 0.542
    },
    "other_features": {
-    "aggressive": 0.54,
-    "danceable": 0.53,
-    "happy": 0.62,
-    "party": 0.59,
-    "relaxed": 0.51,
-    "sad": 0.58
+    "aggressive": 0.59,
+    "danceable": 0.31,
+    "happy": 0.39,
+    "party": 0.34,
+    "relaxed": 0.33,
+    "sad": 0.51
    },
    "scale": "minor",
    "tempo": 125.0,
@@ -9798,12 +9798,12 @@
     "soul": 0.508
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.59,
-    "happy": 0.65,
-    "party": 0.63,
-    "relaxed": 0.57,
-    "sad": 0.54
+    "aggressive": 0.52,
+    "danceable": 0.51,
+    "happy": 0.52,
+    "party": 0.58,
+    "relaxed": 0.23,
+    "sad": 0.33
    },
    "scale": "minor",
    "tempo": 104.167,
@@ -9823,12 +9823,12 @@
     "pop": 0.535
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.6,
-    "happy": 0.65,
-    "party": 0.63,
-    "relaxed": 0.63,
-    "sad": 0.59
+    "aggressive": 0.36,
+    "danceable": 0.45,
+    "happy": 0.35,
+    "party": 0.35,
+    "relaxed": 0.47,
+    "sad": 0.71
    },
    "scale": "minor",
    "tempo": 156.25,
@@ -9848,12 +9848,12 @@
     "soul": 0.511
    },
    "other_features": {
-    "aggressive": 0.55,
-    "danceable": 0.58,
-    "happy": 0.63,
-    "party": 0.61,
-    "relaxed": 0.55,
-    "sad": 0.51
+    "aggressive": 0.56,
+    "danceable": 0.43,
+    "happy": 0.44,
+    "party": 0.53,
+    "relaxed": 0.03,
+    "sad": 0.0
    },
    "scale": "minor",
    "tempo": 85.227,
@@ -9873,12 +9873,12 @@
     "rock": 0.522
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.58,
-    "party": 0.55,
-    "relaxed": 0.6,
-    "sad": 0.57
+    "aggressive": 0.23,
+    "danceable": 0.22,
+    "happy": 0.31,
+    "party": 0.28,
+    "relaxed": 0.26,
+    "sad": 0.27
    },
    "scale": "major",
    "tempo": 93.75,
@@ -9898,12 +9898,12 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.58,
-    "relaxed": 0.61,
-    "sad": 0.58
+    "aggressive": 0.39,
+    "danceable": 0.38,
+    "happy": 0.58,
+    "party": 0.49,
+    "relaxed": 0.4,
+    "sad": 0.22
    },
    "scale": "major",
    "tempo": 125.0,
@@ -9923,12 +9923,12 @@
     "soul": 0.514
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.59,
-    "happy": 0.62,
-    "party": 0.61,
-    "relaxed": 0.55,
-    "sad": 0.53
+    "aggressive": 0.6,
+    "danceable": 0.37,
+    "happy": 0.59,
+    "party": 0.49,
+    "relaxed": 0.12,
+    "sad": 0.05
    },
    "scale": "major",
    "tempo": 117.188,
@@ -9948,12 +9948,12 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.59,
-    "relaxed": 0.55,
-    "sad": 0.54
+    "aggressive": 0.68,
+    "danceable": 0.38,
+    "happy": 0.53,
+    "party": 0.48,
+    "relaxed": 0.16,
+    "sad": 0.29
    },
    "scale": "major",
    "tempo": 156.25,
@@ -9973,12 +9973,12 @@
     "soul": 0.52
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.59,
-    "happy": 0.62,
-    "party": 0.61,
-    "relaxed": 0.55,
-    "sad": 0.53
+    "aggressive": 0.66,
+    "danceable": 0.34,
+    "happy": 0.51,
+    "party": 0.46,
+    "relaxed": 0.05,
+    "sad": 0.07
    },
    "scale": "major",
    "tempo": 117.188,
@@ -9998,12 +9998,12 @@
     "rock": 0.52
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.61,
-    "happy": 0.6,
-    "party": 0.63,
-    "relaxed": 0.5,
-    "sad": 0.5
+    "aggressive": 0.83,
+    "danceable": 0.49,
+    "happy": 0.38,
+    "party": 0.55,
+    "relaxed": 0.21,
+    "sad": 0.48
    },
    "scale": "major",
    "tempo": 133.929,
@@ -10023,12 +10023,12 @@
     "rock": 0.531
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.61,
-    "party": 0.57,
-    "relaxed": 0.61,
-    "sad": 0.59
+    "aggressive": 0.46,
+    "danceable": 0.37,
+    "happy": 0.15,
+    "party": 0.39,
+    "relaxed": 0.58,
+    "sad": 0.62
    },
    "scale": "minor",
    "tempo": 81.522,
@@ -10048,12 +10048,12 @@
     "jazz": 0.612
    },
    "other_features": {
-    "aggressive": 0.6,
-    "danceable": 0.58,
-    "happy": 0.61,
-    "party": 0.6,
-    "relaxed": 0.55,
-    "sad": 0.56
+    "aggressive": 0.44,
+    "danceable": 0.51,
+    "happy": 0.71,
+    "party": 0.47,
+    "relaxed": 0.35,
+    "sad": 0.03
    },
    "scale": "minor",
    "tempo": 104.167,
@@ -10073,12 +10073,12 @@
     "rock": 0.511
    },
    "other_features": {
-    "aggressive": 0.6,
-    "danceable": 0.58,
-    "happy": 0.61,
-    "party": 0.58,
-    "relaxed": 0.59,
-    "sad": 0.6
+    "aggressive": 0.3,
+    "danceable": 0.41,
+    "happy": 0.48,
+    "party": 0.34,
+    "relaxed": 0.49,
+    "sad": 0.13
    },
    "scale": "minor",
    "tempo": 125.0,
@@ -10098,12 +10098,12 @@
     "rock": 0.517
    },
    "other_features": {
-    "aggressive": 0.61,
-    "danceable": 0.57,
-    "happy": 0.62,
-    "party": 0.59,
-    "relaxed": 0.6,
-    "sad": 0.61
+    "aggressive": 0.38,
+    "danceable": 0.45,
+    "happy": 0.56,
+    "party": 0.41,
+    "relaxed": 0.58,
+    "sad": 0.23
    },
    "scale": "minor",
    "tempo": 125.0,
@@ -10123,12 +10123,12 @@
     "electronica": 0.523
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.59,
-    "happy": 0.6,
-    "party": 0.62,
-    "relaxed": 0.56,
-    "sad": 0.48
+    "aggressive": 0.83,
+    "danceable": 0.77,
+    "happy": 0.45,
+    "party": 0.71,
+    "relaxed": 0.18,
+    "sad": 0.32
    },
    "scale": "minor",
    "tempo": 81.522,
@@ -10167,17 +10167,17 @@
      "rock": 0.523
     },
     "other_features": {
-     "aggressive": 0.59,
-     "danceable": 0.57,
-     "happy": 0.63,
-     "party": 0.61,
-     "relaxed": 0.59,
-     "sad": 0.56
+     "aggressive": 0.53,
+     "danceable": 0.54,
+     "happy": 0.53,
+     "party": 0.5,
+     "relaxed": 0.49,
+     "sad": 0.69
     },
     "similarity": 1.0,
     "title": "Missing Person",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "Air Force Jazz",
@@ -10191,17 +10191,17 @@
      "pop": 0.535
     },
     "other_features": {
-     "aggressive": 0.58,
-     "danceable": 0.6,
-     "happy": 0.65,
-     "party": 0.63,
-     "relaxed": 0.63,
-     "sad": 0.59
+     "aggressive": 0.36,
+     "danceable": 0.45,
+     "happy": 0.35,
+     "party": 0.35,
+     "relaxed": 0.47,
+     "sad": 0.71
     },
     "similarity": 0.601,
     "title": "Skyscrapers",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -10215,17 +10215,17 @@
      "rock": 0.529
     },
     "other_features": {
-     "aggressive": 0.57,
-     "danceable": 0.55,
-     "happy": 0.64,
-     "party": 0.58,
-     "relaxed": 0.59,
-     "sad": 0.58
+     "aggressive": 0.48,
+     "danceable": 0.52,
+     "happy": 0.58,
+     "party": 0.56,
+     "relaxed": 0.77,
+     "sad": 0.83
     },
     "similarity": 0.492,
     "title": "It Came Upon A Midnight Clear",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "Acoustic Recordings 1908-1911",
@@ -10239,17 +10239,17 @@
      "rock": 0.538
     },
     "other_features": {
-     "aggressive": 0.56,
-     "danceable": 0.56,
-     "happy": 0.61,
-     "party": 0.58,
-     "relaxed": 0.56,
-     "sad": 0.59
+     "aggressive": 0.55,
+     "danceable": 0.4,
+     "happy": 0.13,
+     "party": 0.38,
+     "relaxed": 0.27,
+     "sad": 0.6
     },
     "similarity": 0.41,
     "title": "La donna e mobile",
     "top_genre": "jazz",
-    "top_mood": "happy"
+    "top_mood": "sad"
    },
    {
     "album": "CC0 Vocal Songs",
@@ -10263,17 +10263,17 @@
      "rock": 0.542
     },
     "other_features": {
-     "aggressive": 0.54,
-     "danceable": 0.53,
-     "happy": 0.62,
-     "party": 0.59,
-     "relaxed": 0.51,
-     "sad": 0.58
+     "aggressive": 0.59,
+     "danceable": 0.31,
+     "happy": 0.39,
+     "party": 0.34,
+     "relaxed": 0.33,
+     "sad": 0.51
     },
     "similarity": 0.322,
     "title": "Pizza",
     "top_genre": "blues",
-    "top_mood": "happy"
+    "top_mood": "aggressive"
    }
   ]
  },
@@ -10604,12 +10604,12 @@
     "rock": 0.519
    },
    "other_features": {
-    "aggressive": 0.61,
-    "danceable": 0.58,
-    "happy": 0.63,
-    "party": 0.6,
-    "relaxed": 0.64,
-    "sad": 0.63
+    "aggressive": 0.4,
+    "danceable": 0.2,
+    "happy": 0.05,
+    "party": 0.09,
+    "relaxed": 0.52,
+    "sad": 0.51
    },
    "title": "song 9",
    "top_genre": "jazz",
@@ -10629,16 +10629,16 @@
     "rock": 0.519
    },
    "other_features": {
-    "aggressive": 0.6,
-    "danceable": 0.57,
-    "happy": 0.61,
-    "party": 0.57,
-    "relaxed": 0.61,
-    "sad": 0.62
+    "aggressive": 0.4,
+    "danceable": 0.38,
+    "happy": 0.3,
+    "party": 0.3,
+    "relaxed": 0.52,
+    "sad": 0.4
    },
    "title": "song 269",
    "top_genre": "jazz",
-   "top_mood": "sad"
+   "top_mood": "relaxed"
   },
   {
    "album": "Compilation Copies",
@@ -10654,16 +10654,16 @@
     "rock": 0.517
    },
    "other_features": {
-    "aggressive": 0.61,
-    "danceable": 0.57,
-    "happy": 0.62,
-    "party": 0.59,
-    "relaxed": 0.6,
-    "sad": 0.61
+    "aggressive": 0.38,
+    "danceable": 0.45,
+    "happy": 0.56,
+    "party": 0.41,
+    "relaxed": 0.58,
+    "sad": 0.23
    },
    "title": "Variatio 2 a 1 Clav. (Extended)",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "relaxed"
   },
   {
    "album": "Acoustic Recordings 1908-1911",
@@ -10679,16 +10679,16 @@
     "rock": 0.531
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.61,
-    "party": 0.57,
-    "relaxed": 0.61,
-    "sad": 0.59
+    "aggressive": 0.46,
+    "danceable": 0.37,
+    "happy": 0.15,
+    "party": 0.39,
+    "relaxed": 0.58,
+    "sad": 0.62
    },
    "title": "Una furtiva lagrima",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "sad"
   },
   {
    "album": "Musopen Symphonic Recordings",
@@ -10704,16 +10704,16 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.58,
-    "relaxed": 0.61,
-    "sad": 0.58
+    "aggressive": 0.39,
+    "danceable": 0.38,
+    "happy": 0.58,
+    "party": 0.49,
+    "relaxed": 0.4,
+    "sad": 0.22
    },
    "title": "Symphony No. 3 in A Minor Scottish, II. Vivace non troppo",
    "top_genre": "jazz",
-   "top_mood": "relaxed"
+   "top_mood": "happy"
   },
   {
    "album": "Sousa Marches",
@@ -10729,16 +10729,16 @@
     "oldies": 0.51
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.6,
-    "happy": 0.62,
-    "party": 0.61,
-    "relaxed": 0.57,
-    "sad": 0.53
+    "aggressive": 0.65,
+    "danceable": 0.38,
+    "happy": 0.49,
+    "party": 0.45,
+    "relaxed": 0.07,
+    "sad": 0.13
    },
    "title": "On the Campus",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Air Force Jazz",
@@ -10754,16 +10754,16 @@
     "soul": 0.508
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.59,
-    "happy": 0.65,
-    "party": 0.63,
-    "relaxed": 0.57,
-    "sad": 0.54
+    "aggressive": 0.52,
+    "danceable": 0.51,
+    "happy": 0.52,
+    "party": 0.58,
+    "relaxed": 0.23,
+    "sad": 0.33
    },
    "title": "Sheridan Square",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "party"
   }
  ],
  "similar_tracks A03 n5": [
@@ -10781,12 +10781,12 @@
     "rock": 0.519
    },
    "other_features": {
-    "aggressive": 0.61,
-    "danceable": 0.58,
-    "happy": 0.63,
-    "party": 0.6,
-    "relaxed": 0.64,
-    "sad": 0.63
+    "aggressive": 0.4,
+    "danceable": 0.2,
+    "happy": 0.05,
+    "party": 0.09,
+    "relaxed": 0.52,
+    "sad": 0.51
    },
    "title": "song 9",
    "top_genre": "jazz",
@@ -10806,16 +10806,16 @@
     "rock": 0.519
    },
    "other_features": {
-    "aggressive": 0.6,
-    "danceable": 0.57,
-    "happy": 0.61,
-    "party": 0.57,
-    "relaxed": 0.61,
-    "sad": 0.62
+    "aggressive": 0.4,
+    "danceable": 0.38,
+    "happy": 0.3,
+    "party": 0.3,
+    "relaxed": 0.52,
+    "sad": 0.4
    },
    "title": "song 269",
    "top_genre": "jazz",
-   "top_mood": "sad"
+   "top_mood": "relaxed"
   },
   {
    "album": "Compilation Copies",
@@ -10831,16 +10831,16 @@
     "rock": 0.517
    },
    "other_features": {
-    "aggressive": 0.61,
-    "danceable": 0.57,
-    "happy": 0.62,
-    "party": 0.59,
-    "relaxed": 0.6,
-    "sad": 0.61
+    "aggressive": 0.38,
+    "danceable": 0.45,
+    "happy": 0.56,
+    "party": 0.41,
+    "relaxed": 0.58,
+    "sad": 0.23
    },
    "title": "Variatio 2 a 1 Clav. (Extended)",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "relaxed"
   },
   {
    "album": "Acoustic Recordings 1908-1911",
@@ -10856,16 +10856,16 @@
     "rock": 0.531
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.61,
-    "party": 0.57,
-    "relaxed": 0.61,
-    "sad": 0.59
+    "aggressive": 0.46,
+    "danceable": 0.37,
+    "happy": 0.15,
+    "party": 0.39,
+    "relaxed": 0.58,
+    "sad": 0.62
    },
    "title": "Una furtiva lagrima",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "sad"
   }
  ],
  "similar_tracks B02 n5": [
@@ -10883,16 +10883,16 @@
     "rock": 0.515
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.6,
-    "happy": 0.63,
-    "party": 0.6,
-    "relaxed": 0.62,
-    "sad": 0.6
+    "aggressive": 0.43,
+    "danceable": 0.25,
+    "happy": 0.3,
+    "party": 0.26,
+    "relaxed": 0.36,
+    "sad": 0.59
    },
    "title": "song 42",
    "top_genre": "ambient",
-   "top_mood": "happy"
+   "top_mood": "sad"
   },
   {
    "album": "Acoustic Recordings 1908-1911",
@@ -10908,16 +10908,16 @@
     "rock": 0.528
    },
    "other_features": {
-    "aggressive": 0.57,
-    "danceable": 0.57,
-    "happy": 0.62,
-    "party": 0.59,
-    "relaxed": 0.64,
-    "sad": 0.6
+    "aggressive": 0.43,
+    "danceable": 0.23,
+    "happy": 0.07,
+    "party": 0.28,
+    "relaxed": 0.49,
+    "sad": 0.64
    },
    "title": "E lucevan le stelle",
    "top_genre": "ambient",
-   "top_mood": "relaxed"
+   "top_mood": "sad"
   },
   {
    "album": "Seed 04",
@@ -10934,15 +10934,15 @@
    },
    "other_features": {
     "aggressive": 0.57,
-    "danceable": 0.57,
-    "happy": 0.58,
-    "party": 0.57,
-    "relaxed": 0.57,
-    "sad": 0.54
+    "danceable": 0.29,
+    "happy": 0.54,
+    "party": 0.5,
+    "relaxed": 0.39,
+    "sad": 0.41
    },
    "title": "song 37",
    "top_genre": "ambient",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Musopen Symphonic Recordings",
@@ -10958,16 +10958,16 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.58,
-    "relaxed": 0.61,
-    "sad": 0.58
+    "aggressive": 0.39,
+    "danceable": 0.38,
+    "happy": 0.58,
+    "party": 0.49,
+    "relaxed": 0.4,
+    "sad": 0.22
    },
    "title": "Symphony No. 3 in A Minor Scottish, II. Vivace non troppo",
    "top_genre": "jazz",
-   "top_mood": "relaxed"
+   "top_mood": "happy"
   }
  ],
  "similar_tracks by first mood centroid": [
@@ -10985,16 +10985,16 @@
     "rock": 0.569
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.57,
-    "party": 0.57,
-    "relaxed": 0.57,
-    "sad": 0.55
+    "aggressive": 0.73,
+    "danceable": 0.29,
+    "happy": 0.07,
+    "party": 0.34,
+    "relaxed": 0.29,
+    "sad": 0.25
    },
    "title": "song 217",
    "top_genre": "punk",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Seed 25",
@@ -11010,12 +11010,12 @@
     "rock": 0.565
    },
    "other_features": {
-    "aggressive": 0.62,
-    "danceable": 0.6,
-    "happy": 0.62,
-    "party": 0.61,
-    "relaxed": 0.54,
-    "sad": 0.56
+    "aggressive": 0.86,
+    "danceable": 0.33,
+    "happy": 0.07,
+    "party": 0.44,
+    "relaxed": 0.14,
+    "sad": 0.53
    },
    "title": "song 248",
    "top_genre": "indie",
@@ -11035,16 +11035,16 @@
     "rock": 0.547
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.56,
-    "happy": 0.6,
-    "party": 0.58,
-    "relaxed": 0.55,
-    "sad": 0.54
+    "aggressive": 0.96,
+    "danceable": 0.34,
+    "happy": 0.08,
+    "party": 0.39,
+    "relaxed": 0.04,
+    "sad": 0.42
    },
    "title": "song 152",
    "top_genre": "punk",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   }
  ],
  "sync A03 without embeddings": {
@@ -11068,12 +11068,12 @@
      "rock": 0.515
     },
     "other_features": {
-     "aggressive": 0.61,
-     "danceable": 0.58,
-     "happy": 0.63,
-     "party": 0.59,
-     "relaxed": 0.63,
-     "sad": 0.63
+     "aggressive": 0.27,
+     "danceable": 0.25,
+     "happy": 0.07,
+     "party": 0.1,
+     "relaxed": 0.62,
+     "sad": 0.37
     },
     "rating": null,
     "scale": "major",

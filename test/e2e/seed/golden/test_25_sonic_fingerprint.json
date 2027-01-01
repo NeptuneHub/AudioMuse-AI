@@ -13,16 +13,16 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.59,
-    "relaxed": 0.55,
-    "sad": 0.54
+    "aggressive": 0.68,
+    "danceable": 0.38,
+    "happy": 0.53,
+    "party": 0.48,
+    "relaxed": 0.16,
+    "sad": 0.29
    },
    "title": "The Marriage of Figaro, Overture",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Musopen Symphonic Recordings",
@@ -37,16 +37,16 @@
     "rock": 0.522
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.58,
-    "party": 0.55,
-    "relaxed": 0.6,
-    "sad": 0.57
+    "aggressive": 0.23,
+    "danceable": 0.22,
+    "happy": 0.31,
+    "party": 0.28,
+    "relaxed": 0.26,
+    "sad": 0.27
    },
    "title": "Symphony No. 2 in D Major, III. Allegretto grazioso",
    "top_genre": "ambient",
-   "top_mood": "relaxed"
+   "top_mood": "happy"
   },
   {
    "album": "Musopen Symphonic Recordings",
@@ -61,16 +61,16 @@
     "rock": 0.523
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.58,
-    "relaxed": 0.61,
-    "sad": 0.58
+    "aggressive": 0.39,
+    "danceable": 0.38,
+    "happy": 0.58,
+    "party": 0.49,
+    "relaxed": 0.4,
+    "sad": 0.22
    },
    "title": "Symphony No. 3 in A Minor Scottish, II. Vivace non troppo",
    "top_genre": "jazz",
-   "top_mood": "relaxed"
+   "top_mood": "happy"
   },
   {
    "album": "Seed 04",
@@ -86,15 +86,15 @@
    },
    "other_features": {
     "aggressive": 0.57,
-    "danceable": 0.57,
-    "happy": 0.58,
-    "party": 0.57,
-    "relaxed": 0.57,
-    "sad": 0.54
+    "danceable": 0.29,
+    "happy": 0.54,
+    "party": 0.5,
+    "relaxed": 0.39,
+    "sad": 0.41
    },
    "title": "song 37",
    "top_genre": "ambient",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Seed 29",
@@ -109,12 +109,12 @@
     "rock": 0.52
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.57,
-    "party": 0.55,
-    "relaxed": 0.56,
-    "sad": 0.53
+    "aggressive": 0.44,
+    "danceable": 0.2,
+    "happy": 0.53,
+    "party": 0.38,
+    "relaxed": 0.35,
+    "sad": 0.29
    },
    "title": "song 284",
    "top_genre": "jazz",

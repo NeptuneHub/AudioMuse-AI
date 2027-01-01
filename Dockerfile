@@ -99,12 +99,12 @@ RUN set -eux; \
             sleep $((n*n)); \
         done; \
         if [ "$n" -ge 5 ]; then \
-            echo "ERROR: Failed to download ${dclap_model%%:*} after 5 attempts"; \
+            echo "ERROR: Failed to download ${dclap_model%%:*} after 5 attempts" >&2; \
             exit 1; \
         fi; \
         file_size=$(stat -c%s "$dclap_file" 2>/dev/null || echo "0"); \
         if [ "$file_size" -lt "$min_size" ]; then \
-            echo "ERROR: ${dclap_model%%:*} is too small ($file_size bytes)"; \
+            echo "ERROR: ${dclap_model%%:*} is too small ($file_size bytes)" >&2; \
             exit 1; \
         fi; \
     done; \
