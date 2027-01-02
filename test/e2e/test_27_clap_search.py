@@ -63,7 +63,9 @@ def test_validation(stack, api, analyzed_library):
 
 def test_song_search_ranks_another_piano_clip_and_never_returns_the_seed(stack, api, library, analyzed_library):
     seed = library.pid(PIANO_KEYS[0])
-    body = api.json('POST', '/api/clap/search_by_song', json={'item_id': seed, 'limit': 10})
+    body = api.json('POST', '/api/clap/search_by_song', json={
+        'item_id': seed, 'limit': 10, 'radius_similarity': False,
+    })
     assert_no_fp_ids(body)
     results = body['results']
     assert 1 <= len(results) <= 10

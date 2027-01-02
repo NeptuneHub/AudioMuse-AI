@@ -15,7 +15,9 @@ report its progress.
 
 Main Features:
 * TrackPlan / plan_track_stages / build_album_plan: which of MusiCNN, CLAP and
-  lyrics still need to run, per track and per album.
+  lyrics still need to run, per track and per album. A catalogued song with an
+  embedding but no mood tags gets `moods`: MusiCNN runs again and only the tags
+  are written, so its identity and its other data stay as they are.
 * load_server_work_map: ONE streamed pass per server (provider id -> work bit
   mask), so the phase loop decides skip-or-launch from memory. The server-side
   cursor is planned for the whole result, so Postgres joins with sequential
@@ -54,7 +56,7 @@ _SONG_EXPORTS = frozenset((
     'analysis_server_identity', 'catalog_item_id', 'provider_item_id',
     'compute_other_features_str', 'ensure_musicnn_sessions',
     'load_musicnn_sessions', 'persist_clap_embedding', 'persist_musicnn_results',
-    'refresh_base_features', 'refresh_other_features', 'run_clap_for_track',
+    'refresh_base_features', 'refresh_moods', 'refresh_other_features', 'run_clap_for_track',
     'run_lyrics_for_track', 'run_song_analyzed_hook', 'zero_other_features',
     'ZERO_OTHER_FEATURES',
 ))
@@ -165,6 +167,18 @@ def get_existing_track_ids(track_ids):
         return {row[0] for row in cur.fetchall()}
 
 
+def get_missing_mood_ids(track_ids):
+    if not track_ids:
+        return set()
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT s.item_id FROM score s JOIN embedding e ON s.item_id = e.item_id "
+            f"WHERE s.item_id IN %s AND NOT ({_MUSICNN_ANALYZED})",
+            (tuple(_str_ids(track_ids)),),
+        )
+        return {row[0] for row in cur.fetchall()}
+
+
 def get_missing_base_ids(track_ids):
     if not track_ids:
         return set()
@@ -252,20 +266,24 @@ class TrackPlan(NamedTuple):
     base: bool = False
     neural: bool = False
     smart_fade: bool = False
+    moods: bool = False
 
     @property
     def any_stage(self):
-        return self.musicnn or self.clap or self.lyrics or self.base or self.neural or self.smart_fade
+        return self.needs_audio or self.lyrics
 
     @property
     def needs_audio(self):
-        return self.musicnn or self.clap or self.base or self.neural or self.smart_fade
+        return (
+            self.musicnn or self.moods or self.clap or self.base or self.neural or self.smart_fade
+        )
 
     def describe(self):
         wanted = [
             name
             for name, on in (
                 ('MusiCNN', self.musicnn),
+                ('MusiCNN moods', self.moods),
                 ('CLAP', self.clap),
                 ('Lyrics', self.lyrics),
                 ('Base', self.base),
@@ -279,8 +297,9 @@ class TrackPlan(NamedTuple):
 
 def plan_track_stages(track_id, existing_ids, missing_clap_ids, missing_lyrics_ids,
                       missing_base_ids, lyrics_enabled, missing_neural_ids=frozenset(),
-                      missing_smart_fade_ids=frozenset()):
-    musicnn = track_id not in existing_ids
+                      missing_smart_fade_ids=frozenset(), missing_mood_ids=frozenset()):
+    moods = track_id in missing_mood_ids
+    musicnn = track_id not in existing_ids and not moods
     return TrackPlan(
         musicnn,
         track_id in missing_clap_ids,
@@ -288,6 +307,7 @@ def plan_track_stages(track_id, existing_ids, missing_clap_ids, missing_lyrics_i
         bool(not musicnn and track_id in missing_base_ids),
         track_id in missing_neural_ids,
         track_id in missing_smart_fade_ids,
+        moods,
     )
 
 
@@ -320,6 +340,7 @@ def replan_for_catalogue_row(plan, item_id):
         bool(get_missing_base_ids([item_id])),
         plan.neural and bool(get_missing_neural_ids([item_id])),
         plan.smart_fade and bool(get_missing_smart_fade_ids([item_id])),
+        bool(get_missing_mood_ids([item_id])),
     )
 
 
@@ -400,6 +421,7 @@ def build_album_plan(album_name, tracks, top_n_moods, lyrics_enabled):
 
     track_ids = [catalog_item_id(t) for t in tracks]
     existing_ids = get_existing_track_ids(track_ids)
+    missing_mood_ids = get_missing_mood_ids(track_ids)
     missing_base_ids = get_missing_base_ids(track_ids)
     missing_clap_ids = (
         get_missing_ids_in_table('clap_embedding', track_ids)
@@ -413,10 +435,11 @@ def build_album_plan(album_name, tracks, top_n_moods, lyrics_enabled):
         get_missing_neural_ids(track_ids) if neural_fingerprint.is_available() else set()
     )
     logger.info(
-        "Feature plan for album '%s': Base=%d, MusiCNN=%d, DCLAP=%d, Lyrics=%d, Neural fingerprint=%d of %d tracks.",
+        "Feature plan for album '%s': Base=%d, MusiCNN=%d (tags only=%d), DCLAP=%d, Lyrics=%d, Neural fingerprint=%d of %d tracks.",
         album_name,
         len(missing_base_ids),
         len(tracks) - len(existing_ids),
+        len(missing_mood_ids),
         len(missing_clap_ids),
         len(missing_lyrics_ids),
         len(missing_neural_ids),
@@ -432,6 +455,7 @@ def build_album_plan(album_name, tracks, top_n_moods, lyrics_enabled):
     return (
         existing_ids, missing_clap_ids, missing_lyrics_ids, missing_base_ids,
         clap_label_embeddings, prior_moods, missing_neural_ids, missing_smart_fade_ids,
+        missing_mood_ids,
     )
 
 

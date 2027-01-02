@@ -113,7 +113,7 @@ def test_lyric_setting_is_diagnostic_but_never_used_as_a_listening_context():
 def test_bright_sound_plus_melancholic_lyrics_becomes_bittersweet():
     rows = [
         {
-            'mood_vector': 'indie:0.8,rock:0.4,instrumental:0.1',
+            'mood_vector': 'indie:0.8,rock:0.4',
             'other_features': 'party:0.8,happy:0.7,relaxed:0.2',
         }
         for _ in range(10)

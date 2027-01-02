@@ -75,7 +75,6 @@ jobs:
       uses: ./.github/actions/download-models
       with:
         models-dir: test/models
-        hf-cache-dir: test/.hf_cache
 
     - name: Cache the pinned Navidrome and fpcalc binaries
       uses: actions/cache@v4
@@ -99,7 +98,7 @@ jobs:
       if: always()
       run: |
         df -h / /mnt 2>/dev/null || df -h /
-        du -sh test/models test/.hf_cache test/.cache test/e2e/.run 2>/dev/null || true
+        du -sh test/models test/.cache test/e2e/.run 2>/dev/null || true
         free -h
 
     - name: Upload run logs

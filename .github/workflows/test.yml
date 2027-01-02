@@ -58,13 +58,12 @@ jobs:
 
     - name: Download models
       # One composite action shared with e2e.yml: the same release assets, the
-      # same test/models and test/.hf_cache layout, and the same model path
+      # same test/models layout, and the same model path
       # variables exported to GITHUB_ENV, restored from the Actions cache when
       # the release tags have not changed.
       uses: ./.github/actions/download-models
       with:
         models-dir: test/models
-        hf-cache-dir: test/.hf_cache
 
     - name: Verify test files exist
       run: |

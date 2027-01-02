@@ -17,13 +17,14 @@ Main Features:
 * The seed is a SONG kept in the album, or a DESCRIPTION turned into a DCLAP
   point, refinable with the search page's concepts and refused without an index.
 * A description narrows its pool by DCLAP DISTANCE to itself, steering included,
-  down to ATTRIBUTE_KEEP, widening while too few artists remain. Per-word SAE
-  latents were measured and REJECTED: 31 of 720 kept against 511.
+  down to ATTRIBUTE_KEEP, widening while too few artists remain.
 * TWO indexes feed the pool: the similar-song engine over MusiCNN (server-scoped,
   deduped) and DCLAP, which hears what merely measures alike. The pool steps one
   hop out and widens to POOL_MAX_QUERY until three albums of candidates survive
   from enough artists for the per-artist cap. Both embeddings then mix into ONE
   vector (ALBUM_CREATION_MUSICNN_SHARE); without DCLAP it is MusiCNN alone.
+* Random songs sit at cosine 0.90 in DCLAP2, so most of what all its vectors share
+  (dclap_common_part.npy) is removed before the mix: 0.53, as the targets expect.
 * Selection is a guided greedy towards a CALIBRATED cohesion target (0.86 mixed:
   the 0.80 real albums show within ONE artist is, across artists, a change of
   genre), with no pair below PAIR_FLOOR.
@@ -39,10 +40,9 @@ Main Features:
 * Sequencing follows what real albums measure: the calmest, least typical track
   closes, the two most intense take slots two and three, the opener is an intro
   or a bang by genre, and neither two calm tracks nor two of one artist sit
-  together. Intensity is led by per-song centred mood scores. A middle LIFTING
-  once around SECOND_PEAK_POSITION and one declining all the way are both built;
-  the stronger SEAMS win (weakest join 0.793 -> 0.818), then a swap pass bounded
-  to SEAM_WINDOW slots. Clashes rank ABOVE seams; seams alone flatten the arc.
+  together. A middle LIFTING once around SECOND_PEAK_POSITION and one declining
+  all the way are both built; the stronger SEAMS win, then a swap pass bounded to
+  SEAM_WINDOW slots. Clashes rank ABOVE seams; seams alone flatten the arc.
 """
 
 import logging
@@ -50,6 +50,8 @@ import math
 import re
 from collections import Counter
 from datetime import date
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 
@@ -309,14 +311,18 @@ def musicnn_share():
     return min(max(float(config.ALBUM_CREATION_MUSICNN_SHARE), 0.0), 1.0)
 
 
+@lru_cache(maxsize=1)
+def _clap_common_part():
+    return np.load(Path(__file__).with_name('dclap_common_part.npy'), allow_pickle=False)
+
+
 def mixed_rows(audio_vectors, clap_vectors):
     audio = unit_rows(audio_vectors)
     if clap_vectors is None:
         return audio
     share = musicnn_share()
-    return np.concatenate(
-        [math.sqrt(share) * audio, math.sqrt(1.0 - share) * unit_rows(clap_vectors)], axis=1
-    )
+    clap = unit_rows(unit_rows(clap_vectors) - _clap_common_part())
+    return np.concatenate([math.sqrt(share) * audio, math.sqrt(1.0 - share) * clap], axis=1)
 
 
 def with_clap(tracks, required_count, needed):

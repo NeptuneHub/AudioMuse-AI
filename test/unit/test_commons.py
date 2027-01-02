@@ -17,6 +17,9 @@ Main Features:
 * Mood parsing ignores unknown labels and skips malformed "label:value" entries
 """
 
+import numpy as np
+import pytest
+
 from tasks.commons import score_vector
 
 
@@ -105,3 +108,19 @@ class TestScoreVector:
         mood_scores = result[2 : 2 + len(mood_labels)]
         assert mood_scores[0] == 0.0
         assert mood_scores[1] == 0.5
+
+
+class TestTagWeight:
+    def test_an_absent_tag_counts_nothing_and_a_present_one_at_least_half(self):
+        from tasks.commons import tag_weight
+
+        assert tag_weight(0.0) == 0.0
+        assert tag_weight(0.002) == pytest.approx(0.5005)
+        assert tag_weight(0.8) == pytest.approx(0.7)
+        np.testing.assert_allclose(tag_weight(np.array([[0.0, 0.4], [0.9, 0.0]])), [[0.0, 0.6], [0.725, 0.0]])
+
+    def test_it_is_the_scale_the_clustering_constants_were_measured_on(self):
+        from tasks.commons import tag_weight
+
+        scores = np.linspace(0.005, 0.85, 200)
+        np.testing.assert_allclose(tag_weight(scores), 1.0 / (1.0 + np.exp(-scores)), atol=0.013)

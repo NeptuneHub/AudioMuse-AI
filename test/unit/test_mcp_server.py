@@ -31,6 +31,8 @@ import importlib.util
 import pytest
 from unittest.mock import Mock, MagicMock, patch
 
+from tasks.commons import TAG_PRESENT_SCORE
+
 
 def _import_mcp_server():
     mod_path = os.path.join(
@@ -117,7 +119,7 @@ class TestGenreRegexPattern:
         assert params == [
             r"(?i)(?:^|,)\s*rock:(\d+\.?\d*)",
             r"(?i)(?:^|,)\s*rock:(\d+\.?\d*)",
-            0.5,
+            TAG_PRESENT_SCORE,
             10,
         ]
 
@@ -361,6 +363,52 @@ class TestDatabaseGenreQuery:
         assert any("aggressive:" in str(p) for p in params)
         assert any("(?i)" in str(p) for p in params), "mood regex must use (?i)"
         assert "relevance_score DESC" in sql
+
+    def test_the_score_threshold_of_the_six_moods_never_cuts_musicnn_tags(self):
+        mod = _import_mcp_impl()
+        conn, cur = self._setup_mock_conn()
+
+        with patch.object(mod, 'get_db_connection', return_value=conn):
+            mod._database_genre_query_sync(
+                genres=["rock"], voices=["female vocalists"], instrumental=True,
+                moods=["sad"], score_threshold=0.4, get_songs=10,
+            )
+
+        params = cur.execute.call_args[0][1]
+        limits = [p for p in params if isinstance(p, float)]
+        assert limits == [TAG_PRESENT_SCORE] * 3 + [0.4]
+
+    def test_excluded_genres_and_male_singers_use_the_same_tag_limit(self):
+        mod = _import_mcp_impl()
+        conn, cur = self._setup_mock_conn()
+
+        with patch.object(mod, 'get_db_connection', return_value=conn):
+            mod._database_genre_query_sync(
+                voices=["male vocalists"], exclude_genres=["rock"], instrumental=False, get_songs=10,
+            )
+
+        params = cur.execute.call_args[0][1]
+        limits = [p for p in params if isinstance(p, float)]
+        assert TAG_PRESENT_SCORE == 0.1
+        assert set(limits) == {TAG_PRESENT_SCORE}
+
+    def test_alchemy_keeps_only_songs_that_really_have_a_seed_genre(self):
+        mod = _import_mcp_impl()
+        cur = MagicMock()
+        cur.fetchall = Mock(return_value=[])
+        cur.__iter__ = Mock(side_effect=[
+            iter([{'tag': 'rock:0.300'}, {'tag': 'jazz:0.099'}, {'tag': 'blues:0.120'}]),
+            iter([
+                {'item_id': 'a', 'mood_vector': 'rock:0.200'},
+                {'item_id': 'b', 'mood_vector': 'pop:0.400,rock:0.050'},
+                {'item_id': 'c', 'mood_vector': 'jazz:0.500'},
+                {'item_id': 'd', 'mood_vector': 'blues:0.100'},
+            ]),
+        ])
+        songs = [{'item_id': i} for i in 'abcd']
+        with patch.object(mod, '_alchemy_collect_seed_ids', return_value=['seed']):
+            kept = mod._alchemy_apply_genre_filter(cur, songs, [{'id': 'seed'}], [])
+        assert [s['item_id'] for s in kept] == ['a', 'd']
 
     def test_mood_filter_does_not_use_bare_like(self):
         mod = _import_mcp_impl()

@@ -55,7 +55,7 @@ def audio(singing):
 
 
 def evidence(item_id='edition', title='Song A (Instrumental)', moods='instrumental:0.537',
-             lyrics=False, singing=-0.05):
+             lyrics=False, singing=0.2):
     axes = np.full(vocals.LYRICS_AXES, config.LYRICS_INSTRUMENTAL_AXIS_FILL, dtype=np.float32)
     if lyrics:
         axes[0] = 0.1
@@ -93,17 +93,17 @@ def library_conn(rows):
 def test_dclap_singing_decides_both_modes_and_tags_only_relax_the_limit():
     rows = [
         evidence(),
-        evidence('sung', 'Song B', 'female vocalists:0.52', True, 0.2),
-        evidence('heard singing', 'Song C', singing=0.08),
+        evidence('sung', 'Song B', 'female vocalists:0.52', True, 0.26),
+        evidence('heard singing', 'Song C', singing=0.25),
         evidence('wrong lyrics', lyrics=True),
-        evidence('jazz horns', 'Song D', 'jazz:0.6,instrumental:0.52,female vocalists:0.53', singing=0.04),
-        evidence('untagged quiet', 'Song E', 'rock:0.6', singing=-0.01),
-        evidence('untagged faint', 'Song F', 'rock:0.6', singing=0.03),
-        evidence('edition faint', 'Song G - Instrumental', 'rock:0.6', singing=0.04),
-        evidence('sung but silent', 'Song H', 'rock:0.6', True, 0.02),
+        evidence('jazz horns', 'Song D', 'jazz:0.6,instrumental:0.52,female vocalists:0.53', singing=0.238),
+        evidence('untagged quiet', 'Song E', 'rock:0.6', singing=0.22),
+        evidence('untagged faint', 'Song F', 'rock:0.6', singing=0.235),
+        evidence('edition faint', 'Song G - Instrumental', 'rock:0.6', singing=0.238),
+        evidence('sung but silent', 'Song H', 'rock:0.6', True, 0.23),
         evidence('tagged lyrics', 'Song I', 'instrumental:0.52', True, 0.3),
         evidence('karaoke', 'Song J (Karaoke)', 'pop:0.6', True, 0.3),
-        evidence('untitled', '  ', singing=-0.1),
+        evidence('untitled', '  ', singing=0.15),
     ]
     assert judged(rows, vocals.INSTRUMENTAL) == [
         'edition', 'jazz horns', 'untagged quiet', 'edition faint',
@@ -675,17 +675,25 @@ def test_filtered_map_does_not_modify_shared_bucket():
 
 
 @pytest.mark.parametrize('title,moods,singing,expected', [
-    ('Song A', 'instrumental:0.55', 0.049, True),
-    ('Song A', 'instrumental:0.55', 0.052, False),
-    ('Song A (Instrumental)', 'rock:0.6', 0.049, True),
-    ('Song A [Instrumental]', 'rock:0.6', 0.052, False),
-    ('Song A', 'rock:0.6', -0.001, True),
-    ('Song A', 'rock:0.6', 0.002, False),
-    ('Song A', 'jazz:0.6,female vocalists:0.55,instrumental:0.54', 0.03, True),
+    ('Song A', 'instrumental:0.55', 0.239, True),
+    ('Song A', 'instrumental:0.55', 0.242, False),
+    ('Song A (Instrumental)', 'rock:0.6', 0.239, True),
+    ('Song A [Instrumental]', 'rock:0.6', 0.242, False),
+    ('Song A', 'rock:0.6', 0.229, True),
+    ('Song A', 'rock:0.6', 0.232, False),
+    ('Song A', 'jazz:0.6,female vocalists:0.55,instrumental:0.54', 0.235, True),
+    ('Song A', 'jazz:0.6,instrumental:0.1', 0.235, True),
+    ('Song A', 'jazz:0.6,instrumental:0.099', 0.235, False),
 ])
 def test_instrumental_singing_limits(title, moods, singing, expected):
     row = evidence('id', title, moods, singing=singing)
     assert (judged([row], vocals.INSTRUMENTAL) == ['id']) == expected
+
+
+@pytest.mark.parametrize('score,sung', [('0.099', True), ('0.100', False)])
+def test_only_a_real_instrumental_tag_blocks_a_sung_song(score, sung):
+    row = evidence('id', 'Song A', f'rock:0.4,instrumental:{score}', True, 0.3)
+    assert (judged([row], vocals.VOCALS) == ['id']) == sung
 
 
 def test_map_build_reads_the_lyrics_marker_in_sql_and_keeps_index_order():

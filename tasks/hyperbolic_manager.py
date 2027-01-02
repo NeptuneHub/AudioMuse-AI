@@ -56,6 +56,7 @@ import numpy as np
 
 import config
 
+from .commons import TAG_PRESENT_SCORE, tag_weight
 from .idle_unload import IdleUnloadTimer
 
 logger = logging.getLogger(__name__)
@@ -1251,8 +1252,8 @@ def _aggregate_cluster_features(members, score_by_id, voice_vocab):
                 mood_presence[label] = mood_presence.get(label, 0) + 1
         for label, val in _parse_label_scores(info.get("mood_vector")).items():
             low = label.lower()
-            if low in voice_vocab:
-                voice[label] = voice.get(label, 0.0) + val
+            if low in voice_vocab and val >= TAG_PRESENT_SCORE:
+                voice[label] = voice.get(label, 0.0) + tag_weight(val)
                 voice_presence[label] = voice_presence.get(label, 0) + 1
     return mood, mood_presence, voice, voice_presence
 

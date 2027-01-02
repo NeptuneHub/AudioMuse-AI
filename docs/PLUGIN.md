@@ -319,7 +319,7 @@ Your function receives one dict:
 * `metadata` - `title`, `artist`, `album`, `album_artist`, `year`, `rating`, `file_path`, `album_id`, `album_name`.
 * `media_item` - the full raw track object from the media server.
 * `analysis` - `{tempo, key, scale, moods, energy}`, or `None` if MusiCNN was skipped for this song.
-* `top_moods` - the top moods as `{name: score}`.
+* `top_moods` - the top moods as `{name: score}`. The score is a probability from 0 to 1, and a low one (0.1) is normal.
 * `musicnn_embedding`, `clap_embedding` - numpy arrays, or `None` when that model did not run.
 
 ```python

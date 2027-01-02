@@ -66,13 +66,12 @@ def build_child_env(paths, role, database_url, postgres, extra):
             "DATABASE_URL": database_url,
             "TEMP_DIR": paths.temp_audio_dir(),
             "NUMBA_CACHE_DIR": paths.numba_cache_dir(),
-            "HF_HOME": os.path.join(model_dir, "huggingface"),
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "EMBEDDING_MODEL_PATH": os.path.join(model_dir, "musicnn_embedding.onnx"),
             "PREDICTION_MODEL_PATH": os.path.join(model_dir, "musicnn_prediction.onnx"),
-            "CLAP_AUDIO_MODEL_PATH": os.path.join(model_dir, "model_epoch_36.onnx"),
-            "CLAP_TEXT_MODEL_PATH": os.path.join(model_dir, "clap_text_model.onnx"),
+            "CLAP_AUDIO_MODEL_PATH": os.path.join(model_dir, "dclap2_audio_best.onnx"),
+            "CLAP_TEXT_MODEL_PATH": os.path.join(model_dir, "dclap2_text_best.onnx"),
             "CLAP_SAE_ENCODER_PATH": os.path.join(
                 model_dir, "dclap_sae_k20_d1024_best_encoder.onnx"
             ),

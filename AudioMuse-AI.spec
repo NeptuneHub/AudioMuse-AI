@@ -30,6 +30,8 @@ datas = [
     (os.path.join(ROOT, "static"), "static"),
     (os.path.join(ROOT, "model"), "model"),
     (os.path.join(ROOT, "tasks", "vocal_prompts.npz"), "tasks"),
+    (os.path.join(ROOT, "tasks", "dclap_tokenizer.json"), "tasks"),
+    (os.path.join(ROOT, "tasks", "dclap_common_part.npy"), "tasks"),
     (os.path.join(ROOT, "mood_centroids_real_080_clap.json"), "."),
     (os.path.join(ROOT, "genre_subgenre.json"), "."),
     (os.path.join(ROOT, "dclap_sae_concepts.json"), "."),

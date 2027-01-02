@@ -60,9 +60,10 @@ def test_config_declares_at_least_one_root_data_file():
     assert _config_declared_root_files(), 'no __file__-relative data files found in config.py'
 
 
-def test_vocal_prompts_are_bundled_beside_the_instrumental_manager():
-    assert os.path.isfile(os.path.join(REPO_ROOT, 'tasks', 'vocal_prompts.npz'))
-    assert '(os.path.join(ROOT, "tasks", "vocal_prompts.npz"), "tasks")' in _read(SPEC_PATH)
+def test_the_dclap_data_files_are_bundled_beside_the_modules_that_read_them():
+    for name in ('vocal_prompts.npz', 'dclap_tokenizer.json', 'dclap_common_part.npy'):
+        assert os.path.isfile(os.path.join(REPO_ROOT, 'tasks', name))
+        assert f'(os.path.join(ROOT, "tasks", "{name}"), "tasks")' in _read(SPEC_PATH)
 
 
 def test_every_config_declared_root_data_file_is_bundled_in_spec():

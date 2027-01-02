@@ -6,23 +6,23 @@
    "distance": 0.0,
    "item_id": "track:The Marriage of Figaro, Overture | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.524,
-    "instrumental": 0.564,
-    "jazz": 0.543,
-    "oldies": 0.522,
-    "rock": 0.523
+    "Progressive rock": 0.094,
+    "instrumental": 0.256,
+    "jazz": 0.171,
+    "oldies": 0.087,
+    "rock": 0.091
    },
    "other_features": {
-    "aggressive": 0.58,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.59,
-    "relaxed": 0.55,
-    "sad": 0.54
+    "aggressive": 0.68,
+    "danceable": 0.38,
+    "happy": 0.53,
+    "party": 0.48,
+    "relaxed": 0.16,
+    "sad": 0.29
    },
    "title": "The Marriage of Figaro, Overture",
    "top_genre": "jazz",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Musopen Symphonic Recordings",
@@ -30,23 +30,23 @@
    "distance": 0.0,
    "item_id": "track:Symphony No. 2 in D Major, III. Allegretto grazioso | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.522,
-    "ambient": 0.538,
-    "instrumental": 0.574,
-    "jazz": 0.532,
-    "rock": 0.522
+    "Progressive rock": 0.089,
+    "ambient": 0.154,
+    "instrumental": 0.3,
+    "jazz": 0.13,
+    "rock": 0.087
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.58,
-    "party": 0.55,
-    "relaxed": 0.6,
-    "sad": 0.57
+    "aggressive": 0.23,
+    "danceable": 0.22,
+    "happy": 0.31,
+    "party": 0.28,
+    "relaxed": 0.26,
+    "sad": 0.27
    },
    "title": "Symphony No. 2 in D Major, III. Allegretto grazioso",
    "top_genre": "ambient",
-   "top_mood": "relaxed"
+   "top_mood": "happy"
   },
   {
    "album": "Musopen Symphonic Recordings",
@@ -54,23 +54,23 @@
    "distance": 0.0,
    "item_id": "track:Symphony No. 3 in A Minor Scottish, II. Vivace non troppo | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.526,
-    "folk": 0.527,
-    "instrumental": 0.57,
-    "jazz": 0.54,
-    "rock": 0.523
+    "Progressive rock": 0.104,
+    "folk": 0.11,
+    "instrumental": 0.28,
+    "jazz": 0.162,
+    "rock": 0.091
    },
    "other_features": {
-    "aggressive": 0.59,
-    "danceable": 0.58,
-    "happy": 0.59,
-    "party": 0.58,
-    "relaxed": 0.61,
-    "sad": 0.58
+    "aggressive": 0.39,
+    "danceable": 0.38,
+    "happy": 0.58,
+    "party": 0.49,
+    "relaxed": 0.4,
+    "sad": 0.22
    },
    "title": "Symphony No. 3 in A Minor Scottish, II. Vivace non troppo",
    "top_genre": "jazz",
-   "top_mood": "relaxed"
+   "top_mood": "happy"
   },
   {
    "album": "Seed 04",
@@ -78,23 +78,23 @@
    "distance": 0.034,
    "item_id": "track:song 37 | Various Artists",
    "mood_vector": {
-    "ambient": 0.53,
-    "instrumental": 0.563,
-    "jazz": 0.529,
-    "oldies": 0.517,
-    "rock": 0.522
+    "ambient": 0.12,
+    "instrumental": 0.253,
+    "jazz": 0.116,
+    "oldies": 0.068,
+    "rock": 0.088
    },
    "other_features": {
     "aggressive": 0.57,
-    "danceable": 0.57,
-    "happy": 0.58,
-    "party": 0.57,
-    "relaxed": 0.57,
-    "sad": 0.54
+    "danceable": 0.29,
+    "happy": 0.54,
+    "party": 0.5,
+    "relaxed": 0.39,
+    "sad": 0.41
    },
    "title": "song 37",
    "top_genre": "ambient",
-   "top_mood": "happy"
+   "top_mood": "aggressive"
   },
   {
    "album": "Seed 29",
@@ -102,19 +102,19 @@
    "distance": 0.054,
    "item_id": "track:song 284 | Various Artists",
    "mood_vector": {
-    "ambient": 0.522,
-    "instrumental": 0.554,
-    "jazz": 0.547,
-    "oldies": 0.522,
-    "rock": 0.52
+    "ambient": 0.088,
+    "instrumental": 0.217,
+    "jazz": 0.189,
+    "oldies": 0.088,
+    "rock": 0.08
    },
    "other_features": {
-    "aggressive": 0.56,
-    "danceable": 0.56,
-    "happy": 0.57,
-    "party": 0.55,
-    "relaxed": 0.56,
-    "sad": 0.53
+    "aggressive": 0.44,
+    "danceable": 0.2,
+    "happy": 0.53,
+    "party": 0.38,
+    "relaxed": 0.35,
+    "sad": 0.29
    },
    "title": "song 284",
    "top_genre": "jazz",

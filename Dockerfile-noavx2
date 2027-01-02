@@ -116,38 +116,6 @@ RUN uv pip install --system --no-cache --index-strategy unsafe-best-match -r /ap
     && find /usr/local/lib/python3.10/dist-packages -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true \
     && find /usr/local/lib/python3.10/dist-packages -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete
 
-RUN set -eux; \
-    base_url="https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model"; \
-    hf_models="huggingface_models.tar.gz"; \
-    cache_dir="/app/.cache/huggingface"; \
-    echo "Downloading HuggingFace models (~985MB)..."; \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/tmp/$hf_models" "$base_url/$hf_models"; then \
-            echo "✓ HuggingFace models downloaded"; \
-            break; \
-        fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
-    done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download HuggingFace models after 5 attempts"; \
-        exit 1; \
-    fi; \
-    mkdir -p "$cache_dir"; \
-    echo "Extracting HuggingFace models..."; \
-    tar -xzf "/tmp/$hf_models" -C "$cache_dir"; \
-    if [ ! -d "$cache_dir/hub" ]; then \
-        echo "ERROR: HuggingFace models extraction failed"; \
-        exit 1; \
-    fi; \
-    rm -f "/tmp/$hf_models"; \
-    echo "✓ HuggingFace models extracted to $cache_dir"; \
-    du -sh "$cache_dir"
-
 # ============================================================================
 # Stage 4: Runner - Final production image
 # ============================================================================
@@ -166,87 +134,37 @@ WORKDIR /app
 COPY --from=libraries /usr/local/lib/python3.10/dist-packages/ /usr/local/lib/python3.10/dist-packages/
 COPY --from=libraries /usr/local/bin/ /usr/local/bin/
 
-COPY --from=libraries /app/.cache/huggingface/ /app/.cache/huggingface/
-
-RUN ls -lah /app/.cache/huggingface/ && \
-    echo "HuggingFace cache contents:" && \
-    du -sh /app/.cache/huggingface/* || echo "Cache directory empty!"
-
 COPY --from=models /app/model/ /app/model/
 
 RUN set -eux; \
-    dclap_url="https://github.com/NeptuneHub/AudioMuse-AI-DCLAP/releases/download/v1"; \
-    text_url="https://github.com/NeptuneHub/AudioMuse-AI/releases/download/v5.0.0-model"; \
-    arch=$(uname -m); \
-    echo "Architecture detected: $arch - Downloading CLAP ONNX models..."; \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/app/model/model_epoch_36.onnx" "$dclap_url/model_epoch_36.onnx"; then \
-            echo "✓ DCLAP audio model downloaded"; \
-            break; \
+    dclap_url="https://github.com/NeptuneHub/AudioMuse-AI-DCLAP/releases/download/v2"; \
+    for dclap_model in dclap2_audio_best.onnx:20000000 dclap2_text_best.onnx:240000000; do \
+        dclap_file="/app/model/${dclap_model%%:*}"; \
+        min_size="${dclap_model##*:}"; \
+        n=0; \
+        until [ "$n" -ge 5 ]; do \
+            if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
+                --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
+                -O "$dclap_file" "$dclap_url/${dclap_model%%:*}"; then \
+                echo "✓ DCLAP2 model ${dclap_model%%:*} downloaded"; \
+                break; \
+            fi; \
+            n=$((n+1)); \
+            echo "Download attempt $n for ${dclap_model%%:*} failed - retrying in $((n*n))s"; \
+            sleep $((n*n)); \
+        done; \
+        if [ "$n" -ge 5 ]; then \
+            echo "ERROR: Failed to download ${dclap_model%%:*} after 5 attempts" >&2; \
+            exit 1; \
         fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n for DCLAP audio model failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
-    done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download DCLAP audio model after 5 attempts"; \
-        exit 1; \
-    fi; \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/app/model/model_epoch_36.onnx.data" "$dclap_url/model_epoch_36.onnx.data"; then \
-            echo "✓ DCLAP audio model data downloaded"; \
-            break; \
+        file_size=$(stat -c%s "$dclap_file" 2>/dev/null || echo "0"); \
+        if [ "$file_size" -lt "$min_size" ]; then \
+            echo "ERROR: ${dclap_model%%:*} is too small ($file_size bytes)" >&2; \
+            exit 1; \
         fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n for DCLAP audio data failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
     done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download DCLAP audio model data after 5 attempts"; \
-        exit 1; \
-    fi; \
-    text_model="clap_text_model.onnx"; \
-    n=0; \
-    until [ "$n" -ge 5 ]; do \
-        if wget --no-verbose --tries=3 --retry-connrefused --waitretry=10 \
-            --header="User-Agent: AudioMuse-Docker/1.0 (+https://github.com/NeptuneHub/AudioMuse-AI)" \
-            -O "/app/model/$text_model" "$text_url/$text_model"; then \
-            echo "✓ CLAP text model downloaded"; \
-            break; \
-        fi; \
-        n=$((n+1)); \
-        echo "Download attempt $n for text model failed - retrying in $((n*n))s"; \
-        sleep $((n*n)); \
-    done; \
-    if [ "$n" -ge 5 ]; then \
-        echo "ERROR: Failed to download CLAP text model after 5 attempts"; \
-        exit 1; \
-    fi; \
-    if [ ! -f "/app/model/model_epoch_36.onnx" ]; then \
-        echo "ERROR: DCLAP audio model file not created"; \
-        exit 1; \
-    fi; \
-    if [ ! -f "/app/model/model_epoch_36.onnx.data" ]; then \
-        echo "ERROR: DCLAP audio model data file not created"; \
-        exit 1; \
-    fi; \
-    if [ ! -f "/app/model/$text_model" ]; then \
-        echo "ERROR: CLAP text model file not created"; \
-        exit 1; \
-    fi; \
-    file_size=$(stat -c%s "/app/model/$text_model" 2>/dev/null || stat -f%z "/app/model/$text_model" 2>/dev/null || echo "0"); \
-    if [ "$file_size" -lt 450000000 ]; then \
-        echo "ERROR: CLAP text model file is too small (expected ~478MB, got $file_size bytes)"; \
-        exit 1; \
-    fi; \
-    echo "✓ CLAP models downloaded successfully (arch: $arch)"; \
-    ls -lh /app/model/model_epoch_36.onnx /app/model/model_epoch_36.onnx.data "/app/model/$text_model"
+    echo "✓ DCLAP2 models downloaded successfully"; \
+    ls -lh /app/model/dclap2_audio_best.onnx /app/model/dclap2_text_best.onnx
 
 RUN set -eux; \
     student_dir="/app/model/lyrics-student-onnx"; \

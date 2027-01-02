@@ -68,7 +68,7 @@ from config import (
     OTHER_FEATURE_PREDOMINANCE_THRESHOLD_FOR_PURITY,
     LYRICS_ENABLED,
 )
-from .commons import score_vector
+from .commons import score_vector, tag_weight
 
 from tasks.ai.api import clean_playlist_name, get_ai_playlist_name, get_ai_playlist_title
 from tasks.ai.prompts import normalize_naming_mode
@@ -754,6 +754,12 @@ def _get_feature_centroid_for_embedding_cluster(label_id, labels, X_feat_orig):
     return feature_centroid
 
 
+def _with_tag_weights(features, mood_count):
+    weighted = np.array(features, dtype=float)
+    weighted[:, 2:2 + mood_count] = tag_weight(weighted[:, 2:2 + mood_count])
+    return weighted
+
+
 def _format_and_score_iteration_result(
     labels,
     valid_tracks,
@@ -772,6 +778,7 @@ def _format_and_score_iteration_result(
     if labels is None:
         return {"fitness_score": -1.0}
 
+    x_feat_orig = _with_tag_weights(x_feat_orig, len(active_moods))
     raw_distances = np.full(len(valid_tracks), np.inf)
     if len(set(labels) - {-1}) > 0:
         for label_id in set(labels):

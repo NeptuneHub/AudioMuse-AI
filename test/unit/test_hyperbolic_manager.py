@@ -914,6 +914,16 @@ def test_cluster_descriptor_voice_only_when_no_confident_mood():
     assert hm._cluster_descriptor(["a", "b", "c"], score_by_id) == "FEMALE_VOCALISTS"
 
 
+def test_cluster_descriptor_ignores_weak_voice_tags():
+    score_by_id = {
+        key: {"other_features": "", "mood_vector": f"pop:0.5,female vocalists:{score}"}
+        for key, score in (("a", "0.300"), ("b", "0.099"), ("c", "0.050"))
+    }
+    assert hm._cluster_descriptor(["a", "b", "c"], score_by_id) is None
+    score_by_id["b"]["mood_vector"] = "pop:0.5,female vocalists:0.100"
+    assert hm._cluster_descriptor(["a", "b", "c"], score_by_id) == "FEMALE_VOCALISTS"
+
+
 def test_cluster_descriptor_none_when_not_confident():
     score_by_id = {
         "a": {"other_features": "happy:0.5,sad:0.5", "mood_vector": "rock:0.5"},

@@ -16,7 +16,6 @@ Main Features:
 * Compares cosine similarities against recorded expected values.
 """
 
-import os
 import sys
 from pathlib import Path
 import pytest
@@ -31,28 +30,28 @@ def _ensure_stubs():
 def test_clap_analysis_runs_and_shows_output():
     expected_similarities = {
         'Art Flower - Art Flower - Creamy Snowflakes.mp3': {
-            'rock': 0.328612,
-            'classic piano song': 0.056155,
-            'electro': 0.171881,
-            'acoustic': 0.142844,
+            'rock': 0.256589,
+            'classic piano song': 0.169818,
+            'electro': 0.223363,
+            'acoustic': 0.169364,
         },
         'Aaron Dunn - Minuet - Notebook for Anna Magdalena.mp3': {
-            'rock': 0.121994,
-            'classic piano song': 0.405505,
-            'electro': 0.080324,
-            'acoustic': 0.274541,
+            'rock': 0.188596,
+            'classic piano song': 0.265677,
+            'electro': 0.194326,
+            'acoustic': 0.197067,
         },
         "Michael Hawley - Sonata 'Waldstein', Op. 53 - II. Introduzione-Adagio molto.mp3": {
-            'rock': 0.123132,
-            'classic piano song': 0.445012,
-            'electro': 0.052204,
-            'acoustic': 0.116278,
+            'rock': 0.204473,
+            'classic piano song': 0.240554,
+            'electro': 0.207154,
+            'acoustic': 0.182206,
         },
     }
     project_root = Path(__file__).resolve().parents[2]
     models_dir = project_root / 'test' / 'models'
-    clap_audio_model = models_dir / 'model_epoch_36.onnx'
-    clap_text_model = models_dir / 'clap_text_model.onnx'
+    clap_audio_model = models_dir / 'dclap2_audio_best.onnx'
+    clap_text_model = models_dir / 'dclap2_text_best.onnx'
 
     if not clap_audio_model.exists():
         pytest.skip(f"DCLAP audio model not present in test/models: {clap_audio_model}")
@@ -70,17 +69,9 @@ def test_clap_analysis_runs_and_shows_output():
     except Exception as e:
         pytest.skip(f"librosa not importable: {e}")
 
-    os.environ.setdefault('TRANSFORMERS_OFFLINE', '1')
-    os.environ.setdefault('HF_HUB_OFFLINE', '1')
-    os.environ.setdefault('HF_DATASETS_OFFLINE', '1')
-
     if str(project_root) not in sys.path:
         sys.path.insert(0, str(project_root))
     _ensure_stubs()
-
-    from transformers import AutoTokenizer
-
-    AutoTokenizer.from_pretrained('roberta-base', local_files_only=True)
 
     import config
 

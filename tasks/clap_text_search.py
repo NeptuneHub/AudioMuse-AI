@@ -30,6 +30,8 @@ Main Features:
   walk failure is logged and answers with the plain order. The index is read from
   one snapshot, and the pool is fetched deeper once only when the first one was
   not exhausted.
+* DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP keeps the scale of the audio index; songs
+  sit closer together in DCLAP2, so it is multiplied by 0.45 before it is used.
 * picker_where: the song-picker filter (songs with a DCLAP embedding), offered
   only while the index is loaded.
 * warmup_text_search_model with an idle-unload timer, plus a persisted top-queries
@@ -56,6 +58,8 @@ logger = logging.getLogger(__name__)
 _CLAP_CACHE = {'loaded': False}
 
 _CLAP_INDEX_CACHE = {'index': None, 'id_map': None, 'reverse_id_map': None, 'loaded': False}
+
+_DUPLICATE_DISTANCE_SCALE = 0.45
 
 _TOP_QUERIES_CACHE = {'queries': [], 'ready': False, 'computing': False}
 
@@ -235,7 +239,7 @@ def _capped_neighbours(
         limit,
         artist_cap,
         dedup_names=True,
-        dup_threshold=config.DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP,
+        dup_threshold=config.DUPLICATE_DISTANCE_THRESHOLD_COSINE_CLAP * _DUPLICATE_DISTANCE_SCALE,
         lookback=config.DUPLICATE_DISTANCE_CHECK_LOOKBACK,
         seed=seed,
     )

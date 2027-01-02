@@ -8,25 +8,25 @@
  ],
  "clap electronic dance beat": [
   [
-   "song 69",
+   "song 3",
    "Various Artists"
   ],
   [
-   "song 135",
+   "song 187",
    "Various Artists"
   ],
   [
-   "song 81",
+   "song 70",
    "Various Artists"
   ]
  ],
  "clap slow orchestral strings": [
   [
-   "song 64",
+   "song 37",
    "Various Artists"
   ],
   [
-   "song 235",
+   "song 42",
    "Various Artists"
   ],
   [
@@ -40,11 +40,11 @@
    "Various Artists"
   ],
   [
-   "song 39",
+   "song 229",
    "Various Artists"
   ],
   [
-   "song 135",
+   "song 39",
    "Various Artists"
   ]
  ],
@@ -184,8 +184,8 @@
   "author": "Various Artists",
   "energy": 0.7516,
   "key": "A#",
-  "mood_vector": "electronic:0.562,experimental:0.539,ambient:0.537,rock:0.530,indie:0.529",
-  "other_features": "danceable:0.58,aggressive:0.56,happy:0.59,party:0.58,relaxed:0.60,sad:0.56",
+  "mood_vector": "electronic:0.249,experimental:0.156,ambient:0.148,rock:0.120,indie:0.116",
+  "other_features": "danceable:0.40,aggressive:0.81,happy:0.07,party:0.35,relaxed:0.26,sad:0.40",
   "scale": "minor",
   "tempo": 98.6842,
   "title": "song 194"
@@ -194,8 +194,8 @@
   "author": "Various Artists",
   "energy": 0.5699,
   "key": "G",
-  "mood_vector": "folk:0.555,blues:0.535,instrumental:0.534,indie:0.528,rock:0.525",
-  "other_features": "danceable:0.54,aggressive:0.56,happy:0.61,party:0.59,relaxed:0.54,sad:0.53",
+  "mood_vector": "folk:0.221,blues:0.140,instrumental:0.136,indie:0.112,rock:0.100",
+  "other_features": "danceable:0.38,aggressive:0.51,happy:0.48,party:0.37,relaxed:0.38,sad:0.31",
   "scale": "major",
   "tempo": 144.2308,
   "title": "song 140"
@@ -204,8 +204,8 @@
   "author": "Various Artists",
   "energy": 0.6953,
   "key": "A",
-  "mood_vector": "rock:0.561,indie:0.561,alternative:0.534,indie rock:0.526,experimental:0.525",
-  "other_features": "danceable:0.58,aggressive:0.59,happy:0.59,party:0.59,relaxed:0.64,sad:0.63",
+  "mood_vector": "rock:0.245,indie:0.245,alternative:0.136,indie rock:0.104,experimental:0.100",
+  "other_features": "danceable:0.36,aggressive:0.56,happy:0.50,party:0.34,relaxed:0.68,sad:0.33",
   "scale": "minor",
   "tempo": 89.2857,
   "title": "song 99"

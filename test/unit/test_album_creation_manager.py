@@ -57,6 +57,11 @@ from tasks import album_creation_manager as acm
 DIM = 16
 
 
+@pytest.fixture(autouse=True)
+def no_common_part(monkeypatch):
+    monkeypatch.setattr(acm, '_clap_common_part', lambda: np.zeros(DIM, dtype=np.float32))
+
+
 def _unit(vector):
     vector = np.asarray(vector, dtype=np.float32)
     return vector / np.linalg.norm(vector)
@@ -883,6 +888,18 @@ class TestTheMixedSpace:
             expected = share * float(audio[0] @ audio[1]) + (1 - share) * float(clap[0] @ clap[1])
             assert float(rows[0] @ rows[1]) == pytest.approx(expected, abs=1e-6)
             assert float(np.linalg.norm(rows[0])) == pytest.approx(1.0, abs=1e-6)
+
+    def test_what_every_dclap_vector_shares_is_removed_before_the_mix(self, monkeypatch):
+        rng = np.random.default_rng(6)
+        shared = 3.0 * _unit(rng.standard_normal(DIM))
+        clap = [_unit(shared + _unit(rng.standard_normal(DIM))) for _ in range(2)]
+        plain = float(clap[0] @ clap[1])
+        common = 0.9 * _unit(shared)
+        monkeypatch.setattr(acm, '_clap_common_part', lambda: common)
+        rows = self._rows(0.0, clap, clap)
+        left = [_unit(vector - common) for vector in clap]
+        assert float(rows[0] @ rows[1]) == pytest.approx(float(left[0] @ left[1]), abs=1e-5)
+        assert float(rows[0] @ rows[1]) < plain - 0.2
 
     def test_without_dclap_vectors_the_space_is_musicnn_alone(self):
         rng = np.random.default_rng(2)

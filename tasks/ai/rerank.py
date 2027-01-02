@@ -18,8 +18,9 @@ Main Features:
 * rerank: the single public seam (formerly planner._rerank_pool); returns the
   ordered pool plus the matched/moved counters the planner reports.
 * All scoring, dimension-stats and ordering helpers are private to this module.
-* A male-only voice filter scores as "not tagged female" (female tags below
-  TAG_EXCLUDE_SCORE), since the male tag itself is too sparse to rank by.
+* A MusiCNN tag counts only from TAG_PRESENT_SCORE up; a weaker one is the same as no tag.
+* A request for male singers means "no female singer": the song must have no female
+  tag. MusiCNN almost never gives the male tag, so it cannot be searched directly.
 * Explicit ranges are categorical tiers where only an in-range song is a match:
   year, an explicit BPM (EXACT_TEMPO_KEY), track length and recently added. The
   requested genre and instrument (SAE concept in the library's top 5%,
@@ -37,7 +38,8 @@ from typing import Dict, List, Optional
 
 import config
 from tasks.ai.calibration import energy_to_norm
-from tasks.ai.vocab import GENRE_VOCAB, TAG_EXCLUDE_SCORE, female_voice_exclusions
+from tasks.ai.vocab import GENRE_VOCAB, female_voice_exclusions
+from tasks.commons import TAG_PRESENT_SCORE, tag_weight
 
 logger = logging.getLogger(__name__)
 
@@ -133,12 +135,20 @@ def _parse_tag_scores(raw: str) -> Dict[str, float]:
     return out
 
 
+def _present_tags(mood_vector: str) -> Dict[str, float]:
+    return {
+        label: score
+        for label, score in _parse_tag_scores(mood_vector).items()
+        if score >= TAG_PRESENT_SCORE
+    }
+
+
 def _filter_dim_scores(filt: Dict, feats: Dict) -> Dict[str, float]:
     out: Dict[str, float] = {}
     if not filt or not feats:
         return out
 
-    mv = _parse_tag_scores(feats.get('mood_vector') or '')
+    mv = _present_tags(feats.get('mood_vector') or '')
     of = _parse_tag_scores(feats.get('other_features') or '')
 
     def _max_conf(labels, table):
@@ -154,7 +164,7 @@ def _filter_dim_scores(filt: Dict, feats: Dict) -> Dict[str, float]:
     if filt.get('voices'):
         female_exclusions = female_voice_exclusions(filt['voices'])
         if female_exclusions:
-            out['voices'] = 0.0 if _max_conf(female_exclusions, mv) >= TAG_EXCLUDE_SCORE else 1.0
+            out['voices'] = 0.0 if _max_conf(female_exclusions, mv) else 1.0
         else:
             out['voices'] = _max_conf(filt['voices'], mv)
     if filt.get('moods'):
@@ -167,7 +177,7 @@ def _filter_dim_scores(filt: Dict, feats: Dict) -> Dict[str, float]:
         if isinstance(want, str):
             want = want.strip().lower() in ('true', '1', 'yes')
         conf = mv.get('instrumental', 0.0)
-        out['instrumental'] = conf if want else max(0.0, 1.0 - conf)
+        out['instrumental'] = conf if want else 1.0 - tag_weight(conf)
 
     if filt.get('year_min') is not None or filt.get('year_max') is not None:
         out['year'] = _in_range_score(
@@ -275,9 +285,10 @@ def _filter_dimension_report(filt: Dict, feats_map: Dict, pool_songs: List[Dict]
     machine: Dict = {}
 
     def _tag_stats(labels, column):
+        read = _present_tags if column == 'mood_vector' else _parse_tag_scores
         vals = []
         for f in items:
-            tags = _parse_tag_scores(f.get(column) or '')
+            tags = read(f.get(column) or '')
             best = 0.0
             for lab in labels or []:
                 c = tags.get((lab or '').strip().lower(), 0.0)
@@ -404,7 +415,7 @@ GENRE_LEAD_BUCKETS = 2
 
 def genre_style_rank(mood_vector: str, wanted: set) -> int:
     tags = sorted(
-        ((k, v) for k, v in _parse_tag_scores(mood_vector).items() if k in _GENRE_TAGS),
+        ((k, v) for k, v in _present_tags(mood_vector).items() if k in _GENRE_TAGS),
         key=lambda kv: -kv[1],
     )
     for i, (k, _v) in enumerate(tags):

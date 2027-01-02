@@ -9,9 +9,10 @@
 """Track eligibility for interactive searches and saved radios.
 
 Main Features:
-* Instrumental: no lyrics found and the DCLAP "singing" cosine at most 0.05
-  for MusiCNN-tagged or instrumental-titled tracks, at most 0.0 otherwise.
-* Vocals: lyrics found, no instrumental tag or title, "singing" above 0.05.
+* Instrumental: no lyrics found and the DCLAP2 "singing" cosine at most 0.24
+  for MusiCNN-tagged or instrumental-titled tracks, at most 0.23 otherwise.
+  The instrumental tag counts from TAG_PRESENT_SCORE.
+* Vocals: lyrics found, no instrumental tag or title, "singing" above 0.24.
   A verdict needs the MusiCNN tags, the lyrics rows and the DCLAP vector.
 * The fixed DCLAP text vector ships with the app, so a filter never loads an
   encoder or reads audio.
@@ -49,8 +50,8 @@ INSTRUMENTAL = 'instrumental_only'
 VOCALS = 'vocals_only'
 MODES = (MIXED, INSTRUMENTAL, VOCALS)
 PROMPTS = ('singing',)
-SILENT_SINGING = 0.05
-UNLABELLED_SILENT_SINGING = 0.0
+SILENT_SINGING = 0.24
+UNLABELLED_SILENT_SINGING = 0.23
 LYRICS_AXES = 27
 _EDITION = re.compile(r'(\(instrumental\)|\[instrumental\]| - instrumental)$', re.I)
 _CONFLICT = re.compile(r'\b(instrumentals?|karaoke)\b', re.I)
@@ -110,14 +111,15 @@ def _lyrics_state(sentinel, size, axis):
 
 
 def _tags(moods):
-    tags = set()
+    tags = {}
     for entry in (moods or '').split(','):
         name, _, raw = entry.partition(':')
         try:
-            if 0 < float(raw) <= 1:
-                tags.add(name.strip().lower())
+            score = float(raw)
         except ValueError:
             continue
+        if 0 < score <= 1:
+            tags[name.strip().lower()] = score
     return tags
 
 
@@ -128,6 +130,8 @@ def _singing_limit(tagged, title):
 
 
 def _judge(rows):
+    from .commons import TAG_PRESENT_SCORE
+
     candidates = []
     vectors = []
     for item_id, title, moods, sentinel, size, axis, audio in rows:
@@ -136,7 +140,7 @@ def _judge(rows):
         tags = _tags(moods)
         if lyrics is None or not title or not tags:
             continue
-        tagged = 'instrumental' in tags
+        tagged = tags.get('instrumental', 0.0) >= TAG_PRESENT_SCORE
         if not lyrics:
             kind, limit = _SILENT, _singing_limit(tagged, title)
         elif not tagged and not _CONFLICT.search(title):

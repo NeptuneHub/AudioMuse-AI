@@ -16,6 +16,14 @@ Main Features:
 * fetch_track_metadata_map: batch title/author/album lookup keyed by item id.
 * score_vector: derive a track's scored feature values from its mood and other
   feature labels, clamped to the configured tempo and energy ranges.
+* TAG_PRESENT_SCORE: from this probability a MusiCNN tag counts as true for a song, and
+  every filter on tags uses it. Being one of the five stored tags is not enough: on
+  1,000 songs with a known genre and voice a tag was right 39% of the time under 0.10
+  and 81% of the time from 0.10 up.
+* tag_weight: what a MusiCNN tag counts when the tags of many songs are summed or
+  averaged. Being in a song's stored tags is worth TAG_PRESENCE_WEIGHT and the
+  tag's own 0..1 score adds the rest, the scale the clustering and naming
+  constants were measured on. Takes a number or an array.
 """
 
 import logging
@@ -23,6 +31,14 @@ import logging
 from config import TEMPO_MAX_BPM, TEMPO_MIN_BPM, ENERGY_MAX, ENERGY_MIN
 
 logger = logging.getLogger(__name__)
+
+TAG_PRESENT_SCORE = 0.1
+TAG_PRESENCE_WEIGHT = 0.5
+TAG_SCORE_WEIGHT = 0.25
+
+
+def tag_weight(score):
+    return (score > 0) * (TAG_PRESENCE_WEIGHT + TAG_SCORE_WEIGHT * score)
 
 
 def fetch_track_metadata_map(item_ids):

@@ -81,6 +81,7 @@ import uuid
 import time
 import logging
 from config import (
+    NUM_RECENT_ALBUMS,
     TOP_N_MOODS,
     CLUSTER_ALGORITHM,
     NUM_CLUSTERS_MIN,
@@ -814,7 +815,7 @@ def _dispatch_cron_row(db, r):
             'main_analysis',
             lambda job_id=job_id, server_scope=server_scope: taskqueue.enqueue(
                 'tasks.analysis.run_analysis_task',
-                args=(0, TOP_N_MOODS),
+                args=(NUM_RECENT_ALBUMS, TOP_N_MOODS),
                 kwargs={'server_scope': server_scope},
                 task_id=job_id,
                 task_type='main_analysis',

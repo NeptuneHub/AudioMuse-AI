@@ -335,8 +335,16 @@ when the parts run in turn.
 3. **MusiCNN.** The audio is turned into mel-spectrogram patches. The embedding
    model produces one vector per patch; the patches are averaged into a single
    200-dimension track embedding. The prediction model turns the same patch
-   embeddings into mood probabilities, and the top `TOP_N_MOODS` labels are
-   stored in `score.mood_vector`.
+   embeddings into mood probabilities (a sigmoid per patch, then the average over
+   the patches), and the top `TOP_N_MOODS` labels are stored in
+   `score.mood_vector`. A probability is 0 to 1 and is often low: 0.2 can be the
+   main genre of a song. Being in the top five does not make a tag true: every
+   filter that asks whether a song has a tag (chat genre, voice and instrumental
+   filters, exclusions, the alchemy genre check, the instrumental switch, the voice
+   names of the Hierarchy Directory) needs at least 0.10 (`TAG_PRESENT_SCORE`). On
+   1,000 songs with a known genre and voice, a tag was right 39% of the time under
+   0.10 and 81% of the time from 0.10 up. A catalogued song that has its embedding
+   but no mood tags runs MusiCNN again and only the tags are written.
 4. **Catalogue identity.** The 200-dimension embedding is hashed into the
    canonical `item_id` and matched against existing catalogue rows. This is what
    makes the same recording on two servers a single row. See
@@ -346,8 +354,11 @@ when the parts run in turn.
    producing a 512-dimension embedding stored in `clap_embedding`.
 6. **Other features.** The six labels `danceable`, `aggressive`, `happy`,
    `party`, `relaxed` and `sad` are not a separate model. Their CLAP *text*
-   embeddings are computed once and cached on disk, and each score is the cosine
-   similarity between the track's CLAP audio embedding and the label embedding.
+   embeddings are computed once and cached on disk, and each score starts from
+   the cosine similarity between the track's CLAP audio embedding and the label
+   embedding. DCLAP cosines move in a very narrow band and the band is different
+   for each label, so each one is spread on the full 0 to 1 range with its own
+   scale: an average song scores 0.5, and one standard deviation is 0.2.
    `score.other_features` starts as zeros and is refreshed once CLAP lands.
 7. **Lyrics.** If `LYRICS_ENABLED` is true the lyrics pipeline runs, see
    [chapter 3](#3-lyrics-analysis).
@@ -1130,16 +1141,18 @@ how the user tunes that trade-off.
 
 **How purity is computed, concretely.** For each cluster a profile is formed: the
 centroid itself when readable score vectors were clustered, or the average of the
-member score vectors when embeddings were clustered. The top K moods of that
-profile are taken. For each song, the intersection between its active moods and
-the playlist's top K is computed, and the highest of those mood scores is kept
-(a song with no intersection is skipped). Summing over the playlist gives the raw
-purity.
+member score vectors when embeddings were clustered. In both metrics a mood tag
+counts 0.5 for being among the song's stored tags plus a quarter of its
+probability (`tag_weight`), the scale the corpus statistics were measured on. The
+top K moods of that profile are taken. For each song, the intersection between its
+active moods and the playlist's top K is computed, and the highest of those mood
+scores is kept (a song with no intersection is skipped). Summing over the playlist
+gives the raw purity.
 
-For example, with a playlist whose top moods are pop 0.6, indie 0.4, vocal 0.35:
-a song with indie 0.3, rock 0.7, vocal 0.6 contributes `max(0.3, 0.6) = 0.6`; a
-song with indie 0.4, rock 0.45, vocal 0.3 contributes 0.4. The raw purity is 1.0,
-which is then transformed and normalized.
+For example, with a playlist whose top moods are pop, indie and vocal: a song with
+indie 0.53, rock 0.60, vocal 0.56 contributes `max(0.53, 0.56) = 0.56`; a song with
+indie 0.55, rock 0.58 contributes 0.55. The raw purity is 1.11, which is then
+transformed and normalized.
 
 **How diversity is computed, concretely.** For each playlist the single highest
 scoring mood of its profile is taken with its score. Only the unique dominant
@@ -1574,11 +1587,11 @@ both no-lyrics markers. DCLAP compares each track with the text prompt
 
 | Evidence | Maximum *singing* cosine |
 | --- | ---: |
-| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.05 |
-| Other tracks | 0.00 |
+| The MusiCNN instrumental tag is at least 0.10, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.24 |
+| Other tracks | 0.23 |
 
 For vocals, the lyrics vectors must indicate actual text and the *singing*
-cosine must be above 0.05. Instrumental tags and instrumental or karaoke titles
+cosine must be above 0.24. Instrumental tags and instrumental or karaoke titles
 veto that mode.
 
 On a library of 214,000 tracks about 9% qualify as instrumental, while only 1%
@@ -2044,15 +2057,18 @@ genre than MusiCNN, whose tag vocabulary has no classical label.
 
 CLAP is used as two separate ONNX models, and that split is deliberate:
 
-- The **audio model** is the distilled DCLAP student model. It is loaded in the
-  **worker** containers during analysis and produces a 512-dimension embedding
-  per track.
-- The **text model** is the original LAION CLAP text encoder. It is much larger
-  and it is loaded in the **web** container only when a search needs it.
+- The **audio model** is the DCLAP2 audio tower, a small model distilled from a
+  larger one. It is loaded in the **worker** containers during analysis and
+  produces a 512-dimension embedding per track.
+- The **text model** is the DCLAP2 text tower. It is much larger and it is
+  loaded in the **web** container only when a search needs it.
 
 So a worker never loads the text model and the web process never loads the audio
 model. Both sides produce L2-normalized vectors, which makes cosine similarity a
 plain dot product.
+
+The two models belong together. Vectors of the first DCLAP and of DCLAP2 cannot
+be compared with each other, neither song with song nor text with song.
 
 #### During analysis
 
@@ -2066,8 +2082,9 @@ stored in the `clap_embedding` table, keyed by the catalogue id.
    countdown of `CLAP_TEXT_SEARCH_WARMUP_DURATION` seconds. Every search resets
    the countdown; when it expires the model is unloaded and the memory is
    returned. `GET /api/clap/warmup/status` reports the remaining time to the UI.
-2. **Embed the query.** The text is tokenized with the RoBERTa tokenizer from the
-   `transformers` library and passed through the text model, then normalized.
+2. **Embed the query.** The text is cut in tokens with the GPT-2 vocabulary in
+   [dclap_tokenizer.json](../tasks/dclap_tokenizer.json), up to 256 tokens, and
+   passed through the text model, then normalized.
 3. **Search.** The query vector is matched against the CLAP IVF index, which is
    built and served exactly like the other indexes (see
    [chapter 4](#4-similarity-indexes-disk-paged-ivf)), and the top results are
@@ -2119,8 +2136,8 @@ serves them as clickable buttons.
 
 - `CLAP_ENABLED`: master switch. With it off, no CLAP embedding is produced
   during analysis and the page is hidden.
-- `CLAP_AUDIO_MODEL_PATH`, `CLAP_TEXT_MODEL_PATH`: the two ONNX models. The audio
-  model needs its companion `.onnx.data` file in the same directory.
+- `CLAP_AUDIO_MODEL_PATH`, `CLAP_TEXT_MODEL_PATH`: the two ONNX models, always of
+  the same DCLAP version.
 - `CLAP_EMBEDDING_DIMENSION`: 512, fixed by the model, used for validation.
 - `CLAP_AUDIO_N_MELS`, `CLAP_AUDIO_N_FFT`, `CLAP_AUDIO_HOP_LENGTH`,
   `CLAP_AUDIO_FMIN`, `CLAP_AUDIO_FMAX`, `CLAP_AUDIO_MEL_TRANSPOSE`: the
@@ -2624,8 +2641,7 @@ Scheduled Tasks run the long jobs automatically.
 
 Cron reuses the defaults of the tasks it starts:
 
-- `TOP_N_MOODS`: passed to a scheduled analysis, which always scans the whole
-  library.
+- `NUM_RECENT_ALBUMS`, `TOP_N_MOODS`: passed to a scheduled analysis.
 - `CLUSTER_ALGORITHM`, `NUM_CLUSTERS_MIN`, `NUM_CLUSTERS_MAX`, `DBSCAN_*`,
   `GMM_*`, `SPECTRAL_*`, `PCA_COMPONENTS_MIN`, `PCA_COMPONENTS_MAX`,
   `CLUSTERING_RUNS`, `MAX_SONGS_PER_CLUSTER`, `TOP_N_CLUSTERING_PLAYLIST`,
@@ -3159,9 +3175,13 @@ only parses the request and scopes the answer to a server.
    of a real album, 26.7% of the album's other tracks are in its top 100 against
    MusiCNN's 17.3%) and it hears a voice far better (0.97 AUC against 0.91 when
    telling sung tracks from instrumental ones), while MusiCNN keeps the genre
-   tighter. Both vectors are therefore scaled by the square root of their share
-   (`ALBUM_CREATION_MUSICNN_SHARE`, half each) and joined into one vector, so a
-   cosine in that space is exactly the weighted average of the two cosines and
+   tighter. All DCLAP2 vectors point partly in the same direction, so two random
+   songs already have a cosine of 0.90. That common part (65% of the average
+   vector, in [dclap_common_part.npy](../tasks/dclap_common_part.npy)) is removed
+   first, which brings random songs back to 0.53, the scale the targets of this
+   feature were measured on. Both vectors are then scaled by the square root of
+   their share (`ALBUM_CREATION_MUSICNN_SHARE`, half each) and joined into one
+   vector, so a cosine in that space is exactly the weighted average of the two cosines and
    every later step runs on one space. A library analysed before DCLAP, or a
    share of 1.0, builds the album on MusiCNN alone.
 3. **A description, word by word.** The words are matched against the 50
