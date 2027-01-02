@@ -424,18 +424,49 @@ class PluginManager:
         if os.path.isdir(lib_dir) and lib_dir not in sys.path:
             sys.path.append(lib_dir)
 
-    def _installed_dist_versions(self):
+    @staticmethod
+    def _add_distribution_versions(versions, distributions):
+        for dist in distributions:
+            try:
+                metadata = dist.metadata
+                name = metadata['Name'] if metadata else None
+                version = dist.version if metadata else None
+            except Exception:
+                logger.warning('Could not read distribution metadata for %r', dist, exc_info=True)
+                continue
+            if not name or version is None:
+                continue
+            versions.setdefault(canonicalize_name(name), str(version))
+        return versions
+
+    def _environment_dist_versions(self):
         lib_dir = os.path.join(config.PLUGINS_DIR, '_lib')
-        if not os.path.isdir(lib_dir):
-            return {}
+        lib_real = os.path.realpath(lib_dir)
+        runtime_paths = [
+            path for path in sys.path
+            if os.path.realpath(path or os.curdir) != lib_real
+        ]
         versions = {}
         try:
-            for dist in importlib.metadata.distributions(path=[lib_dir]):
-                name = dist.metadata['Name'] if dist.metadata else None
-                if name:
-                    versions[canonicalize_name(name)] = dist.version
+            self._add_distribution_versions(
+                versions,
+                importlib.metadata.distributions(path=runtime_paths),
+            )
         except Exception:
-            logger.exception('Could not read installed plugin dependencies from _lib')
+            logger.exception('Could not read installed runtime dependencies')
+        return versions
+
+    def _installed_dist_versions(self, include_environment=False):
+        versions = self._environment_dist_versions() if include_environment else {}
+        lib_dir = os.path.join(config.PLUGINS_DIR, '_lib')
+        if os.path.isdir(lib_dir):
+            try:
+                self._add_distribution_versions(
+                    versions,
+                    importlib.metadata.distributions(path=[lib_dir]),
+                )
+            except Exception:
+                logger.exception('Could not read installed plugin dependencies from _lib')
         return versions
 
     def _missing_specs(self, specs, have=None):
@@ -466,19 +497,83 @@ class PluginManager:
                     missing.append(spec)
         return missing
 
+    def _runtime_requirement_conflicts(self, missing_specs, runtime_versions):
+        conflicts = []
+        for spec in missing_specs:
+            try:
+                name = canonicalize_name(Requirement(spec).name)
+            except Exception:
+                continue
+            if name in runtime_versions:
+                conflicts.append((spec, runtime_versions[name]))
+        return conflicts
+
+    def _reject_invalid_specs(self, missing_specs):
+        invalid = [spec for spec in missing_specs if not _valid_requirement(spec)]
+        if not invalid:
+            return False
+        self.last_pip_error = 'invalid plugin requirement(s): ' + ', '.join(invalid)
+        logger.error('Refusing invalid plugin requirement(s): %s', invalid)
+        return True
+
     def _install_specs(self, requirements, plugin_ids=None):
-        specs = sorted({str(s) for s in (requirements or []) if _valid_requirement(s)})
+        self.last_pip_error = None
+        raw_requirements = list(requirements or [])
+        invalid = [str(s) for s in raw_requirements if not isinstance(s, str)]
+        specs = sorted({s for s in raw_requirements if isinstance(s, str)})
         self._ensure_lib_on_path()
+        if invalid:
+            self.last_pip_error = 'invalid plugin requirement(s): ' + ', '.join(invalid)
+            logger.error('Refusing invalid plugin requirement(s): %s', invalid)
+            return False
         if not specs:
             return True
-        if getattr(sys, 'frozen', False) or not config.PLUGIN_ALLOW_PIP:
-            return False
-        if not self._missing_specs(specs):
+        frozen = getattr(sys, 'frozen', False)
+        allow_pip = config.PLUGIN_ALLOW_PIP and not frozen
+        runtime_versions = self._environment_dist_versions()
+        have = dict(runtime_versions)
+        lib_dir = os.path.join(config.PLUGINS_DIR, '_lib')
+        if os.path.isdir(lib_dir):
+            self._add_distribution_versions(
+                have,
+                importlib.metadata.distributions(path=[lib_dir]),
+            )
+        missing = self._missing_specs(specs, have=have)
+        if not missing:
             return True
+        if self._reject_invalid_specs(missing):
+            return False
+        if not allow_pip:
+            return False
+        conflicts = self._runtime_requirement_conflicts(missing, runtime_versions)
+        if conflicts:
+            details = ', '.join(f'{spec} (runtime has {version})' for spec, version in conflicts)
+            self.last_pip_error = (
+                'plugin requirement(s) conflict with the version bundled in AudioMuse-AI: ' + details
+            )
+            logger.warning('%s', self.last_pip_error)
+            return False
         with _install_lock():
-            missing = self._missing_specs(specs)
+            runtime_versions = self._environment_dist_versions()
+            have = dict(runtime_versions)
+            if os.path.isdir(lib_dir):
+                self._add_distribution_versions(
+                    have,
+                    importlib.metadata.distributions(path=[lib_dir]),
+                )
+            missing = self._missing_specs(specs, have=have)
             if not missing:
                 return True
+            if self._reject_invalid_specs(missing):
+                return False
+            conflicts = self._runtime_requirement_conflicts(missing, runtime_versions)
+            if conflicts:
+                details = ', '.join(f'{spec} (runtime has {version})' for spec, version in conflicts)
+                self.last_pip_error = (
+                    'plugin requirement(s) conflict with the version bundled in AudioMuse-AI: ' + details
+                )
+                logger.warning('%s', self.last_pip_error)
+                return False
             logger.warning(
                 'Dependencies for plugin(s) %s are missing or version-mismatched; installing from PyPI: %s',
                 ', '.join(sorted(plugin_ids)) if plugin_ids else '?',
@@ -490,13 +585,45 @@ class PluginManager:
         if not self.enabled():
             return
         frozen = getattr(sys, 'frozen', False)
+        install_supported = config.PLUGIN_ALLOW_PIP and not frozen
         specs = []
         plugins_with_reqs = []
+        have = self._installed_dist_versions(include_environment=True) if not install_supported else None
         for plugin_id, record in self.records.items():
             if record['enabled'] and record['requirements'] and self._runs_here(record, role):
-                if frozen or not config.PLUGIN_ALLOW_PIP:
-                    record['load_status'] = 'incompatible'
-                    self._persist_status(plugin_id, 'incompatible')
+                if not install_supported:
+                    reqs = sorted({str(s) for s in record['requirements'] if isinstance(s, str)})
+                    invalid = [s for s in record['requirements'] if not isinstance(s, str)]
+                    missing = [str(s) for s in invalid] + self._missing_specs(reqs, have=have)
+                    if missing:
+                        record['load_status'] = 'incompatible'
+                        record.pop('deps_error', None)
+                        record.pop('error', None)
+                        self._persist_status(
+                            plugin_id,
+                            'incompatible',
+                            role=_role_target(role) if role is not None else None,
+                        )
+                        logger.warning(
+                            'Plugin %s has unsatisfied requirement(s) in a build without pip installs: %s',
+                            plugin_id, missing,
+                        )
+                    else:
+                        record.pop('deps_error', None)
+                        manifest = record.get('manifest') or {}
+                        if (
+                            record.get('load_status') == 'incompatible'
+                            and version_ge(config.APP_VERSION, manifest.get('min_core_version'))
+                        ):
+                            record['load_status'] = None
+                            self._clear_incompatible_status(
+                                plugin_id,
+                                _role_target(role) if role is not None else None,
+                            )
+                        logger.info(
+                            'Plugin %s requirements are already satisfied by the runtime environment: %s',
+                            plugin_id, reqs,
+                        )
                 else:
                     specs.extend(record['requirements'])
                     plugins_with_reqs.append(plugin_id)
@@ -508,19 +635,25 @@ class PluginManager:
                         'Dependency install failed for plugin %s: %s',
                         plugin_id, record['requirements'],
                     )
-        have = self._installed_dist_versions() if plugins_with_reqs else {}
+        have = self._installed_dist_versions(include_environment=True) if plugins_with_reqs else {}
         for plugin_id in plugins_with_reqs:
             record = self.records[plugin_id]
-            unmet = self._missing_specs(
-                sorted({str(s) for s in record['requirements'] if _valid_requirement(s)}),
+            raw_requirements = record['requirements']
+            unmet = [
+                str(s) for s in raw_requirements if not isinstance(s, str)
+            ] + self._missing_specs(
+                sorted({str(s) for s in raw_requirements if isinstance(s, str)}),
                 have=have,
             )
             if unmet:
+                record.pop('error', None)
                 record['deps_error'] = (
                     'unsatisfied requirement(s) after install: ' + ', '.join(unmet) +
-                    ' (another plugin may pin a conflicting version of the same package)'
+                    ' (another plugin or a package bundled with AudioMuse-AI may pin a conflicting version of the same package)'
                 )
                 logger.error('Plugin %s has %s', plugin_id, record['deps_error'])
+            else:
+                record.pop('deps_error', None)
 
     def _persist_status(self, plugin_id, status, role=None, error=None):
         if role is None and self._loaded_role is not None:
@@ -533,6 +666,18 @@ class PluginManager:
                 connection.close()
         except Exception:
             logger.exception('Failed to persist load_status for plugin %s', plugin_id)
+
+    def _clear_incompatible_status(self, plugin_id, role=None):
+        if role is None and self._loaded_role is not None:
+            role = _role_target(self._loaded_role)
+        try:
+            connection = database.connect_raw()
+            try:
+                database.clear_plugin_load_status(plugin_id, connection, role=role)
+            finally:
+                connection.close()
+        except Exception:
+            logger.exception('Failed to clear incompatible status for plugin %s', plugin_id)
 
     def _purge_modules(self, plugin_id):
         prefix = f'{NAMESPACE}.{plugin_id}'
@@ -558,6 +703,8 @@ class PluginManager:
         app_obj = flask_app
         if app_obj is None:
             from flask_app import app as app_obj
+        no_pip = getattr(sys, 'frozen', False) or not config.PLUGIN_ALLOW_PIP
+        runtime_have = self._installed_dist_versions(include_environment=True) if no_pip else None
         for plugin_id, record in self.records.items():
             if not record['enabled']:
                 continue
@@ -571,10 +718,20 @@ class PluginManager:
                 record['load_status'] = 'incompatible'
                 self._persist_status(plugin_id, 'incompatible')
                 continue
-            if record.get('requirements') and getattr(sys, 'frozen', False):
-                record['load_status'] = 'incompatible'
-                self._persist_status(plugin_id, 'incompatible')
-                continue
+            if record.get('requirements') and no_pip:
+                reqs = sorted({str(s) for s in record['requirements'] if isinstance(s, str)})
+                invalid = [str(s) for s in record['requirements'] if not isinstance(s, str)]
+                missing = [str(s) for s in invalid] + self._missing_specs(reqs, have=runtime_have)
+                if missing:
+                    record['load_status'] = 'incompatible'
+                    record.pop('deps_error', None)
+                    record.pop('error', None)
+                    self._persist_status(plugin_id, 'incompatible')
+                    logger.warning(
+                        'Skipping plugin %s: requirement(s) not available in this build: %s',
+                        plugin_id, missing,
+                    )
+                    continue
             try:
                 with app_obj.app_context():
                     ctx = self._build_context(plugin_id, role)
@@ -701,11 +858,37 @@ class PluginManager:
         deps_ok = self._install_specs(requirements, [plugin_id])
         deps_error = None
         pip_possible = config.PLUGIN_ALLOW_PIP and not getattr(sys, 'frozen', False)
-        if not deps_ok and pip_possible:
-            deps_error = self.last_pip_error or 'dependency install failed; check the container logs'
-            self._persist_status(plugin_id, 'deps_failed', role='flask', error=deps_error)
-        elif pip_possible:
+        existing_record = self.records.get(plugin_id)
+        if not deps_ok:
+            if pip_possible:
+                deps_error = self.last_pip_error or 'dependency install failed; check the container logs'
+            else:
+                reqs = sorted({str(s) for s in (requirements or []) if isinstance(s, str)})
+                invalid = [str(s) for s in (requirements or []) if not isinstance(s, str)]
+                missing = invalid + self._missing_specs(
+                    reqs,
+                    have=self._installed_dist_versions(include_environment=True),
+                )
+                deps_error = (
+                    'unsatisfied requirement(s) in a build without pip installs: '
+                    + ', '.join(missing or reqs)
+                )
+            status = 'deps_failed' if pip_possible else 'incompatible'
+            if existing_record is not None:
+                existing_record['load_status'] = status
+                existing_record.pop('error', None)
+                if pip_possible:
+                    existing_record['deps_error'] = deps_error
+                else:
+                    existing_record.pop('deps_error', None)
+            self._persist_status(plugin_id, status, role='flask', error=deps_error)
+        else:
             self._persist_status(plugin_id, None, role='flask', error=None)
+            self._clear_incompatible_status(plugin_id, role='flask')
+            if existing_record is not None:
+                existing_record.pop('deps_error', None)
+                existing_record['load_status'] = None
+                existing_record['error'] = None
             try:
                 connection = database.connect_raw()
                 try:
@@ -714,7 +897,8 @@ class PluginManager:
                     connection.close()
             except Exception:
                 logger.exception('Failed to clear deps_failed status for plugin %s', plugin_id)
-        self.run_install_hooks(plugin_id)
+        if deps_ok or pip_possible:
+            self.run_install_hooks(plugin_id)
         self._runtime_dirty = True
         return manifest, deps_ok, deps_error
 

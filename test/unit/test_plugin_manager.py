@@ -19,7 +19,10 @@ Main Features:
 
 import hashlib
 import io
+import os
 import sys
+import sysconfig
+import types
 import zipfile
 
 import pytest
@@ -80,6 +83,8 @@ class _DummyConn:
 
 @pytest.fixture(autouse=True)
 def _reset_namespace():
+    original_sys_path = list(sys.path)
+
     def _clear():
         for name in [n for n in sys.modules
                      if n == manager.NAMESPACE or n.startswith(manager.NAMESPACE + '.')]:
@@ -87,6 +92,20 @@ def _reset_namespace():
     _clear()
     yield
     _clear()
+    sys.path[:] = original_sys_path
+
+
+_ORIGINAL_ENVIRONMENT_DIST_VERSIONS = manager.PluginManager._environment_dist_versions
+
+
+@pytest.fixture(autouse=True)
+def _isolate_plugin_environment(monkeypatch):
+    monkeypatch.setattr(
+        manager.PluginManager,
+        '_environment_dist_versions',
+        lambda self: {},
+    )
+    yield
 
 
 class TestVersionCompare:
@@ -245,6 +264,490 @@ class TestRequirementPinning:
         assert manager._valid_requirement('matplotlib==3.9.0') is True
         assert manager._valid_requirement('matplotlib>=3.8,<4') is True
         assert manager._valid_requirement('-r requirements.txt') is False
+
+
+class TestFrozenRuntimeRequirements:
+    def _write_dist(self, root, name, version):
+        dist = root / f'{name.replace("-", "_")}-{version}.dist-info'
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / 'METADATA').write_text(
+            f'Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n',
+            encoding='utf-8',
+        )
+
+    def _set_runtime(self, monkeypatch, tmp_path, runtime=()):
+        runtime_dir = tmp_path / 'runtime'
+        runtime_dir.mkdir()
+        for name, version in runtime:
+            self._write_dist(runtime_dir, name, version)
+        lib_dir = tmp_path / '_lib'
+        stdlib_roots = {
+            os.path.realpath(sysconfig.get_path('stdlib')),
+            os.path.realpath(sysconfig.get_path('platstdlib')),
+        }
+        package_roots = set()
+        for key in ('purelib', 'platlib'):
+            path = sysconfig.get_path(key)
+            if path:
+                package_roots.add(os.path.realpath(path))
+        package_roots.update(
+            os.path.realpath(path)
+            for path in sys.path
+            if os.path.basename(path.rstrip(os.sep)) in ('site-packages', 'dist-packages')
+        )
+        repo_root = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', '..'))
+        test_root = os.path.realpath(os.path.dirname(__file__))
+
+        def _is_under(path, root):
+            return path == root or path.startswith(root + os.sep)
+
+        def _keep_path(path):
+            resolved = os.path.realpath(path or os.getcwd())
+            if resolved == str(lib_dir):
+                return False
+            if any(_is_under(resolved, root) for root in package_roots):
+                return False
+            if resolved in (repo_root, test_root):
+                return True
+            return any(_is_under(resolved, root) for root in stdlib_roots)
+
+        monkeypatch.setattr(
+            sys,
+            'path',
+            [str(runtime_dir)] + [p for p in sys.path if _keep_path(p)],
+        )
+        monkeypatch.setattr(config, 'PLUGINS_DIR', str(tmp_path))
+        monkeypatch.setattr(config, 'PLUGINS_ENABLED', True)
+        monkeypatch.setattr(config, 'APP_VERSION', 'v2.5.0')
+        return runtime_dir, lib_dir
+
+    def _new_manager(self, monkeypatch):
+        mgr = manager.PluginManager()
+        monkeypatch.setattr(
+            mgr,
+            '_environment_dist_versions',
+            types.MethodType(_ORIGINAL_ENVIRONMENT_DIST_VERSIONS, mgr),
+        )
+        return mgr
+
+    def test_frozen_build_accepts_satisfied_runtime_requirement(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'withdep', 'def register(ctx):\n    pass\n')
+
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        mgr.records = {'withdep': _record('withdep', requirements=['matplotlib>=3.8'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert mgr.records['withdep']['load_status'] is None
+
+        mgr.load('worker')
+        assert mgr.records['withdep']['load_status'] == 'ok'
+
+    def test_frozen_build_skips_unsatisfied_runtime_requirement(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')])
+        _write_plugin(tmp_path, 'baddep', "raise RuntimeError('must not import')\n")
+
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        mgr.records = {'baddep': _record('baddep', requirements=['matplotlib>=3.8'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert mgr.records['baddep']['load_status'] == 'incompatible'
+
+        mgr.load('worker')
+        assert mgr.records['baddep']['load_status'] == 'incompatible'
+
+    def _install_manager(self, monkeypatch, tmp_path, frozen=True):
+        monkeypatch.setattr(sys, 'frozen', frozen, raising=False)
+        monkeypatch.setattr(database, 'upsert_plugin', lambda *a, **k: None)
+        monkeypatch.setattr(database, 'connect_raw', lambda: _DummyConn())
+        state = {
+            'statuses': [],
+            'cleared_deps': [],
+            'cleared_incompatible': [],
+            'hooks': [],
+        }
+        monkeypatch.setattr(
+            database, 'set_plugin_load_status',
+            lambda plugin_id, status, conn=None, role=None, error=None:
+                state['statuses'].append((plugin_id, status, role, error)),
+        )
+        monkeypatch.setattr(
+            database, 'clear_plugin_deps_failed',
+            lambda plugin_id, conn=None: state['cleared_deps'].append(plugin_id),
+        )
+        monkeypatch.setattr(
+            database, 'clear_plugin_load_status',
+            lambda plugin_id, conn=None, role=None: state['cleared_incompatible'].append(plugin_id),
+        )
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_purge_modules', lambda plugin_id: None)
+        monkeypatch.setattr(mgr, '_materialize_one', lambda *a, **k: None)
+        monkeypatch.setattr(
+            mgr, 'run_install_hooks',
+            lambda plugin_id: state['hooks'].append(plugin_id),
+        )
+        return mgr, state
+
+    def test_frozen_install_package_accepts_satisfied_requirements(self, monkeypatch, tmp_path):
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        mgr, state = self._install_manager(monkeypatch, tmp_path)
+        manifest = {
+            'id': 'demo', 'name': 'Demo', 'version': '1.0.0',
+            'min_core_version': '2.5.0', 'requirements': ['matplotlib>=3.8'],
+        }
+        _manifest, deps_ok, deps_error = mgr.install_package(
+            _make_zip({'__init__.py': ''}), manifest, source_url='https://e/demo.zip'
+        )
+        assert deps_ok is True
+        assert deps_error is None
+        assert state['hooks'] == ['demo']
+        assert state['cleared_deps'] == ['demo']
+        assert state['cleared_incompatible'] == ['demo']
+
+    def test_frozen_install_package_clears_stale_record_deps_error(self, monkeypatch, tmp_path):
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        mgr, state = self._install_manager(monkeypatch, tmp_path)
+        mgr.records = {'demo': {'deps_error': 'old failure'}}
+        manifest = {
+            'id': 'demo', 'name': 'Demo', 'version': '1.0.0',
+            'min_core_version': '2.5.0', 'requirements': ['matplotlib>=3.8'],
+        }
+        _manifest, deps_ok, _deps_error = mgr.install_package(
+            _make_zip({'__init__.py': ''}), manifest, source_url='https://e/demo.zip'
+        )
+        assert deps_ok is True
+        assert 'deps_error' not in mgr.records['demo']
+        assert state['cleared_incompatible'] == ['demo']
+
+    def test_frozen_install_package_reports_unsatisfied_requirements(self, monkeypatch, tmp_path):
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')])
+        mgr, state = self._install_manager(monkeypatch, tmp_path)
+        manifest = {
+            'id': 'demo', 'name': 'Demo', 'version': '1.0.0',
+            'min_core_version': '2.5.0', 'requirements': ['matplotlib>=3.8'],
+        }
+        _manifest, deps_ok, deps_error = mgr.install_package(
+            _make_zip({'__init__.py': ''}), manifest, source_url='https://e/demo.zip'
+        )
+        assert deps_ok is False
+        assert 'matplotlib>=3.8' in deps_error
+        assert 'without pip installs' in deps_error
+        assert state['statuses'] == [('demo', 'incompatible', 'flask', deps_error)]
+        assert state['hooks'] == []
+        assert state['cleared_incompatible'] == []
+
+    def test_frozen_install_package_clears_stale_record_deps_error_on_failure(
+        self, monkeypatch, tmp_path
+    ):
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')])
+        mgr, state = self._install_manager(monkeypatch, tmp_path)
+        mgr.records = {'demo': {'deps_error': 'old failure', 'error': 'old error', 'load_status': 'error'}}
+        manifest = {
+            'id': 'demo', 'name': 'Demo', 'version': '1.0.0',
+            'min_core_version': '2.5.0', 'requirements': ['matplotlib>=3.8'],
+        }
+        _manifest, deps_ok, _deps_error = mgr.install_package(
+            _make_zip({'__init__.py': ''}), manifest, source_url='https://e/demo.zip'
+        )
+        assert deps_ok is False
+        assert 'deps_error' not in mgr.records['demo']
+        assert 'error' not in mgr.records['demo']
+        assert mgr.records['demo']['load_status'] == 'incompatible'
+
+    def test_pip_disabled_accepts_satisfied_runtime_requirement(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', False, raising=False)
+        monkeypatch.setattr(config, 'PLUGIN_ALLOW_PIP', False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'withdep', 'def register(ctx):\n    pass\n')
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        mgr.records = {'withdep': _record('withdep', requirements=['matplotlib>=3.8'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert mgr.records['withdep']['load_status'] is None
+        mgr.load('worker')
+        assert mgr.records['withdep']['load_status'] == 'ok'
+
+    def test_satisfied_runtime_requirement_clears_incompatible_status(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'withdep', 'def register(ctx):\n    pass\n')
+        cleared = []
+        monkeypatch.setattr(database, 'connect_raw', lambda: _DummyConn())
+        monkeypatch.setattr(
+            database, 'clear_plugin_load_status',
+            lambda plugin_id, conn=None, role=None: cleared.append(plugin_id),
+        )
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        record = _record('withdep', requirements=['matplotlib>=3.8'])
+        record['load_status'] = 'incompatible'
+        mgr.records = {'withdep': record}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert record['load_status'] is None
+        assert cleared == ['withdep']
+        mgr.load('worker')
+        assert record['load_status'] == 'ok'
+
+    def test_clear_incompatible_status_uses_loaded_role(self, monkeypatch):
+        captured = []
+        monkeypatch.setattr(database, 'connect_raw', lambda: _DummyConn())
+        monkeypatch.setattr(
+            database, 'clear_plugin_load_status',
+            lambda plugin_id, conn=None, role=None: captured.append((plugin_id, role)),
+        )
+        mgr = manager.PluginManager()
+        mgr._loaded_role = 'web'
+        mgr._clear_incompatible_status('demo')
+        mgr._loaded_role = 'worker'
+        mgr._clear_incompatible_status('demo')
+        mgr._clear_incompatible_status('demo', role='flask')
+        assert captured == [('demo', 'flask'), ('demo', 'worker'), ('demo', 'flask')]
+
+    def test_runtime_distribution_wins_over_plugin_lib(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        runtime_dir, lib_dir = self._set_runtime(
+            monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')]
+        )
+        self._write_dist(lib_dir, 'matplotlib', '3.7.0')
+        mgr = self._new_manager(monkeypatch)
+        mgr.setup_namespace()
+        assert str(lib_dir) in sys.path
+
+        assert mgr._installed_dist_versions(include_environment=True)['matplotlib'] == '3.9.0'
+        assert mgr._install_specs(['matplotlib>=3.8'], ['withdep']) is True
+
+    def test_frozen_requirement_uses_actual_runtime_version(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        runtime_dir, lib_dir = self._set_runtime(
+            monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')]
+        )
+        self._write_dist(lib_dir, 'matplotlib', '3.9.0')
+        mgr = self._new_manager(monkeypatch)
+        mgr.setup_namespace()
+        assert str(lib_dir) in sys.path
+
+        assert mgr._installed_dist_versions(include_environment=True)['matplotlib'] == '3.7.0'
+        assert mgr._install_specs(['matplotlib>=3.8'], ['withdep']) is False
+
+    def test_plugin_lib_is_fallback_when_runtime_lacks_package(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        runtime_dir, lib_dir = self._set_runtime(monkeypatch, tmp_path, runtime=[])
+        self._write_dist(lib_dir, 'matplotlib', '3.9.0')
+        mgr = self._new_manager(monkeypatch)
+        mgr.setup_namespace()
+
+        assert mgr._installed_dist_versions(include_environment=True)['matplotlib'] == '3.9.0'
+        assert mgr._install_specs(['matplotlib>=3.8'], ['withdep']) is True
+
+    def test_frozen_install_specs_uses_runtime_distributions(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('onnxruntime', '1.28.0')])
+        mgr = self._new_manager(monkeypatch)
+
+        assert mgr._install_specs(['onnxruntime>=1.24.4'], ['vulkan_backend']) is True
+        assert mgr._install_specs(['onnxruntime>=1.30'], ['vulkan_backend']) is False
+
+    def test_invalid_requirement_is_not_accepted_when_pip_is_disabled(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'baddep', "raise RuntimeError('must not import')\n")
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        mgr.records = {'baddep': _record('baddep', requirements=['-r requirements.txt'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert mgr.records['baddep']['load_status'] == 'incompatible'
+        mgr.load('worker')
+        assert mgr.records['baddep']['load_status'] == 'incompatible'
+
+    def test_pip_enabled_skips_pip_when_runtime_satisfies_requirement(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', False, raising=False)
+        monkeypatch.setattr(config, 'PLUGIN_ALLOW_PIP', True)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        mgr = self._new_manager(monkeypatch)
+        calls = []
+        monkeypatch.setattr(mgr, '_pip_install', lambda specs: calls.append(specs) or True)
+        mgr.records = {'withreq': _record('withreq', requirements=['matplotlib>=3.8'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements()
+        assert calls == []
+        assert 'deps_error' not in mgr.records['withreq']
+
+    def test_pip_enabled_refuses_to_shadow_runtime_version(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', False, raising=False)
+        monkeypatch.setattr(config, 'PLUGIN_ALLOW_PIP', True)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')])
+        mgr = self._new_manager(monkeypatch)
+        calls = []
+        monkeypatch.setattr(mgr, '_pip_install', lambda specs: calls.append(specs) or True)
+        mgr.records = {'withreq': _record('withreq', requirements=['matplotlib==3.9.0'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements()
+        assert calls == []
+        assert 'matplotlib==3.9.0' in mgr.records['withreq']['deps_error']
+        assert 'conflicting version' in mgr.records['withreq']['deps_error']
+        assert 'bundled in AudioMuse-AI' in mgr.last_pip_error
+
+    def test_pip_enabled_refuses_invalid_requirement(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', False, raising=False)
+        monkeypatch.setattr(config, 'PLUGIN_ALLOW_PIP', True)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[])
+        mgr = self._new_manager(monkeypatch)
+        calls = []
+        monkeypatch.setattr(mgr, '_pip_install', lambda specs: calls.append(specs) or True)
+        mgr.records = {'withreq': _record('withreq', requirements=['-r requirements.txt'])}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements()
+        assert calls == []
+        assert '-r requirements.txt' in mgr.records['withreq']['deps_error']
+        assert 'invalid plugin requirement' in mgr.last_pip_error
+
+    def test_satisfied_runtime_requirement_preserves_incompatible_for_newer_core(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'withdep', 'def register(ctx):\n    pass\n')
+        cleared = []
+        monkeypatch.setattr(database, 'connect_raw', lambda: _DummyConn())
+        monkeypatch.setattr(
+            database, 'clear_plugin_load_status',
+            lambda plugin_id, conn=None, role=None: cleared.append(plugin_id),
+        )
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        record = _record(
+            'withdep',
+            requirements=['matplotlib>=3.8'],
+            manifest={'min_core_version': '9.9.9'},
+        )
+        record['load_status'] = 'incompatible'
+        mgr.records = {'withdep': record}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert record['load_status'] == 'incompatible'
+        assert cleared == []
+        mgr.load('worker')
+        assert record['load_status'] == 'incompatible'
+
+    def test_satisfied_runtime_requirement_clears_stale_deps_error(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'withdep', 'def register(ctx):\n    pass\n')
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        record = _record('withdep', requirements=['matplotlib>=3.8'])
+        record['deps_error'] = 'old install failure'
+        record['load_status'] = 'deps_failed'
+        mgr.records = {'withdep': record}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert 'deps_error' not in record
+        mgr.load('worker')
+        assert record['load_status'] == 'ok'
+
+    def test_host_distribution_outside_runtime_dir_is_ignored(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        runtime_dir, _lib_dir = self._set_runtime(
+            monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')]
+        )
+        host_dir = tmp_path / 'host-site'
+        self._write_dist(host_dir, 'matplotlib', '3.11.2')
+        monkeypatch.setattr(sys, 'path', [str(runtime_dir), str(host_dir)] + sys.path)
+        mgr = self._new_manager(monkeypatch)
+
+        versions = mgr._installed_dist_versions(include_environment=True)
+        assert versions['matplotlib'] == '3.9.0'
+
+    def test_unsatisfied_runtime_requirement_clears_stale_deps_error(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')])
+        _write_plugin(tmp_path, 'withdep', 'raise RuntimeError("must not import")\n')
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        record = _record('withdep', requirements=['matplotlib>=3.8'])
+        record['deps_error'] = 'old install failure'
+        record['error'] = 'old load failure'
+        mgr.records = {'withdep': record}
+        mgr.setup_namespace()
+
+        mgr.ensure_requirements('worker')
+        assert record['load_status'] == 'incompatible'
+        assert 'deps_error' not in record
+        assert 'error' not in record
+        mgr.load('worker')
+        assert record['load_status'] == 'incompatible'
+        assert 'deps_error' not in record
+
+    def test_non_string_requirement_is_not_treated_as_valid(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')])
+        _write_plugin(tmp_path, 'withdep', 'raise RuntimeError("must not import")\n')
+        mgr = self._new_manager(monkeypatch)
+        monkeypatch.setattr(mgr, '_persist_status', lambda *a, **k: None)
+        mgr.records = {'withdep': _record('withdep', requirements=[None])}
+        mgr.setup_namespace()
+
+        assert mgr._install_specs([None], ['withdep']) is False
+        mgr.ensure_requirements('worker')
+        assert mgr.records['withdep']['load_status'] == 'incompatible'
+        mgr.load('worker')
+        assert mgr.records['withdep']['load_status'] == 'incompatible'
+
+    def test_distribution_without_version_is_skipped(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+        runtime_dir, _lib_dir = self._set_runtime(
+            monkeypatch, tmp_path, runtime=[('matplotlib', '3.9.0')]
+        )
+        broken = runtime_dir / 'broken-0.dist-info'
+        broken.mkdir()
+        (broken / 'METADATA').write_text(
+            'Metadata-Version: 2.1\nName: broken\n',
+            encoding='utf-8',
+        )
+        mgr = self._new_manager(monkeypatch)
+
+        versions = mgr._installed_dist_versions(include_environment=True)
+        assert versions['matplotlib'] == '3.9.0'
+        assert 'broken' not in versions
+        assert 'None' not in versions.values()
+
+    def test_pip_enabled_install_package_reports_runtime_conflict(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(config, 'PLUGIN_ALLOW_PIP', True)
+        self._set_runtime(monkeypatch, tmp_path, runtime=[('matplotlib', '3.7.0')])
+        mgr, state = self._install_manager(monkeypatch, tmp_path, frozen=False)
+        calls = []
+        monkeypatch.setattr(mgr, '_pip_install', lambda specs: calls.append(specs) or True)
+        manifest = {
+            'id': 'demo', 'name': 'Demo', 'version': '1.0.0',
+            'min_core_version': '2.5.0', 'requirements': ['matplotlib==3.9.0'],
+        }
+        mgr.records = {'demo': {'load_status': None}}
+        _manifest, deps_ok, deps_error = mgr.install_package(
+            _make_zip({'__init__.py': ''}), manifest, source_url='https://e/demo.zip'
+        )
+        assert deps_ok is False
+        assert 'matplotlib==3.9.0' in deps_error
+        assert 'bundled in AudioMuse-AI' in deps_error
+        assert calls == []
+        assert state['statuses'] == [('demo', 'deps_failed', 'flask', deps_error)]
+        assert state['hooks'] == ['demo']
+        assert mgr.records['demo']['load_status'] == 'deps_failed'
+        assert mgr.records['demo']['deps_error'] == deps_error
 
 
 class TestPipInstallArgs:
