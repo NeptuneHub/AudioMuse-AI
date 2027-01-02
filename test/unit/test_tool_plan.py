@@ -941,7 +941,8 @@ class TestMaleVoiceExcludesFemale:
             {'genres': ['jazz', 'rock']}, {'a': weak, 'b': {'mood_vector': 'pop:0.4,rock:0.08'}},
             [{'item_id': 'a'}, {'item_id': 'b'}],
         )
-        assert machine['genres'][0] == 1 and '1/2 carry it' in lines[0]
+        assert machine['genres'][0] == 1
+        assert '1/2 carry it' in lines[0]
 
     def test_songs_without_a_female_tag_rank_first(self):
         from tasks.ai import rerank

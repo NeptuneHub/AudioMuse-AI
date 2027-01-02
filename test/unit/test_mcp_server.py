@@ -390,7 +390,7 @@ class TestDatabaseGenreQuery:
         params = cur.execute.call_args[0][1]
         limits = [p for p in params if isinstance(p, float)]
         assert TAG_PRESENT_SCORE == 0.1
-        assert limits and set(limits) == {TAG_PRESENT_SCORE}
+        assert set(limits) == {TAG_PRESENT_SCORE}
 
     def test_alchemy_keeps_only_songs_that_really_have_a_seed_genre(self):
         mod = _import_mcp_impl()
