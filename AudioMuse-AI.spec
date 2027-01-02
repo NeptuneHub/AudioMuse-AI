@@ -5,6 +5,7 @@ import os
 import platform
 import sys
 
+from PyInstaller.building.utils import format_binaries_and_datas
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 ROOT = SPECPATH
@@ -15,6 +16,11 @@ _cfg_path = os.path.join(ROOT, "scripts", "standalone", "config.py")
 _cfg_spec = importlib.util.spec_from_file_location("_amai_build_config", _cfg_path)
 _cfg = importlib.util.module_from_spec(_cfg_spec)
 _cfg_spec.loader.exec_module(_cfg)
+
+_spec_deps_path = os.path.join(ROOT, "scripts", "standalone", "spec_deps.py")
+_spec_deps_spec = importlib.util.spec_from_file_location("_amai_spec_deps", _spec_deps_path)
+_spec_deps = importlib.util.module_from_spec(_spec_deps_spec)
+_spec_deps_spec.loader.exec_module(_spec_deps)
 
 target = _cfg.resolve_target(os.environ.get("AUDIOMUSE_BUILD_TARGET"))
 cfg = _cfg.PLATFORMS[target]
@@ -118,6 +124,22 @@ a = Analysis(
     excludes=excludes,
     noarchive=False,
 )
+
+# Plugin requirements are checked with importlib.metadata in the frozen runtime,
+# so copy metadata only for bundled distributions from the requirements closure.
+_collected_modules = _spec_deps.collected_modules(a.pure, a.binaries, a.datas)
+_datas = _spec_deps.metadata_datas(
+    os.path.join(ROOT, "requirements", f"{target}.txt"),
+    _collected_modules,
+    excludes=excludes,
+)
+_existing_destinations = {os.path.normcase(dest) for dest, _src, _type in a.datas}
+for _dest, _src in sorted(format_binaries_and_datas(_datas)):
+    _key = os.path.normcase(_dest)
+    if _key in _existing_destinations:
+        continue
+    _existing_destinations.add(_key)
+    a.datas.append((_dest, _src, "DATA"))
 
 pyz = PYZ(a.pure)
 
