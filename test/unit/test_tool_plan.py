@@ -885,7 +885,10 @@ class TestInstrumentalRerank:
         s = rerank._filter_dim_scores(
             {'instrumental': False}, {'mood_vector': 'instrumental:0.80'}
         )
-        assert abs(s['instrumental'] - 0.2) < 1e-9
+        assert abs(s['instrumental'] - 0.3) < 1e-9
+        weak = rerank._filter_dim_scores({'instrumental': False}, {'mood_vector': 'instrumental:0.02'})
+        untagged = rerank._filter_dim_scores({'instrumental': False}, {'mood_vector': 'rock:0.60'})
+        assert weak['instrumental'] < 0.5 and untagged['instrumental'] == 1.0
 
     def test_instrumental_tracks_rank_first(self):
         from tasks.ai import rerank
@@ -920,7 +923,7 @@ class TestMaleVoiceExcludesFemale:
         assert rerank._filter_dim_scores(filt, {'mood_vector': 'rock:0.50'})['voices'] == 1.0
         assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.60'})['voices'] == 0.0
         assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalist:0.40'})['voices'] == 0.0
-        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.10'})['voices'] == 1.0
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.008'})['voices'] == 0.0
 
     def test_songs_without_a_female_tag_rank_first(self):
         from tasks.ai import rerank

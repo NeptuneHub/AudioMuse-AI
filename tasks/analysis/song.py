@@ -32,13 +32,13 @@ Main Features:
   today. And a partly corrupt file stores a short duration, which makes the
   identity duration veto (DURATION_TOLERANCE_SECONDS, 1s) split it from an intact
   copy of the same song on another server. That split is DELIBERATE: a damaged
-  file must not share a catalogue row with a good one, otherwise replacing it with
-  a working copy would reuse the damaged embedding instead of re-analyzing it.
+  file must not share a catalogue row with a good one.
 * run_clap_for_track / run_lyrics_for_track: the optional per-song stages; every
   failure is recorded through the central error registry and never raised past
   the stage (a DB outage is the one exception: it re-raises so the album retries).
 * persist_musicnn_results / persist_clap_embedding / refresh_other_features:
   the writes; other_features starts as zeros and is refreshed when CLAP lands.
+  refresh_moods writes only the mood tags of a song already in the catalogue.
 * run_song_analyzed_hook: the plugin hook, carrying the server the song was
   analyzed from (server_id / server_name).
 """
@@ -71,6 +71,7 @@ from config import (
 )
 from database import (
     get_db,
+    pack_moods,
     save_track_analysis_and_embedding,
     save_clap_embedding,
     save_lyrics_embedding,
@@ -594,7 +595,7 @@ def _run_musicnn_models(final_patches, mood_labels_list, model_paths, onnx_sessi
             onnx_sessions['prediction'] = new_prediction_sess
         prediction_sess = new_prediction_sess
 
-        final_mood_predictions = sigmoid(np.mean(sigmoid(mood_logits), axis=0))
+        final_mood_predictions = np.mean(sigmoid(mood_logits), axis=0)
         moods = {
             label: float(score)
             for label, score in zip(mood_labels_list, final_mood_predictions)
@@ -642,7 +643,7 @@ class AudioTooShortError(RuntimeError):
 
 def _analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
                    return_audio=False, raise_on_unreadable=False,
-                   native_audio=None, native_sr=None):
+                   native_audio=None, native_sr=None, basic_features=True):
     name = os.path.basename(file_path)
     logger.info(f"Starting analysis for: {name}")
     nothing = (None, None, None, None) if return_audio else (None, None)
@@ -660,14 +661,14 @@ def _analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
         return nothing
 
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='musicnn-features') as pool:
-        features = pool.submit(extract_basic_features, audio, sr)
+        features = pool.submit(extract_basic_features, audio, sr) if basic_features else None
         final_patches = _patches_for_track(audio, sr, name)
         embedding, moods = None, None
         if final_patches is not None:
             embedding, moods = _run_musicnn_models(
                 final_patches, mood_labels_list, model_paths, onnx_sessions, name
             )
-        tempo, average_energy, musical_key, scale = features.result()
+        tempo, average_energy, musical_key, scale = features.result() if features else (None,) * 4
     if embedding is None:
         if raise_on_unreadable and final_patches is None and audio.size < _MIN_PATCH_SAMPLES:
             seconds = float(audio.size) / float(sr)
@@ -704,11 +705,11 @@ def analyze_track(file_path, mood_labels_list, model_paths, onnx_sessions=None,
 
 def analyze_track_for_album(file_path, mood_labels_list, model_paths,
                             onnx_sessions=None, return_audio=False,
-                            native_audio=None, native_sr=None):
+                            native_audio=None, native_sr=None, basic_features=True):
     return _analyze_track(
         file_path, mood_labels_list, model_paths, onnx_sessions=onnx_sessions,
         return_audio=return_audio, raise_on_unreadable=True,
-        native_audio=native_audio, native_sr=native_sr,
+        native_audio=native_audio, native_sr=native_sr, basic_features=basic_features,
     )
 
 
@@ -822,6 +823,29 @@ def refresh_other_features(item_id, other_features_str):
     except Exception as e:
         error_manager.record(
             ERR_DB_QUERY, f"Could not refresh other_features for {item_id}: {e}",
+            exc=e, logger=logger, level=logging.WARNING,
+        )
+        return False
+
+
+def refresh_moods(item_id, top_moods):
+    if not top_moods:
+        return False
+    try:
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE score SET mood_vector = %s, other_features = COALESCE(other_features, %s) "
+                "WHERE item_id = %s",
+                (pack_moods(top_moods), ZERO_OTHER_FEATURES, str(item_id)),
+            )
+            updated = cur.rowcount
+            conn.commit()
+        return bool(updated)
+    except OperationalError:
+        raise
+    except Exception as e:
+        error_manager.record(
+            ERR_DB_QUERY, f"Could not refresh the mood tags for {item_id}: {e}",
             exc=e, logger=logger, level=logging.WARNING,
         )
         return False

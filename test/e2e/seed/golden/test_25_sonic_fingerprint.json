@@ -6,11 +6,11 @@
    "distance": 0.0,
    "item_id": "track:The Marriage of Figaro, Overture | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.524,
-    "instrumental": 0.564,
-    "jazz": 0.543,
-    "oldies": 0.522,
-    "rock": 0.523
+    "Progressive rock": 0.094,
+    "instrumental": 0.256,
+    "jazz": 0.171,
+    "oldies": 0.087,
+    "rock": 0.091
    },
    "other_features": {
     "aggressive": 0.68,
@@ -30,11 +30,11 @@
    "distance": 0.0,
    "item_id": "track:Symphony No. 2 in D Major, III. Allegretto grazioso | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.522,
-    "ambient": 0.538,
-    "instrumental": 0.574,
-    "jazz": 0.532,
-    "rock": 0.522
+    "Progressive rock": 0.089,
+    "ambient": 0.154,
+    "instrumental": 0.3,
+    "jazz": 0.13,
+    "rock": 0.087
    },
    "other_features": {
     "aggressive": 0.23,
@@ -54,11 +54,11 @@
    "distance": 0.0,
    "item_id": "track:Symphony No. 3 in A Minor Scottish, II. Vivace non troppo | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.526,
-    "folk": 0.527,
-    "instrumental": 0.57,
-    "jazz": 0.54,
-    "rock": 0.523
+    "Progressive rock": 0.104,
+    "folk": 0.11,
+    "instrumental": 0.28,
+    "jazz": 0.162,
+    "rock": 0.091
    },
    "other_features": {
     "aggressive": 0.39,
@@ -78,11 +78,11 @@
    "distance": 0.034,
    "item_id": "track:song 37 | Various Artists",
    "mood_vector": {
-    "ambient": 0.53,
-    "instrumental": 0.563,
-    "jazz": 0.529,
-    "oldies": 0.517,
-    "rock": 0.522
+    "ambient": 0.12,
+    "instrumental": 0.253,
+    "jazz": 0.116,
+    "oldies": 0.068,
+    "rock": 0.088
    },
    "other_features": {
     "aggressive": 0.57,
@@ -102,11 +102,11 @@
    "distance": 0.054,
    "item_id": "track:song 284 | Various Artists",
    "mood_vector": {
-    "ambient": 0.522,
-    "instrumental": 0.554,
-    "jazz": 0.547,
-    "oldies": 0.522,
-    "rock": 0.52
+    "ambient": 0.088,
+    "instrumental": 0.217,
+    "jazz": 0.189,
+    "oldies": 0.088,
+    "rock": 0.08
    },
    "other_features": {
     "aggressive": 0.44,

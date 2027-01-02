@@ -31,6 +31,8 @@ import importlib.util
 import pytest
 from unittest.mock import Mock, MagicMock, patch
 
+from tasks.ai.vocab import TAG_PRESENT_SCORE
+
 
 def _import_mcp_server():
     mod_path = os.path.join(
@@ -117,7 +119,7 @@ class TestGenreRegexPattern:
         assert params == [
             r"(?i)(?:^|,)\s*rock:(\d+\.?\d*)",
             r"(?i)(?:^|,)\s*rock:(\d+\.?\d*)",
-            0.5,
+            TAG_PRESENT_SCORE,
             10,
         ]
 
@@ -361,6 +363,20 @@ class TestDatabaseGenreQuery:
         assert any("aggressive:" in str(p) for p in params)
         assert any("(?i)" in str(p) for p in params), "mood regex must use (?i)"
         assert "relevance_score DESC" in sql
+
+    def test_the_score_threshold_of_the_six_moods_never_cuts_musicnn_tags(self):
+        mod = _import_mcp_impl()
+        conn, cur = self._setup_mock_conn()
+
+        with patch.object(mod, 'get_db_connection', return_value=conn):
+            mod._database_genre_query_sync(
+                genres=["rock"], voices=["female vocalists"], instrumental=True,
+                moods=["sad"], score_threshold=0.4, get_songs=10,
+            )
+
+        params = cur.execute.call_args[0][1]
+        limits = [p for p in params if isinstance(p, float)]
+        assert limits == [TAG_PRESENT_SCORE] * 3 + [0.4]
 
     def test_mood_filter_does_not_use_bare_like(self):
         mod = _import_mcp_impl()

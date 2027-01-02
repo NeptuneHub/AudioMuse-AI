@@ -335,8 +335,11 @@ when the parts run in turn.
 3. **MusiCNN.** The audio is turned into mel-spectrogram patches. The embedding
    model produces one vector per patch; the patches are averaged into a single
    200-dimension track embedding. The prediction model turns the same patch
-   embeddings into mood probabilities, and the top `TOP_N_MOODS` labels are
-   stored in `score.mood_vector`.
+   embeddings into mood probabilities (a sigmoid per patch, then the average over
+   the patches), and the top `TOP_N_MOODS` labels are stored in
+   `score.mood_vector`. A probability is 0 to 1 and is often low: 0.2 can be the
+   main genre of a song. A catalogued song that has its embedding but no mood tags
+   runs MusiCNN again and only the tags are written.
 4. **Catalogue identity.** The 200-dimension embedding is hashed into the
    canonical `item_id` and matched against existing catalogue rows. This is what
    makes the same recording on two servers a single row. See
@@ -1133,16 +1136,18 @@ how the user tunes that trade-off.
 
 **How purity is computed, concretely.** For each cluster a profile is formed: the
 centroid itself when readable score vectors were clustered, or the average of the
-member score vectors when embeddings were clustered. The top K moods of that
-profile are taken. For each song, the intersection between its active moods and
-the playlist's top K is computed, and the highest of those mood scores is kept
-(a song with no intersection is skipped). Summing over the playlist gives the raw
-purity.
+member score vectors when embeddings were clustered. In both metrics a mood tag
+counts 0.5 for being among the song's stored tags plus a quarter of its
+probability (`tag_weight`), the scale the corpus statistics were measured on. The
+top K moods of that profile are taken. For each song, the intersection between its
+active moods and the playlist's top K is computed, and the highest of those mood
+scores is kept (a song with no intersection is skipped). Summing over the playlist
+gives the raw purity.
 
-For example, with a playlist whose top moods are pop 0.6, indie 0.4, vocal 0.35:
-a song with indie 0.3, rock 0.7, vocal 0.6 contributes `max(0.3, 0.6) = 0.6`; a
-song with indie 0.4, rock 0.45, vocal 0.3 contributes 0.4. The raw purity is 1.0,
-which is then transformed and normalized.
+For example, with a playlist whose top moods are pop, indie and vocal: a song with
+indie 0.53, rock 0.60, vocal 0.56 contributes `max(0.53, 0.56) = 0.56`; a song with
+indie 0.55, rock 0.58 contributes 0.55. The raw purity is 1.11, which is then
+transformed and normalized.
 
 **How diversity is computed, concretely.** For each playlist the single highest
 scoring mood of its profile is taken with its score. Only the unique dominant

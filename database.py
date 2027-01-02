@@ -998,6 +998,10 @@ def _persist_hyperbolic_inline(item_id, embedding_vector, cur):
         )
 
 
+def pack_moods(moods):
+    return ','.join(f"{label}:{score:.3f}" for label, score in moods.items())
+
+
 def save_track_analysis_and_embedding(
     item_id,
     title,
@@ -1026,7 +1030,7 @@ def save_track_analysis_and_embedding(
     year = _parse_year_from_date(year)
     rating = _clamp_rating(rating)
 
-    mood_str = ','.join(f"{k}:{v:.3f}" for k, v in moods.items())
+    mood_str = pack_moods(moods)
 
     conn = get_db()
     cur = conn.cursor()

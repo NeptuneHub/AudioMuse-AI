@@ -39,6 +39,8 @@ Main Features:
 * The job runs BLAS on one thread (cpu_budget.single_thread_blas): the stages
   bring their own threads, and a multi-threaded BLAS beside them only added
   contention.
+* A catalogued song without mood tags (plan.moods) runs MusiCNN again and only
+  the tags are written: no identity decision, no new embedding, same row.
 * Per-track map flush and temp-file cleanup in `finally`, so a Stop or a killed
   worker cannot strand a committed track without its mapping.
 """
@@ -291,11 +293,13 @@ def _stage_musicnn(path, track_name_full, plan, model_paths, session_recycler,
                 path, MOOD_LABELS, model_paths,
                 onnx_sessions=onnx_sessions, return_audio=True,
                 native_audio=native_audio, native_sr=native_sr,
+                basic_features=plan.musicnn,
             )
         else:
             analysis, embedding = analyze_track(
                 path, MOOD_LABELS, model_paths, onnx_sessions=onnx_sessions,
                 native_audio=native_audio, native_sr=native_sr,
+                basic_features=plan.musicnn,
             )
             track_audio = track_sr = None
     except AudioNotDecodableError as exc:
@@ -357,6 +361,14 @@ def _stage_persist_musicnn(item, track_name_full, track_id_str, musicnn_analysis
         item, musicnn_analysis, top_moods, musicnn_embedding,
         _ah.ZERO_OTHER_FEATURES,
     )
+
+
+def _stage_moods(track_id_str, track_name_full, top_moods):
+    if not _ah.refresh_moods(track_id_str, top_moods):
+        logger.warning("  - Mood tags of '%s' were not saved for %s", track_name_full, track_id_str)
+        return False
+    logger.info("  - Mood tags stored for '%s': %s", track_name_full, top_moods)
+    return True
 
 
 def _base_features_from(analysis):
@@ -528,7 +540,7 @@ def _analyze_single_track(
                 path = download_track(TEMP_DIR, item)
             return path
 
-        if plan.musicnn:
+        if plan.musicnn or plan.moods:
             onnx_sessions, musicnn_analysis, musicnn_embedding, track_audio, track_sr = (
                 _stage_musicnn(
                     path, track_name_full, plan, model_paths, session_recycler,
@@ -537,8 +549,9 @@ def _analyze_single_track(
                 )
             )
             top_moods = _ah.top_moods_from(musicnn_analysis, top_n_moods)
-            produced = True
 
+        if plan.musicnn:
+            produced = True
             fingerprint_index, plan, track_id_str, keep_analysis = _stage_identity(
                 item, plan, track_name_full, musicnn_embedding, fingerprint_index,
                 pending_track_maps,
@@ -549,6 +562,8 @@ def _analyze_single_track(
                 musicnn_analysis = musicnn_embedding = None
             if not plan.any_stage:
                 return onnx_sessions, fingerprint_index
+        elif plan.moods:
+            musicnn_analysis = musicnn_embedding = None
         else:
             top_moods = existing_top_moods_by_id.get(track_id_str) or None
             logger.info(
@@ -561,6 +576,9 @@ def _analyze_single_track(
                 item, track_name_full, track_id_str, musicnn_analysis,
                 top_moods, musicnn_embedding,
             )
+
+        if plan.moods:
+            produced = _stage_moods(track_id_str, track_name_full, top_moods) or produced
 
         if plan.base:
             produced = _stage_base(
@@ -725,6 +743,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                 existing_top_moods_by_id,
                 missing_neural_ids_set,
                 missing_smart_fade_ids_set,
+                missing_mood_ids_set,
             ) = _ah.build_album_plan(album_name, tracks, top_n_moods, LYRICS_ENABLED)
             analysis_exclusions = _ah.load_album_analysis_exclusions(tracks)
 
@@ -739,6 +758,7 @@ def _analyze_album_task_impl(album_id, album_name, top_n_moods, parent_task_id):
                 lyrics_enabled=LYRICS_ENABLED,
                 missing_neural_ids=missing_neural_ids_set,
                 missing_smart_fade_ids=missing_smart_fade_ids_set,
+                missing_mood_ids=missing_mood_ids_set,
             )
             prefetch = _AlbumAudioPrefetch()
 

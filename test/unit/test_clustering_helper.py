@@ -20,6 +20,7 @@ Main Features:
 """
 
 import numpy as np
+import pytest
 import random
 from unittest.mock import patch
 from tasks.clustering_helper import (
@@ -465,3 +466,29 @@ class TestAIPlaylistNaming:
         )
 
         assert result == 'Rock_Aggressive_Fast_Danceable'
+
+
+def test_playlist_scores_and_names_count_a_weak_tag_that_most_songs_carry():
+    from tasks import clustering_helper as helper
+
+    moods = ['rock', 'pop']
+    features = np.array([[0.5, 0.5, 0.6 if i < 3 else 0.0, 0.05] + [0.0] * 6 for i in range(10)])
+    untouched = features.copy()
+    tracks = [
+        {'item_id': str(i), 'title': '', 'author': str(i), 'mood_vector': 'pop:0.050'}
+        for i in range(10)
+    ]
+    points = np.zeros((10, 2))
+    scores = {}
+    for metric in ('mood_diversity', 'mood_purity'):
+        result = helper._format_and_score_iteration_result(
+            np.zeros(10, dtype=int), tracks, features, points, {0: np.zeros(2)}, None, moods,
+            {'clustering_method_config': {'method': 'kmeans'}}, 0, 1, True, {metric: 1.0}, 'test',
+        )
+        scores[metric] = result['fitness_score']
+    assert list(result['named_playlists']) == ['Pop_Rock_Medium']
+    assert result['playlist_centroids']['Pop_Rock_Medium']['pop'] == pytest.approx(0.5125)
+    np.testing.assert_array_equal(features, untouched)
+    stats = helper.LN_MOOD_PURITY_EMBEDING_STATS
+    purity = 3 * 0.65 + 7 * 0.5125
+    assert scores['mood_purity'] == pytest.approx((np.log1p(purity) - stats['mean']) / stats['sd'])

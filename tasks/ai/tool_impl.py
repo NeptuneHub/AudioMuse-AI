@@ -15,7 +15,7 @@ brainstorm recipe runner. This is where every AI tool actually touches data.
 
 Main Features:
 * Multi-tier seed resolution (exact, or without 'The' -> normalized ILIKE -> rapidfuzz token-set ignoring 'the') so misspelled or punctuation-differing titles/artists still match a real row; artist substring hits need that score too, so a missing seed is skipped; the search_database artist relaxation matches whole words only (author ~* '\\mName\\M'); alchemy song seeds ('Title by Artist') resolve to real item_ids before blending; key filters normalize flat note names (Eb) to the sharp spellings (D#) the DB stores.
-* search_database scores mood_vector/other_features tags via SUBSTRING regex and keeps the relevance order (no DISTINCT re-sort); exclude_artists/exclude_genres append hard NOT conditions (genre tag score >= 0.3 = excluded), and a male-only voices filter becomes an exclusion of the female vocal tags; brainstorm fuses audio/artist/lyrics/filter channels round-robin, gates each, and relaxes (year pad, then genre audio) when the pool is under floor. Failures log server-side only, never into tool messages.
+* search_database scores mood_vector/other_features tags via SUBSTRING regex and keeps the relevance order (no DISTINCT re-sort); exclude_artists/exclude_genres append hard NOT conditions (genre among the song's top moods = excluded), and a male-only voices filter becomes an exclusion of the female vocal tags; brainstorm fuses audio/artist/lyrics/filter channels round-robin, gates each, and relaxes (year pad, then genre audio) when the pool is under floor. Failures log server-side only, never into tool messages.
 * The brainstorm accepts a planner-supplied grounding_filter merged into the recipe (grounding wins over the model's guess for ranges, unions for lists) and a gate_filter applied per channel, so a metadata constraint shapes the search inside the tool instead of filtering its output. The gate is asymmetric on purpose: exclusions are hard and never fall back, while a positive gate that empties a channel keeps that channel ungated so the request still returns songs.
 * Artist-seed similarity scales its similar-artist fanout to the library size (total//10, min 5) and returns songs round-robin across the seed artist and its neighbors (seed first), so a prolific seed artist can never fill the whole LIMIT.
 * With a server selected, search_database and the artist-seed songs keep only that server's songs in SQL before the LIMIT (registry.availability_sql), so a small secondary server still fills the playlist.
@@ -34,7 +34,8 @@ from rapidfuzz import fuzz
 from database import like_contains_pattern
 from tasks import instrumental_manager as vocal_filter
 from tasks.ai.calibration import energy_to_raw
-from tasks.ai.vocab import TAG_EXCLUDE_SCORE, female_voice_exclusions, parse_tag_score_pairs
+from tasks.ai.vocab import TAG_PRESENT_SCORE, female_voice_exclusions, parse_tag_score_pairs
+from tasks.commons import tag_weight
 from tasks.index_availability import active_availability_scope
 from tasks.mcp_helper import get_db_connection
 from tasks.mediaserver import registry
@@ -120,7 +121,7 @@ COALESCE(
     0
 )"""
 _INSTRUMENTAL_REGEX = r"(?i)(?:^|,)\s*instrumental:(\d+\.?\d*)"
-_EXCLUDE_GENRE_SCORE = TAG_EXCLUDE_SCORE
+_EXCLUDE_GENRE_SCORE = TAG_PRESENT_SCORE
 _SIMILAR_ARTISTS_LIBRARY_DIVISOR = 10
 _SIMILAR_ARTISTS_MIN = 5
 
@@ -902,7 +903,7 @@ def _alchemy_top_seed_genres(cur, seed_ids):
         name, score_str = tag.split(':', 1)
         name = name.strip()
         try:
-            seed_genre_scores[name] = seed_genre_scores.get(name, 0) + float(score_str)
+            seed_genre_scores[name] = seed_genre_scores.get(name, 0) + tag_weight(float(score_str))
         except ValueError:
             pass
     return sorted(seed_genre_scores, key=seed_genre_scores.get, reverse=True)[:3]
@@ -934,7 +935,7 @@ def _alchemy_apply_genre_filter(cur, songs, add_items, log_messages):
     filtered = []
     for s in songs:
         g = result_genres.get(s['item_id'], {})
-        if not g or any(g.get(tg, 0) >= 0.2 for tg in top_seed_genres):
+        if not g or any(g.get(tg, 0) >= TAG_PRESENT_SCORE for tg in top_seed_genres):
             filtered.append(s)
 
     if len(filtered) < len(songs) * 0.4:
@@ -1088,9 +1089,7 @@ def _database_genre_query_sync(
                 conditions.append("item_id = ANY(%s)")
                 params.append(list(candidate_item_ids))
 
-            effective_threshold = float(score_threshold) if score_threshold is not None else 0.5
-            mood_vector_threshold = effective_threshold
-            other_features_threshold = effective_threshold
+            other_features_threshold = float(score_threshold) if score_threshold is not None else 0.5
 
             has_genre_filter = False
             if genres:
@@ -1098,7 +1097,7 @@ def _database_genre_query_sync(
                 for genre in genres:
                     genre_conditions.append(_MOOD_VECTOR_GE_SQL)
                     params.append(f"(?i)(?:^|,)\\s*{re.escape(genre)}:(\\d+\\.?\\d*)")
-                    params.append(mood_vector_threshold)
+                    params.append(TAG_PRESENT_SCORE)
                 conditions.append("(" + " OR ".join(genre_conditions) + ")")
                 has_genre_filter = True
 
@@ -1118,7 +1117,7 @@ def _database_genre_query_sync(
                 for voice in voices:
                     voice_conditions.append(_MOOD_VECTOR_GE_SQL)
                     params.append(f"(?i)(?:^|,)\\s*{re.escape(voice)}:(\\d+\\.?\\d*)")
-                    params.append(mood_vector_threshold)
+                    params.append(TAG_PRESENT_SCORE)
                 if len(voice_conditions) == 1:
                     conditions.append(voice_conditions[0])
                 else:
@@ -1133,12 +1132,12 @@ def _database_genre_query_sync(
                 if instrumental:
                     conditions.append(_MOOD_VECTOR_GE_SQL)
                     params.append(_INSTRUMENTAL_REGEX)
-                    params.append(mood_vector_threshold)
+                    params.append(TAG_PRESENT_SCORE)
                     has_instrumental_filter = True
                 else:
                     conditions.append(_MOOD_VECTOR_LT_SQL)
                     params.append(_INSTRUMENTAL_REGEX)
-                    params.append(mood_vector_threshold)
+                    params.append(TAG_PRESENT_SCORE)
 
             has_other_filter = False
             other_confidence_threshold = other_features_threshold

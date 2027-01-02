@@ -427,11 +427,11 @@
     "item_id": "track:On the Campus | United States Marine Band",
     "key": "C",
     "mood_vector": {
-     "easy listening": 0.512,
-     "female vocalists": 0.508,
-     "instrumental": 0.537,
-     "jazz": 0.685,
-     "oldies": 0.51
+     "easy listening": 0.048,
+     "female vocalists": 0.033,
+     "instrumental": 0.147,
+     "jazz": 0.778,
+     "oldies": 0.04
     },
     "other_features": {
      "aggressive": 0.65,
@@ -678,11 +678,11 @@
     "item_id": "track:song 289 | Various Artists",
     "key": "G",
     "mood_vector": {
-     "blues": 0.515,
-     "folk": 0.523,
-     "instrumental": 0.543,
-     "jazz": 0.612,
-     "rock": 0.513
+     "blues": 0.06,
+     "folk": 0.092,
+     "instrumental": 0.172,
+     "jazz": 0.456,
+     "rock": 0.052
     },
     "other_features": {
      "aggressive": 0.37,
@@ -710,11 +710,11 @@
     "item_id": "track:song 36 | Various Artists",
     "key": "G",
     "mood_vector": {
-     "Progressive rock": 0.509,
-     "folk": 0.552,
-     "instrumental": 0.556,
-     "jazz": 0.61,
-     "rock": 0.508
+     "Progressive rock": 0.036,
+     "folk": 0.209,
+     "instrumental": 0.225,
+     "jazz": 0.447,
+     "rock": 0.032
     },
     "other_features": {
      "aggressive": 0.35,
@@ -742,11 +742,11 @@
     "item_id": "track:Variatio 2 a 1 Clav. | Kimiko Ishizaka",
     "key": "B",
     "mood_vector": {
-     "blues": 0.513,
-     "female vocalists": 0.509,
-     "instrumental": 0.552,
-     "jazz": 0.622,
-     "rock": 0.511
+     "blues": 0.05,
+     "female vocalists": 0.037,
+     "instrumental": 0.21,
+     "jazz": 0.497,
+     "rock": 0.042
     },
     "other_features": {
      "aggressive": 0.3,
@@ -774,11 +774,11 @@
     "item_id": "track:Sheridan Square | Airmen of Note",
     "key": "F",
     "mood_vector": {
-     "female vocalists": 0.509,
-     "instrumental": 0.526,
-     "jazz": 0.673,
-     "rock": 0.511,
-     "soul": 0.508
+     "female vocalists": 0.037,
+     "instrumental": 0.104,
+     "jazz": 0.721,
+     "rock": 0.044,
+     "soul": 0.031
     },
     "other_features": {
      "aggressive": 0.52,
@@ -2583,11 +2583,11 @@
     "author": "Various Artists",
     "item_id": "track:song 264 | Various Artists",
     "mood_vector": {
-     "female vocalists": 0.516,
-     "folk": 0.523,
-     "instrumental": 0.55,
-     "jazz": 0.574,
-     "rock": 0.522
+     "female vocalists": 0.064,
+     "folk": 0.092,
+     "instrumental": 0.201,
+     "jazz": 0.298,
+     "rock": 0.088
     },
     "other_features": {
      "aggressive": 0.4,
@@ -2607,11 +2607,11 @@
     "author": "Various Artists",
     "item_id": "track:song 274 | Various Artists",
     "mood_vector": {
-     "ambient": 0.515,
-     "folk": 0.512,
-     "instrumental": 0.56,
-     "jazz": 0.6,
-     "rock": 0.513
+     "ambient": 0.06,
+     "folk": 0.048,
+     "instrumental": 0.241,
+     "jazz": 0.405,
+     "rock": 0.052
     },
     "other_features": {
      "aggressive": 0.48,
@@ -2631,11 +2631,11 @@
     "author": "Kimiko Ishizaka",
     "item_id": "track:Variatio 2 a 1 Clav. (Extended) | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.512,
-     "female vocalists": 0.51,
-     "instrumental": 0.546,
-     "jazz": 0.603,
-     "rock": 0.517
+     "blues": 0.048,
+     "female vocalists": 0.041,
+     "instrumental": 0.185,
+     "jazz": 0.417,
+     "rock": 0.067
     },
     "other_features": {
      "aggressive": 0.38,
@@ -2655,11 +2655,11 @@
     "author": "Various Artists",
     "item_id": "track:song 33 | Various Artists",
     "mood_vector": {
-     "folk": 0.521,
-     "indie": 0.517,
-     "instrumental": 0.554,
-     "jazz": 0.562,
-     "rock": 0.526
+     "folk": 0.084,
+     "indie": 0.068,
+     "instrumental": 0.217,
+     "jazz": 0.249,
+     "rock": 0.104
     },
     "other_features": {
      "aggressive": 0.42,
@@ -2679,11 +2679,11 @@
     "author": "Kimiko Ishizaka",
     "item_id": "track:Variatio 2 a 1 Clav. | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.513,
-     "female vocalists": 0.509,
-     "instrumental": 0.552,
-     "jazz": 0.622,
-     "rock": 0.511
+     "blues": 0.05,
+     "female vocalists": 0.037,
+     "instrumental": 0.21,
+     "jazz": 0.497,
+     "rock": 0.042
     },
     "other_features": {
      "aggressive": 0.3,
@@ -2703,11 +2703,11 @@
     "author": "Kimiko Ishizaka",
     "item_id": "track:Variatio 1 a 1 Clav. | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.531,
-     "folk": 0.52,
-     "guitar": 0.519,
-     "instrumental": 0.555,
-     "jazz": 0.612
+     "blues": 0.124,
+     "folk": 0.079,
+     "guitar": 0.077,
+     "instrumental": 0.219,
+     "jazz": 0.457
     },
     "other_features": {
      "aggressive": 0.44,
@@ -3167,11 +3167,11 @@
   "item_id": "track:Aria da Capo e Fine | Kimiko Ishizaka",
   "key": "D",
   "mood_vector": {
-   "ambient": 0.514,
-   "female vocalists": 0.513,
-   "instrumental": 0.542,
-   "jazz": 0.627,
-   "rock": 0.515
+   "ambient": 0.055,
+   "female vocalists": 0.051,
+   "instrumental": 0.167,
+   "jazz": 0.518,
+   "rock": 0.059
   },
   "other_features": {
    "aggressive": 0.27,
@@ -3430,11 +3430,11 @@
     "item_id": "track:Variatio 1 a 1 Clav. | Kimiko Ishizaka",
     "key": "B",
     "mood_vector": {
-     "blues": 0.531,
-     "folk": 0.52,
-     "guitar": 0.519,
-     "instrumental": 0.555,
-     "jazz": 0.612
+     "blues": 0.124,
+     "folk": 0.079,
+     "guitar": 0.077,
+     "instrumental": 0.219,
+     "jazz": 0.457
     },
     "other_features": {
      "aggressive": 0.44,
@@ -3662,11 +3662,11 @@
     "item_id": "track:song 289 | Various Artists",
     "key": "G",
     "mood_vector": {
-     "blues": 0.515,
-     "folk": 0.523,
-     "instrumental": 0.543,
-     "jazz": 0.612,
-     "rock": 0.513
+     "blues": 0.06,
+     "folk": 0.092,
+     "instrumental": 0.172,
+     "jazz": 0.456,
+     "rock": 0.052
     },
     "other_features": {
      "aggressive": 0.37,
@@ -3894,11 +3894,11 @@
     "item_id": "track:song 51 | Various Artists",
     "key": "E",
     "mood_vector": {
-     "blues": 0.541,
-     "funk": 0.507,
-     "instrumental": 0.519,
-     "jazz": 0.662,
-     "rock": 0.512
+     "blues": 0.164,
+     "funk": 0.028,
+     "instrumental": 0.076,
+     "jazz": 0.672,
+     "rock": 0.048
     },
     "other_features": {
      "aggressive": 0.47,
@@ -4126,11 +4126,11 @@
     "item_id": "track:song 125 | Various Artists",
     "key": "F",
     "mood_vector": {
-     "blues": 0.51,
-     "female vocalists": 0.511,
-     "instrumental": 0.524,
-     "jazz": 0.682,
-     "rock": 0.51
+     "blues": 0.04,
+     "female vocalists": 0.044,
+     "instrumental": 0.096,
+     "jazz": 0.763,
+     "rock": 0.04
     },
     "other_features": {
      "aggressive": 0.55,
@@ -4358,11 +4358,11 @@
     "item_id": "track:Sheridan Square | Airmen of Note",
     "key": "F",
     "mood_vector": {
-     "female vocalists": 0.509,
-     "instrumental": 0.526,
-     "jazz": 0.673,
-     "rock": 0.511,
-     "soul": 0.508
+     "female vocalists": 0.037,
+     "instrumental": 0.104,
+     "jazz": 0.721,
+     "rock": 0.044,
+     "soul": 0.031
     },
     "other_features": {
      "aggressive": 0.52,
@@ -4895,11 +4895,11 @@
     "is_endpoint": true,
     "item_id": "track:Variatio 1 a 1 Clav. | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.531,
-     "folk": 0.52,
-     "guitar": 0.519,
-     "instrumental": 0.555,
-     "jazz": 0.612
+     "blues": 0.124,
+     "folk": 0.079,
+     "guitar": 0.077,
+     "instrumental": 0.219,
+     "jazz": 0.457
     },
     "other_features": {
      "aggressive": 0.44,
@@ -4930,11 +4930,11 @@
     "is_endpoint": false,
     "item_id": "track:song 289 | Various Artists",
     "mood_vector": {
-     "blues": 0.515,
-     "folk": 0.523,
-     "instrumental": 0.543,
-     "jazz": 0.612,
-     "rock": 0.513
+     "blues": 0.06,
+     "folk": 0.092,
+     "instrumental": 0.172,
+     "jazz": 0.456,
+     "rock": 0.052
     },
     "other_features": {
      "aggressive": 0.37,
@@ -4965,11 +4965,11 @@
     "is_endpoint": false,
     "item_id": "track:song 92 | Various Artists",
     "mood_vector": {
-     "country": 0.512,
-     "folk": 0.513,
-     "instrumental": 0.539,
-     "jazz": 0.605,
-     "rock": 0.522
+     "country": 0.048,
+     "folk": 0.052,
+     "instrumental": 0.156,
+     "jazz": 0.426,
+     "rock": 0.088
     },
     "other_features": {
      "aggressive": 0.48,
@@ -5000,11 +5000,11 @@
     "is_endpoint": false,
     "item_id": "track:song 74 | Various Artists",
     "mood_vector": {
-     "Progressive rock": 0.511,
-     "blues": 0.512,
-     "instrumental": 0.523,
-     "jazz": 0.658,
-     "rock": 0.522
+     "Progressive rock": 0.044,
+     "blues": 0.048,
+     "instrumental": 0.092,
+     "jazz": 0.654,
+     "rock": 0.088
     },
     "other_features": {
      "aggressive": 0.68,
@@ -5035,11 +5035,11 @@
     "is_endpoint": true,
     "item_id": "track:Sheridan Square | Airmen of Note",
     "mood_vector": {
-     "female vocalists": 0.509,
-     "instrumental": 0.526,
-     "jazz": 0.673,
-     "rock": 0.511,
-     "soul": 0.508
+     "female vocalists": 0.037,
+     "instrumental": 0.104,
+     "jazz": 0.721,
+     "rock": 0.044,
+     "soul": 0.031
     },
     "other_features": {
      "aggressive": 0.52,
@@ -5078,11 +5078,11 @@
     "hyperbolic_radius": 0.71,
     "item_id": "track:song 245 | Various Artists",
     "mood_vector": {
-     "ambient": 0.51,
-     "female vocalists": 0.51,
-     "instrumental": 0.537,
-     "jazz": 0.664,
-     "rock": 0.507
+     "ambient": 0.04,
+     "female vocalists": 0.04,
+     "instrumental": 0.148,
+     "jazz": 0.681,
+     "rock": 0.028
     },
     "other_features": {
      "aggressive": 0.32,
@@ -5103,11 +5103,11 @@
     "hyperbolic_radius": 0.695,
     "item_id": "track:song 254 | Various Artists",
     "mood_vector": {
-     "ambient": 0.522,
-     "female vocalists": 0.514,
-     "indie": 0.513,
-     "instrumental": 0.541,
-     "jazz": 0.615
+     "ambient": 0.088,
+     "female vocalists": 0.056,
+     "indie": 0.052,
+     "instrumental": 0.164,
+     "jazz": 0.468
     },
     "other_features": {
      "aggressive": 0.37,
@@ -5128,11 +5128,11 @@
     "hyperbolic_radius": 0.711,
     "item_id": "track:song 220 | Various Artists",
     "mood_vector": {
-     "ambient": 0.542,
-     "chillout": 0.52,
-     "electronic": 0.521,
-     "instrumental": 0.547,
-     "jazz": 0.597
+     "ambient": 0.168,
+     "chillout": 0.08,
+     "electronic": 0.084,
+     "instrumental": 0.189,
+     "jazz": 0.393
     },
     "other_features": {
      "aggressive": 0.21,
@@ -5153,11 +5153,11 @@
     "hyperbolic_radius": 0.758,
     "item_id": "track:On the Campus | United States Marine Band",
     "mood_vector": {
-     "easy listening": 0.512,
-     "female vocalists": 0.508,
-     "instrumental": 0.537,
-     "jazz": 0.685,
-     "oldies": 0.51
+     "easy listening": 0.048,
+     "female vocalists": 0.033,
+     "instrumental": 0.147,
+     "jazz": 0.778,
+     "oldies": 0.04
     },
     "other_features": {
      "aggressive": 0.65,
@@ -5178,11 +5178,11 @@
     "hyperbolic_radius": 0.732,
     "item_id": "track:Variatio 1 a 1 Clav. | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.531,
-     "folk": 0.52,
-     "guitar": 0.519,
-     "instrumental": 0.555,
-     "jazz": 0.612
+     "blues": 0.124,
+     "folk": 0.079,
+     "guitar": 0.077,
+     "instrumental": 0.219,
+     "jazz": 0.457
     },
     "other_features": {
      "aggressive": 0.44,
@@ -5212,11 +5212,11 @@
     "hyperbolic_radius": 0.499,
     "item_id": "track:song 79 | Various Artists",
     "mood_vector": {
-     "blues": 0.531,
-     "electronic": 0.521,
-     "instrumental": 0.52,
-     "jazz": 0.565,
-     "rock": 0.52
+     "blues": 0.124,
+     "electronic": 0.084,
+     "instrumental": 0.08,
+     "jazz": 0.261,
+     "rock": 0.08
     },
     "other_features": {
      "aggressive": 0.54,
@@ -5237,11 +5237,11 @@
     "hyperbolic_radius": 0.509,
     "item_id": "track:song 97 | Various Artists",
     "mood_vector": {
-     "ambient": 0.522,
-     "electronic": 0.52,
-     "instrumental": 0.52,
-     "jazz": 0.538,
-     "rock": 0.538
+     "ambient": 0.088,
+     "electronic": 0.08,
+     "instrumental": 0.08,
+     "jazz": 0.152,
+     "rock": 0.152
     },
     "other_features": {
      "aggressive": 0.5,
@@ -5262,11 +5262,11 @@
     "hyperbolic_radius": 0.501,
     "item_id": "track:song 235 | Various Artists",
     "mood_vector": {
-     "electronic": 0.531,
-     "indie": 0.53,
-     "instrumental": 0.535,
-     "jazz": 0.535,
-     "rock": 0.54
+     "electronic": 0.124,
+     "indie": 0.12,
+     "instrumental": 0.14,
+     "jazz": 0.14,
+     "rock": 0.16
     },
     "other_features": {
      "aggressive": 0.58,
@@ -5287,11 +5287,11 @@
     "hyperbolic_radius": 0.52,
     "item_id": "track:Pizza | U-Man",
     "mood_vector": {
-     "acoustic": 0.525,
-     "blues": 0.553,
-     "folk": 0.544,
-     "indie": 0.545,
-     "rock": 0.542
+     "acoustic": 0.101,
+     "blues": 0.212,
+     "folk": 0.177,
+     "indie": 0.181,
+     "rock": 0.166
     },
     "other_features": {
      "aggressive": 0.59,
@@ -5312,11 +5312,11 @@
     "hyperbolic_radius": 0.532,
     "item_id": "track:Un week-end avec papy | Frederic Lardon",
     "mood_vector": {
-     "Hip-Hop": 0.591,
-     "electronic": 0.552,
-     "experimental": 0.521,
-     "indie": 0.516,
-     "rock": 0.52
+     "Hip-Hop": 0.368,
+     "electronic": 0.208,
+     "experimental": 0.083,
+     "indie": 0.066,
+     "rock": 0.082
     },
     "other_features": {
      "aggressive": 0.83,
@@ -5346,11 +5346,11 @@
     "hyperbolic_radius": 0.614,
     "item_id": "track:song 269 | Various Artists",
     "mood_vector": {
-     "female vocalists": 0.513,
-     "folk": 0.513,
-     "instrumental": 0.543,
-     "jazz": 0.604,
-     "rock": 0.519
+     "female vocalists": 0.052,
+     "folk": 0.052,
+     "instrumental": 0.172,
+     "jazz": 0.422,
+     "rock": 0.076
     },
     "other_features": {
      "aggressive": 0.4,
@@ -5371,11 +5371,11 @@
     "hyperbolic_radius": 0.643,
     "item_id": "track:song 9 | Various Artists",
     "mood_vector": {
-     "ambient": 0.517,
-     "female vocalists": 0.514,
-     "instrumental": 0.542,
-     "jazz": 0.615,
-     "rock": 0.519
+     "ambient": 0.068,
+     "female vocalists": 0.056,
+     "instrumental": 0.168,
+     "jazz": 0.468,
+     "rock": 0.076
     },
     "other_features": {
      "aggressive": 0.4,
@@ -5396,11 +5396,11 @@
     "hyperbolic_radius": 0.618,
     "item_id": "track:Variatio 2 a 1 Clav. (Extended) | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.512,
-     "female vocalists": 0.51,
-     "instrumental": 0.546,
-     "jazz": 0.603,
-     "rock": 0.517
+     "blues": 0.048,
+     "female vocalists": 0.041,
+     "instrumental": 0.185,
+     "jazz": 0.417,
+     "rock": 0.067
     },
     "other_features": {
      "aggressive": 0.38,
@@ -5421,11 +5421,11 @@
     "hyperbolic_radius": 0.655,
     "item_id": "track:song 128 | Various Artists",
     "mood_vector": {
-     "ambient": 0.518,
-     "female vocalists": 0.515,
-     "folk": 0.516,
-     "instrumental": 0.538,
-     "jazz": 0.623
+     "ambient": 0.072,
+     "female vocalists": 0.06,
+     "folk": 0.064,
+     "instrumental": 0.152,
+     "jazz": 0.502
     },
     "other_features": {
      "aggressive": 0.38,
@@ -5446,11 +5446,11 @@
     "hyperbolic_radius": 0.669,
     "item_id": "track:Variatio 2 a 1 Clav. | Kimiko Ishizaka",
     "mood_vector": {
-     "blues": 0.513,
-     "female vocalists": 0.509,
-     "instrumental": 0.552,
-     "jazz": 0.622,
-     "rock": 0.511
+     "blues": 0.05,
+     "female vocalists": 0.037,
+     "instrumental": 0.21,
+     "jazz": 0.497,
+     "rock": 0.042
     },
     "other_features": {
      "aggressive": 0.3,
@@ -5614,11 +5614,11 @@
     "author": "narva9",
     "item_id": "track:It Came Upon A Midnight Clear | narva9",
     "mood_vector": {
-     "female vocalists": 0.555,
-     "folk": 0.539,
-     "indie": 0.531,
-     "jazz": 0.539,
-     "rock": 0.529
+     "female vocalists": 0.22,
+     "folk": 0.158,
+     "indie": 0.122,
+     "jazz": 0.157,
+     "rock": 0.116
     },
     "other_features": {
      "aggressive": 0.48,
@@ -5630,7 +5630,7 @@
     },
     "similarity": 0.165,
     "title": "It Came Upon A Midnight Clear",
-    "top_genre": "jazz",
+    "top_genre": "folk",
     "top_mood": "sad"
    },
    {
@@ -5638,11 +5638,11 @@
     "author": "MC Shadow",
     "item_id": "track:What Im sayin (streetmix) | MC Shadow",
     "mood_vector": {
-     "Hip-Hop": 0.579,
-     "dance": 0.524,
-     "electro": 0.53,
-     "electronic": 0.585,
-     "electronica": 0.523
+     "Hip-Hop": 0.32,
+     "dance": 0.096,
+     "electro": 0.121,
+     "electronic": 0.343,
+     "electronica": 0.093
     },
     "other_features": {
      "aggressive": 0.83,
@@ -5662,11 +5662,11 @@
     "author": "orrisroot",
     "item_id": "track:Missing Person | orrisroot",
     "mood_vector": {
-     "female vocalists": 0.58,
-     "folk": 0.537,
-     "jazz": 0.54,
-     "pop": 0.537,
-     "rock": 0.523
+     "female vocalists": 0.321,
+     "folk": 0.148,
+     "jazz": 0.162,
+     "pop": 0.15,
+     "rock": 0.094
     },
     "other_features": {
      "aggressive": 0.53,
@@ -5686,11 +5686,11 @@
     "author": "Enrico Caruso",
     "item_id": "track:La donna e mobile | Enrico Caruso",
     "mood_vector": {
-     "blues": 0.544,
-     "female vocalists": 0.527,
-     "folk": 0.526,
-     "jazz": 0.547,
-     "rock": 0.538
+     "blues": 0.176,
+     "female vocalists": 0.107,
+     "folk": 0.104,
+     "jazz": 0.187,
+     "rock": 0.15
     },
     "other_features": {
      "aggressive": 0.55,
@@ -5710,11 +5710,11 @@
     "author": "Airmen of Note",
     "item_id": "track:Skyscrapers | Airmen of Note",
     "mood_vector": {
-     "country": 0.521,
-     "female vocalists": 0.587,
-     "folk": 0.528,
-     "jazz": 0.589,
-     "pop": 0.535
+     "country": 0.083,
+     "female vocalists": 0.352,
+     "folk": 0.113,
+     "jazz": 0.359,
+     "pop": 0.139
     },
     "other_features": {
      "aggressive": 0.36,
@@ -5748,11 +5748,11 @@
     "author": "orrisroot",
     "item_id": "track:Missing Person | orrisroot",
     "mood_vector": {
-     "female vocalists": 0.58,
-     "folk": 0.537,
-     "jazz": 0.54,
-     "pop": 0.537,
-     "rock": 0.523
+     "female vocalists": 0.321,
+     "folk": 0.148,
+     "jazz": 0.162,
+     "pop": 0.15,
+     "rock": 0.094
     },
     "other_features": {
      "aggressive": 0.53,
@@ -5772,11 +5772,11 @@
     "author": "Airmen of Note",
     "item_id": "track:Skyscrapers | Airmen of Note",
     "mood_vector": {
-     "country": 0.521,
-     "female vocalists": 0.587,
-     "folk": 0.528,
-     "jazz": 0.589,
-     "pop": 0.535
+     "country": 0.083,
+     "female vocalists": 0.352,
+     "folk": 0.113,
+     "jazz": 0.359,
+     "pop": 0.139
     },
     "other_features": {
      "aggressive": 0.36,
@@ -5796,11 +5796,11 @@
     "author": "Frederic Lardon",
     "item_id": "track:Un week-end avec papy | Frederic Lardon",
     "mood_vector": {
-     "Hip-Hop": 0.591,
-     "electronic": 0.552,
-     "experimental": 0.521,
-     "indie": 0.516,
-     "rock": 0.52
+     "Hip-Hop": 0.368,
+     "electronic": 0.208,
+     "experimental": 0.083,
+     "indie": 0.066,
+     "rock": 0.082
     },
     "other_features": {
      "aggressive": 0.83,
@@ -5820,11 +5820,11 @@
     "author": "Enrico Caruso",
     "item_id": "track:La donna e mobile | Enrico Caruso",
     "mood_vector": {
-     "blues": 0.544,
-     "female vocalists": 0.527,
-     "folk": 0.526,
-     "jazz": 0.547,
-     "rock": 0.538
+     "blues": 0.176,
+     "female vocalists": 0.107,
+     "folk": 0.104,
+     "jazz": 0.187,
+     "rock": 0.15
     },
     "other_features": {
      "aggressive": 0.55,
@@ -5844,11 +5844,11 @@
     "author": "MC Shadow",
     "item_id": "track:What Im sayin (streetmix) | MC Shadow",
     "mood_vector": {
-     "Hip-Hop": 0.579,
-     "dance": 0.524,
-     "electro": 0.53,
-     "electronic": 0.585,
-     "electronica": 0.523
+     "Hip-Hop": 0.32,
+     "dance": 0.096,
+     "electro": 0.121,
+     "electronic": 0.343,
+     "electronica": 0.093
     },
     "other_features": {
      "aggressive": 0.83,
@@ -5868,11 +5868,11 @@
     "author": "U-Man",
     "item_id": "track:Pizza | U-Man",
     "mood_vector": {
-     "acoustic": 0.525,
-     "blues": 0.553,
-     "folk": 0.544,
-     "indie": 0.545,
-     "rock": 0.542
+     "acoustic": 0.101,
+     "blues": 0.212,
+     "folk": 0.177,
+     "indie": 0.181,
+     "rock": 0.166
     },
     "other_features": {
      "aggressive": 0.59,
@@ -9478,11 +9478,11 @@
     "item_id": "track:Variatio 1 a 1 Clav. | Kimiko Ishizaka",
     "lead": 0.141,
     "mood_vector": {
-     "blues": 0.531,
-     "folk": 0.52,
-     "guitar": 0.519,
-     "instrumental": 0.555,
-     "jazz": 0.612
+     "blues": 0.124,
+     "folk": 0.079,
+     "guitar": 0.077,
+     "instrumental": 0.219,
+     "jazz": 0.457
     },
     "offset_seconds": -0.5,
     "other_features": {
@@ -9505,11 +9505,11 @@
     "item_id": "track:song 220 | Various Artists",
     "lead": null,
     "mood_vector": {
-     "ambient": 0.542,
-     "chillout": 0.52,
-     "electronic": 0.521,
-     "instrumental": 0.547,
-     "jazz": 0.597
+     "ambient": 0.168,
+     "chillout": 0.08,
+     "electronic": 0.084,
+     "instrumental": 0.189,
+     "jazz": 0.393
     },
     "offset_seconds": 24.5,
     "other_features": {
@@ -9532,11 +9532,11 @@
     "item_id": "track:Aria da Capo e Fine | Kimiko Ishizaka",
     "lead": null,
     "mood_vector": {
-     "ambient": 0.514,
-     "female vocalists": 0.513,
-     "instrumental": 0.542,
-     "jazz": 0.627,
-     "rock": 0.515
+     "ambient": 0.055,
+     "female vocalists": 0.051,
+     "instrumental": 0.167,
+     "jazz": 0.518,
+     "rock": 0.059
     },
     "offset_seconds": 0.0,
     "other_features": {
@@ -9559,11 +9559,11 @@
     "item_id": "track:song 205 | Various Artists",
     "lead": null,
     "mood_vector": {
-     "ambient": 0.552,
-     "electronic": 0.536,
-     "indie": 0.525,
-     "instrumental": 0.557,
-     "jazz": 0.528
+     "ambient": 0.209,
+     "electronic": 0.144,
+     "indie": 0.1,
+     "instrumental": 0.229,
+     "jazz": 0.112
     },
     "offset_seconds": 3.5,
     "other_features": {
@@ -9586,11 +9586,11 @@
     "item_id": "track:song 266 | Various Artists",
     "lead": null,
     "mood_vector": {
-     "ambient": 0.531,
-     "electronic": 0.554,
-     "indie": 0.526,
-     "instrumental": 0.535,
-     "jazz": 0.535
+     "ambient": 0.124,
+     "electronic": 0.217,
+     "indie": 0.104,
+     "instrumental": 0.14,
+     "jazz": 0.14
     },
     "offset_seconds": 0.0,
     "other_features": {
@@ -9616,11 +9616,11 @@
    "energy": 0.326,
    "key": "D",
    "mood_vector": {
-    "ambient": 0.514,
-    "female vocalists": 0.513,
-    "instrumental": 0.542,
-    "jazz": 0.627,
-    "rock": 0.515
+    "ambient": 0.055,
+    "female vocalists": 0.051,
+    "instrumental": 0.167,
+    "jazz": 0.518,
+    "rock": 0.059
    },
    "other_features": {
     "aggressive": 0.27,
@@ -9641,11 +9641,11 @@
    "energy": 0.35,
    "key": "D",
    "mood_vector": {
-    "ambient": 0.543,
-    "experimental": 0.528,
-    "instrumental": 0.545,
-    "jazz": 0.538,
-    "rock": 0.528
+    "ambient": 0.17,
+    "experimental": 0.111,
+    "instrumental": 0.181,
+    "jazz": 0.152,
+    "rock": 0.113
    },
    "other_features": {
     "aggressive": 0.43,
@@ -9666,11 +9666,11 @@
    "energy": 0.307,
    "key": "B",
    "mood_vector": {
-    "female vocalists": 0.555,
-    "folk": 0.539,
-    "indie": 0.531,
-    "jazz": 0.539,
-    "rock": 0.529
+    "female vocalists": 0.22,
+    "folk": 0.158,
+    "indie": 0.122,
+    "jazz": 0.157,
+    "rock": 0.116
    },
    "other_features": {
     "aggressive": 0.48,
@@ -9691,11 +9691,11 @@
    "energy": 0.316,
    "key": "C#",
    "mood_vector": {
-    "blues": 0.544,
-    "female vocalists": 0.527,
-    "folk": 0.526,
-    "jazz": 0.547,
-    "rock": 0.538
+    "blues": 0.176,
+    "female vocalists": 0.107,
+    "folk": 0.104,
+    "jazz": 0.187,
+    "rock": 0.15
    },
    "other_features": {
     "aggressive": 0.55,
@@ -9716,11 +9716,11 @@
    "energy": 0.424,
    "key": "G",
    "mood_vector": {
-    "female vocalists": 0.58,
-    "folk": 0.537,
-    "jazz": 0.54,
-    "pop": 0.537,
-    "rock": 0.523
+    "female vocalists": 0.321,
+    "folk": 0.148,
+    "jazz": 0.162,
+    "pop": 0.15,
+    "rock": 0.094
    },
    "other_features": {
     "aggressive": 0.53,
@@ -9741,11 +9741,11 @@
    "energy": 0.539,
    "key": "C",
    "mood_vector": {
-    "easy listening": 0.512,
-    "female vocalists": 0.508,
-    "instrumental": 0.537,
-    "jazz": 0.685,
-    "oldies": 0.51
+    "easy listening": 0.048,
+    "female vocalists": 0.033,
+    "instrumental": 0.147,
+    "jazz": 0.778,
+    "oldies": 0.04
    },
    "other_features": {
     "aggressive": 0.65,
@@ -9766,11 +9766,11 @@
    "energy": 0.723,
    "key": "D#",
    "mood_vector": {
-    "acoustic": 0.525,
-    "blues": 0.553,
-    "folk": 0.544,
-    "indie": 0.545,
-    "rock": 0.542
+    "acoustic": 0.101,
+    "blues": 0.212,
+    "folk": 0.177,
+    "indie": 0.181,
+    "rock": 0.166
    },
    "other_features": {
     "aggressive": 0.59,
@@ -9791,11 +9791,11 @@
    "energy": 0.714,
    "key": "F",
    "mood_vector": {
-    "female vocalists": 0.509,
-    "instrumental": 0.526,
-    "jazz": 0.673,
-    "rock": 0.511,
-    "soul": 0.508
+    "female vocalists": 0.037,
+    "instrumental": 0.104,
+    "jazz": 0.721,
+    "rock": 0.044,
+    "soul": 0.031
    },
    "other_features": {
     "aggressive": 0.52,
@@ -9816,11 +9816,11 @@
    "energy": 0.767,
    "key": "A",
    "mood_vector": {
-    "country": 0.521,
-    "female vocalists": 0.587,
-    "folk": 0.528,
-    "jazz": 0.589,
-    "pop": 0.535
+    "country": 0.083,
+    "female vocalists": 0.352,
+    "folk": 0.113,
+    "jazz": 0.359,
+    "pop": 0.139
    },
    "other_features": {
     "aggressive": 0.36,
@@ -9841,11 +9841,11 @@
    "energy": 0.709,
    "key": "G",
    "mood_vector": {
-    "female vocalists": 0.508,
-    "funk": 0.516,
-    "instrumental": 0.52,
-    "jazz": 0.682,
-    "soul": 0.511
+    "female vocalists": 0.032,
+    "funk": 0.062,
+    "instrumental": 0.082,
+    "jazz": 0.761,
+    "soul": 0.044
    },
    "other_features": {
     "aggressive": 0.56,
@@ -9866,11 +9866,11 @@
    "energy": 0.454,
    "key": "D",
    "mood_vector": {
-    "Progressive rock": 0.522,
-    "ambient": 0.538,
-    "instrumental": 0.574,
-    "jazz": 0.532,
-    "rock": 0.522
+    "Progressive rock": 0.089,
+    "ambient": 0.154,
+    "instrumental": 0.3,
+    "jazz": 0.13,
+    "rock": 0.087
    },
    "other_features": {
     "aggressive": 0.23,
@@ -9891,11 +9891,11 @@
    "energy": 0.364,
    "key": "F",
    "mood_vector": {
-    "Progressive rock": 0.526,
-    "folk": 0.527,
-    "instrumental": 0.57,
-    "jazz": 0.54,
-    "rock": 0.523
+    "Progressive rock": 0.104,
+    "folk": 0.11,
+    "instrumental": 0.28,
+    "jazz": 0.162,
+    "rock": 0.091
    },
    "other_features": {
     "aggressive": 0.39,
@@ -9916,11 +9916,11 @@
    "energy": 0.618,
    "key": "F",
    "mood_vector": {
-    "instrumental": 0.542,
-    "jazz": 0.623,
-    "oldies": 0.518,
-    "pop": 0.515,
-    "soul": 0.514
+    "instrumental": 0.17,
+    "jazz": 0.503,
+    "oldies": 0.072,
+    "pop": 0.06,
+    "soul": 0.054
    },
    "other_features": {
     "aggressive": 0.6,
@@ -9941,11 +9941,11 @@
    "energy": 0.597,
    "key": "D",
    "mood_vector": {
-    "Progressive rock": 0.524,
-    "instrumental": 0.564,
-    "jazz": 0.543,
-    "oldies": 0.522,
-    "rock": 0.523
+    "Progressive rock": 0.094,
+    "instrumental": 0.256,
+    "jazz": 0.171,
+    "oldies": 0.087,
+    "rock": 0.091
    },
    "other_features": {
     "aggressive": 0.68,
@@ -9966,11 +9966,11 @@
    "energy": 0.657,
    "key": "C",
    "mood_vector": {
-    "instrumental": 0.544,
-    "jazz": 0.588,
-    "oldies": 0.525,
-    "pop": 0.516,
-    "soul": 0.52
+    "instrumental": 0.178,
+    "jazz": 0.356,
+    "oldies": 0.102,
+    "pop": 0.064,
+    "soul": 0.079
    },
    "other_features": {
     "aggressive": 0.66,
@@ -9991,11 +9991,11 @@
    "energy": 0.785,
    "key": "G#",
    "mood_vector": {
-    "Hip-Hop": 0.591,
-    "electronic": 0.552,
-    "experimental": 0.521,
-    "indie": 0.516,
-    "rock": 0.52
+    "Hip-Hop": 0.368,
+    "electronic": 0.208,
+    "experimental": 0.083,
+    "indie": 0.066,
+    "rock": 0.082
    },
    "other_features": {
     "aggressive": 0.83,
@@ -10016,11 +10016,11 @@
    "energy": 0.25,
    "key": "F#",
    "mood_vector": {
-    "female vocalists": 0.52,
-    "folk": 0.526,
-    "instrumental": 0.53,
-    "jazz": 0.552,
-    "rock": 0.531
+    "female vocalists": 0.079,
+    "folk": 0.103,
+    "instrumental": 0.12,
+    "jazz": 0.208,
+    "rock": 0.126
    },
    "other_features": {
     "aggressive": 0.46,
@@ -10041,11 +10041,11 @@
    "energy": 0.629,
    "key": "B",
    "mood_vector": {
-    "blues": 0.531,
-    "folk": 0.52,
-    "guitar": 0.519,
-    "instrumental": 0.555,
-    "jazz": 0.612
+    "blues": 0.124,
+    "folk": 0.079,
+    "guitar": 0.077,
+    "instrumental": 0.219,
+    "jazz": 0.457
    },
    "other_features": {
     "aggressive": 0.44,
@@ -10066,11 +10066,11 @@
    "energy": 0.512,
    "key": "B",
    "mood_vector": {
-    "blues": 0.513,
-    "female vocalists": 0.509,
-    "instrumental": 0.552,
-    "jazz": 0.622,
-    "rock": 0.511
+    "blues": 0.05,
+    "female vocalists": 0.037,
+    "instrumental": 0.21,
+    "jazz": 0.497,
+    "rock": 0.042
    },
    "other_features": {
     "aggressive": 0.3,
@@ -10091,11 +10091,11 @@
    "energy": 0.384,
    "key": "B",
    "mood_vector": {
-    "blues": 0.512,
-    "female vocalists": 0.51,
-    "instrumental": 0.546,
-    "jazz": 0.603,
-    "rock": 0.517
+    "blues": 0.048,
+    "female vocalists": 0.041,
+    "instrumental": 0.185,
+    "jazz": 0.417,
+    "rock": 0.067
    },
    "other_features": {
     "aggressive": 0.38,
@@ -10116,11 +10116,11 @@
    "energy": 0.805,
    "key": "B",
    "mood_vector": {
-    "Hip-Hop": 0.579,
-    "dance": 0.524,
-    "electro": 0.53,
-    "electronic": 0.585,
-    "electronica": 0.523
+    "Hip-Hop": 0.32,
+    "dance": 0.096,
+    "electro": 0.121,
+    "electronic": 0.343,
+    "electronica": 0.093
    },
    "other_features": {
     "aggressive": 0.83,
@@ -10160,11 +10160,11 @@
     "is_seed": true,
     "item_id": "track:Missing Person | orrisroot",
     "mood_vector": {
-     "female vocalists": 0.58,
-     "folk": 0.537,
-     "jazz": 0.54,
-     "pop": 0.537,
-     "rock": 0.523
+     "female vocalists": 0.321,
+     "folk": 0.148,
+     "jazz": 0.162,
+     "pop": 0.15,
+     "rock": 0.094
     },
     "other_features": {
      "aggressive": 0.53,
@@ -10184,11 +10184,11 @@
     "author": "Airmen of Note",
     "item_id": "track:Skyscrapers | Airmen of Note",
     "mood_vector": {
-     "country": 0.521,
-     "female vocalists": 0.587,
-     "folk": 0.528,
-     "jazz": 0.589,
-     "pop": 0.535
+     "country": 0.083,
+     "female vocalists": 0.352,
+     "folk": 0.113,
+     "jazz": 0.359,
+     "pop": 0.139
     },
     "other_features": {
      "aggressive": 0.36,
@@ -10208,11 +10208,11 @@
     "author": "narva9",
     "item_id": "track:It Came Upon A Midnight Clear | narva9",
     "mood_vector": {
-     "female vocalists": 0.555,
-     "folk": 0.539,
-     "indie": 0.531,
-     "jazz": 0.539,
-     "rock": 0.529
+     "female vocalists": 0.22,
+     "folk": 0.158,
+     "indie": 0.122,
+     "jazz": 0.157,
+     "rock": 0.116
     },
     "other_features": {
      "aggressive": 0.48,
@@ -10224,7 +10224,7 @@
     },
     "similarity": 0.492,
     "title": "It Came Upon A Midnight Clear",
-    "top_genre": "jazz",
+    "top_genre": "folk",
     "top_mood": "sad"
    },
    {
@@ -10232,11 +10232,11 @@
     "author": "Enrico Caruso",
     "item_id": "track:La donna e mobile | Enrico Caruso",
     "mood_vector": {
-     "blues": 0.544,
-     "female vocalists": 0.527,
-     "folk": 0.526,
-     "jazz": 0.547,
-     "rock": 0.538
+     "blues": 0.176,
+     "female vocalists": 0.107,
+     "folk": 0.104,
+     "jazz": 0.187,
+     "rock": 0.15
     },
     "other_features": {
      "aggressive": 0.55,
@@ -10256,11 +10256,11 @@
     "author": "U-Man",
     "item_id": "track:Pizza | U-Man",
     "mood_vector": {
-     "acoustic": 0.525,
-     "blues": 0.553,
-     "folk": 0.544,
-     "indie": 0.545,
-     "rock": 0.542
+     "acoustic": 0.101,
+     "blues": 0.212,
+     "folk": 0.177,
+     "indie": 0.181,
+     "rock": 0.166
     },
     "other_features": {
      "aggressive": 0.59,
@@ -10597,11 +10597,11 @@
    "distance": 0.031,
    "item_id": "track:song 9 | Various Artists",
    "mood_vector": {
-    "ambient": 0.517,
-    "female vocalists": 0.514,
-    "instrumental": 0.542,
-    "jazz": 0.615,
-    "rock": 0.519
+    "ambient": 0.068,
+    "female vocalists": 0.056,
+    "instrumental": 0.168,
+    "jazz": 0.468,
+    "rock": 0.076
    },
    "other_features": {
     "aggressive": 0.4,
@@ -10622,11 +10622,11 @@
    "distance": 0.032,
    "item_id": "track:song 269 | Various Artists",
    "mood_vector": {
-    "female vocalists": 0.513,
-    "folk": 0.513,
-    "instrumental": 0.543,
-    "jazz": 0.604,
-    "rock": 0.519
+    "female vocalists": 0.052,
+    "folk": 0.052,
+    "instrumental": 0.172,
+    "jazz": 0.422,
+    "rock": 0.076
    },
    "other_features": {
     "aggressive": 0.4,
@@ -10647,11 +10647,11 @@
    "distance": 0.038,
    "item_id": "track:Variatio 2 a 1 Clav. (Extended) | Kimiko Ishizaka",
    "mood_vector": {
-    "blues": 0.512,
-    "female vocalists": 0.51,
-    "instrumental": 0.546,
-    "jazz": 0.603,
-    "rock": 0.517
+    "blues": 0.048,
+    "female vocalists": 0.041,
+    "instrumental": 0.185,
+    "jazz": 0.417,
+    "rock": 0.067
    },
    "other_features": {
     "aggressive": 0.38,
@@ -10672,11 +10672,11 @@
    "distance": 0.119,
    "item_id": "track:Una furtiva lagrima | Enrico Caruso",
    "mood_vector": {
-    "female vocalists": 0.52,
-    "folk": 0.526,
-    "instrumental": 0.53,
-    "jazz": 0.552,
-    "rock": 0.531
+    "female vocalists": 0.079,
+    "folk": 0.103,
+    "instrumental": 0.12,
+    "jazz": 0.208,
+    "rock": 0.126
    },
    "other_features": {
     "aggressive": 0.46,
@@ -10697,11 +10697,11 @@
    "distance": 0.197,
    "item_id": "track:Symphony No. 3 in A Minor Scottish, II. Vivace non troppo | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.526,
-    "folk": 0.527,
-    "instrumental": 0.57,
-    "jazz": 0.54,
-    "rock": 0.523
+    "Progressive rock": 0.104,
+    "folk": 0.11,
+    "instrumental": 0.28,
+    "jazz": 0.162,
+    "rock": 0.091
    },
    "other_features": {
     "aggressive": 0.39,
@@ -10722,11 +10722,11 @@
    "distance": 0.167,
    "item_id": "track:On the Campus | United States Marine Band",
    "mood_vector": {
-    "easy listening": 0.512,
-    "female vocalists": 0.508,
-    "instrumental": 0.537,
-    "jazz": 0.685,
-    "oldies": 0.51
+    "easy listening": 0.048,
+    "female vocalists": 0.033,
+    "instrumental": 0.147,
+    "jazz": 0.778,
+    "oldies": 0.04
    },
    "other_features": {
     "aggressive": 0.65,
@@ -10747,11 +10747,11 @@
    "distance": 0.212,
    "item_id": "track:Sheridan Square | Airmen of Note",
    "mood_vector": {
-    "female vocalists": 0.509,
-    "instrumental": 0.526,
-    "jazz": 0.673,
-    "rock": 0.511,
-    "soul": 0.508
+    "female vocalists": 0.037,
+    "instrumental": 0.104,
+    "jazz": 0.721,
+    "rock": 0.044,
+    "soul": 0.031
    },
    "other_features": {
     "aggressive": 0.52,
@@ -10774,11 +10774,11 @@
    "distance": 0.031,
    "item_id": "track:song 9 | Various Artists",
    "mood_vector": {
-    "ambient": 0.517,
-    "female vocalists": 0.514,
-    "instrumental": 0.542,
-    "jazz": 0.615,
-    "rock": 0.519
+    "ambient": 0.068,
+    "female vocalists": 0.056,
+    "instrumental": 0.168,
+    "jazz": 0.468,
+    "rock": 0.076
    },
    "other_features": {
     "aggressive": 0.4,
@@ -10799,11 +10799,11 @@
    "distance": 0.032,
    "item_id": "track:song 269 | Various Artists",
    "mood_vector": {
-    "female vocalists": 0.513,
-    "folk": 0.513,
-    "instrumental": 0.543,
-    "jazz": 0.604,
-    "rock": 0.519
+    "female vocalists": 0.052,
+    "folk": 0.052,
+    "instrumental": 0.172,
+    "jazz": 0.422,
+    "rock": 0.076
    },
    "other_features": {
     "aggressive": 0.4,
@@ -10824,11 +10824,11 @@
    "distance": 0.038,
    "item_id": "track:Variatio 2 a 1 Clav. (Extended) | Kimiko Ishizaka",
    "mood_vector": {
-    "blues": 0.512,
-    "female vocalists": 0.51,
-    "instrumental": 0.546,
-    "jazz": 0.603,
-    "rock": 0.517
+    "blues": 0.048,
+    "female vocalists": 0.041,
+    "instrumental": 0.185,
+    "jazz": 0.417,
+    "rock": 0.067
    },
    "other_features": {
     "aggressive": 0.38,
@@ -10849,11 +10849,11 @@
    "distance": 0.119,
    "item_id": "track:Una furtiva lagrima | Enrico Caruso",
    "mood_vector": {
-    "female vocalists": 0.52,
-    "folk": 0.526,
-    "instrumental": 0.53,
-    "jazz": 0.552,
-    "rock": 0.531
+    "female vocalists": 0.079,
+    "folk": 0.103,
+    "instrumental": 0.12,
+    "jazz": 0.208,
+    "rock": 0.126
    },
    "other_features": {
     "aggressive": 0.46,
@@ -10876,11 +10876,11 @@
    "distance": 0.063,
    "item_id": "track:song 42 | Various Artists",
    "mood_vector": {
-    "ambient": 0.557,
-    "electronic": 0.527,
-    "instrumental": 0.563,
-    "jazz": 0.529,
-    "rock": 0.515
+    "ambient": 0.229,
+    "electronic": 0.108,
+    "instrumental": 0.253,
+    "jazz": 0.116,
+    "rock": 0.06
    },
    "other_features": {
     "aggressive": 0.43,
@@ -10901,11 +10901,11 @@
    "distance": 0.063,
    "item_id": "track:E lucevan le stelle | Enrico Caruso",
    "mood_vector": {
-    "ambient": 0.543,
-    "experimental": 0.528,
-    "instrumental": 0.545,
-    "jazz": 0.538,
-    "rock": 0.528
+    "ambient": 0.17,
+    "experimental": 0.111,
+    "instrumental": 0.181,
+    "jazz": 0.152,
+    "rock": 0.113
    },
    "other_features": {
     "aggressive": 0.43,
@@ -10926,11 +10926,11 @@
    "distance": 0.072,
    "item_id": "track:song 37 | Various Artists",
    "mood_vector": {
-    "ambient": 0.53,
-    "instrumental": 0.563,
-    "jazz": 0.529,
-    "oldies": 0.517,
-    "rock": 0.522
+    "ambient": 0.12,
+    "instrumental": 0.253,
+    "jazz": 0.116,
+    "oldies": 0.068,
+    "rock": 0.088
    },
    "other_features": {
     "aggressive": 0.57,
@@ -10951,11 +10951,11 @@
    "distance": 0.074,
    "item_id": "track:Symphony No. 3 in A Minor Scottish, II. Vivace non troppo | Czech National Symphony Orchestra",
    "mood_vector": {
-    "Progressive rock": 0.526,
-    "folk": 0.527,
-    "instrumental": 0.57,
-    "jazz": 0.54,
-    "rock": 0.523
+    "Progressive rock": 0.104,
+    "folk": 0.11,
+    "instrumental": 0.28,
+    "jazz": 0.162,
+    "rock": 0.091
    },
    "other_features": {
     "aggressive": 0.39,
@@ -10978,11 +10978,11 @@
    "distance": 0.298,
    "item_id": "track:song 217 | Various Artists",
    "mood_vector": {
-    "alternative": 0.534,
-    "alternative rock": 0.522,
-    "indie": 0.525,
-    "punk": 0.57,
-    "rock": 0.569
+    "alternative": 0.136,
+    "alternative rock": 0.088,
+    "indie": 0.1,
+    "punk": 0.282,
+    "rock": 0.278
    },
    "other_features": {
     "aggressive": 0.73,
@@ -11003,11 +11003,11 @@
    "distance": 0.318,
    "item_id": "track:song 248 | Various Artists",
    "mood_vector": {
-    "alternative": 0.541,
-    "experimental": 0.528,
-    "indie": 0.571,
-    "indie rock": 0.539,
-    "rock": 0.565
+    "alternative": 0.164,
+    "experimental": 0.112,
+    "indie": 0.286,
+    "indie rock": 0.156,
+    "rock": 0.261
    },
    "other_features": {
     "aggressive": 0.86,
@@ -11028,11 +11028,11 @@
    "distance": 0.408,
    "item_id": "track:song 152 | Various Artists",
    "mood_vector": {
-    "electronic": 0.53,
-    "female vocalists": 0.533,
-    "indie": 0.536,
-    "punk": 0.552,
-    "rock": 0.547
+    "electronic": 0.12,
+    "female vocalists": 0.132,
+    "indie": 0.144,
+    "punk": 0.209,
+    "rock": 0.189
    },
    "other_features": {
     "aggressive": 0.96,
@@ -11061,11 +11061,11 @@
     "id": "track:Aria da Capo e Fine | Kimiko Ishizaka",
     "key": "D",
     "mood_vector": {
-     "ambient": 0.514,
-     "female vocalists": 0.513,
-     "instrumental": 0.542,
-     "jazz": 0.627,
-     "rock": 0.515
+     "ambient": 0.055,
+     "female vocalists": 0.051,
+     "instrumental": 0.167,
+     "jazz": 0.518,
+     "rock": 0.059
     },
     "other_features": {
      "aggressive": 0.27,

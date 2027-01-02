@@ -17,6 +17,7 @@ Main Features:
 * Asserts no embedding inference call exceeds MUSICNN_BATCH_SIZE patches.
 * Checks every patch is processed exactly once and in original order.
 * Confirms chunked output matches the whole-track batch (MUSICNN_BATCH_SIZE=0).
+* Checks the moods are the average patch probability, with no second sigmoid.
 """
 
 import numpy as np
@@ -64,6 +65,15 @@ def test_chunked_output_matches_whole_track_batch(monkeypatch):
     assert [n for label, n in calls if label == 'embedding'] == [7]
     np.testing.assert_array_equal(chunked_emb, full_emb)
     assert chunked_moods == full_moods
+
+
+def test_a_mood_is_the_average_probability_of_the_patches(monkeypatch):
+    patches = np.random.default_rng(5).normal(-2.0, 2.0, (6, 187, 96)).astype(np.float32)
+    _, moods, _ = _run(monkeypatch, 4, patches)
+    logits = np.repeat(patches[:, :1, 0], 50, axis=1)
+    expected = (1.0 / (1.0 + np.exp(-logits))).mean(axis=0)
+    np.testing.assert_allclose(list(moods.values()), expected, rtol=1e-5)
+    assert min(moods.values()) < 0.5
 
 
 def test_every_patch_processed_once_and_in_order(monkeypatch):

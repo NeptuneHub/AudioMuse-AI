@@ -435,7 +435,8 @@ _FAKE_EMBEDDING = np.sin(np.arange(1, 201, dtype=np.float32))
 def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map_upserts,
                     analyzed_embedding=None, existing_ids_fn=None, persist_calls=None,
                     tracks=None, job=None, clap_broken=False, lyrics_enabled=False,
-                    download_fn=None, decode_fn=None, chromaprint_wanted=False):
+                    download_fn=None, decode_fn=None, chromaprint_wanted=False,
+                    missing_mood_ids=()):
     import importlib
     import tasks.analysis.album as analysis
     import tasks.analysis.helper as helper
@@ -530,6 +531,9 @@ def _run_album_impl(monkeypatch, tmp_path, item, known_index, persisted_ids, map
         ),
     )
     monkeypatch.setattr(helper, 'get_missing_base_ids', lambda ids: set())
+    monkeypatch.setattr(
+        helper, 'get_missing_mood_ids', lambda ids: set(ids) & set(missing_mood_ids)
+    )
     monkeypatch.setattr(helper, 'load_fingerprint_index', lambda: known_index)
     monkeypatch.setattr(
         helper, 'upsert_artist_mappings_for_tracks', lambda tracks, album_name=None: None
@@ -564,6 +568,79 @@ def test_new_track_persists_under_signature_id_and_maps_it(monkeypatch, tmp_path
     assert persisted_ids == [expected_id]
     assert item['_catalog_item_id'] == expected_id
     assert map_upserts == [('srv-def', {'prov1': (expected_id, 'fingerprint', None)})]
+
+
+def test_a_catalogued_song_without_mood_tags_gets_only_the_tags(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import album, helper, song
+
+    saved, persisted_ids, map_upserts, hooks = [], [], [], []
+    monkeypatch.setattr(
+        song, 'refresh_moods', lambda item_id, moods: saved.append((item_id, moods)) or True
+    )
+
+    def no_identity(*args, **kwargs):
+        raise AssertionError('a catalogued song keeps its identity')
+
+    monkeypatch.setattr(helper, 'resolve_track_identity', no_identity)
+    item = {'Id': 'prov1', 'Name': 'Song', '_catalog_item_id': 'fp_known'}
+    original = album._stage_moods
+    monkeypatch.setattr(album, '_stage_moods', lambda *args: hooks.append(args[0]) or original(*args))
+    result = _run_album_impl(
+        monkeypatch, tmp_path, item, simhash.CatalogResolver(), persisted_ids, map_upserts,
+        existing_ids_fn=lambda ids: set(), missing_mood_ids={'fp_known'},
+    )
+
+    assert result['status'] == 'SUCCESS' and result['tracks_analyzed'] == 1
+    assert saved == [('fp_known', {'happy': 0.9})]
+    assert hooks == ['fp_known']
+    assert persisted_ids == [] and map_upserts == []
+
+
+def test_an_unmapped_copy_fills_the_missing_mood_tags_of_its_catalogue_row(monkeypatch, tmp_path):
+    from tasks import simhash
+    from tasks.analysis import helper, song
+
+    saved, persisted_ids, map_upserts = [], [], []
+    monkeypatch.setattr(
+        song, 'refresh_moods', lambda item_id, moods: saved.append((item_id, moods)) or True
+    )
+    monkeypatch.setattr(
+        helper, 'resolve_track_identity',
+        lambda index, embedding, item, server, duration=None: ('existing', 'fp_known', 'prov2'),
+    )
+    _run_album_impl(
+        monkeypatch, tmp_path, {'Id': 'prov2', 'Name': 'Copy'}, simhash.CatalogResolver(),
+        persisted_ids, map_upserts, existing_ids_fn=lambda ids: set(ids) & {'fp_known'},
+        missing_mood_ids={'fp_known'},
+    )
+
+    assert saved == [('fp_known', {'happy': 0.9})]
+    assert persisted_ids == []
+    assert [list(mapping) for _server, mapping in map_upserts] == [['prov2']]
+
+
+@pytest.mark.parametrize('plan_kwargs, wanted', [
+    (dict(musicnn=True, clap=False, lyrics=False), True),
+    (dict(musicnn=False, clap=False, lyrics=False, moods=True), False),
+    (dict(musicnn=False, clap=False, lyrics=True, moods=True), False),
+])
+def test_tempo_and_key_are_measured_only_for_a_new_song(monkeypatch, plan_kwargs, wanted):
+    from tasks.analysis import album, helper
+
+    seen = []
+
+    def analyze(*args, return_audio=False, basic_features=True, **kwargs):
+        seen.append(basic_features)
+        result = ({'moods': {}}, 'EMB')
+        return result + ('AUDIO', 16000) if return_audio else result
+
+    monkeypatch.setattr(album, 'analyze_track', analyze)
+    monkeypatch.setattr(album._ah, 'ensure_musicnn_sessions', lambda sessions, *args: sessions, raising=False)
+    monkeypatch.setattr(album, 'cleanup_cuda_memory', lambda force: None)
+    recycler = type('Recycler', (), {'increment': lambda self: None})()
+    album._stage_musicnn('a.mp3', 'Song', helper.TrackPlan(**plan_kwargs), {}, recycler, {}, 'Album')
+    assert seen == [wanted]
 
 
 def test_missing_source_file_is_skipped_and_album_still_succeeds(monkeypatch, tmp_path):
@@ -1432,7 +1509,7 @@ def _run_parent_phase(monkeypatch, albums, tracks_by_album, work_map,
         raise AssertionError('the album loop must not query the DB per album')
 
     for name in ('get_existing_track_ids', 'get_missing_ids_in_table',
-                 'get_missing_base_ids', 'attach_catalog_item_ids'):
+                 'get_missing_base_ids', 'get_missing_mood_ids', 'attach_catalog_item_ids'):
         monkeypatch.setattr(helper, name, forbidden)
 
     enqueued = []
@@ -2004,6 +2081,19 @@ def test_unknown_catalogue_track_requires_real_musicnn_analysis():
         missing_base_ids=set(),
         lyrics_enabled=True,
     ) == TrackPlan(musicnn=True, clap=True, lyrics=True)
+
+
+def test_a_song_missing_only_its_mood_tags_is_not_a_new_song():
+    from tasks.analysis.helper import TrackPlan, plan_track_stages
+
+    plan = plan_track_stages(
+        'fp_known', existing_ids=set(), missing_clap_ids={'fp_known'}, missing_lyrics_ids=set(),
+        missing_base_ids=set(), lyrics_enabled=True, missing_mood_ids={'fp_known'},
+    )
+    assert plan == TrackPlan(musicnn=False, clap=True, lyrics=False, moods=True)
+    assert plan.needs_audio and plan.describe() == 'MusiCNN moods + CLAP'
+    only_moods = TrackPlan(musicnn=False, clap=False, lyrics=False, moods=True)
+    assert only_moods.any_stage and only_moods.needs_audio
 
 
 class TestFindOnnxName:

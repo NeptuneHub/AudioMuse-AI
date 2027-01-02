@@ -154,7 +154,7 @@ AXIS_IDEAS = {
     },
 }
 
-def _average_column(rows: Iterable[Dict], column: str) -> Dict[str, float]:
+def _average_column(rows: Iterable[Dict], column: str, weight=float) -> Dict[str, float]:
     from tasks.ai.vocab import parse_tag_score_pairs
 
     rows = list(rows)
@@ -163,7 +163,7 @@ def _average_column(rows: Iterable[Dict], column: str) -> Dict[str, float]:
     sums = defaultdict(float)
     for row in rows:
         for key, value in parse_tag_score_pairs(row.get(column)).items():
-            sums[key] += value
+            sums[key] += weight(value)
     return {key: sums[key] / len(rows) for key in sums}
 
 
@@ -498,9 +498,11 @@ def build_naming_context(
     primary_genre: Optional[str] = None,
     diversify: bool = False,
 ) -> Dict:
+    from tasks.commons import tag_weight
+
     axis_blobs = list(axis_blobs)
     mood_scores = _with_centroid_fallback(
-        _average_column(score_rows, 'mood_vector'), centroid_scores
+        _average_column(score_rows, 'mood_vector', tag_weight), centroid_scores
     )
     other_scores = _with_centroid_fallback(
         _average_column(score_rows, 'other_features'), centroid_scores
