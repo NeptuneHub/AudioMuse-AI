@@ -888,7 +888,7 @@ class TestInstrumentalRerank:
         assert abs(s['instrumental'] - 0.3) < 1e-9
         weak = rerank._filter_dim_scores({'instrumental': False}, {'mood_vector': 'instrumental:0.02'})
         untagged = rerank._filter_dim_scores({'instrumental': False}, {'mood_vector': 'rock:0.60'})
-        assert weak['instrumental'] < 0.5 and untagged['instrumental'] == 1.0
+        assert weak['instrumental'] == untagged['instrumental'] == 1.0
 
     def test_instrumental_tracks_rank_first(self):
         from tasks.ai import rerank
@@ -923,7 +923,25 @@ class TestMaleVoiceExcludesFemale:
         assert rerank._filter_dim_scores(filt, {'mood_vector': 'rock:0.50'})['voices'] == 1.0
         assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.60'})['voices'] == 0.0
         assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalist:0.40'})['voices'] == 0.0
-        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.008'})['voices'] == 0.0
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'female vocalists:0.100'})['voices'] == 0.0
+        assert rerank._filter_dim_scores(filt, {'mood_vector': 'rock:0.30,female vocalists:0.099'})['voices'] == 1.0
+
+    def test_a_weak_tag_counts_as_no_tag_in_the_re_rank(self):
+        from tasks.ai import rerank
+        weak = {'mood_vector': 'rock:0.300,jazz:0.099,female vocalists:0.060,instrumental:0.050'}
+        scores = rerank._filter_dim_scores(
+            {'genres': ['jazz'], 'voices': ['female vocalists'], 'instrumental': True}, weak
+        )
+        assert scores == {'genres': 0.0, 'voices': 0.0, 'instrumental': 0.0}
+        assert rerank._filter_dim_scores({'instrumental': False}, weak)['instrumental'] == 1.0
+        assert rerank._filter_dim_scores({'genres': ['jazz']}, {'mood_vector': 'jazz:0.100'})['genres'] == 0.1
+        assert rerank.genre_style_rank(weak['mood_vector'], {'jazz'}) == rerank.GENRE_LEAD_BUCKETS + 1
+        assert rerank.genre_style_rank(weak['mood_vector'], {'rock'}) == 0
+        lines, machine = rerank._filter_dimension_report(
+            {'genres': ['jazz', 'rock']}, {'a': weak, 'b': {'mood_vector': 'pop:0.4,rock:0.08'}},
+            [{'item_id': 'a'}, {'item_id': 'b'}],
+        )
+        assert machine['genres'][0] == 1 and '1/2 carry it' in lines[0]
 
     def test_songs_without_a_female_tag_rank_first(self):
         from tasks.ai import rerank

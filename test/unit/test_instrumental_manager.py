@@ -682,10 +682,18 @@ def test_filtered_map_does_not_modify_shared_bucket():
     ('Song A', 'rock:0.6', 0.229, True),
     ('Song A', 'rock:0.6', 0.232, False),
     ('Song A', 'jazz:0.6,female vocalists:0.55,instrumental:0.54', 0.235, True),
+    ('Song A', 'jazz:0.6,instrumental:0.1', 0.235, True),
+    ('Song A', 'jazz:0.6,instrumental:0.099', 0.235, False),
 ])
 def test_instrumental_singing_limits(title, moods, singing, expected):
     row = evidence('id', title, moods, singing=singing)
     assert (judged([row], vocals.INSTRUMENTAL) == ['id']) == expected
+
+
+@pytest.mark.parametrize('score,sung', [('0.099', True), ('0.100', False)])
+def test_only_a_real_instrumental_tag_blocks_a_sung_song(score, sung):
+    row = evidence('id', 'Song A', f'rock:0.4,instrumental:{score}', True, 0.3)
+    assert (judged([row], vocals.VOCALS) == ['id']) == sung
 
 
 def test_map_build_reads_the_lyrics_marker_in_sql_and_keeps_index_order():

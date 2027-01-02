@@ -338,8 +338,13 @@ when the parts run in turn.
    embeddings into mood probabilities (a sigmoid per patch, then the average over
    the patches), and the top `TOP_N_MOODS` labels are stored in
    `score.mood_vector`. A probability is 0 to 1 and is often low: 0.2 can be the
-   main genre of a song. A catalogued song that has its embedding but no mood tags
-   runs MusiCNN again and only the tags are written.
+   main genre of a song. Being in the top five does not make a tag true: every
+   filter that asks whether a song has a tag (chat genre, voice and instrumental
+   filters, exclusions, the alchemy genre check, the instrumental switch, the voice
+   names of the Hierarchy Directory) needs at least 0.10 (`TAG_PRESENT_SCORE`). On
+   1,000 songs with a known genre and voice, a tag was right 39% of the time under
+   0.10 and 81% of the time from 0.10 up. A catalogued song that has its embedding
+   but no mood tags runs MusiCNN again and only the tags are written.
 4. **Catalogue identity.** The 200-dimension embedding is hashed into the
    canonical `item_id` and matched against existing catalogue rows. This is what
    makes the same recording on two servers a single row. See
@@ -1582,7 +1587,7 @@ both no-lyrics markers. DCLAP compares each track with the text prompt
 
 | Evidence | Maximum *singing* cosine |
 | --- | ---: |
-| MusiCNN tags include instrumental, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.24 |
+| The MusiCNN instrumental tag is at least 0.10, or the title ends in `(instrumental)`, `[instrumental]` or ` - instrumental` | 0.24 |
 | Other tracks | 0.23 |
 
 For vocals, the lyrics vectors must indicate actual text and the *singing*
