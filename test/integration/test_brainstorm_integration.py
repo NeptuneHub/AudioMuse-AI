@@ -13,7 +13,8 @@ through tasks.ai.tool_impl to confirm grounding happens inside the tool
 against the real library.
 
 Main Features:
-* Filter channel surfaces only rows matching the recipe filters.
+* Filter channel surfaces only rows matching the recipe filters: a low genre
+  score still counts, a missing genre tag or a year out of range does not.
 """
 
 import importlib.util
@@ -136,6 +137,6 @@ class TestBrainstormGroundedRetrievalRealDb:
             )
 
         ids = {s["item_id"] for s in result["songs"]}
-        assert ids == {"r1", "r2"}
+        assert ids == {"r1", "r2", "r5"}
         for song in result["songs"]:
             assert song["item_id"] and song["title"] and song["artist"]
