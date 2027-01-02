@@ -2641,8 +2641,7 @@ Scheduled Tasks run the long jobs automatically.
 
 Cron reuses the defaults of the tasks it starts:
 
-- `TOP_N_MOODS`: passed to a scheduled analysis, which always scans the whole
-  library.
+- `NUM_RECENT_ALBUMS`, `TOP_N_MOODS`: passed to a scheduled analysis.
 - `CLUSTER_ALGORITHM`, `NUM_CLUSTERS_MIN`, `NUM_CLUSTERS_MAX`, `DBSCAN_*`,
   `GMM_*`, `SPECTRAL_*`, `PCA_COMPONENTS_MIN`, `PCA_COMPONENTS_MAX`,
   `CLUSTERING_RUNS`, `MAX_SONGS_PER_CLUSTER`, `TOP_N_CLUSTERING_PLAYLIST`,
