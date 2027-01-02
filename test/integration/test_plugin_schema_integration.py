@@ -104,6 +104,46 @@ class TestEnsurePluginsTable:
         database.ensure_plugins_table(fresh_db)
         assert database.list_plugins(fresh_db) == []
 
+    def test_clear_plugin_load_status_only_clears_incompatible(self, fresh_db):
+        import database
+
+        database.ensure_plugins_table(fresh_db)
+        database.upsert_plugin(
+            'demo', 'Demo', '1.0.0', {}, None, None, [], conn=fresh_db
+        )
+        database.set_plugin_load_status(
+            'demo', 'incompatible', fresh_db, role='flask', error='missing dependency'
+        )
+        database.clear_plugin_load_status('demo', fresh_db)
+        plugin = database.get_plugin('demo', fresh_db)
+        assert plugin['load_status'] is None
+        assert plugin['load_errors'] == {}
+        database.set_plugin_load_status('demo', 'error', fresh_db)
+        database.clear_plugin_load_status('demo', fresh_db)
+        assert database.get_plugin('demo', fresh_db)['load_status'] == 'error'
+
+    def test_clear_plugin_load_status_can_clear_one_role_only(self, fresh_db):
+        import database
+
+        database.ensure_plugins_table(fresh_db)
+        database.upsert_plugin(
+            'demo', 'Demo', '1.0.0', {}, None, None, [], conn=fresh_db
+        )
+        database.set_plugin_load_status(
+            'demo', 'incompatible', fresh_db, role='flask', error='flask failure'
+        )
+        database.set_plugin_load_status(
+            'demo', 'incompatible', fresh_db, role='worker', error='worker failure'
+        )
+        database.clear_plugin_load_status('demo', fresh_db, role='flask')
+        plugin = database.get_plugin('demo', fresh_db)
+        assert plugin['load_status'] == 'incompatible'
+        assert plugin['load_errors'] == {'worker': 'worker failure'}
+        database.clear_plugin_load_status('demo', fresh_db, role='worker')
+        plugin = database.get_plugin('demo', fresh_db)
+        assert plugin['load_status'] is None
+        assert plugin['load_errors'] == {}
+
 
 class TestDropPluginDataTables:
     def test_purge_never_touches_a_sibling_plugin_with_trailing_underscore(self, fresh_db):

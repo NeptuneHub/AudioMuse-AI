@@ -2624,6 +2624,30 @@ def clear_plugin_deps_failed(plugin_id, conn=None):
         cur.close()
 
 
+def clear_plugin_load_status(plugin_id, conn=None, role=None):
+    db = conn or get_db()
+    cur = db.cursor()
+    try:
+        if role:
+            cur.execute(
+                "UPDATE plugins SET "
+                "load_status = CASE WHEN COALESCE(load_errors, '{}'::jsonb) - %s = '{}'::jsonb "
+                "THEN NULL ELSE load_status END, "
+                "load_errors = COALESCE(load_errors, '{}'::jsonb) - %s "
+                "WHERE id = %s AND load_status = 'incompatible'",
+                (role, role, plugin_id),
+            )
+        else:
+            cur.execute(
+                "UPDATE plugins SET load_status = NULL, load_errors = '{}'::jsonb "
+                "WHERE id = %s AND load_status = 'incompatible'",
+                (plugin_id,),
+            )
+        db.commit()
+    finally:
+        cur.close()
+
+
 def get_plugin_settings(plugin_id, conn=None):
     db = conn or get_db()
     cur = db.cursor()

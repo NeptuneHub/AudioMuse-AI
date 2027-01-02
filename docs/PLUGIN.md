@@ -17,7 +17,7 @@ Everything a plugin can do, at a glance. The last column tells you where to find
 | 5 | Own data tables | `table()` + `on_install` | Yes: `hook_stats` and `index_log` tables |
 | 6 | React to each analyzed song | `on_song_analyzed` | Yes: live per-run counter + last song payload |
 | 7 | Scheduled (cron) tasks | `add_cron_task` | Yes: the hourly `index_log` snapshot |
-| 8 | Extra pip packages, with version pins - **works only on the container image (Docker / Kubernetes), never on the standalone builds** | `requirements` in plugin.json | Yes: matplotlib |
+| 8 | Extra pip packages, with version pins - installed on container builds when pip is enabled, or accepted when already present in the app runtime | `requirements` in plugin.json | Yes: matplotlib |
 | 9 | Choose the container it runs on | `targets` in plugin.json | Yes: left out, so it runs on both |
 | 10 | Publishing, updates and rollback | catalog + `versions` list | Yes: released through the community repo |
 | 11 | Background jobs from a page | `enqueue` | No - see "Run a job in the background" |
@@ -352,7 +352,7 @@ SongCounter uses this exact hook to count the songs of the latest analysis run a
 
 ### Use an extra pip package
 
-**Extra pip packages work only on the container image (Docker / Kubernetes). The Windows, macOS and Linux standalone builds cannot install them: there a plugin with `requirements` is marked "incompatible".**
+**Extra pip packages are installed on container images (Docker / Kubernetes) when pip installs are allowed. On Windows, macOS and Linux standalone builds (and whenever `PLUGIN_ALLOW_PIP=false`), a plugin loads when the app runtime already provides every requirement; otherwise it is marked "incompatible". If the app and a plugin both provide the same package, the version bundled with AudioMuse-AI wins and pip is not used to shadow it.**
 
 If you need a library that is not built in, add it to the top-level `requirements` list in `plugin.json` (this is where SongCounter lists `matplotlib`). AudioMuse-AI installs it for you at install time, then you import it like normal. You can pin an exact version or a range, using the normal pip syntax:
 
@@ -360,7 +360,7 @@ If you need a library that is not built in, add it to the top-level `requirement
 "requirements": ["matplotlib==3.9.2", "requests>=2.31,<3"]
 ```
 
-When you change a pin in a new release, the update installs the new version. If a dependency fails to install, the install still completes but tells you right away in the response, and the plugin shows a `deps_failed` status until it works.
+When you change a pin in a new release, the update installs the new version when pip is available and it does not conflict with a package bundled with AudioMuse-AI. A conflicting bundled package is not shadowed; the plugin is left `deps_failed` (and may become `error` if its import then fails). If a dependency fails to install, the install still completes but tells you right away in the response, and the plugin shows a `deps_failed` status until it works.
 
 ```python
 import matplotlib
@@ -368,7 +368,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 ```
 
-This works on Docker and Kubernetes when pip installs are allowed, which is the default (an admin can turn them off with `PLUGIN_ALLOW_PIP=false`). The standalone builds cannot install extra packages - see "What works on each build".
+This installs new packages on Docker and Kubernetes when pip installs are allowed, which is the default (an admin can turn them off with `PLUGIN_ALLOW_PIP=false`). The standalone builds cannot install extra packages, but standalone builds and builds with pip disabled accept requirements already present in the app runtime; see "What works on each build".
 
 ### Choose where the plugin runs (Flask or Worker)
 
@@ -566,7 +566,7 @@ Nearly everything a plugin can do works the same on Docker, Kubernetes and the W
 | Create playlists on the media server | Yes | Yes |
 | Cron tasks and worker tasks | Yes | Yes |
 | Built-in libraries (Flask, numpy, psycopg2, onnxruntime, standard library) | Yes | Yes |
-| Extra pip packages (`requirements`) | Yes, when `PLUGIN_ALLOW_PIP` is true (the default) | No, the plugin is marked "incompatible" |
+| Extra pip packages (`requirements`) | Yes, when `PLUGIN_ALLOW_PIP` is true (the default); otherwise only when already present in the app runtime | Only when already present in the app runtime; otherwise marked "incompatible" |
 
 ## Configuration for admins
 
@@ -575,7 +575,7 @@ The plugin system works out of the box. These environment variables let an admin
 | Variable | Default | What it does |
 |---|---|---|
 | `PLUGINS_ENABLED` | `true` | Master switch. Set `false` to turn the whole plugin system off, including the Plugins page. |
-| `PLUGIN_ALLOW_PIP` | `true` | Allow plugins to install their extra pip packages. Set `false` to only allow plugins that use built-in libraries. |
+| `PLUGIN_ALLOW_PIP` | `true` | Allow plugins to install their extra pip packages. Set `false` to allow only plugins whose requirements are already present in the app runtime. |
 | `PLUGINS_DIR` | build-specific | Where plugin code and its pip packages live. Mount a persistent volume here. If it is empty at start, plugins are re-downloaded automatically. |
 | `PLUGIN_DEFAULT_REPO_URL` | community catalog | The catalog that is always present. Point it at your own `manifest.json` to replace the community one. |
 | `PLUGIN_MAX_DOWNLOAD_MB` | `50` | Maximum size of one plugin download. |
@@ -596,8 +596,8 @@ Each plugin on the Installed tab has a status badge:
 
 * **ok** - the plugin loaded and is running.
 * **error** - the plugin failed to load. A short message shows under the plugin and tells you which container failed (for example "failed on worker: ..."); the full error is in that container's logs. The rest of AudioMuse-AI keeps working.
-* **incompatible** - this version needs a newer AudioMuse-AI core, or it needs extra pip packages on a build that cannot install them (a standalone build, or `PLUGIN_ALLOW_PIP=false`).
-* **deps_failed** - the plugin code is installed but its pip dependencies could not be satisfied. The message under the plugin shows the reason. This can also happen when two plugins pin conflicting versions of the same package: they share one library folder, so only one pin can win. The plugin still runs, but check that it behaves correctly.
+* **incompatible** - this version needs a newer AudioMuse-AI core, or it needs extra pip packages that are not already present in a build that cannot install them (a standalone build, or `PLUGIN_ALLOW_PIP=false`).
+* **deps_failed** - the plugin code is installed but its pip dependencies could not be satisfied. The message under the plugin shows the reason. This also happens when two plugins pin conflicting versions of the same package (they share one library folder, so only one pin can win) or when a plugin pin conflicts with a package bundled with AudioMuse-AI (the bundled version wins and is not shadowed). In the conflict case the plugin may fail to import; check that it behaves correctly.
 * **pending** - the plugin has not been loaded yet. Apply the restart.
 
 ### Where the logs are
