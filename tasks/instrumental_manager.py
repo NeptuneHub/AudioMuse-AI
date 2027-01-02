@@ -43,8 +43,6 @@ from flask import has_request_context, request
 
 import config
 
-from .commons import TAG_PRESENT_SCORE
-
 logger = logging.getLogger(__name__)
 
 MIXED = 'mixed'
@@ -132,6 +130,8 @@ def _singing_limit(tagged, title):
 
 
 def _judge(rows):
+    from .commons import TAG_PRESENT_SCORE
+
     candidates = []
     vectors = []
     for item_id, title, moods, sentinel, size, axis, audio in rows:
